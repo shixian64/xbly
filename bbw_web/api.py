@@ -1925,17 +1925,71 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
 
     response_data = _response_json(response_headers, response_body)
     if (
+        identity is not None
+        and request.method == "POST"
+        and path == "/api/im/read"
+        and status < 400
+        and response_data.get("ok") is True
+        and hasattr(type(persistence), "mark_conversations_read")
+    ):
+        raw_confirmed_peers = (
+            response_data.get("read_peers")
+            or response_data.get("accepted_peers")
+            or []
+        )
+        confirmed_peers = (
+            [
+                str(peer or "").strip()
+                for peer in raw_confirmed_peers[:100]
+                if str(peer or "").strip()
+            ]
+            if isinstance(raw_confirmed_peers, list)
+            else []
+        )
+        if confirmed_peers:
+            try:
+                persistence.mark_conversations_read(identity, confirmed_peers)
+            except Exception:
+                LOGGER.warning("conversation read watermark persistence skipped", exc_info=True)
+
+    if (
         request.method == "GET"
         and path == "/api/im/conversations"
         and status < 400
         and response_data.get("ok") is not False
     ):
+        conversations_mutated = False
+        if (
+            identity is not None
+            and hasattr(type(persistence), "conversation_read_watermarks")
+            and isinstance(response_data.get("items"), list)
+        ):
+            try:
+                peers_for_watermark = [
+                    str(item.get("peer_id") or item.get("conversation_user") or "").strip()
+                    for item in response_data["items"]
+                    if isinstance(item, Mapping)
+                ]
+                watermarks = persistence.conversation_read_watermarks(
+                    identity,
+                    peers_for_watermark,
+                )
+                if watermarks and legacy._apply_conversation_read_watermarks(
+                    response_data["items"],
+                    watermarks,
+                ):
+                    response_data["list"] = response_data["items"]
+                    conversations_mutated = True
+            except Exception:
+                LOGGER.warning("conversation read watermark lookup skipped", exc_info=True)
         activity_since = _im_epoch_datetime(request.query_params.get("since"))
         if activity_since is not None:
             response_data = _filter_im_conversations_since(
                 response_data,
                 activity_since,
             )
+            conversations_mutated = True
+        if conversations_mutated:
             response_headers, response_body = _replace_captured_json(
                 response_headers,
                 response_data,

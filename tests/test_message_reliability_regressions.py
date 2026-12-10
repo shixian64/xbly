@@ -192,5 +192,407 @@ class JdAckCorrelationRegressionTests(unittest.TestCase):
         self.assertFalse(result.data["delivery_uncertain"])
 
 
+
+class UnreadRegressionFixesTests(unittest.TestCase):
+    def test_jd_send_read_receipt_ws_matches_apk_v162_frame_contract(self):
+        sent = []
+        captured_urls = []
+
+        class Socket:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def send(self, value):
+                sent.append(json.loads(value))
+
+            async def recv(self):
+                raise TimeoutError("control frame expects no ACK")
+
+        def fake_connect(url, **_kwargs):
+            captured_urls.append(url)
+            return Socket()
+
+        session = SimpleNamespace(uid="42", token="test-token", raw_user={}, device_id="web-fixed-dev")
+        client = JdChatClient("test-token", session=session, base_url="https://test.banghua.xin")
+        try:
+            with patch.dict(sys.modules, {"websockets": SimpleNamespace(connect=fake_connect)}):
+                outcome = client.send_read_receipt_ws("42", ["717476", "11375", "717476", "42"])
+        finally:
+            client.close()
+
+        self.assertTrue(outcome.ok, outcome.error_info)
+        self.assertEqual(outcome.data["sent_peers"], ["717476", "11375"])
+        self.assertEqual(len(sent), 2)
+        self.assertIn("wss://testchat.banghua.xin/ws/chat?", captured_urls[0])
+        self.assertIn("deviceId=web-fixed-dev", captured_urls[0])
+        for frame, expected_to in zip(sent, (717476, 11375)):
+            self.assertEqual(frame["fromUserId"], 42)
+            self.assertEqual(frame["toUserId"], expected_to)
+            self.assertEqual(frame["type"], "READ_RECEIPT")
+            self.assertEqual(frame["content"], "")
+            self.assertEqual(frame["status"], "SENT")
+            self.assertIsInstance(frame["timestamp"], int)
+            self.assertTrue(frame["messageId"])
+
+    def test_bff_im_read_triggers_http_read_and_ws_read_receipt_when_tim_suspended(self):
+        from bbw_web import bff_server
+
+        http_reads = []
+        ws_receipts = []
+
+        class FakeJdChat:
+            def mark_conversation_read(self, *, peer_id, timeout=None, deadline=None):
+                http_reads.append(peer_id)
+                return SimpleNamespace(ok=True, status_code=200, data={"ok": True})
+
+            def send_read_receipt_ws(self, sender_id, peer_ids, *, timeout=None):
+                ws_receipts.append((sender_id, list(peer_ids)))
+                return SimpleNamespace(ok=True, status_code=200, data={"sent_peers": list(peer_ids)})
+
+        app = SimpleNamespace(session=SimpleNamespace(uid="42"))
+        web_user = SimpleNamespace(
+            app=app,
+            native=SimpleNamespace(jd_chat=FakeJdChat(), tim_rest=SimpleNamespace()),
+            authentication_source="provider",
+            conversation_message_peers={"717476"},
+        )
+
+        class Harness:
+            path = "/api/im/read"
+            _request_local_read_marker = None
+            _request_budget_config = {"provider_timeout_seconds": 2.0}
+            _request_dependency_breakers = None
+            _request_id = "req-read-1"
+
+            def __init__(self):
+                self.response = None
+
+            def _request_read_sync_enqueuer(self, **_kwargs):
+                return {"durable": False}
+
+            def _check_api_origin(self):
+                return True
+
+            def body(self):
+                return {"peer": "717476", "receipt_messages": []}
+
+            def sid(self):
+                return "sid-read"
+
+            def user(self, _sid):
+                return web_user
+
+            def _allow_sensitive_action(self, *_args, **_kwargs):
+                return True
+
+            def ok(self, obj, status=200, **_kwargs):
+                self.response = (status, obj)
+                return self.response
+
+        old_store = bff_server.STORE
+        bff_server.STORE = SimpleNamespace()
+        try:
+            with patch.object(bff_server.Handler, "web_user_capabilities", return_value={}), patch.object(
+                bff_server.Handler, "can_view_message_peer", return_value=True
+            ), patch.object(bff_server.Handler, "acquire_peer_request_gate", return_value=None):
+                harness = Harness()
+                bff_server.Handler.do_POST(harness)
+        finally:
+            bff_server.STORE = old_store
+
+        self.assertIsNotNone(harness.response)
+        status, payload = harness.response
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(http_reads, ["717476"])
+        self.assertEqual(ws_receipts, [("42", ["717476"])])
+        self.assertEqual(payload["jd_read_peers"], ["717476"])
+        self.assertEqual(payload["jd_receipt_peers"], ["717476"])
+        self.assertEqual(payload["compatibility_sync"], "failed")
+
+    def test_backend_read_watermarks_clamp_stale_unread_and_allow_newer_activity(self):
+        from datetime import UTC, datetime
+        import uuid
+        from bbw_web import bff_server
+
+        items = [
+            {
+                "peer_id": "11375",
+                "timestamp": "2026-12-10T05:24:53+00:00",
+                "unread_count": 3,
+                "source": "tim_rest",
+            },
+            {
+                "peer_id": "717476",
+                "timestamp": "2026-12-10T15:00:00+00:00",
+                "unread_count": 2,
+                "source": "jd_chat",
+            },
+        ]
+        changed = bff_server._apply_conversation_read_watermarks(
+            items,
+            {
+                "11375": "2026-12-10T05:25:00+00:00",
+                "717476": "2026-12-10T14:00:00+00:00",
+            },
+        )
+        self.assertTrue(changed)
+        self.assertEqual(items[0]["unread_count"], 0)
+        self.assertEqual(items[0]["read_through_at"], "2026-12-10T05:25:00+00:00")
+        self.assertEqual(items[1]["unread_count"], 2)
+
+        # Also verify jobs._upsert_conversations honors existing read_through_at
+        owner_id = uuid.uuid4()
+        t_read = datetime(2026, 12, 10, 8, 1, 35, tzinfo=UTC)
+        t_old_msg = datetime(2026, 12, 10, 6, 47, 10, tzinfo=UTC)
+        existing_conv = SimpleNamespace(
+            upstream_conversation_id="C2C717476",
+            peer_upstream_uid="717476",
+            kind="direct",
+            title="Peer",
+            unread_count=0,
+            unread_observed_at=t_read,
+            last_message_at=t_old_msg,
+            extra_data={"read_through_at": t_read.isoformat()},
+        )
+        written_batches = []
+
+        class FakeRepo:
+            def __init__(self, _db):
+                pass
+
+            def list_by_upstream_ids(self, *_args):
+                return {"C2C717476": existing_conv}
+
+            def upsert_many(self, batch):
+                written_batches.extend(batch)
+                return [SimpleNamespace(upstream_conversation_id=b["upstream_conversation_id"]) for b in batch]
+
+        stale_tim_candidate = jobs._conversation_candidate(
+            owner_user_id=owner_id,
+            peer_uid="717476",
+            unread_count=4,
+            unread_observed_at=datetime(2026, 12, 10, 14, 23, 20, tzinfo=UTC),
+            last_message_at=t_old_msg,
+            metadata={"last_source": "tim"},
+        )
+        with patch.object(jobs, "ConversationRepository", FakeRepo):
+            jobs._upsert_conversations(None, owner_user_id=owner_id, candidates=[stale_tim_candidate])
+        self.assertEqual(len(written_batches), 1)
+        self.assertEqual(written_batches[0]["unread_count"], 0)
+        self.assertEqual(written_batches[0]["extra_data"]["read_through_at"], t_read.isoformat())
+
+    def test_frontend_authority_isolation_persistent_watermark_and_live_replay_guard(self):
+        import pathlib
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js is required")
+        root = pathlib.Path(__file__).resolve().parents[1]
+        app_js = (root / "bbw_web" / "static" / "app.js").read_text(encoding="utf-8")
+
+        def slice_between(start_marker: str, end_marker: str) -> str:
+            return start_marker + app_js.split(start_marker, 1)[1].split(end_marker, 1)[0]
+
+        read_storage_block = slice_between(
+            "const CONVERSATION_READ_LIMIT = 1000;",
+            "function ensureMessageSyncChannel()",
+        )
+        live_apply_block = slice_between(
+            "function applyJdLiveMessages(rows) {",
+            "function pollJdLiveMessages(",
+        )
+        merge_helpers_block = slice_between(
+            "function preserveConversationDisplayName(preferred, fallback) {",
+            "function applyCachedConversationProfile(item) {",
+        )
+
+        script = f"""
+const storageMap = new Map();
+const localStorage = {{
+  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => storageMap.set(k, String(v)),
+  removeItem: (k) => storageMap.delete(k),
+}};
+const S = {{
+  user: {{ uid: '42' }},
+  route: 'nearby',
+  activePeer: '',
+  showAllConversations: true,
+  conversationAuthorityProvider: '',
+  dismissedConversationPeers: new Map(),
+  readConversationPeers: new Map(),
+  readConversationAccount: '',
+  conversations: [],
+  imMessages: [],
+}};
+function messageSyncAccountId() {{ return String(S.user?.uid || ''); }}
+function conversationPeer(item) {{ return String(item?.peer_id || item?.conversation_user || ''); }}
+function conversationInSelectedRange() {{ return true; }}
+function applyCachedConversationProfile(item) {{ return item; }}
+function conversationNameIsPlaceholder(name, peer) {{ return !name || name === peer; }}
+function conversationDisplayName(item) {{ return String(item?.nickname || item?.peer_id || ''); }}
+function conversationAvatar(item) {{ return String(item?.avatar || ''); }}
+function conversationAvatarFallback(item) {{ return String(item?.avatar_fallback || ''); }}
+function validAvatarValue(...vals) {{ return vals.find((v) => v && String(v).trim()) || ''; }}
+function conversationProfileResolved(item) {{ return Boolean(item?.profile_resolved); }}
+function timMessageEntry(raw, peer, me) {{
+  const from = String(raw?.from || raw?.fromUserId || '');
+  return {{
+    id: String(raw?.id || raw?.messageId || ''),
+    peer,
+    type: from === me ? 'mine' : 'theirs',
+    text: String(raw?.text || raw?.content || ''),
+    timestamp: Number(raw?.timestamp || raw?.time || 0),
+    sequence: String(raw?.sequence || ''),
+  }};
+}}
+function timMessageSequence(raw) {{ return String(raw?.sequence || raw?.seq || ''); }}
+function messagePreview(entry) {{ return String(entry?.text || ''); }}
+function tuiEmojiPreviewText(t) {{ return String(t || ''); }}
+function canStartPrivateChat() {{ return true; }}
+function messagesReferToSameMessage(a, b) {{ return Boolean(a.id && a.id === b.id); }}
+function isVisibleActiveConversation(peer) {{ return S.route === 'msg' && S.activePeer === peer; }}
+function ensureConversationForPeer(peer) {{
+  let c = S.conversations.find((x) => conversationPeer(x) === peer);
+  if (!c) {{
+    c = {{ peer_id: peer, conversation_type: 'C2C', source: 'local', unread_count: 0, unread_observed_at: 0, unread_authoritative: false, timestamp: 0 }};
+    S.conversations.push(c);
+  }}
+  return c;
+}}
+function addImMessage(text, type, peer, entry) {{ S.imMessages.push({{ ...entry, text, type, peer }}); }}
+function updateConversationPreviewFromMessages(peer) {{}}
+function invalidateChatAssistSuggestion() {{}}
+function scheduleChatAssistRefresh() {{}}
+function recalculateUnreadTotal() {{}}
+function refreshMessageConversationRegion() {{}}
+function persistDismissedConversationPeers() {{}}
+
+{read_storage_block}
+{merge_helpers_block}
+{live_apply_block}
+
+// 1. Root Cause 1: JD unread_count=0 at T+2s must NOT be overwritten by TIM unreadCount=3 at T+7s
+syncReadConversationAccount();
+const jdConv = {{
+  conversation_id: 'C2C717476',
+  conversation_type: 'C2C',
+  source: 'jd_chat',
+  provider: 'jd-chat',
+  peer_id: '717476',
+  last_message: '你好',
+  timestamp: 1765378030000,
+  preview_timestamp: 1765378030000,
+  unread_count: 0,
+  unread_observed_at: 1000,
+  unread_authoritative: true,
+}};
+S.conversations = mergeConversationSources([jdConv], []);
+const lateTimConv = {{
+  conversation_id: 'C2C717476',
+  conversation_type: 'C2C',
+  source: 'tim',
+  peer_id: '717476',
+  last_message: '你好',
+  timestamp: 1765378030000,
+  preview_timestamp: 1765378030000,
+  unread_count: 3,
+  unread_observed_at: 7000,
+  unread_authoritative: true,
+}};
+S.conversations = mergeConversationSources(S.conversations, [lateTimConv]);
+if (S.conversations[0].unread_count !== 0) {{
+  throw new Error('Late TIM overwrote JD unread=0: ' + JSON.stringify(S.conversations[0]));
+}}
+if (S.conversations[0].provider !== 'jd-chat') {{
+  throw new Error('JD provider authority was lost after TIM merge: ' + JSON.stringify(S.conversations[0]));
+}}
+
+// Second TIM update still cannot overwrite preserved JD authority
+S.conversations = mergeConversationSources(S.conversations, [{{ ...lateTimConv, unread_observed_at: 12000 }}]);
+if (S.conversations[0].unread_count !== 0) {{
+  throw new Error('Second TIM update overwrote JD unread=0');
+}}
+
+// Reverse race: TIM arrives first with unread=3, then JD arrives with unread=0
+const reversed = mergeConversationSources([jdConv], [{{ ...lateTimConv, unread_observed_at: 500 }}]);
+if (reversed[0].unread_count !== 0) {{
+  throw new Error('JD failed to clear earlier TIM unread');
+}}
+
+// Session-level JD primary flag suppresses normalizeTimConversation unread authority
+S.conversationAuthorityProvider = 'jd-chat';
+const normalizedTim = normalizeTimConversation({{
+  conversationID: 'C2C11375',
+  unreadCount: 5,
+  userProfile: {{ userID: '11375', nick: 'User' }},
+  lastMessage: {{ lastTime: 1765344293, messageForShow: 'hi' }},
+}});
+if (normalizedTim.unread_count !== 0 || normalizedTim.unread_authoritative !== false) {{
+  throw new Error('Compatibility TIM unread was not suppressed when JD is primary');
+}}
+
+// 2. Root Cause 2a: readConversationPeers persists across logout & re-login
+rememberConversationReadThrough('11375', 1765344293000);
+// Simulate logout cleanup
+S.readConversationAccount = '';
+S.readConversationPeers.clear();
+S.user = null;
+syncReadConversationAccount();
+if (S.readConversationPeers.size !== 0) throw new Error('Logout did not clear memory map');
+// Re-login same user
+S.user = {{ uid: '42' }};
+syncReadConversationAccount();
+if (S.readConversationPeers.get('11375') !== 1765344293000) {{
+  throw new Error('Re-login lost persisted read watermark: ' + S.readConversationPeers.get('11375'));
+}}
+
+// 3. Root Cause 2b: applyJdLiveMessages blocks historical WS replay on fresh login
+S.imMessages = [];
+S.conversations = [{{ ...jdConv }}];
+S.readConversationPeers.clear(); // Even on a brand-new browser with empty localStorage!
+applyJdLiveMessages([{{
+  id: 'hist-msg-1',
+  from: '717476',
+  to: '42',
+  text: '你好',
+  timestamp: 1765378030000,
+}}]);
+if (S.conversations[0].unread_count !== 0) {{
+  throw new Error('Historical WS replay falsely incremented unread_count to ' + S.conversations[0].unread_count);
+}}
+
+// Genuine new message with timestamp > snapshot MUST still increment unread_count
+applyJdLiveMessages([{{
+  id: 'new-msg-2',
+  from: '717476',
+  to: '42',
+  text: '新消息',
+  timestamp: 1765378099000,
+}}]);
+if (S.conversations[0].unread_count !== 1) {{
+  throw new Error('Genuine new live message failed to increment unread_count: ' + S.conversations[0].unread_count);
+}}
+console.log('FRONTEND_REGRESSION_TESTS_OK');
+"""
+        proc = subprocess.run(
+            [node, "-"],
+            input=script,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("FRONTEND_REGRESSION_TESTS_OK", proc.stdout)
+
 if __name__ == "__main__":
     unittest.main()

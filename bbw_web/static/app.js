@@ -288,6 +288,8 @@ const S = {
   conversationBatchDeleteTimer: null,
   conversationBatchDeleteStage: "idle",
   readConversationPeers: new Map(),
+  readConversationAccount: "",
+  conversationAuthorityProvider: "",
   conversationReadReportTimers: new Map(),
   conversationReadReportVersions: new Map(),
   sdkMessageReadReceiptTimers: new Map(),
@@ -2076,9 +2078,11 @@ function applyUser(user) {
   S.user = user || null;
   syncConversationPreferenceAccount();
   syncDismissedConversationAccount();
+  syncReadConversationAccount();
   syncConversationProfileAccount();
   const avatar = $("side-avatar");
   if (!user) {
+    S.conversationAuthorityProvider = "";
     S.authenticationSource = "";
     S.dependencyMode = "provider";
     avatar.replaceChildren();
@@ -3205,6 +3209,95 @@ function restoreDismissedConversationPeer(peer) {
   return true;
 }
 
+const CONVERSATION_READ_LIMIT = 1000;
+
+function readConversationStorageKey(account = messageSyncAccountId()) {
+  const normalized = String(account || "").trim();
+  return normalized ? `bbw:im:read-conversations:${normalized}` : "";
+}
+
+function persistReadConversationPeers() {
+  const account = S.readConversationAccount || messageSyncAccountId();
+  const key = readConversationStorageKey(account);
+  if (!key) return;
+  if (!S.readConversationAccount) S.readConversationAccount = account;
+  try {
+    localStorage.setItem(
+      key,
+      JSON.stringify([...S.readConversationPeers.entries()].slice(-CONVERSATION_READ_LIMIT))
+    );
+  } catch {
+    // Private browsing can disable localStorage; the in-memory watermark still works.
+  }
+}
+
+function syncReadConversationAccount() {
+  const account = messageSyncAccountId();
+  if (account === S.readConversationAccount) return;
+  S.readConversationPeers.clear();
+  S.readConversationAccount = account;
+  const key = readConversationStorageKey(account);
+  if (!key) return;
+  try {
+    const stored = JSON.parse(localStorage.getItem(key) || "[]");
+    if (!Array.isArray(stored)) return;
+    stored.slice(-CONVERSATION_READ_LIMIT).forEach((entry) => {
+      if (!Array.isArray(entry) || entry.length < 2) return;
+      const peer = String(entry[0] || "").trim();
+      const readThrough = Number(entry[1]);
+      if (peer && Number.isFinite(readThrough) && readThrough > 0) {
+        S.readConversationPeers.set(peer, readThrough);
+      }
+    });
+  } catch {
+    // Ignore malformed or unavailable browser storage.
+  }
+}
+
+function conversationReadThroughTimestamp(item) {
+  const raw = item?.read_through_at ?? item?.readThroughAt ?? 0;
+  const numeric = Number(raw);
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return String(Math.trunc(numeric)).length === 10 ? numeric * 1000 : numeric;
+  }
+  const parsed = Date.parse(String(raw || ""));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function rememberConversationReadThrough(peer, timestamp) {
+  const target = String(peer || "").trim();
+  if (!target) return 0;
+  const candidate = Math.max(0, Number(timestamp) || 0);
+  const previous = Number(S.readConversationPeers.get(target) || 0);
+  const next = Math.max(previous, candidate);
+  if (next <= 0) return previous;
+  if (next !== previous || !S.readConversationPeers.has(target)) {
+    S.readConversationPeers.set(target, next);
+    persistReadConversationPeers();
+  }
+  return next;
+}
+
+function forgetConversationReadThrough(peer) {
+  const target = String(peer || "").trim();
+  if (!target || !S.readConversationPeers.delete(target)) return false;
+  persistReadConversationPeers();
+  return true;
+}
+
+function latestLoadedPeerMessageTimestamp(peer) {
+  const target = String(peer || "").trim();
+  if (!target || !Array.isArray(S.imMessages)) return 0;
+  let latest = 0;
+  for (let i = 0; i < S.imMessages.length; i += 1) {
+    const msg = S.imMessages[i];
+    if (String(msg?.peer || "") !== target) continue;
+    const ts = Number(msg?.timestamp || 0);
+    if (Number.isFinite(ts) && ts > latest) latest = ts;
+  }
+  return latest;
+}
+
 function ensureMessageSyncChannel() {
   if (S.messageSyncChannel || typeof BroadcastChannel === "undefined") return S.messageSyncChannel;
   const channel = new BroadcastChannel("bbw-message-summary");
@@ -3443,9 +3536,21 @@ function refreshConversationSummary({ force = false } = {}) {
     .then((result) => {
       if (showAllAtRequest !== S.showAllConversations) return S.conversations;
       const { data } = requireApiSuccess(result, "聊天列表暂时不可用");
+      const rows = itemsOf(data);
+      const providerTag = `${String(data?.provider || "").toLowerCase()}|${String(data?.source || "").toLowerCase()}`;
+      if (
+        providerTag.includes("jd-chat") ||
+        providerTag.includes("jd_chat") ||
+        rows.some((row) => {
+          const tag = `${String(row?.provider || "").toLowerCase()}|${String(row?.source || "").toLowerCase()}`;
+          return tag.includes("jd-chat") || tag.includes("jd_chat");
+        })
+      ) {
+        S.conversationAuthorityProvider = "jd-chat";
+      }
       S.conversationLastRefreshAt = Date.now();
       S.conversationNextRefreshAt = 0;
-      return applyConversationSummaries(itemsOf(data), {
+      return applyConversationSummaries(rows, {
         authority: "live",
         observedAt: Date.now(),
         broadcast: true,
@@ -3493,22 +3598,46 @@ function applyJdLiveMessages(rows) {
     );
     const active = isVisibleActiveConversation(peer);
     const conversation = ensureConversationForPeer(peer);
+    const priorTimestamp = conversation ? conversationTimestamp(conversation) : 0;
+    const priorUnread = conversation ? conversationUnreadCount(conversation) : 0;
+    const priorAuthoritativeZero = Boolean(
+      conversation &&
+      conversationUnreadAuthoritative(conversation) &&
+      priorUnread === 0 &&
+      priorTimestamp > 0
+    );
     addImMessage(entry.text, entry.type, peer, entry);
     if (conversation) {
+      const readThrough = Math.max(
+        Number(S.readConversationPeers.get(peer) || 0),
+        typeof conversationReadThroughTimestamp === "function"
+          ? conversationReadThroughTimestamp(conversation)
+          : 0,
+        priorAuthoritativeZero ? priorTimestamp : 0
+      );
+      const entryTimestamp = Number(entry.timestamp || 0);
       conversation.source = "jd_chat";
       conversation.provider = "jd-chat";
-      conversation.timestamp = Math.max(Number(conversation.timestamp || 0), Number(entry.timestamp || 0));
+      conversation.jd_unread_authoritative = true;
+      conversation.timestamp = Math.max(priorTimestamp, entryTimestamp);
       if (!duplicate && entry.type !== "mine") {
         if (active) {
           conversation.unread_count = 0;
           conversation.unread = 0;
           conversation.unread_observed_at = Date.now();
+          conversation.unread_authoritative = true;
           activeReadPeers.add(peer);
-        } else if (Number(entry.timestamp || 0) > Number(S.readConversationPeers.get(peer) || 0)) {
-          S.readConversationPeers.delete(peer);
-          conversation.unread_count = conversationUnreadCount(conversation) + 1;
+        } else if (entryTimestamp > readThrough) {
+          if (typeof forgetConversationReadThrough === "function") {
+            forgetConversationReadThrough(peer);
+          } else {
+            S.readConversationPeers.delete(peer);
+          }
+          conversation.read_through_at = "";
+          conversation.unread_count = priorUnread + 1;
           conversation.unread = conversation.unread_count;
           conversation.unread_observed_at = Date.now();
+          conversation.unread_authoritative = true;
         }
       }
       updateConversationPreviewFromMessages(peer);
@@ -3526,7 +3655,7 @@ function applyJdLiveMessages(rows) {
       markConversationRead(peer);
     } else {
       const current = S.conversations.find((item) => String(item?.peer_id || item?.conversation_user || "") === peer);
-      S.readConversationPeers.set(peer, conversationTimestamp(current));
+      rememberConversationReadThrough(peer, Math.max(conversationTimestamp(current), latestLoadedPeerMessageTimestamp(peer)));
     }
   });
   if (changedPeers.size) {
@@ -5656,9 +5785,9 @@ function normalizeTimConversation(item) {
     preview_source: "tim",
     preview_authoritative: true,
     preview_timestamp_inferred: false,
-    unread_count: conversationUnreadCount(conversation),
-    unread_observed_at: observedAt,
-    unread_authoritative: true,
+    unread_count: S.conversationAuthorityProvider === "jd-chat" ? 0 : conversationUnreadCount(conversation),
+    unread_observed_at: S.conversationAuthorityProvider === "jd-chat" ? 0 : observedAt,
+    unread_authoritative: S.conversationAuthorityProvider !== "jd-chat",
   };
 }
 
@@ -5870,12 +5999,33 @@ function filterDismissedConversations(items) {
 }
 
 function applyConversationReadOverride(peer, item) {
-  if (!S.readConversationPeers.has(peer)) return item;
-  const readThrough = Number(S.readConversationPeers.get(peer) || 0);
+  const serverReadThrough =
+    typeof conversationReadThroughTimestamp === "function"
+      ? conversationReadThroughTimestamp(item)
+      : 0;
   const latest = conversationTimestamp(item);
+  if (serverReadThrough > 0 && (latest === 0 || latest <= serverReadThrough)) {
+    if (typeof rememberConversationReadThrough === "function") {
+      rememberConversationReadThrough(peer, serverReadThrough);
+    } else {
+      S.readConversationPeers.set(
+        peer,
+        Math.max(Number(S.readConversationPeers.get(peer) || 0), serverReadThrough)
+      );
+    }
+  }
+  const hasLocalOverride = S.readConversationPeers.has(peer);
+  if (!hasLocalOverride && !(serverReadThrough > 0)) return item;
+  const readThrough = Math.max(
+    hasLocalOverride ? Number(S.readConversationPeers.get(peer) || 0) : 0,
+    serverReadThrough
+  );
   if (latest > readThrough) {
     S.readConversationPeers.delete(peer);
-    return item;
+    if (typeof persistReadConversationPeers === "function") {
+      persistReadConversationPeers();
+    }
+    return item.read_through_at ? { ...item, read_through_at: "" } : item;
   }
   return { ...item, unread_count: 0, unread: 0 };
 }
@@ -5900,9 +6050,34 @@ function mergeConversationPair(preferred, fallback) {
       if (byRevision) return byRevision;
       return conversationPreviewSourceRank(b) - conversationPreviewSourceRank(a);
     })[0];
+  const isJdCandidate = (candidate) => {
+    const tag = `${String(candidate?.source || "").toLowerCase()}|${String(candidate?.provider || "").toLowerCase()}`;
+    return (
+      tag.includes("jd_chat") ||
+      tag.includes("jd-chat") ||
+      candidate?.jd_unread_authoritative === true
+    );
+  };
+  const isCompatTimCandidate = (candidate) => {
+    if (isJdCandidate(candidate)) return false;
+    const src = String(candidate?.source || "").toLowerCase();
+    const prv = String(candidate?.provider || "").toLowerCase();
+    return src === "tim" || src === "tim_rest" || prv === "tim" || prv === "tim_rest";
+  };
+  const hasJdAuthority = isJdCandidate(primary) || isJdCandidate(secondary);
   const unreadCandidates = [primary, secondary].filter(conversationUnreadAuthoritative);
   const unreadWinner = unreadCandidates
     .sort((a, b) => {
+      const aJd = isJdCandidate(a);
+      const bJd = isJdCandidate(b);
+      const aTim = isCompatTimCandidate(a);
+      const bTim = isCompatTimCandidate(b);
+      // JD Chat owns authoritative unread counters in APK v162; legacy TIM SDK
+      // arrivals cannot clear suspended TIM REST state (60020) and must never
+      // overwrite a JD unread snapshot (including unread_count === 0).
+      if ((aJd && bTim) || (bJd && aTim)) {
+        return aJd ? -1 : 1;
+      }
       const aCount = conversationUnreadCount(a);
       const bCount = conversationUnreadCount(b);
       // A fresh provider/JD summary carrying unread messages must not be
@@ -5921,9 +6096,29 @@ function mergeConversationPair(preferred, fallback) {
       if (byObserved) return byObserved;
       return conversationActivitySourceRank(b) - conversationActivitySourceRank(a);
     })[0];
+  const primaryReadThrough =
+    typeof conversationReadThroughTimestamp === "function"
+      ? conversationReadThroughTimestamp(primary)
+      : 0;
+  const secondaryReadThrough =
+    typeof conversationReadThroughTimestamp === "function"
+      ? conversationReadThroughTimestamp(secondary)
+      : 0;
+  const mergedReadThrough =
+    primaryReadThrough >= secondaryReadThrough
+      ? primary.read_through_at || secondary.read_through_at || ""
+      : secondary.read_through_at || primary.read_through_at || "";
   const mergedBase = {
     ...activityFallback,
     ...activityWinner,
+    ...(hasJdAuthority
+      ? {
+          source: "jd_chat",
+          provider: "jd-chat",
+          jd_unread_authoritative: true,
+        }
+      : {}),
+    ...(mergedReadThrough ? { read_through_at: mergedReadThrough } : {}),
     timestamp: Math.max(primaryActivity, secondaryActivity),
     last_message: previewWinner ? conversationPreview(previewWinner) : "",
     content: previewWinner ? conversationPreview(previewWinner) : "",
@@ -10846,7 +11041,12 @@ function updateConversationActivity(
     conversation.unread_observed_at = Date.now();
     conversation.unread_authoritative = true;
     if (nextUnread === 0 && priorUnread > 0 && typeof scheduleConversationReadReport === "function") {
-      S.readConversationPeers.set(target, Math.max(Date.now(), conversationTimestamp(conversation)));
+      const watermark = Math.max(Date.now(), conversationTimestamp(conversation));
+      if (typeof rememberConversationReadThrough === "function") {
+        rememberConversationReadThrough(target, watermark);
+      } else {
+        S.readConversationPeers.set(target, watermark);
+      }
       scheduleConversationReadReport(target, 200, priorUnread);
     }
   }
@@ -13124,6 +13324,9 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
     // Do not leave an optimistic zero badge in place after a failed or
     // non-durable report. A later explicit open can retry the read operation.
     S.readConversationPeers.delete(target);
+    if (typeof persistReadConversationPeers === "function") {
+      persistReadConversationPeers();
+    }
     S.conversations = S.conversations.map((item) => {
       if (conversationPeer(item) !== target) return item;
       const unread = Math.max(conversationUnreadCount(item), fallbackUnread);
@@ -13140,7 +13343,21 @@ function markConversationRead(peer) {
   if (!isVisibleActiveConversation(target)) return false;
   const current = S.conversations.find((item) => conversationPeer(item) === target);
   const fallbackUnread = Math.max(1, conversationUnreadCount(current));
-  S.readConversationPeers.set(target, conversationTimestamp(current));
+  const readWatermark =
+    Math.max(
+      conversationTimestamp(current),
+      typeof latestLoadedPeerMessageTimestamp === "function"
+        ? latestLoadedPeerMessageTimestamp(target)
+        : 0,
+      typeof conversationReadThroughTimestamp === "function"
+        ? conversationReadThroughTimestamp(current)
+        : 0
+    ) || Date.now();
+  if (typeof rememberConversationReadThrough === "function") {
+    rememberConversationReadThrough(target, readWatermark);
+  } else {
+    S.readConversationPeers.set(target, readWatermark);
+  }
   S.conversations = S.conversations.map((item) =>
     conversationPeer(item) === target
       ? {
@@ -19576,7 +19793,13 @@ function attachTimHandlers(chat, TIM, credential) {
       if (active && entry.type !== "mine") {
         markConversationRead(peer);
       } else if (peer && entry.type !== "mine") {
-        S.readConversationPeers.delete(peer);
+        if (S.conversationAuthorityProvider !== "jd-chat") {
+          if (typeof forgetConversationReadThrough === "function") {
+            forgetConversationReadThrough(peer);
+          } else {
+            S.readConversationPeers.delete(peer);
+          }
+        }
         const displayName = conversationDisplayName(applyCachedConversationProfile(conversation));
         const notificationName = sender.name || (conversationNameIsPlaceholder(displayName, peer) ? "对方" : displayName);
         toast(`收到 ${notificationName} 的新消息`);
@@ -20342,6 +20565,8 @@ async function logout({ notifyServer = true } = {}) {
     S.conversationPreviewFetchedAt.clear();
     S.conversationPreviewLoadingPeers.clear();
     S.conversationPreviewHydrationPromise = null;
+    S.readConversationAccount = "";
+    S.conversationAuthorityProvider = "";
     S.readConversationPeers.clear();
     S.conversationReadReportTimers.forEach((timer) => clearTimeout(timer));
     S.conversationReadReportTimers.clear();
@@ -21216,7 +21441,12 @@ async function handleAction(action, button) {
     }));
     S.conversations.forEach((item) => {
       const peer = conversationPeer(item);
-      if (peer) S.readConversationPeers.set(peer, conversationTimestamp(item));
+      if (peer) {
+        rememberConversationReadThrough(
+          peer,
+          conversationTimestamp(item) || readObservedAt
+        );
+      }
     });
     S.unreadTotal = 0;
     updateUnreadBadges();

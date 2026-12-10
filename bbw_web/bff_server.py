@@ -2372,6 +2372,15 @@ def _attach_cached_conversation_summaries(
                 item["preview_timestamp_inferred"] = (
                     cached.get("preview_timestamp_inferred") is True
                 )
+            cached_read_through = str(cached.get("read_through_at") or "").strip()
+            if cached_read_through:
+                item["read_through_at"] = cached_read_through
+                read_through_time = _conversation_summary_time(cached_read_through)
+                summary_activity = _conversation_summary_time(item.get("timestamp"))
+                if read_through_time > 0 and (
+                    not summary_activity or summary_activity <= read_through_time
+                ):
+                    item["unread_count"] = 0
         activity_time = _conversation_summary_time(item.get("timestamp"))
         preview_time = _conversation_summary_time(item.get("preview_timestamp"))
         activity_sequence = _conversation_sequence_value(
@@ -2393,6 +2402,32 @@ def _attach_cached_conversation_summaries(
                 )
             )
         )
+
+
+def _apply_conversation_read_watermarks(
+    items: List[Dict[str, Any]],
+    watermarks: Mapping[str, Any],
+) -> bool:
+    changed = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        peer = str(item.get("peer_id") or item.get("conversation_user") or "").strip()
+        raw_watermark = str(watermarks.get(peer) or "").strip() if peer else ""
+        if not raw_watermark:
+            continue
+        watermark_time = _conversation_summary_time(raw_watermark)
+        if watermark_time <= 0:
+            continue
+        activity_time = _conversation_summary_time(item.get("timestamp"))
+        if item.get("read_through_at") != raw_watermark:
+            item["read_through_at"] = raw_watermark
+            changed = True
+        if not activity_time or activity_time <= watermark_time:
+            if int(item.get("unread_count") or 0) != 0:
+                item["unread_count"] = 0
+                changed = True
+    return changed
 
 
 def _tim_epoch_sort_value(value: Any) -> float:
@@ -5818,9 +5853,11 @@ class Handler(BaseHTTPRequestHandler):
                 # conversation endpoint.  TIM read reports are compatibility
                 # work and cannot clear JD's authoritative badge.
                 jd_read_peers: List[str] = []
+                jd_receipt_peers: List[str] = []
                 jd_chat = getattr(u.native, "jd_chat", None)
                 jd_read_one = getattr(jd_chat, "mark_conversation_read", None)
                 jd_read_all = getattr(jd_chat, "mark_all_conversations_read", None)
+                jd_send_receipts = getattr(jd_chat, "send_read_receipt_ws", None)
                 if remote_read_peers and callable(jd_read_one):
                     budget_config = dict(getattr(self, "_request_budget_config", None) or {})
                     jd_timeout = max(0.5, min(5.0, float(
@@ -5882,6 +5919,27 @@ class Handler(BaseHTTPRequestHandler):
                             },
                             502,
                         )
+                    if jd_read_peers and callable(jd_send_receipts):
+                        try:
+                            receipt_outcome = jd_send_receipts(
+                                account_uid,
+                                jd_read_peers,
+                                timeout=min(jd_timeout, 2.5),
+                            )
+                            if _jd_result_ok(receipt_outcome):
+                                receipt_data = _jd_result_data(receipt_outcome)
+                                sent_list = (
+                                    receipt_data.get("sent_peers")
+                                    if isinstance(receipt_data, Mapping)
+                                    else None
+                                )
+                                jd_receipt_peers = (
+                                    [str(p) for p in sent_list if str(p).strip()]
+                                    if isinstance(sent_list, list)
+                                    else list(jd_read_peers)
+                                )
+                        except Exception:
+                            jd_receipt_peers = []
 
                 read_sync_enqueuer = getattr(
                     self,
@@ -5906,6 +5964,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "local_read_peers": local_read_peers,
                                     "local_read_counts": local_read_counts,
                                     "jd_read_peers": jd_read_peers,
+                                    "jd_receipt_peers": jd_receipt_peers,
                                     "compatibility_sync": "failed",
                                     "compatibility_sync_skipped_peers": skipped_compatibility_peers,
                                 }
@@ -5936,6 +5995,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "local_read_peers": local_read_peers,
                                     "local_read_counts": local_read_counts,
                                     "jd_read_peers": jd_read_peers,
+                                    "jd_receipt_peers": jd_receipt_peers,
                                     "compatibility_sync": "failed",
                                 }
                             )
@@ -5986,6 +6046,7 @@ class Handler(BaseHTTPRequestHandler):
                             "local_read_peers": local_read_peers,
                             "local_read_counts": local_read_counts,
                             "jd_read_peers": jd_read_peers,
+                            "jd_receipt_peers": jd_receipt_peers,
                             "compatibility_sync": "queued",
                             "compatibility_sync_skipped_peers": skipped_compatibility_peers,
                         },

@@ -752,7 +752,21 @@ def archived_conversations(
                     "preview_timestamp_inferred": metadata.get(
                         "preview_timestamp_inferred"
                     ) is True,
-                    "unread_count": max(0, int(conversation.unread_count or 0)),
+                    "unread_count": (
+                        0
+                        if (
+                            (read_through_dt := _metadata_time(metadata.get("read_through_at")))
+                            is not None
+                            and (activity_at is None or activity_at <= read_through_dt)
+                        )
+                        else max(0, int(conversation.unread_count or 0))
+                    ),
+                    "read_through_at": (
+                        read_through_dt.isoformat()
+                        if (read_through_dt := _metadata_time(metadata.get("read_through_at")))
+                        is not None
+                        else str(metadata.get("read_through_at") or "")
+                    ),
                     "unread_observed_at": (
                         conversation.unread_observed_at.isoformat()
                         if conversation.unread_observed_at is not None

@@ -757,6 +757,174 @@ class JdChatClient:
             "POST", "/api/messages/conversations/read-all", timeout=timeout,
         )
 
+    def send_read_receipt_ws(
+        self,
+        sender_id: str,
+        peer_ids: Any,
+        *,
+        read_message_id: str = "",
+        device_id: str = "",
+        timeout: Optional[float] = None,
+    ) -> JdChatResult:
+        """Send APK v162 WebSocket READ_RECEIPT control frame(s) to advance message status."""
+        token = self._access_token()
+        raw_sender = str(sender_id or getattr(self.session, "uid", "") or "").strip()
+        try:
+            sender = int(raw_sender)
+            if sender <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return JdChatResult(False, error_info="发送方聊天用户 ID 必须是正整数")
+        if isinstance(peer_ids, (str, int)):
+            raw_peers = [peer_ids]
+        else:
+            try:
+                raw_peers = list(peer_ids or [])
+            except TypeError:
+                raw_peers = []
+        partners: list[int] = []
+        seen_partners: set[int] = set()
+        for raw_peer in raw_peers[:100]:
+            try:
+                partner = int(str(raw_peer).strip())
+            except (TypeError, ValueError):
+                continue
+            if partner <= 0 or partner == sender or partner in seen_partners:
+                continue
+            seen_partners.add(partner)
+            partners.append(partner)
+        if not partners:
+            return JdChatResult(False, error_info="对方用户 ID 格式不正确")
+        if not token or token == "0":
+            return JdChatResult(False, error_info="聊天凭证为空")
+
+        content_id = str(read_message_id or "").strip()[:512] if len(partners) == 1 else ""
+        now_ms = int(time.time() * 1000)
+        frames = [
+            {
+                "messageId": str(uuid.uuid4()),
+                "fromUserId": sender,
+                "toUserId": partner,
+                "content": content_id,
+                "type": "READ_RECEIPT",
+                "timestamp": now_ms,
+                "status": "SENT",
+            }
+            for partner in partners
+        ]
+
+        session_device = str(getattr(self.session, "device_id", "") or "").strip()
+        if not session_device:
+            seed = str(getattr(self.session, "uid", "") or raw_sender or token)
+            session_device = "web-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+            if self.session is not None:
+                try:
+                    self.session.device_id = session_device
+                except Exception:
+                    pass
+        effective_device = str(device_id or session_device or "web").strip() or session_device
+        from .jd_realtime import websocket_base, websocket_headers
+
+        ws_base = websocket_base(self.base_url)
+        url = (
+            ws_base.rstrip("/")
+            + "/ws/chat?token="
+            + urllib.parse.quote(token, safe="")
+            + "&deviceId="
+            + urllib.parse.quote(effective_device, safe="")
+        )
+        effective_timeout = max(0.5, min(float(timeout or self.timeout or 2.5), 4.0))
+
+        async def run() -> dict[str, Any]:
+            import websockets
+
+            ws_cm = websockets.connect(
+                url,
+                **websocket_headers(websockets.connect, token),
+                open_timeout=effective_timeout,
+                ping_interval=30,
+                close_timeout=1,
+            )
+            sent_ids: list[str] = []
+            async with ws_cm as ws:
+                for frame in frames:
+                    await ws.send(
+                        json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+                    )
+                    sent_ids.append(frame["messageId"])
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=0.12)
+                    item = json.loads(raw) if isinstance(raw, str) else raw
+                    if isinstance(item, dict):
+                        nested = item.get("data") if isinstance(item.get("data"), dict) else item
+                        kind = str(
+                            nested.get("type")
+                            or nested.get("messageType")
+                            or nested.get("message_type")
+                            or ""
+                        ).upper()
+                        status_val = str(nested.get("status") or "").upper()
+                        if kind in {"ERROR", "NACK"} or status_val in {"ERROR", "FAILED", "FAIL", "REJECTED"}:
+                            ack_target = _ack_message_id(nested, sent_ids[-1], legacy_content=False)
+                            if ack_target in set(sent_ids):
+                                return {"ok": False, "error": str(nested.get("content") or "已读回执被拒绝")[:200]}
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "sent_peers": [str(partner) for partner in partners],
+                "message_ids": sent_ids,
+            }
+
+        try:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                outcome = asyncio.run(asyncio.wait_for(run(), timeout=effective_timeout + 1.0))
+            else:
+                box: dict[str, Any] = {}
+
+                def worker() -> None:
+                    try:
+                        box["value"] = asyncio.run(
+                            asyncio.wait_for(run(), timeout=effective_timeout + 1.0)
+                        )
+                    except BaseException as exc:
+                        box["error"] = exc
+
+                thread = threading.Thread(target=worker, daemon=True)
+                thread.start()
+                thread.join(effective_timeout + 1.2)
+                if thread.is_alive():
+                    return JdChatResult(False, error_info="已读回执发送超时")
+                if "error" in box:
+                    raise box["error"]
+                outcome = box.get("value") or {"ok": False}
+        except Exception:
+            return JdChatResult(False, error_info="实时已读回执通道暂不可用")
+
+        if not outcome.get("ok"):
+            return JdChatResult(False, data=outcome, error_info=str(outcome.get("error") or "已读回执发送失败"))
+        return JdChatResult(True, status_code=200, data=outcome)
+
+    def send_read_receipt(
+        self,
+        *,
+        peer_id: str,
+        sender_id: str = "",
+        read_message_id: str = "",
+        timeout: Optional[float] = None,
+        deadline: Any = None,
+    ) -> JdChatResult:
+        """Send a single C2C WebSocket READ_RECEIPT control frame."""
+        del deadline
+        return self.send_read_receipt_ws(
+            sender_id,
+            [peer_id],
+            read_message_id=read_message_id,
+            timeout=timeout,
+        )
+
     def health(
         self,
         *,

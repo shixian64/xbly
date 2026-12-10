@@ -539,25 +539,126 @@ class ConversationRepository(Repository[Conversation]):
         peer_upstream_uids: list[str],
         *,
         observed_at: datetime | None = None,
+        read_through_at: datetime | None = None,
     ) -> int:
         peers = list(dict.fromkeys(str(peer or "").strip() for peer in peer_upstream_uids if str(peer or "").strip()))
         if not peers:
             return 0
+        bounded_peers = peers[:100]
+        now_ts = observed_at or utcnow()
+        watermark_ts = read_through_at or now_ts
+        existing_peers: set[str] = set()
+        if hasattr(self.db, "scalars"):
+            try:
+                existing_rows = list(
+                    self.db.scalars(
+                        select(Conversation).where(
+                            Conversation.owner_user_id == owner_user_id,
+                            Conversation.kind == "direct",
+                            Conversation.peer_upstream_uid.in_(bounded_peers),
+                        )
+                    )
+                )
+                for row in existing_rows:
+                    peer_val = str(row.peer_upstream_uid or "").strip()
+                    if peer_val:
+                        existing_peers.add(peer_val)
+                    if row.last_message_at is not None and row.last_message_at > watermark_ts:
+                        watermark_ts = row.last_message_at
+            except Exception:
+                existing_peers = set()
+        watermark_iso = watermark_ts.isoformat()
         result = self.db.execute(
             update(Conversation)
             .where(
                 Conversation.owner_user_id == owner_user_id,
-                Conversation.provider == "tim",
                 Conversation.kind == "direct",
-                Conversation.peer_upstream_uid.in_(peers[:100]),
+                Conversation.peer_upstream_uid.in_(bounded_peers),
             )
             .values(
                 unread_count=0,
-                unread_observed_at=observed_at or utcnow(),
+                unread_observed_at=now_ts,
+                extra_data=Conversation.extra_data.op("||")(
+                    func.jsonb_build_object("read_through_at", watermark_iso)
+                ),
                 updated_at=func.now(),
             )
         )
-        return int(result.rowcount or 0)
+        updated_count = int(result.rowcount or 0)
+        missing_peers = [peer for peer in bounded_peers if peer not in existing_peers]
+        if missing_peers and hasattr(self.db, "scalars"):
+            try:
+                upserted = self.upsert_many(
+                    [
+                        {
+                            "owner_user_id": owner_user_id,
+                            "provider": "tim",
+                            "upstream_conversation_id": f"C2C{peer}",
+                            "peer_upstream_uid": peer,
+                            "kind": "direct",
+                            "title": None,
+                            "unread_count": 0,
+                            "unread_observed_at": now_ts,
+                            "last_message_at": None,
+                            "extra_data": {"read_through_at": watermark_iso},
+                        }
+                        for peer in missing_peers
+                    ]
+                )
+                updated_count += len(upserted)
+            except Exception:
+                pass
+        try:
+            self.db.execute(
+                update(Message)
+                .where(
+                    Message.owner_user_id == owner_user_id,
+                    Message.direction == "incoming",
+                    Message.sender_upstream_uid.in_(bounded_peers),
+                    Message.status.in_(("sent", "received")),
+                    Message.occurred_at <= watermark_ts,
+                )
+                .values(
+                    status="read",
+                    updated_at=func.now(),
+                )
+            )
+        except Exception:
+            pass
+        return updated_count
+
+    def read_watermarks_for_peers(
+        self,
+        owner_user_id: uuid.UUID,
+        peer_upstream_uids: list[str],
+    ) -> dict[str, str]:
+        peers = list(dict.fromkeys(str(peer or "").strip() for peer in peer_upstream_uids if str(peer or "").strip()))
+        if not peers:
+            return {}
+        rows = self.db.scalars(
+            select(Conversation).where(
+                Conversation.owner_user_id == owner_user_id,
+                Conversation.kind == "direct",
+                Conversation.peer_upstream_uid.in_(peers[:500]),
+            )
+        )
+        watermarks: dict[str, tuple[float, str]] = {}
+        for row in rows:
+            peer = str(row.peer_upstream_uid or "").strip()
+            if not peer:
+                continue
+            metadata = row.extra_data if isinstance(row.extra_data, dict) else {}
+            raw = str(metadata.get("read_through_at") or "").strip()
+            if not raw:
+                continue
+            try:
+                parsed_ts = datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+            except Exception:
+                continue
+            prev = watermarks.get(peer)
+            if prev is None or parsed_ts >= prev[0]:
+                watermarks[peer] = (parsed_ts, raw)
+        return {peer: value for peer, (_, value) in watermarks.items()}
 
 
 class MessageRepository(Repository[Message]):

@@ -689,11 +689,27 @@ def _upsert_conversations(
     for start in range(0, len(upstream_ids), 250):
         chunk_ids = upstream_ids[start : start + 250]
         existing = repository.list_by_upstream_ids(owner_user_id, CHAT_PROVIDER, chunk_ids)
-        changed = [
-            deduplicated[upstream_id]
-            for upstream_id in chunk_ids
-            if _conversation_candidate_changes(existing.get(upstream_id), deduplicated[upstream_id])
-        ]
+        changed: list[dict[str, Any]] = []
+        for upstream_id in chunk_ids:
+            candidate = deduplicated[upstream_id]
+            existing_row = existing.get(upstream_id)
+            if existing_row is not None and isinstance(existing_row.extra_data, Mapping):
+                existing_watermark = _optional_time(existing_row.extra_data.get("read_through_at"))
+                if existing_watermark is not None:
+                    incoming_last = candidate.get("last_message_at")
+                    extra = dict(candidate.get("extra_data") or {})
+                    if incoming_last is None or incoming_last <= existing_watermark:
+                        candidate["unread_count"] = 0
+                        extra.setdefault(
+                            "read_through_at",
+                            str(existing_row.extra_data.get("read_through_at") or ""),
+                        )
+                        candidate["extra_data"] = extra
+                    elif int(candidate.get("unread_count") or 0) > 0:
+                        extra["read_through_at"] = ""
+                        candidate["extra_data"] = extra
+            if _conversation_candidate_changes(existing_row, candidate):
+                changed.append(candidate)
         written = repository.upsert_many(changed)
         resolved.update(existing)
         resolved.update({row.upstream_conversation_id: row for row in written})

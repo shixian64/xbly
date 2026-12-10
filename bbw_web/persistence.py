@@ -3652,6 +3652,7 @@ return 1
                     "preview_timestamp_inferred": metadata.get(
                         "preview_timestamp_inferred"
                     ) is True,
+                    "read_through_at": str(metadata.get("read_through_at") or ""),
                 }
             return summaries
 
@@ -3665,6 +3666,26 @@ return 1
                 identity.user_id,
                 peers,
                 observed_at=utcnow(),
+            )
+
+    def conversation_read_watermarks(
+        self,
+        identity: UserIdentity,
+        peers: list[str],
+    ) -> dict[str, str]:
+        targets = list(
+            dict.fromkeys(
+                str(peer or "").strip()
+                for peer in peers
+                if str(peer or "").strip()
+            )
+        )[:500]
+        if not targets:
+            return {}
+        with session_scope() as db:
+            return ConversationRepository(db).read_watermarks_for_peers(
+                identity.user_id,
+                targets,
             )
 
     def archive_jd_live_messages(
