@@ -15,6 +15,52 @@ from urllib.parse import quote, urlsplit, urlunsplit
 # One connection per active Web runtime, with process-wide memory/thread bounds.
 _SLOTS = threading.BoundedSemaphore(32)
 _MESSAGE_TYPES = frozenset({'TEXT', 'IMAGE', 'AUDIO', 'VOICE', 'VIDEO', 'FILE'})
+_ATTACHMENT_URL_KEYS = (
+    'url', 'thumbnailUrl', 'thumbnail_url', 'videoUrl', 'video_url', 'fileUrl', 'file_url',
+)
+_ATTACHMENT_STR_KEYS = ('id', 'mimeType', 'mime_type', 'fileName', 'file_name', 'name')
+_ATTACHMENT_NUM_KEYS = ('width', 'height', 'size', 'duration')
+
+
+def _safe_media_url(value: object) -> str:
+    if not isinstance(value, str) or not (0 < len(value) <= 2048):
+        return ''
+    if any(ord(c) < 32 for c in value):
+        return ''
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return ''
+    if parsed.scheme not in {'https', 'http'} or not parsed.hostname:
+        return ''
+    if parsed.username or parsed.password or 'token=' in parsed.query.lower():
+        return ''
+    return value
+
+
+def _sanitize_attachments(raw: object) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    cleaned_list: list[dict] = []
+    for entry in raw[:8]:
+        if not isinstance(entry, dict):
+            continue
+        cleaned: dict = {}
+        for key in _ATTACHMENT_URL_KEYS:
+            safe_url = _safe_media_url(entry.get(key))
+            if safe_url:
+                cleaned[key] = safe_url
+        for key in _ATTACHMENT_STR_KEYS:
+            val = entry.get(key)
+            if isinstance(val, str) and 0 < len(val) <= 512 and all(ord(c) >= 32 for c in val):
+                cleaned[key] = val
+        for key in _ATTACHMENT_NUM_KEYS:
+            val = entry.get(key)
+            if not isinstance(val, bool) and isinstance(val, (int, float)) and val == val and 0 <= val < 10**12:
+                cleaned[key] = int(val) if isinstance(val, int) else float(val)
+        if any(key in cleaned for key in _ATTACHMENT_URL_KEYS):
+            cleaned_list.append(cleaned)
+    return cleaned_list
 
 
 def websocket_base(base_url: str) -> str:
@@ -111,6 +157,9 @@ class JdRealtimeReceiver:
             'messageId', 'fromUserId', 'toUserId', 'content', 'type', 'timestamp',
             'status', 'sequence', 'clientMessageId',
         ) if key in value}
+        attachments = _sanitize_attachments(value.get('attachments'))
+        if attachments:
+            item['attachments'] = attachments
         encoded = json.dumps(item, ensure_ascii=False, separators=(',', ':'))
         try:
             size = len(encoded.encode('utf-8'))

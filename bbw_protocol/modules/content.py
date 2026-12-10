@@ -23,8 +23,15 @@ class ContentAPI:
     def is_show_ad2(self) -> ApiResult:
         return self.c.call("isShowAD2")
 
-    def version(self) -> ApiResult:
-        return self.c.call("getVersion1")
+    def version(
+        self,
+        system: str = "android",
+        version: Optional[str] = None,
+    ) -> ApiResult:
+        from .. import sign
+
+        ver = version or getattr(self.c.session, "version_code", None) or sign.VERSION_CODE
+        return self.c.call("getVersion1", system=system, version=str(ver))
 
     def filter_words(self) -> ApiResult:
         return self.c.call("getFilterWords")

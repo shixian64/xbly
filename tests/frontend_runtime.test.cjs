@@ -562,3 +562,110 @@ test('JD live: concurrent cycles share one request; hidden/policy-unready pages 
   await h.context.pollJdLiveMessages({ force: true });
   assert.equal(calls, 1);
 });
+
+
+test('JD live: active conversation marks incoming live message read', () => {
+  const h = jdLiveContext();
+  const markedPeers = [];
+  h.context.markConversationRead = peer => {
+    markedPeers.push(peer);
+    h.state.readConversationPeers.set(peer, Date.now());
+  };
+  h.state.activePeer = '9';
+  h.context.applyJdLiveMessages([liveMessage({ id: 'jd-active-1', message_id: 'jd-active-1', timestamp: 1795585300000 })]);
+  assert.deepEqual(markedPeers, ['9']);
+  assert.equal(h.state.conversations[0].unread_count, 0);
+
+  // Inactive peer clears stale read watermark and increments unread
+  h.state.activePeer = '';
+  h.state.readConversationPeers.set('9', 1795585300000);
+  h.context.applyJdLiveMessages([liveMessage({ id: 'jd-inactive-2', message_id: 'jd-inactive-2', timestamp: 1795585310000 })]);
+  assert.equal(h.state.readConversationPeers.has('9'), false);
+  assert.equal(h.state.conversations[0].unread_count, 1);
+});
+
+test('JD media and outgoing read state helpers normalize attachments and READ/SENT status', () => {
+  const ctx = {
+    parseJsonValue: value => {
+      if (typeof value !== 'string') return value;
+      try { return JSON.parse(value); } catch { return value; }
+    },
+    firstMessageValue: (objects, keys, fallback = '') => {
+      for (const obj of objects) {
+        if (!obj || typeof obj !== 'object') continue;
+        for (const key of keys) {
+          if (obj[key] !== undefined && obj[key] !== null && obj[key] !== '') return obj[key];
+        }
+      }
+      return fallback;
+    },
+    numericMessageValue: (val, fallback = 0) => {
+      const n = Number(val);
+      return Number.isFinite(n) ? n : fallback;
+    },
+    mediaUrl: val => (typeof val === 'string' && /^https?:\/\//i.test(val.trim()) ? val.trim() : ''),
+    isRemoteMessageMediaUrl: val => typeof val === 'string' && /^https?:\/\//i.test(val),
+    preferredMessageMediaUrl: (objects, primaryKeys, fallbackKeys) => {
+      for (const keys of [primaryKeys, fallbackKeys]) {
+        for (const obj of objects) {
+          if (!obj || typeof obj !== 'object') continue;
+          for (const key of keys) {
+            const u = typeof obj[key] === 'string' ? obj[key].trim() : '';
+            if (/^https?:\/\//i.test(u)) return u;
+          }
+        }
+      }
+      return '';
+    },
+    optionalReadState: value => {
+      if (value === true || value === 1) return true;
+      if (value === false || value === 0) return false;
+      const text = String(value ?? '').trim().toLowerCase();
+      if (['true', '1', 'read'].includes(text)) return true;
+      if (['false', '0', 'unread'].includes(text)) return false;
+      return null;
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    ['normalizeNativeMediaIdentity', 'normalizeImageMedia', 'timPeerReadState']
+      .map(name => fn(app, name))
+      .join('\n'),
+    ctx
+  );
+
+  const media = ctx.normalizeImageMedia(
+    {},
+    {
+      attachments: [{
+        id: 'att-1',
+        url: 'https://oss.banghua.xin/uploads/chat/images/a.jpg',
+        thumbnailUrl: 'https://oss.banghua.xin/uploads/chat/images/a_q30.webp',
+        width: 1080,
+        height: 1920,
+        size: 99999,
+      }],
+    }
+  );
+  assert.equal(media.url, 'https://oss.banghua.xin/uploads/chat/images/a.jpg');
+  assert.equal(media.thumbnail, 'https://oss.banghua.xin/uploads/chat/images/a_q30.webp');
+  assert.equal(media.width, 1080);
+  assert.equal(media.height, 1920);
+
+  const archivedMedia = ctx.normalizeImageMedia({}, {
+    media: {
+      url: 'https://oss.banghua.xin/uploads/chat/images/b.jpg',
+      thumbnail: 'https://oss.banghua.xin/uploads/chat/images/b_q30.webp',
+      width: 640,
+      height: 480,
+      size: 12345,
+    },
+  });
+  assert.equal(archivedMedia.url, 'https://oss.banghua.xin/uploads/chat/images/b.jpg');
+  assert.equal(archivedMedia.width, 640);
+
+  assert.equal(ctx.timPeerReadState({ status: 'READ', provider: 'jd-chat' }, true), true);
+  assert.equal(ctx.timPeerReadState({ status: 'SENT', provider: 'jd-chat' }, true), false);
+  assert.equal(ctx.timPeerReadState({ status: 'sent', provider: 'tim' }, true), null);
+  assert.equal(ctx.timPeerReadState({ status: 'READ', provider: 'jd-chat' }, false), null);
+});

@@ -141,7 +141,7 @@ TIM_MIRROR_BACKOFF_MAX_SECONDS = 3600
 TIM_MEDIA_READ_TTL_SECONDS = 900
 TIM_RECALL_LOOKUP_MAX_PAGES = 3
 TIM_READ_SYNC_LOCK_SECONDS = 200
-TIM_SERVICE_SUSPENSION_TTL_SECONDS = 300
+TIM_SERVICE_SUSPENSION_TTL_SECONDS = 3600
 
 
 class _TimServiceSuspendedError(RuntimeError):
@@ -2328,9 +2328,28 @@ def _envelope_items(payload: Any, normalizer: Any) -> list[dict[str, Any]]:
 
 def _media_from_normalized_message(item: Mapping[str, Any]) -> dict[str, Any] | None:
     candidates: list[tuple[str, Mapping[str, Any]]] = []
+    item_kind = _normal_message_type(item.get("message_type") or item.get("kind") or item.get("type"))
+    direct_media = item.get("media")
+    if isinstance(direct_media, Mapping):
+        candidates.append((item_kind, direct_media))
     payload = item.get("payload")
     if isinstance(payload, Mapping):
-        candidates.append((_normal_message_type(item.get("message_type") or item.get("type")), payload))
+        candidates.append((item_kind, payload))
+    attachments = item.get("attachments")
+    if isinstance(attachments, list):
+        for attachment in attachments[:8]:
+            if isinstance(attachment, Mapping):
+                candidates.append(
+                    (
+                        item_kind,
+                        {
+                            **attachment,
+                            "thumbnail_url": attachment.get("thumbnail_url") or attachment.get("thumbnailUrl") or "",
+                            "mime": attachment.get("mime") or attachment.get("mimeType") or attachment.get("mime_type") or "",
+                            "file_name": attachment.get("file_name") or attachment.get("fileName") or attachment.get("name") or "",
+                        },
+                    )
+                )
     elements = item.get("elements")
     if isinstance(elements, list):
         for element in elements:
@@ -2426,10 +2445,24 @@ def _history_message_report(
         "delivery": (
             "read"
             if item.get("is_peer_read") is True
+            or item.get("isPeerRead") is True
             else str(item.get("send_status") or item.get("status") or "")
         ),
         "revoked": _as_bool(item.get("is_revoked") or item.get("isRevoked")),
-        "is_peer_read": item.get("is_peer_read") if isinstance(item.get("is_peer_read"), bool) else None,
+        "is_peer_read": (
+            item.get("is_peer_read")
+            if isinstance(item.get("is_peer_read"), bool)
+            else item.get("isPeerRead")
+            if isinstance(item.get("isPeerRead"), bool)
+            else True
+            if direction == "outgoing"
+            and str(item.get("send_status") or item.get("status") or "").strip().lower() == "read"
+            else False
+            if direction == "outgoing"
+            and str(item.get("provider") or item.get("source") or "").strip().lower() in {"jd-chat", "jd_chat"}
+            and str(item.get("send_status") or item.get("status") or "").strip().lower() in {"sent", "delivered", "unread"}
+            else None
+        ),
         "read_at": str(item.get("read_time") or item.get("readTime") or ""),
         "flash_id": str(item.get("flash_unique_id") or ""),
         "media": media,

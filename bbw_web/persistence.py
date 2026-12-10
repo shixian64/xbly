@@ -472,6 +472,7 @@ class RuntimePersistence:
     PENDING_LOGIN_SECONDS = 5 * 60
     WEB_PRESENCE_TTL_SECONDS = 120
     PRESENCE_REST_FAILURE_TTL_SECONDS = 10 * 60
+    TIM_SERVICE_SUSPENSION_TTL_SECONDS = 60 * 60
     TIM_READ_STATE_TTL_SECONDS = 24 * 60 * 60
     MOMENT_VIDEO_GRANT_SECONDS = 2 * 60 * 60
     FLASH_REVEAL_TTL_SECONDS = 5 * 60
@@ -1067,13 +1068,34 @@ return 1
     def _presence_rest_failure_key(self) -> str:
         return f"{self.settings.redis_prefix}:presence:tim-rest-unavailable"
 
+    def _tim_suspended_key(self) -> str:
+        return f"{self.settings.redis_prefix}:tim-rest:suspended"
+
+    def is_tim_service_suspended(self) -> bool:
+        try:
+            return self.redis.get(self._tim_suspended_key()) is not None
+        except Exception:
+            return False
+
     def mark_presence_rest_unavailable(self, error_code: int = 0) -> None:
-        ttl = self.PRESENCE_REST_FAILURE_TTL_SECONDS if int(error_code or 0) == 70009 else 60
+        code = int(error_code or 0)
+        if code == 60020:
+            ttl = self.TIM_SERVICE_SUSPENSION_TTL_SECONDS
+        elif code == 70009:
+            ttl = self.PRESENCE_REST_FAILURE_TTL_SECONDS
+        else:
+            ttl = 60
         self.redis.set(
             self._presence_rest_failure_key(),
-            str(int(error_code or 0)).encode("ascii"),
+            str(code).encode("ascii"),
             ex=ttl,
         )
+        if code == 60020:
+            self.redis.set(
+                self._tim_suspended_key(),
+                b"60020",
+                ex=self.TIM_SERVICE_SUSPENSION_TTL_SECONDS,
+            )
 
     def presence_rest_retry_after(self) -> int:
         ttl = int(self.redis.ttl(self._presence_rest_failure_key()) or 0)
@@ -1197,9 +1219,10 @@ return 1
                     job_timeout=210,
                     result_ttl=300,
                     failure_ttl=86400,
-                    # A 60020 suspension lasts five minutes.  Short retries
-                    # alone exhaust before the provider can recover.
-                    retry=Retry(max=12, interval=[5, 15, 60] + [300] * 9),
+                    # A 60020 suspension is account/billing-scoped rather than a
+                    # brief network blip; space retries beyond the suspension TTL
+                    # instead of generating short retry storms.
+                    retry=Retry(max=3, interval=[360, 1200, 3600]),
                 )
             except InvalidJobOperation:
                 if not self._tim_read_job_is_durable(

@@ -2844,6 +2844,16 @@ def product_page() -> FileResponse:
     )
 
 
+@app.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/favicon.svg", methods=["GET", "HEAD"], include_in_schema=False)
+def favicon_asset() -> FileResponse:
+    return FileResponse(
+        _static_asset_path("favicon.svg"),
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
 @app.api_route(
     "/static/{asset_path:path}",
     methods=["GET", "HEAD"],

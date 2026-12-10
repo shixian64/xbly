@@ -2,3 +2,4 @@
 bbw_web/static/*.js text eol=lf
 bbw_web/static/*.css text eol=lf
 bbw_web/static/*.html text eol=lf
+bbw_web/static/*.svg text eol=lf

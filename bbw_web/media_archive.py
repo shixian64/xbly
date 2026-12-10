@@ -105,19 +105,29 @@ def _sniff(path: Path) -> tuple[str, str]:
         return "image/webp", "webp"
     if head.startswith(b"BM"):
         return "image/bmp", "bmp"
-    # AMR 语音（TIM 历史语音常见容器）的魔数 "#!AMR" 必须先于通用的
-    # "#!" 活性内容判定识别，否则语音归档会被误判为可执行内容。
-    if head.startswith((b"#!AMR\n", b"#!AMR-WB\n")):
+    # AMR / SILK 语音容器魔数必须先于通用的 "#!" 活性内容判定识别，
+    # 否则历史语音归档会被误判为可执行脚本。
+    if head.startswith(
+        (
+            b"#!AMR\n",
+            b"#!AMR\r\n",
+            b"#!AMR-WB\n",
+            b"#!AMR-WB\r\n",
+            b"#!AMR_MC1.0\n",
+            b"#!AMR-WB_MC1.0\n",
+        )
+    ):
         return "audio/amr", "amr"
+    if head.startswith(b"\x02#!SILK_V3") or (
+        head.startswith(b"#!SILK_V3") and b"\x00" in head[:32]
+    ):
+        return "audio/silk", "silk"
+    if head.startswith(b"fLaC"):
+        return "audio/flac", "flac"
+    if head.startswith(b"\x1a\x45\xdf\xa3") and b"webm" in head[:64].lower():
+        return _sniff_webm(path)
     if len(head) >= 12 and head[4:8] == b"ftyp":
-        brand = head[8:12].lower()
-        if brand == b"qt  ":
-            return "video/quicktime", "mov"
-        # M4A/M4B 是纯音频的 MP4 容器品牌，判成 video 会让语音历史
-        # 在 _validate_kind 处失败关闭。
-        if brand in {b"m4a ", b"m4b "}:
-            return "audio/mp4", "m4a"
-        return "video/mp4", "mp4"
+        return _sniff_iso_bmff(path, head)
     if head.startswith(b"ID3") or (len(head) > 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0):
         return "audio/mpeg", "mp3"
     if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
@@ -140,6 +150,72 @@ def _sniff(path: Path) -> tuple[str, str]:
         except UnicodeDecodeError:
             pass
     return "application/octet-stream", "bin"
+
+
+def _sniff_webm(path: Path) -> tuple[str, str]:
+    with path.open("rb") as handle:
+        sample = handle.read(65536)
+    has_video = any(codec in sample for codec in (b"V_VP8", b"V_VP9", b"V_AV1"))
+    has_audio = any(codec in sample for codec in (b"A_OPUS", b"A_VORBIS"))
+    if has_audio and not has_video:
+        return "audio/webm", "webm"
+    return "video/webm", "webm"
+
+
+def _extract_iso_bmff_handlers(chunk: bytes) -> set[bytes]:
+    handlers: set[bytes] = set()
+    pos = 0
+    limit = len(chunk)
+    while True:
+        idx = chunk.find(b"hdlr", pos)
+        if idx < 0:
+            break
+        pos = idx + 4
+        if idx < 4 or idx + 16 > limit:
+            continue
+        box_size = int.from_bytes(chunk[idx - 4 : idx], "big")
+        # ISO 14496-12 FullBox: size(4) + 'hdlr'(4) + version/flags(4) + pre_defined(4) + handler_type(4)
+        if 24 <= box_size <= 4096 and chunk[idx + 4] == 0:
+            handler = chunk[idx + 12 : idx + 16].lower()
+            if len(handler) == 4 and all(32 <= b <= 126 for b in handler):
+                handlers.add(handler)
+    return handlers
+
+
+def _sniff_iso_bmff(path: Path, head: bytes) -> tuple[str, str]:
+    major_brand = head[8:12].lower()
+    if major_brand == b"qt  ":
+        return "video/quicktime", "mov"
+    if major_brand in {b"m4a ", b"m4b "}:
+        return "audio/mp4", "m4a"
+    is_3gpp = major_brand.startswith((b"3gp", b"3g2"))
+    ftyp_size = int.from_bytes(head[0:4], "big")
+    compat_brands: set[bytes] = set()
+    handlers: set[bytes] = set()
+    head_scan_bytes = 2 * 1024 * 1024
+    tail_scan_bytes = 1024 * 1024
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as handle:
+            first_chunk = handle.read(head_scan_bytes)
+            if 16 <= ftyp_size <= 4096:
+                compat_raw = first_chunk[16 : min(ftyp_size, len(first_chunk))]
+                usable = len(compat_raw) - (len(compat_raw) % 4)
+                compat_brands = {
+                    compat_raw[i : i + 4].lower() for i in range(0, usable, 4)
+                }
+            handlers.update(_extract_iso_bmff_handlers(first_chunk))
+            if b"vide" not in handlers and file_size > head_scan_bytes:
+                tail_offset = max(head_scan_bytes - 64, file_size - tail_scan_bytes)
+                handle.seek(tail_offset)
+                handlers.update(_extract_iso_bmff_handlers(handle.read(tail_scan_bytes + 64)))
+    except OSError:
+        pass
+    if b"vide" in handlers:
+        return ("video/3gpp", "3gp") if is_3gpp else ("video/mp4", "mp4")
+    if b"soun" in handlers or bool(compat_brands & {b"m4a ", b"m4b "}):
+        return ("audio/3gpp", "3gp") if is_3gpp else ("audio/mp4", "m4a")
+    return ("video/3gpp", "3gp") if is_3gpp else ("video/mp4", "mp4")
 
 
 def _validate_kind(kind: str, content_type: str) -> None:

@@ -405,7 +405,14 @@ def _archived_message_item(message: Any) -> dict[str, Any]:
         "source": "archive",
         "provider": str(getattr(message, "provider", "") or ""),
         "revoked": revoked,
-        "is_peer_read": metadata.get("is_peer_read"),
+        "is_peer_read": (
+            metadata.get("is_peer_read")
+            if isinstance(metadata.get("is_peer_read"), bool)
+            else True
+            if str(message.direction or "").strip().lower() == "outgoing"
+            and str(getattr(message, "status", "") or "").strip().lower() == "read"
+            else None
+        ),
         "read_at": str(metadata.get("read_at") or ""),
         "flash_id": str(metadata.get("flash_id") or ""),
         "media": media,

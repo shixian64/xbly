@@ -57,11 +57,41 @@ PRESENCE_LOCK_FREE_PATHS = frozenset(
         "/api/heartbeat/start",
         "/api/heartbeat/stop",
         "/api/heartbeat/once",
+        "/api/im/presence",
         "/api/match/voice/cancel",
         "/api/match/voice/finish",
     }
 )
 PEER_SCOPED_MUTATION_PATHS = frozenset({"/api/im/read"})
+
+
+def _is_tim_rest_suspended() -> bool:
+    backend = PRESENCE_BACKEND
+    checker = getattr(backend, "is_tim_service_suspended", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker())
+    except Exception:
+        return False
+
+
+def _note_tim_rest_result_failure(result: Any) -> None:
+    if getattr(result, "ok", False):
+        return
+    try:
+        code = int(getattr(result, "error_code", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        code = 0
+    if code not in {60020, 70009}:
+        return
+    backend = PRESENCE_BACKEND
+    marker = getattr(backend, "mark_presence_rest_unavailable", None)
+    if callable(marker):
+        try:
+            marker(code)
+        except Exception:
+            pass
 
 
 class _InteractiveDependencyFailure(RuntimeError):
@@ -2216,6 +2246,8 @@ def _jd_recent_conversation_envelope(
         text = _jd_message_text(
             _jd_first(raw, ("content", "text", "body", "message"), "")
         )
+        if not text:
+            text = _jd_media_preview_label(message_type)
         unread = max(
             0,
             _jd_number(
@@ -2484,6 +2516,8 @@ def _tim_recent_conversation_envelope(
     rows: List[Dict[str, Any]] = []
     seen: Set[str] = set()
     previous_cursor: Optional[Tuple[int, int, int, int]] = None
+    if _is_tim_rest_suspended():
+        raise RuntimeError("TIM service suspended")
     observed_at = time.time()
     snapshot_complete = False
     for _page in range(max(1, min(int(max_pages), 10))):
@@ -2502,6 +2536,7 @@ def _tim_recent_conversation_envelope(
             request_id=request_id,
         )
         if not getattr(result, "ok", False):
+            _note_tim_rest_result_failure(result)
             raise RuntimeError("TIM recent contacts unavailable")
         data = getattr(result, "data", None)
         data = data if isinstance(data, Mapping) else {}
@@ -2613,6 +2648,135 @@ def _tim_message_sort_key(item: Mapping[str, Any]) -> Tuple[float, int, str]:
     )
 
 
+def _jd_media_preview_label(message_type: Any) -> str:
+    type_lower = str(message_type or "").strip().lower()
+    if type_lower in {"image", "picture", "3"}:
+        return "[图片]"
+    if type_lower in {"audio", "voice", "sound", "4"}:
+        return "[语音]"
+    if type_lower in {"video", "5"}:
+        return "[视频]"
+    if type_lower in {"file", "6"}:
+        return "[文件]"
+    return ""
+
+
+def _jd_safe_http_url(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text or len(text) > 4096 or any(ord(ch) < 32 for ch in text):
+        return ""
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return ""
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+        return ""
+    if parsed.username or parsed.password:
+        return ""
+    return text
+
+
+def _jd_extract_media(raw: Mapping[str, Any], kind: str) -> Optional[Dict[str, Any]]:
+    if kind not in {"image", "audio", "video", "file"}:
+        return None
+    sources: List[Mapping[str, Any]] = []
+    raw_attachments = raw.get("attachments")
+    if isinstance(raw_attachments, str) and raw_attachments.strip().startswith("["):
+        try:
+            raw_attachments = json.loads(raw_attachments)
+        except Exception:
+            raw_attachments = None
+    if isinstance(raw_attachments, (list, tuple)):
+        for entry in raw_attachments[:8]:
+            if isinstance(entry, Mapping):
+                sources.append(entry)
+    raw_media = raw.get("media")
+    if isinstance(raw_media, Mapping):
+        sources.append(raw_media)
+    raw_payload = raw.get("payload")
+    if isinstance(raw_payload, Mapping):
+        sources.append(raw_payload)
+    sources.append(raw)
+
+    def first_url(keys: Tuple[str, ...]) -> str:
+        for src in sources:
+            candidate = _jd_safe_http_url(_jd_first(src, keys, ""))
+            if candidate:
+                return candidate
+        return ""
+
+    def first_str(keys: Tuple[str, ...], limit: int = 255) -> str:
+        for src in sources:
+            val = str(_jd_first(src, keys, "") or "").strip()
+            if val:
+                return val[:limit]
+        return ""
+
+    def first_int(keys: Tuple[str, ...]) -> int:
+        for src in sources:
+            val = _jd_number(_jd_first(src, keys, 0), 0)
+            if val > 0:
+                return val
+        return 0
+
+    if kind == "video":
+        url = first_url(("videoUrl", "video_url", "url", "fileUrl", "file_url"))
+    elif kind == "image":
+        url = first_url(("originalUrl", "original_url", "imageUrl", "image_url", "url", "fileUrl", "file_url"))
+    else:
+        url = first_url(("audioUrl", "audio_url", "fileUrl", "file_url", "url"))
+    thumbnail = first_url(("thumbnailUrl", "thumbnail_url", "thumbUrl", "thumb_url", "snapshotUrl", "snapshot_url", "thumbnail"))
+    if not url and not thumbnail:
+        return None
+    primary_url = url or thumbnail
+    thumb_url = thumbnail or (primary_url if kind == "image" else "")
+    width = first_int(("width", "imageWidth", "image_width", "snapshotWidth", "snapshot_width"))
+    height = first_int(("height", "imageHeight", "image_height", "snapshotHeight", "snapshot_height"))
+    size = first_int(("size", "fileSize", "file_size", "imageSize", "image_size", "videoSize", "video_size"))
+    duration = first_int(("duration", "second", "audioSecond", "audio_second", "videoSecond", "video_second"))
+    mime_type = first_str(("mimeType", "mime_type", "contentType", "content_type", "mime"), 160)
+    file_name = first_str(("fileName", "file_name", "filename", "name"), 255)
+    attachment_id = first_str(("id", "attachmentId", "attachment_id"), 128)
+    media: Dict[str, Any] = {
+        "url": primary_url,
+        "thumbnail": thumb_url,
+        "thumbnail_url": thumb_url,
+        "width": width,
+        "height": height,
+        "size": size,
+        "duration": duration,
+        "mime": mime_type,
+        "content_type": mime_type,
+        "name": file_name,
+        "file_name": file_name,
+    }
+    if kind == "image":
+        media["original_url"] = primary_url
+        media["image_url"] = primary_url
+    elif kind == "video":
+        media["video_url"] = primary_url
+    if attachment_id:
+        media["jd_attachment_id"] = attachment_id
+    return media
+
+
+def _jd_outgoing_peer_read(
+    raw: Mapping[str, Any], direction: str, raw_status: str
+) -> Optional[bool]:
+    if direction != "out":
+        return None
+    for key in ("isPeerRead", "is_peer_read", "read", "isRead"):
+        val = raw.get(key)
+        if isinstance(val, bool):
+            return val
+    status_upper = str(raw_status or "").strip().upper()
+    if status_upper == "READ":
+        return True
+    if status_upper in {"SENT", "DELIVERED", "UNREAD"}:
+        return False
+    return None
+
+
 def _jd_message_envelope(result: Any, account_uid: str, peer_uid: str) -> Dict[str, Any]:
     """Normalize v162 JD Chat history rows to the Web message envelope.
 
@@ -2681,6 +2845,12 @@ def _jd_message_envelope(result: Any, account_uid: str, peer_uid: str) -> Dict[s
             kind = "video"
         elif type_lower in {"file", "6"}:
             kind = "file"
+        raw_status = str(_jd_first(raw, ("status", "messageStatus", "message_status"), "") or "")
+        peer_read = _jd_outgoing_peer_read(raw, direction, raw_status)
+        media = _jd_extract_media(raw, kind)
+        read_at = str(
+            _jd_first(raw, ("readAt", "read_at", "readTime", "read_time"), "") or ""
+        ).strip()
         item: Dict[str, Any] = {
             # ``canonical_message_id`` deliberately equals the JD id.  The
             # browser archive projection stores the same upstream id, so this
@@ -2719,7 +2889,7 @@ def _jd_message_envelope(result: Any, account_uid: str, peer_uid: str) -> Dict[s
             "native_type": str(message_type or "TEXT"),
             "direction": direction,
             "flow": direction,
-            "status": str(_jd_first(raw, ("status", "messageStatus", "message_status"), "") or ""),
+            "status": raw_status,
             "object_name": object_name,
             "objectName": object_name,
             "source": "jd_chat",
@@ -2731,6 +2901,27 @@ def _jd_message_envelope(result: Any, account_uid: str, peer_uid: str) -> Dict[s
                 _jd_number(_jd_first(raw, ("unreadCount", "unread_count"), 0), 0),
             ),
         }
+        if peer_read is not None:
+            item["is_peer_read"] = peer_read
+            item["isPeerRead"] = peer_read
+            item["read_state"] = "read" if peer_read else "unread"
+        if read_at:
+            item["read_at"] = read_at
+            item["read_time"] = read_at
+        if media is not None:
+            item["media"] = media
+            item["payload"] = dict(media)
+            item["url"] = media["url"]
+            if media.get("thumbnail"):
+                item["thumbnail_url"] = media["thumbnail"]
+            if kind == "image":
+                item["image_url"] = media["url"]
+            elif kind == "video":
+                item["video_url"] = media["url"]
+            elif kind == "file":
+                item["file_url"] = media["url"]
+                if media.get("name"):
+                    item["file_name"] = media["name"]
         # Keep the richest row when a proxy repeats the same message id (for
         # example, one copy with content and one copy with only status).
         previous = items_by_id.get(mid)
@@ -2742,6 +2933,18 @@ def _jd_message_envelope(result: Any, account_uid: str, peer_uid: str) -> Dict[s
                 merged["text"] = merged["content"] = merged["body"] = previous["text"]
             if not item.get("sequence") and previous.get("sequence"):
                 merged["sequence"] = merged["msg_sequence"] = merged["MsgSeq"] = previous["sequence"]
+            if not item.get("media") and previous.get("media"):
+                for media_key in (
+                    "media", "payload", "url", "thumbnail_url", "image_url", "video_url", "file_url", "file_name"
+                ):
+                    if media_key in previous:
+                        merged[media_key] = previous[media_key]
+            if previous.get("is_peer_read") is True or item.get("is_peer_read") is True:
+                merged["is_peer_read"] = True
+                merged["isPeerRead"] = True
+                merged["read_state"] = "read"
+                if str(merged.get("status") or "").strip().upper() != "READ":
+                    merged["status"] = "READ"
             items_by_id[mid] = merged
     items = sorted(items_by_id.values(), key=_tim_message_sort_key)
     return {
@@ -2797,6 +3000,8 @@ def _tim_roaming_message_envelope(
             "has_more": False,
             "next_before": "",
         }
+    if _is_tim_rest_suspended():
+        raise RuntimeError("TIM service suspended")
     page_limit = max(1, (max(1, int(max_messages)) + 99) // 100)
     raw_items: List[Dict[str, Any]] = []
     for sender, recipient in ((peer_uid, account_uid), (account_uid, peer_uid)):
@@ -2818,6 +3023,7 @@ def _tim_roaming_message_envelope(
                 request_id=request_id,
             )
             if not getattr(result, "ok", False):
+                _note_tim_rest_result_failure(result)
                 raise RuntimeError("TIM roaming messages unavailable")
             data = getattr(result, "data", None)
             data = data if isinstance(data, Mapping) else {}
@@ -3715,6 +3921,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path in ("/", "/index.html"):
             return self.static("index.html")
+        if path in ("/favicon.ico", "/favicon.svg"):
+            return self.static("favicon.svg")
         if path.startswith("/static/"):
             return self.static(path[len("/static/") :])
 
@@ -4639,8 +4847,11 @@ class Handler(BaseHTTPRequestHandler):
                 if presence_timeout > 0
                 else None
             )
+            tim_suspended = _is_tim_rest_suspended()
+            if tim_suspended and retry_after <= 0:
+                retry_after = 300
             try:
-                if unresolved and retry_after <= 0:
+                if unresolved and retry_after <= 0 and not tim_suspended:
                     result = _dependency_call(
                         u.native.tim_rest.query_online,
                         unresolved,

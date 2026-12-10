@@ -3480,6 +3480,7 @@ function resetJdLiveMessages() {
 function applyJdLiveMessages(rows) {
   const me = String(S.user?.uid || S.user?.id || "");
   const changedPeers = new Set();
+  const activeReadPeers = new Set();
   (Array.isArray(rows) ? rows : []).slice(0, 50).forEach((message) => {
     const sender = String(message?.from || "");
     const recipient = String(message?.to || "");
@@ -3497,11 +3498,18 @@ function applyJdLiveMessages(rows) {
       conversation.source = "jd_chat";
       conversation.provider = "jd-chat";
       conversation.timestamp = Math.max(Number(conversation.timestamp || 0), Number(entry.timestamp || 0));
-      if (!duplicate && entry.type !== "mine" && !active &&
-          Number(entry.timestamp || 0) > Number(S.readConversationPeers.get(peer) || 0)) {
-        conversation.unread_count = conversationUnreadCount(conversation) + 1;
-        conversation.unread = conversation.unread_count;
-        conversation.unread_observed_at = Date.now();
+      if (!duplicate && entry.type !== "mine") {
+        if (active) {
+          conversation.unread_count = 0;
+          conversation.unread = 0;
+          conversation.unread_observed_at = Date.now();
+          activeReadPeers.add(peer);
+        } else if (Number(entry.timestamp || 0) > Number(S.readConversationPeers.get(peer) || 0)) {
+          S.readConversationPeers.delete(peer);
+          conversation.unread_count = conversationUnreadCount(conversation) + 1;
+          conversation.unread = conversation.unread_count;
+          conversation.unread_observed_at = Date.now();
+        }
       }
       updateConversationPreviewFromMessages(peer);
     }
@@ -3511,6 +3519,14 @@ function applyJdLiveMessages(rows) {
       changedPeers.add(peer);
       invalidateChatAssistSuggestion(peer);
       scheduleChatAssistRefresh(peer, 800);
+    }
+  });
+  activeReadPeers.forEach((peer) => {
+    if (typeof markConversationRead === "function") {
+      markConversationRead(peer);
+    } else {
+      const current = S.conversations.find((item) => String(item?.peer_id || item?.conversation_user || "") === peer);
+      S.readConversationPeers.set(peer, conversationTimestamp(current));
     }
   });
   if (changedPeers.size) {
@@ -8227,7 +8243,14 @@ function normalizeMessageKind(message, payload, text, cloud) {
 }
 
 function normalizeImageMedia(payload, message) {
-  let rows = payload.imageInfoArray || payload.image_info_array || payload.images || payload.image_list || [];
+  let rows =
+    payload.imageInfoArray ||
+    payload.image_info_array ||
+    payload.images ||
+    payload.image_list ||
+    payload.attachments ||
+    message?.attachments ||
+    [];
   const parsedRows = parseJsonValue(rows);
   if (Array.isArray(parsedRows)) rows = parsedRows;
   if (!Array.isArray(rows)) rows = [];
@@ -8239,6 +8262,11 @@ function normalizeImageMedia(payload, message) {
           [image],
           ["imageUrl", "image_url", "originalUrl", "original_url"],
           ["url", "URL", "thumbnail_url"]
+        ),
+        thumbnail: preferredMessageMediaUrl(
+          [image],
+          ["thumbnailUrl", "thumbnail_url", "thumbUrl", "thumb_url"],
+          ["thumbnail"]
         ),
         type: numericMessageValue(firstMessageValue([image], ["type", "imageType", "image_type"], -1), -1),
         width: numericMessageValue(firstMessageValue([image], ["width", "imageWidth", "image_width"], 0)),
@@ -8260,14 +8288,31 @@ function normalizeImageMedia(payload, message) {
   // TIM Web SDK 2.27.6: 0 original, 1 large, 2 thumbnail.
   const original = images.find((item) => item.type === 0) || images.find((item) => item.type === 1) || images[0];
   const thumbnail = images.find((item) => item.type === 2) || images.find((item) => item.type === 1) || original;
+  const timThumb = images.find((item) => item.type === 2);
   const urlChoices = [original?.url, direct, thumbnail?.url].filter(Boolean);
-  const thumbnailChoices = [thumbnail?.url, directThumbnail, original?.url, direct].filter(Boolean);
+  const thumbnailChoices = [
+    timThumb?.url,
+    thumbnail?.thumbnail,
+    original?.thumbnail,
+    directThumbnail,
+    thumbnail?.url,
+    original?.url,
+    direct,
+  ].filter(Boolean);
   return {
     url: urlChoices.find(isRemoteMessageMediaUrl) || urlChoices[0] || "",
     thumbnail: thumbnailChoices.find(isRemoteMessageMediaUrl) || thumbnailChoices[0] || "",
-    width: original?.width || thumbnail?.width || numericMessageValue(payload.width),
-    height: original?.height || thumbnail?.height || numericMessageValue(payload.height),
-    size: original?.size || numericMessageValue(payload.size),
+    width:
+      original?.width ||
+      thumbnail?.width ||
+      numericMessageValue(firstMessageValue([message?.media, payload, message], ["width", "imageWidth", "image_width"], 0)),
+    height:
+      original?.height ||
+      thumbnail?.height ||
+      numericMessageValue(firstMessageValue([message?.media, payload, message], ["height", "imageHeight", "image_height"], 0)),
+    size:
+      original?.size ||
+      numericMessageValue(firstMessageValue([message?.media, payload, message], ["size", "imageSize", "image_size"], 0)),
     uuid: String(firstMessageValue([payload, message], ["UUID", "uuid"], "")),
     ...normalizeNativeMediaIdentity([message?.media, payload, message]),
   };
@@ -8997,8 +9042,20 @@ function timMessagePeer(message, me = String(S.user?.uid || S.user?.id || "")) {
   );
 }
 
-function timPeerReadState(message) {
-  return optionalReadState(message?.isPeerRead ?? message?.is_peer_read ?? message?.readReceiptInfo?.isPeerRead);
+function timPeerReadState(message, outgoing = false) {
+  const explicit = optionalReadState(
+    message?.isPeerRead ?? message?.is_peer_read ?? message?.readReceiptInfo?.isPeerRead ?? message?.read_state
+  );
+  if (explicit !== null) return explicit;
+  if (outgoing) {
+    const status = String(message?.status || message?.send_status || "").trim().toLowerCase();
+    if (status === "read") return true;
+    const provider = String(message?.provider || message?.source || "").trim().toLowerCase();
+    if ((provider === "jd-chat" || provider === "jd_chat") && ["sent", "delivered", "unread"].includes(status)) {
+      return false;
+    }
+  }
+  return null;
 }
 
 function timMessageReadTimestamp(message) {
@@ -9127,7 +9184,7 @@ function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.
     rawMessage: ["http", "archive"].includes(String(message?.source || "")) ? null : message,
     recalledText: revoked && kind === "text" ? displayText : "",
     revoked,
-    peerRead: timPeerReadState(message),
+    peerRead: timPeerReadState(message, outgoing),
     readAt: timMessageReadTimestamp(message),
     delivery: status.includes("fail") ? "failed" : status.includes("sending") || status.includes("unsend") ? "sending" : "sent",
     progress: numericMessageValue(message?.progress, status.includes("sending") ? 0 : 1),
@@ -10419,7 +10476,8 @@ function mergePeerMessages(peer, incoming) {
 async function loadConversationMessages(peer, { force = false } = {}) {
   const target = String(peer || "").trim();
   if (!target || S.imMessageLoadingPeers.has(target)) return false;
-  if (!force && S.imMessageLoadedPeers.has(target)) return true;
+  const targetConversation = S.conversations.find((item) => conversationPeer(item) === target);
+  if (!force && S.imMessageLoadedPeers.has(target) && conversationUnreadCount(targetConversation) <= 0) return true;
   const wasLoaded = S.imMessageLoadedPeers.has(target);
   const shouldLoadArchive = force || !S.imArchiveLoadedPeers.has(target);
   S.imMessageLoadingPeers.add(target);
@@ -10781,10 +10839,16 @@ function updateConversationActivity(
     conversation.preview_stale = false;
   }
   if (unreadCount != null) {
-    conversation.unread_count = Math.max(0, Number(unreadCount) || 0);
-    conversation.unread = conversation.unread_count;
+    const priorUnread = conversationUnreadCount(conversation);
+    const nextUnread = Math.max(0, Number(unreadCount) || 0);
+    conversation.unread_count = nextUnread;
+    conversation.unread = nextUnread;
     conversation.unread_observed_at = Date.now();
     conversation.unread_authoritative = true;
+    if (nextUnread === 0 && priorUnread > 0 && typeof scheduleConversationReadReport === "function") {
+      S.readConversationPeers.set(target, Math.max(Date.now(), conversationTimestamp(conversation)));
+      scheduleConversationReadReport(target, 200, priorUnread);
+    }
   }
   S.conversations = [conversation, ...S.conversations.filter((item) => conversationPeer(item) !== target)];
   recalculateUnreadTotal();
@@ -22643,7 +22707,11 @@ window.addEventListener("blur", () => {
 });
 
 window.addEventListener("focus", () => {
-  if (S.authenticated && !document.hidden) void runMessageSyncCycle({ force: true });
+  if (!S.authenticated || document.hidden) return;
+  if (S.activePeer && isVisibleActiveConversation(S.activePeer) && conversationUnreadCount(activeConversation()) > 0) {
+    markConversationRead(S.activePeer);
+  }
+  void runMessageSyncCycle({ force: true });
 });
 
 window.addEventListener("pageshow", (event) => {

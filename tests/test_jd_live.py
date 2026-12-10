@@ -280,4 +280,153 @@ class ProductionDispatchTests(unittest.TestCase):
         self.persistence.archive_jd_live_messages.assert_not_called()
 
 
+class JdAttachmentAndReadStateTests(unittest.TestCase):
+    def test_realtime_receiver_allowlists_safe_image_attachments_and_strips_unsafe_urls(self):
+        receiver = JdRealtimeReceiver(uid='42', token='synthetic-secret', base_url='https://example.invalid')
+        self.addCleanup(receiver.close)
+        with patch.object(receiver, '_start_locked'):
+            receiver._accept(json.dumps({
+                'messageId': 'img-1',
+                'fromUserId': 9,
+                'toUserId': 42,
+                'type': 'IMAGE',
+                'status': 'SENT',
+                'content': '',
+                'timestamp': 1795585295000,
+                'attachments': [
+                    {
+                        'id': 'att-1',
+                        'url': 'https://oss.banghua.xin/uploads/chat/images/sample.jpg',
+                        'thumbnailUrl': 'https://oss.banghua.xin/uploads/chat/images/sample_q30.webp',
+                        'mimeType': 'image/jpeg',
+                        'width': 3060,
+                        'height': 3060,
+                        'size': 1799918,
+                        'secretToken': 'must-not-escape',
+                    },
+                    {
+                        'url': 'https://oss.banghua.xin/private.jpg?token=leak',
+                    },
+                    {
+                        'url': 'javascript:alert(1)',
+                    },
+                ],
+            }))
+            polled = receiver.poll()
+        self.assertEqual(len(polled['items']), 1)
+        attachments = polled['items'][0].get('attachments')
+        self.assertEqual(len(attachments), 1)
+        self.assertEqual(attachments[0]['url'], 'https://oss.banghua.xin/uploads/chat/images/sample.jpg')
+        self.assertEqual(attachments[0]['thumbnailUrl'], 'https://oss.banghua.xin/uploads/chat/images/sample_q30.webp')
+        self.assertEqual(attachments[0]['width'], 3060)
+        self.assertNotIn('secretToken', attachments[0])
+
+    def test_jd_envelopes_and_archive_normalize_image_media_and_outgoing_read_state(self):
+        from bbw_web import archive_api, bff_server, jobs
+
+        envelope = bff_server._jd_message_envelope(
+            {
+                'ok': True,
+                'data': [
+                    {
+                        'messageId': 'img-in-1',
+                        'fromUserId': 9,
+                        'toUserId': 42,
+                        'type': 'IMAGE',
+                        'status': 'SENT',
+                        'content': '',
+                        'timestamp': 1795585295000,
+                        'attachments': [{
+                            'id': 'att-1',
+                            'url': 'https://oss.banghua.xin/uploads/chat/images/sample.jpg',
+                            'thumbnailUrl': 'https://oss.banghua.xin/uploads/chat/images/sample_q30.webp',
+                            'mimeType': 'image/jpeg',
+                            'width': 1200,
+                            'height': 800,
+                            'size': 45678,
+                        }],
+                    },
+                    {
+                        'messageId': 'txt-out-read',
+                        'fromUserId': 42,
+                        'toUserId': 9,
+                        'type': 'TEXT',
+                        'status': 'READ',
+                        'content': 'hello',
+                        'timestamp': 1795585300000,
+                    },
+                    {
+                        'messageId': 'txt-out-sent',
+                        'fromUserId': 42,
+                        'toUserId': 9,
+                        'type': 'TEXT',
+                        'status': 'SENT',
+                        'content': 'pending read',
+                        'timestamp': 1795585305000,
+                    },
+                ],
+            },
+            '42',
+            '9',
+        )
+        by_id = {row['id']: row for row in envelope['items']}
+        img_row = by_id['img-in-1']
+        self.assertEqual(img_row['kind'], 'image')
+        self.assertEqual(img_row['media']['url'], 'https://oss.banghua.xin/uploads/chat/images/sample.jpg')
+        self.assertEqual(img_row['media']['thumbnail'], 'https://oss.banghua.xin/uploads/chat/images/sample_q30.webp')
+        self.assertEqual(img_row['media']['width'], 1200)
+        self.assertNotIn('is_peer_read', img_row)
+
+        report = jobs._history_message_report(img_row, account_uid='42', requested_peer='9')
+        self.assertIsNotNone(report['media'])
+        self.assertEqual(report['media']['url'], 'https://oss.banghua.xin/uploads/chat/images/sample.jpg')
+        self.assertEqual(report['media']['thumbnail'], 'https://oss.banghua.xin/uploads/chat/images/sample_q30.webp')
+
+        self.assertIs(by_id['txt-out-read']['is_peer_read'], True)
+        self.assertEqual(by_id['txt-out-read']['read_state'], 'read')
+        self.assertIs(by_id['txt-out-sent']['is_peer_read'], False)
+        self.assertEqual(by_id['txt-out-sent']['read_state'], 'unread')
+
+        out_read_report = jobs._history_message_report(by_id['txt-out-read'], account_uid='42', requested_peer='9')
+        out_sent_report = jobs._history_message_report(by_id['txt-out-sent'], account_uid='42', requested_peer='9')
+        self.assertIs(out_read_report['is_peer_read'], True)
+        self.assertEqual(out_read_report['delivery'], 'read')
+        self.assertIs(out_sent_report['is_peer_read'], False)
+
+        # Historical DB row with status='read' and extra_data.is_peer_read=None resolves True
+        legacy_row = SimpleNamespace(
+            id='uuid-1',
+            upstream_message_id='txt-out-legacy',
+            message_type='text',
+            direction='outgoing',
+            status='read',
+            body='legacy read',
+            sender_upstream_uid='42',
+            recipient_upstream_uid='9',
+            occurred_at=__import__('datetime').datetime(2026, 11, 25, tzinfo=__import__('datetime').timezone.utc),
+            provider='tim',
+            extra_data={'is_peer_read': None},
+        )
+        archived = archive_api._archived_message_item(legacy_row)
+        self.assertIs(archived['is_peer_read'], True)
+
+        # Recent conversation preview shows [图片] when content is empty on IMAGE
+        conv_client = SimpleNamespace(
+            conversations=lambda **_kw: SimpleNamespace(
+                ok=True,
+                data=[{
+                    'messageId': 'img-in-1',
+                    'fromUserId': 9,
+                    'toUserId': 42,
+                    'type': 'IMAGE',
+                    'content': '',
+                    'timestamp': 1795585295000,
+                    'unreadCount': 1,
+                }],
+            )
+        )
+        conv_env = bff_server._jd_recent_conversation_envelope(SimpleNamespace(), conv_client, '42')
+        self.assertEqual(conv_env['items'][0]['last_message'], '[图片]')
+
+
 if __name__ == '__main__':unittest.main()
