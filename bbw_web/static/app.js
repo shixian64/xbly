@@ -4910,7 +4910,10 @@ function peerPresence(uid, entity = {}) {
   const target = String(uid || "").trim();
   const fromEntity = presenceFromEntity(entity);
   if (fromEntity.status === "hidden") return fromEntity;
-  return S.presenceByUid.get(target) || fromEntity;
+  const cached = S.presenceByUid.get(target);
+  if (cached && cached.status !== "unknown") return cached;
+  if (fromEntity.status !== "unknown") return fromEntity;
+  return cached || fromEntity;
 }
 
 function presenceBadgeHtml(uid, entity = {}, extraClass = "", unknownVisible = false) {
@@ -4967,14 +4970,30 @@ function presenceFromRow(item) {
   return presence;
 }
 
-function rememberPeerPresence(items, source = "rest") {
+function rememberPeerPresence(items, source = "rest", retryAfterMs = 0) {
   const resolvedUids = new Set();
+  const now = Date.now();
   (Array.isArray(items) ? items : []).forEach((item) => {
     if (!item || typeof item !== "object") return;
     const uid = presenceUidFromRow(item);
     if (!uid) return;
     const presence = presenceFromRow(item);
-    S.presenceByUid.set(uid, { ...presence, source, updatedAt: Date.now() });
+    const existing = S.presenceByUid.get(uid);
+    if (
+      presence.status === "unknown" &&
+      source !== "tim-event" &&
+      existing &&
+      existing.status !== "unknown" &&
+      now - Number(existing.updatedAt || 0) < 180_000
+    ) {
+      resolvedUids.add(uid);
+      return;
+    }
+    const extraBackoff =
+      presence.status === "unknown" && retryAfterMs > 0
+        ? Math.max(0, retryAfterMs - 45_000)
+        : 0;
+    S.presenceByUid.set(uid, { ...presence, source, updatedAt: now + extraBackoff });
     if (presence.status !== "unknown") resolvedUids.add(uid);
   });
   updatePeerPresenceDom();
@@ -5079,8 +5098,9 @@ async function refreshVisiblePeerPresence({ force = false } = {}) {
       results.forEach((result) => {
         if (result.status !== "fulfilled") return;
         const payload = result.value.data;
-        rememberPeerPresence(itemsOf(payload), "rest");
-        if ((payload?.ok === false || payload?.partial) && !S.presenceWarningShown) {
+        const retryAfterSec = Math.max(0, Number(payload?.retry_after || 0));
+        rememberPeerPresence(itemsOf(payload), "rest", retryAfterSec * 1000);
+        if (payload?.ok === false && retryAfterSec <= 0 && !S.presenceWarningShown) {
           S.presenceWarningShown = true;
           toast("部分用户的在线状态暂时不可用", "info", 4200);
         }
@@ -5090,6 +5110,26 @@ async function refreshVisiblePeerPresence({ force = false } = {}) {
   } finally {
     stale.forEach((uid) => S.presenceLoadingUids.delete(uid));
   }
+}
+
+function seedEntityPresence(items, { assumeOnline = false } = {}) {
+  const now = Date.now();
+  let changed = false;
+  (Array.isArray(items) ? items : []).forEach((item) => {
+    if (!item || typeof item !== "object") return;
+    const uid = String(item.user_id || item.uid || item.id || "").trim();
+    if (!uid) return;
+    let presence = presenceFromEntity(item);
+    if (presence.status === "unknown" && assumeOnline) {
+      presence = normalizePeerPresence("online");
+    }
+    if (presence.status === "unknown") return;
+    const cached = S.presenceByUid.get(uid);
+    if (cached && cached.source === "web" && cached.status === "online") return;
+    S.presenceByUid.set(uid, { ...presence, source: "entity", updatedAt: now });
+    changed = true;
+  });
+  if (changed) updatePeerPresenceDom();
 }
 
 function hasExistingConversation(uid) {
@@ -6571,7 +6611,7 @@ function visitorCard(item, visitType = "seen_me") {
   const copy = { ...user };
   const timeLabel = visitType === "seen_by_me" ? "访问时间" : "来访时间";
   if (visitTime) copy.subtitle = [user.subtitle, `${timeLabel} ${visitTime}`].filter(Boolean).join(" · ");
-  return userCard(copy, { chat: true, profile: true });
+  return userCard(copy, { chat: true, profile: true, presence: true, chatOrigin: "visitors" });
 }
 
 function friendListHtml(items) {
@@ -6745,6 +6785,7 @@ function appendFriendApplicationItems(container, items) {
 }
 
 function markFriendApplicationAccepted(button) {
+  const uid = String(button?.dataset?.uid || "").trim();
   const card = button?.closest?.("[data-friend-application-key]");
   const status = card?.querySelector(".friend-application-status");
   if (status) {
@@ -6754,15 +6795,43 @@ function markFriendApplicationAccepted(button) {
     status.classList.add("friend-application-status--accepted");
     status.textContent = "已成为好友";
   }
+  if (uid) {
+    S.privateMessagePeers.add(uid);
+    syncPrivateMessageControls({ refreshChat: false });
+    const chatBtn = card?.querySelector('[data-action="open-chat"]');
+    if (chatBtn) {
+      chatBtn.classList.remove("hide");
+      chatBtn.hidden = false;
+      chatBtn.setAttribute("aria-disabled", "false");
+    }
+  }
   button?.remove();
 }
 
 function socialCardForTab(item, tab) {
-  if (tab === "follows") return userCard(item, { profile: true, unfollow: true });
-  if (tab === "fans") return userCard(item, { profile: true, follow: !item?.is_follower });
+  if (tab === "follows") {
+    return userCard(item, {
+      chat: true,
+      profile: true,
+      presence: true,
+      unfollow: true,
+      chatOrigin: "follows",
+    });
+  }
+  if (tab === "fans") {
+    const mutual = Boolean(item?.is_follower);
+    return userCard(item, {
+      chat: true,
+      profile: true,
+      presence: true,
+      follow: !mutual,
+      chatOrigin: "fans",
+      titleMetaHtml: mutual ? '<span class="badge">互相关注</span>' : "",
+    });
+  }
   if (tab === "apply") return friendApplicationCard(item);
   if (tab === "black") return userCard(item, { chat: false, profile: true, unblock: true });
-  return userCard(item, { profile: true });
+  return userCard(item, { profile: true, presence: true });
 }
 
 function friendApplicationCountText(count, hasMore = false) {
@@ -7072,17 +7141,17 @@ function clearRelationshipCache(tabs = SOCIAL_TABS) {
 function momentMediaHtml(post) {
   const pictures = Array.isArray(post.pictures) ? post.pictures.filter(Boolean).slice(0, 9) : [];
   const pictureHtml = pictures.length
-    ? `<div class="moment-media-grid media-count-${Math.min(pictures.length, 4)}">${pictures
+    ? `<div class="moment-media-grid media-count-${pictures.length}">${pictures
         .map(
           (url, index) =>
-            `<img src="${esc(mediaUrl(url))}" alt="动态图片 ${index + 1}" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-media />`
+            `<img src="${esc(mediaUrl(url))}" alt="动态图片 ${index + 1}" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-media data-moment-gallery-index="${index}" />`
         )
         .join("")}</div>`
     : "";
   const video = pictures.length ? "" : mediaUrl(post.video);
   const cover = mediaUrl(post.cover);
   const videoHtml = video
-    ? `<div class="moment-video-wrap" data-playback-wrap><video class="moment-video" controls controlslist="nodownload noremoteplayback" disablepictureinpicture disableremoteplayback draggable="false" preload="none" playsinline referrerpolicy="no-referrer" data-media-playback data-moment-video="true" data-post-id="${esc(
+    ? `<div class="moment-video-wrap" data-playback-wrap data-video-wrap-state="poster"><video class="moment-video" controls controlslist="nodownload noremoteplayback" disablepictureinpicture disableremoteplayback draggable="false" preload="none" playsinline referrerpolicy="no-referrer" data-media-playback data-moment-video="true" data-post-id="${esc(
         post.id || ""
       )}" data-media-mode="original" data-original-source="${esc(video)}" data-media-source="${esc(
         video
@@ -7173,12 +7242,21 @@ function profileMomentCard(item) {
   return renderMomentCard(item, { showAuthor: false });
 }
 
-function momentCommentCard(item, postOwnerId) {
+function momentCommentCard(item, postOwnerId, options = {}) {
   const comment = item && typeof item === "object" ? item : {};
   const currentUid = String(S.user?.uid || S.user?.id || "");
-  const canModerate = currentUid && currentUid === String(postOwnerId || "") && !comment.is_self;
+  const ownerId = String(postOwnerId || "");
+  const canModerate = currentUid && currentUid === ownerId && !comment.is_self;
   const authorId = String(comment.author_id || "");
+  const commentId = String(comment.id || "");
   const name = comment.nickname || (authorId ? `用户 ${authorId}` : "用户");
+  const isPostAuthor = Boolean(authorId && ownerId && authorId === ownerId);
+  const isReply = Boolean(options.isReply);
+  const rootId = String(options.rootId || commentId);
+  const rootOwner = String(options.rootOwner || authorId || "0");
+  const replyToName = String(options.replyToName || comment.reply_to_name || "").trim();
+  const canReply = !options.commentForbid && !comment.is_forbidden && Boolean(commentId);
+  const excerpt = String(comment.content || "").replace(/\s+/g, " ").trim().slice(0, 80);
   const avatar = avatarHtml(
     comment.avatar,
     comment.avatar_fallback || comment.avatarFallback
@@ -7189,17 +7267,34 @@ function momentCommentCard(item, postOwnerId) {
           authorId
         )}" aria-label="查看${esc(name)}的资料">${avatar}</button>`
       : avatar;
-  return `<article class="moment-comment" data-comment-row data-comment-id="${esc(comment.id || "")}">
+  const repliesHtml = Array.isArray(options.replies) && options.replies.length
+    ? `<div class="moment-comment-replies">${options.replies.join("")}</div>`
+    : "";
+  return `<article class="moment-comment${isReply ? " moment-comment--reply" : ""}" data-comment-row data-comment-id="${esc(commentId)}">
     ${avatarControl}
-    <div class="moment-comment-body"><div class="moment-comment-head"><button type="button" data-action="open-profile" data-uid="${esc(
+    <div class="moment-comment-body"><div class="moment-comment-head"><div class="moment-comment-title"><button type="button" data-action="open-profile" data-uid="${esc(
       authorId
-    )}">${esc(name)}</button><time>${esc(comment.time || "")}</time></div>
+    )}">${esc(name)}</button>${isPostAuthor ? '<span class="comment-author-tag">作者</span>' : ""}${
+      replyToName ? `<span class="moment-comment-reply-to">回复 <strong>${esc(replyToName)}</strong></span>` : ""
+    }</div><time>${esc(comment.time || "")}</time></div>
       <p>${esc(comment.content || (comment.is_forbidden ? "该评论已隐藏" : ""))}</p>
-      <div class="moment-comment-actions"><button type="button" class="${comment.is_liked ? "on" : ""}" data-action="moment-comment-like" data-id="${esc(comment.id || "")}" data-liked="${
+      <div class="moment-comment-actions"><button type="button" class="${comment.is_liked ? "on" : ""}" data-action="moment-comment-like" data-id="${esc(commentId)}" data-liked="${
     comment.is_liked ? "1" : "0"
   }">点赞 <span>${esc(comment.like_count || 0)}</span></button>
-      ${comment.is_self ? `<button type="button" data-action="moment-comment-delete" data-id="${esc(comment.id || "")}">删除</button>` : ""}
-      ${canModerate ? `<button type="button" data-action="moment-comment-forbid" data-id="${esc(comment.id || "")}">隐藏评论</button>` : ""}</div>
+      ${
+        canReply
+          ? `<button type="button" data-action="moment-comment-reply" data-id="${esc(commentId)}" data-main-id="${esc(
+              rootId
+            )}" data-main-owner="${esc(rootOwner)}" data-sub-id="${esc(
+              isReply ? commentId : "0"
+            )}" data-author-id="${esc(authorId)}" data-author-name="${esc(name)}" data-excerpt="${esc(
+              excerpt
+            )}">回复</button>`
+          : ""
+      }
+      ${comment.is_self ? `<button type="button" data-action="moment-comment-delete" data-id="${esc(commentId)}">删除</button>` : ""}
+      ${canModerate ? `<button type="button" data-action="moment-comment-forbid" data-id="${esc(commentId)}">隐藏评论</button>` : ""}</div>
+      ${repliesHtml}
     </div>
   </article>`;
 }
@@ -7208,14 +7303,77 @@ function momentCommentsHtml(data, card, commentForbid = false) {
   const items = itemsOf(data);
   const postId = card?.dataset.postId || "";
   const authorId = card?.dataset.authorId || "";
+  const byId = new Map();
+  items.forEach((item) => {
+    const cid = String(item?.id || "").trim();
+    if (cid) byId.set(cid, item);
+  });
+  const resolveRootId = (item) => {
+    let cursor = item;
+    const visited = new Set();
+    while (cursor) {
+      const cid = String(cursor.id || "").trim();
+      const rawParent = String(cursor.main_id || cursor.parent_comment_id || "").trim();
+      if (!rawParent || rawParent === "0" || rawParent === cid || visited.has(rawParent) || !byId.has(rawParent)) {
+        return cid;
+      }
+      visited.add(cid);
+      cursor = byId.get(rawParent);
+    }
+    return String(item?.id || "").trim();
+  };
+  const roots = [];
+  const repliesByRoot = new Map();
+  items.forEach((item) => {
+    const cid = String(item?.id || "").trim();
+    const rawParent = String(item?.main_id || item?.parent_comment_id || "").trim();
+    const rootId = resolveRootId(item);
+    if (cid && rootId && rootId !== cid && byId.has(rootId)) {
+      if (!repliesByRoot.has(rootId)) repliesByRoot.set(rootId, []);
+      const subTarget = String(item?.sub_id || "").trim();
+      const directParent = (subTarget && subTarget !== "0" && byId.get(subTarget)) || byId.get(rawParent);
+      const replyToName =
+        String(item?.reply_to_name || "").trim() ||
+        (directParent && String(directParent.id || "") !== rootId
+          ? String(directParent.nickname || "").trim()
+          : "");
+      repliesByRoot.get(rootId).push({ item, rootId, replyToName });
+    } else {
+      roots.push(item);
+    }
+  });
   const list = items.length
-    ? `<div class="moment-comment-list">${items.map((item) => momentCommentCard(item, authorId)).join("")}</div>`
+    ? `<div class="moment-comments-head"><strong>全部评论 (${items.length})</strong></div><div class="moment-comment-list">${roots
+        .map((rootItem) => {
+          const rootId = String(rootItem?.id || "").trim();
+          const rootOwner = String(rootItem?.author_id || "0");
+          const childEntries = repliesByRoot.get(rootId) || [];
+          const childHtml = childEntries.map(({ item: replyItem, replyToName }) =>
+            momentCommentCard(replyItem, authorId, {
+              isReply: true,
+              rootId,
+              rootOwner,
+              replyToName,
+              commentForbid,
+            })
+          );
+          return momentCommentCard(rootItem, authorId, {
+            isReply: false,
+            rootId,
+            rootOwner,
+            replies: childHtml,
+            commentForbid,
+          });
+        })
+        .join("")}</div>`
     : emptyState("还没有评论", commentForbid ? "作者已关闭新评论" : "来留下第一条友善评论");
   const composer = commentForbid
     ? `<div class="notice compact-notice">作者已关闭新评论</div>`
     : `<form class="moment-comment-form" data-form="moment-comment"><input type="hidden" name="postid" value="${esc(
         postId
-      )}" /><input type="hidden" name="author_id" value="${esc(authorId)}" /><input name="text" maxlength="500" placeholder="友善评论，尊重彼此" required /><button type="submit" class="btn primary small">发送</button></form>`;
+      )}" /><input type="hidden" name="author_id" value="${esc(
+        authorId
+      )}" /><input type="hidden" name="main_id" value="0" /><input type="hidden" name="main_owner" value="0" /><input type="hidden" name="sub_id" value="0" /><input type="hidden" name="sub_comment" value="0" /><input type="hidden" name="parent_comment_id" value="" /><div class="moment-reply-banner" data-reply-banner hidden><span data-reply-label></span><button type="button" data-action="moment-cancel-reply">取消回复</button></div><div class="moment-comment-compose-row"><input name="text" maxlength="500" placeholder="友善评论，尊重彼此" autocomplete="off" required /><button type="submit" class="btn primary small">发送</button></div></form>`;
   return `${list}${composer}`;
 }
 
@@ -15174,21 +15332,61 @@ async function toggleChatAudioPlayback(button) {
   syncChatAudioPlaybackUi(audio);
 }
 
+let activeMediaGallery = null;
+
 function ensureChatMediaViewer() {
   let dialog = $("chat-media-viewer");
   if (dialog) return dialog;
   dialog = document.createElement("dialog");
   dialog.id = "chat-media-viewer";
   dialog.className = "chat-media-viewer";
-  dialog.innerHTML = `<div class="chat-viewer-bar"><strong>媒体预览</strong><button type="button" data-action="close-chat-media">关闭</button></div><div class="chat-viewer-body ui-scrollbar ui-scrollbar--dark" data-viewer-body></div>`;
+  dialog.innerHTML = `<div class="chat-viewer-bar"><strong data-viewer-title>媒体预览</strong><div class="chat-viewer-actions"><button type="button" data-action="prev-viewer-media" hidden>上一张</button><button type="button" data-action="next-viewer-media" hidden>下一张</button><button type="button" data-action="close-chat-media">关闭</button></div></div><div class="chat-viewer-body ui-scrollbar ui-scrollbar--dark" data-viewer-body></div>`;
   document.body.appendChild(dialog);
   dialog.addEventListener("cancel", (event) => {
     event.preventDefault();
     closeChatMediaViewer();
   });
   dialog.addEventListener("click", (event) => {
-    if (event.target === dialog) closeChatMediaViewer();
+    if (event.target === dialog || event.target?.matches?.("[data-viewer-body]")) {
+      closeChatMediaViewer();
+    }
   });
+  dialog.addEventListener("keydown", (event) => {
+    if (!activeMediaGallery || activeMediaGallery.urls.length <= 1) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      stepMediaGalleryViewer(-1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      stepMediaGalleryViewer(1);
+    }
+  });
+  let touchStartX = 0;
+  let touchStartY = 0;
+  dialog.addEventListener(
+    "touchstart",
+    (event) => {
+      const touch = event.touches?.[0];
+      if (!touch) return;
+      touchStartX = touch.clientX;
+      touchStartY = touch.clientY;
+    },
+    { passive: true }
+  );
+  dialog.addEventListener(
+    "touchend",
+    (event) => {
+      if (!activeMediaGallery || activeMediaGallery.urls.length <= 1) return;
+      const touch = event.changedTouches?.[0];
+      if (!touch) return;
+      const dx = touch.clientX - touchStartX;
+      const dy = touch.clientY - touchStartY;
+      if (Math.abs(dx) >= 42 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        stepMediaGalleryViewer(dx < 0 ? 1 : -1);
+      }
+    },
+    { passive: true }
+  );
   return dialog;
 }
 
@@ -15337,7 +15535,10 @@ function isMomentVideo(media) {
 }
 
 function setMomentVideoState(video, state) {
-  if (video?.dataset) video.dataset.videoState = String(state || "poster");
+  const next = String(state || "poster");
+  if (video?.dataset) video.dataset.videoState = next;
+  const wrap = video?.closest?.("[data-playback-wrap]");
+  if (wrap?.dataset) wrap.dataset.videoWrapState = next;
 }
 
 function setMomentVideoStartVisible(video, visible) {
@@ -15958,12 +16159,53 @@ function handleChatPlaybackError(media) {
 function openChatMediaViewer(kind, url) {
   const safeUrl = mediaUrl(url);
   if (!safeUrl) throw new Error("媒体地址不可用");
+  activeMediaGallery = null;
   const dialog = ensureChatMediaViewer();
+  const titleEl = dialog.querySelector("[data-viewer-title]");
+  if (titleEl) titleEl.textContent = kind === "video" ? "视频预览" : "媒体预览";
+  dialog.querySelectorAll('[data-action="prev-viewer-media"],[data-action="next-viewer-media"]').forEach((btn) => {
+    btn.hidden = true;
+  });
   const body = dialog.querySelector("[data-viewer-body]");
   body.innerHTML = kind === "video"
     ? `<video controls autoplay playsinline src="${esc(safeUrl)}"></video>`
     : `<img src="${esc(safeUrl)}" alt="聊天媒体预览" referrerpolicy="no-referrer" data-media />`;
   if (!dialog.open) dialog.showModal();
+}
+
+function renderActiveMediaGallery() {
+  const dialog = $("chat-media-viewer");
+  if (!dialog || !activeMediaGallery) return;
+  const { urls, index, title } = activeMediaGallery;
+  const total = urls.length;
+  const currentUrl = urls[index] || "";
+  const titleEl = dialog.querySelector("[data-viewer-title]");
+  if (titleEl) titleEl.textContent = total > 1 ? `${title} (${index + 1} / ${total})` : title;
+  const prevBtn = dialog.querySelector('[data-action="prev-viewer-media"]');
+  const nextBtn = dialog.querySelector('[data-action="next-viewer-media"]');
+  if (prevBtn) prevBtn.hidden = total <= 1;
+  if (nextBtn) nextBtn.hidden = total <= 1;
+  const body = dialog.querySelector("[data-viewer-body]");
+  if (body) {
+    body.innerHTML = `<img src="${esc(currentUrl)}" alt="${esc(title)} ${index + 1}" referrerpolicy="no-referrer" data-media />`;
+  }
+}
+
+function openMediaGalleryViewer(urls, startIndex = 0, title = "动态图片") {
+  const safeUrls = (Array.isArray(urls) ? urls : []).map((u) => mediaUrl(u)).filter(Boolean);
+  if (!safeUrls.length) throw new Error("图片地址不可用");
+  const clamped = Math.min(Math.max(0, Number(startIndex) || 0), safeUrls.length - 1);
+  activeMediaGallery = { urls: safeUrls, index: clamped, title };
+  const dialog = ensureChatMediaViewer();
+  renderActiveMediaGallery();
+  if (!dialog.open) dialog.showModal();
+}
+
+function stepMediaGalleryViewer(delta) {
+  if (!activeMediaGallery || activeMediaGallery.urls.length <= 1) return;
+  const total = activeMediaGallery.urls.length;
+  activeMediaGallery.index = (activeMediaGallery.index + delta + total) % total;
+  renderActiveMediaGallery();
 }
 
 function nativeMediaMessageEntry(messageId, attachmentId = "") {
@@ -16038,6 +16280,7 @@ async function openNativeMedia(messageId, attachmentId, kind) {
 }
 
 function closeChatMediaViewer() {
+  activeMediaGallery = null;
   const dialog = $("chat-media-viewer");
   if (!dialog) return;
   dialog.querySelectorAll("video,audio").forEach((media) => media.pause());
@@ -16505,9 +16748,13 @@ function discoveryUserCard(item, tab) {
     .map((value) => String(value));
   const description = String(user.signature || "").trim().slice(0, 48);
   user.subtitle = [...metaItems, description].filter(Boolean).join(" · ");
+  if (tab === "online" && !user.online && user.is_online == null) {
+    user.online = "在线";
+  }
   return userCard(user, {
     chat: true,
     profile: true,
+    presence: true,
     addFriend: true,
     chatOrigin: tab === "nearby" ? "nearby" : "online_list",
     className: "discovery-user-card",
@@ -16522,6 +16769,7 @@ function discoveryPanelHtml(data, tab) {
   const isNearby = activeTab === "nearby";
   const title = isNearby ? "附近的人" : "在线列表";
   const people = itemsOf(data);
+  seedEntityPresence(people, { assumeOnline: activeTab === "online" });
   const locationLabel = String(data?.location?.label || "").trim();
   const filterSummary = [
     `性别 ${filters.gender}`,
@@ -17195,6 +17443,13 @@ async function loadSocialTab(tab, signal) {
   let applyCount = 0;
   let applyHasMore = false;
 
+  const wrapFilterRow = (item, cardMarkup) => {
+    const searchText = [item?.nickname, item?.name, item?.id, item?.uid, item?.city, item?.signature]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return `<div data-friend-row data-search-text="${esc(searchText)}">${cardMarkup}</div>`;
+  };
   if (activeTab === "friends") {
     const [friendResult, applyResult] = await Promise.allSettled([
       api("/api/social/friends", { signal }),
@@ -17202,15 +17457,20 @@ async function loadSocialTab(tab, signal) {
     ]);
     if (friendResult.status !== "fulfilled") throw friendResult.reason;
     const friends = itemsOf(friendResult.value.data);
+    seedEntityPresence(friends);
     rememberMessagePolicyAllowedPeers(friends);
     syncPrivateMessageControls({ refreshChat: false });
     applyCount = applyResult.status === "fulfilled" ? Number(applyResult.value.data?.count || 0) : 0;
     applyHasMore = applyResult.status === "fulfilled" && applyResult.value.data?.has_more === true;
-    body = `<section class="section contact-surface"><div class="contact-search"><label class="sr-only" for="friend-filter">搜索好友</label><input id="friend-filter" type="search" placeholder="搜索昵称或 UID" autocomplete="off" /></div>${friendListHtml(
-      friends
-    )}</section>`;
+    const friendPlaceholder = friends.length
+      ? `搜索昵称、城市或 UID（共 ${friends.length} 位好友）`
+      : "搜索昵称或 UID";
+    body = `<section class="section contact-surface"><div class="contact-search"><label class="sr-only" for="friend-filter">搜索好友</label><input id="friend-filter" type="search" placeholder="${esc(
+      friendPlaceholder
+    )}" autocomplete="off" /></div>${friendListHtml(friends)}</section>`;
   } else if (activeTab === "apply") {
     const { data } = await api("/api/social/friend-apply", { signal });
+    seedEntityPresence(itemsOf(data));
     applyCount = Number(data?.pending_incoming_count || 0);
     applyHasMore = data?.has_more === true;
     body = `<section class="section friend-application-section"><div class="section-head"><div><h2>好友申请</h2><p>分别查看收到和发出的申请，状态会随服务端结果更新</p></div><button type="button" class="btn secondary small" data-action="refresh-route">刷新</button></div>${friendApplicationsHtml(
@@ -17219,24 +17479,32 @@ async function loadSocialTab(tab, signal) {
   } else if (activeTab === "visitors") {
     const type = S.visitorTab === "seen_by_me" ? "seen_by_me" : "seen_me";
     const { data } = await api(`/api/social/visitors?type=${encodeURIComponent(type)}&page=0`, { signal });
+    const visitorItems = itemsOf(data);
+    seedEntityPresence(visitorItems);
     const visitorTabs = [
       ["seen_me", "谁看过我"],
       ["seen_by_me", "我看过谁"],
     ];
     const title = type === "seen_me" ? "最近看过你的人" : "你最近看过的人";
     const detail = type === "seen_me" ? "对方访问你的资料后会显示在这里" : "在网页版查看他人资料也会记录到这里";
-    body = `<section class="section"><div class="tab-row visitor-tabs ui-scrollbar ui-scrollbar--compact" role="tablist" aria-label="访客记录">${visitorTabs
+    const renderVisitor = (item) => visitorCard(item, type);
+    const filterBar = visitorItems.length > 3
+      ? `<div class="social-list-search"><input type="search" data-social-filter placeholder="筛选访客昵称、城市或 UID" autocomplete="off" /></div>`
+      : "";
+    body = `<section class="section contact-surface social-filter-surface"><div class="tab-row visitor-tabs ui-scrollbar ui-scrollbar--compact" role="tablist" aria-label="访客记录">${visitorTabs
       .map(
         ([id, label]) => `<button type="button" class="tab-chip${S.visitorTab === id ? " on" : ""}" data-action="visitor-tab" data-tab="${id}" role="tab" aria-selected="${
           S.visitorTab === id
         }">${label}</button>`
       )
-      .join("")}</div><div class="section-head visitor-heading"><div><h2>${title}</h2><p>${detail}</p></div><button type="button" class="btn secondary small" data-action="refresh-route">刷新</button></div>${envelopeHtml(
+      .join("")}</div><div class="section-head visitor-heading"><div><div class="section-title-row"><h2>${title}</h2>${
+      visitorItems.length ? `<span class="section-count-pill" data-social-count>共 ${visitorItems.length} 人</span>` : ""
+    }</div><p>${detail}</p></div><button type="button" class="btn secondary small" data-action="refresh-route">刷新</button></div>${filterBar}${envelopeHtml(
       data,
-      (item) => visitorCard(item, type),
+      (item) => wrapFilterRow(item, renderVisitor(item)),
       type === "seen_me" ? "暂时还没有访客" : "还没有浏览记录",
       detail
-    )}</section>`;
+    )}<div class="empty-state compact-empty hide" data-social-search-empty><div><strong>没有找到匹配的访客</strong><span>换一个昵称或 UID 试试</span></div></div></section>`;
   } else {
     const paths = {
       follows: "/api/social/follows",
@@ -17249,14 +17517,22 @@ async function loadSocialTab(tab, signal) {
       black: ["黑名单", "可以在这里解除屏蔽"],
     };
     const { data } = await api(paths[activeTab], { signal });
-    if (activeTab === "black") replaceBlockedPrivateMessagePeers(itemsOf(data));
+    const tabItems = itemsOf(data);
+    if (activeTab === "black") replaceBlockedPrivateMessagePeers(tabItems);
+    else seedEntityPresence(tabItems);
     const [title, detail] = copy[activeTab];
-    body = `<section class="section"><div class="section-head"><div><h2>${title}</h2><p>${detail}</p></div><button type="button" class="btn secondary small" data-action="refresh-route">刷新</button></div>${envelopeHtml(
+    const renderSocial = (item) => socialCardForTab(item, activeTab);
+    const filterBar = tabItems.length > 3
+      ? `<div class="social-list-search"><input type="search" data-social-filter placeholder="筛选昵称、城市或 UID" autocomplete="off" /></div>`
+      : "";
+    body = `<section class="section contact-surface social-filter-surface"><div class="section-head"><div><div class="section-title-row"><h2>${title}</h2>${
+      tabItems.length ? `<span class="section-count-pill" data-social-count>共 ${tabItems.length} 人</span>` : ""
+    }</div><p>${detail}</p></div><button type="button" class="btn secondary small" data-action="refresh-route">刷新</button></div>${filterBar}${envelopeHtml(
       data,
-      (item) => socialCardForTab(item, activeTab),
+      (item) => wrapFilterRow(item, renderSocial(item)),
       "列表还是空的",
       detail
-    )}</section>`;
+    )}<div class="empty-state compact-empty hide" data-social-search-empty><div><strong>没有找到匹配的用户</strong><span>换一个昵称或 UID 试试</span></div></div></section>`;
   }
 
   return { tab: activeTab, body, applyCount, applyHasMore };
@@ -18633,12 +18909,18 @@ async function openProfile(uid, { chatOrigin = "" } = {}) {
     user.city || user.region,
     user.distance,
   ].filter(Boolean);
+  seedEntityPresence([user]);
+  const resolvedPresence = peerPresence(profileUid, user);
+  const onlineDisplay =
+    resolvedPresence.status === "unknown" || resolvedPresence.status === "hidden"
+      ? "暂未公开"
+      : resolvedPresence.label;
   body.innerHTML = `<section class="profile-dialog-hero">${avatarHtml(
     user.avatar || user.portrait,
     user.avatar_fallback || user.avatarFallback
-  )}<div><h2>${esc(
+  )}<div><div class="profile-hero-title"><h2>${esc(
     name
-  )}</h2><p>UID ${esc(user.id || user.uid || target)}</p>${details.length ? `<span>${esc(details.join(" · "))}</span>` : ""}</div></section>
+  )}</h2>${presenceBadgeHtml(profileUid, user)}</div><p>UID ${esc(user.id || user.uid || target)}</p>${details.length ? `<span>${esc(details.join(" · "))}</span>` : ""}</div></section>
     <section class="profile-dialog-actions">${
       isSelf
         ? `<button type="button" class="btn primary" data-route="me">返回我的页面</button>`
@@ -18655,9 +18937,10 @@ async function openProfile(uid, { chatOrigin = "" } = {}) {
       gender: user.sex || user.gender || "—",
       property: user.property || "—",
       city: user.city || user.region || "—",
-      online: user.online || "—",
+      online: onlineDisplay,
     })}</section>
     <section class="profile-dialog-section profile-moments-section" id="profile-moments" data-uid="${esc(profileUid)}" hidden></section>`;
+  void refreshVisiblePeerPresence();
 }
 
 function stopMatchStatusPolling() {
@@ -20615,6 +20898,97 @@ function momentCardForButton(button) {
   return button.closest("[data-post-card]");
 }
 
+const INLINE_CONFIRM_TIMERS = new WeakMap();
+
+function confirmInlineAction(button, confirmLabel) {
+  if (!button) return false;
+  if (button.dataset.confirmArmed === "1") {
+    const prevTimer = INLINE_CONFIRM_TIMERS.get(button);
+    if (prevTimer) clearTimeout(prevTimer);
+    INLINE_CONFIRM_TIMERS.delete(button);
+    delete button.dataset.confirmArmed;
+    button.classList.remove("is-confirm-armed");
+    if (button.dataset.originalLabel) {
+      button.textContent = button.dataset.originalLabel;
+      delete button.dataset.originalLabel;
+    }
+    return true;
+  }
+  button.dataset.originalLabel = button.textContent || "";
+  button.dataset.confirmArmed = "1";
+  button.classList.add("is-confirm-armed");
+  button.textContent = confirmLabel;
+  const timer = setTimeout(() => {
+    INLINE_CONFIRM_TIMERS.delete(button);
+    if (!button.isConnected) return;
+    delete button.dataset.confirmArmed;
+    button.classList.remove("is-confirm-armed");
+    if (button.dataset.originalLabel) {
+      button.textContent = button.dataset.originalLabel;
+      delete button.dataset.originalLabel;
+    }
+  }, 3500);
+  INLINE_CONFIRM_TIMERS.set(button, timer);
+  return false;
+}
+
+function clearMomentReplyTarget(form) {
+  if (!form) return;
+  const setField = (name, val) => {
+    const el = form.querySelector(`input[name="${name}"]`);
+    if (el) el.value = val;
+  };
+  setField("main_id", "0");
+  setField("main_owner", "0");
+  setField("sub_id", "0");
+  setField("sub_comment", "0");
+  setField("parent_comment_id", "");
+  const banner = form.querySelector("[data-reply-banner]");
+  if (banner) banner.hidden = true;
+  const label = form.querySelector("[data-reply-label]");
+  if (label) label.textContent = "";
+  const input = form.querySelector('input[name="text"]');
+  if (input) input.placeholder = "友善评论，尊重彼此";
+  form.closest("[data-comment-panel]")?.querySelectorAll(".moment-comment.is-reply-target").forEach((row) => {
+    row.classList.remove("is-reply-target");
+  });
+}
+
+function activateMomentReplyTarget(button) {
+  const card = momentCardForButton(button);
+  const panel = card?.querySelector("[data-comment-panel]");
+  const form = panel?.querySelector('form[data-form="moment-comment"]');
+  if (!form) return;
+  const commentId = String(button.dataset.id || "").trim();
+  const mainId = String(button.dataset.mainId || commentId || "0").trim() || "0";
+  const mainOwner = String(button.dataset.mainOwner || button.dataset.authorId || "0").trim() || "0";
+  const subId = String(button.dataset.subId || "0").trim() || "0";
+  const authorName = String(button.dataset.authorName || "对方").trim();
+  const excerpt = String(button.dataset.excerpt || "").trim();
+  const setField = (name, val) => {
+    const el = form.querySelector(`input[name="${name}"]`);
+    if (el) el.value = val;
+  };
+  setField("main_id", mainId);
+  setField("main_owner", mainOwner);
+  setField("sub_id", subId);
+  setField("sub_comment", subId !== "0" ? excerpt || "0" : "0");
+  setField("parent_comment_id", commentId);
+  panel.querySelectorAll(".moment-comment.is-reply-target").forEach((row) => {
+    row.classList.remove("is-reply-target");
+  });
+  button.closest("[data-comment-row]")?.classList.add("is-reply-target");
+  const banner = form.querySelector("[data-reply-banner]");
+  const label = form.querySelector("[data-reply-label]");
+  if (label) label.textContent = `正在回复 ${authorName}`;
+  if (banner) banner.hidden = false;
+  const input = form.querySelector('input[name="text"]');
+  if (input) {
+    input.placeholder = `回复 ${authorName}…`;
+    input.focus();
+  }
+}
+
 function requestFriendMessage() {
   const dialog = $("friend-request-dialog");
   const form = $("friend-request-form");
@@ -20819,7 +21193,7 @@ async function handleAction(action, button) {
     return;
   }
   if (action === "moment-delete") {
-    if (!window.confirm("确认删除这条动态？删除后无法恢复。")) return;
+    if (!confirmInlineAction(button, "再次点击确认删除")) return;
     const { data } = await api("/api/moments/post-delete", {
       method: "POST",
       body: JSON.stringify({ postid: button.dataset.id }),
@@ -20885,12 +21259,21 @@ async function handleAction(action, button) {
     return;
   }
   if (action === "moment-report") {
-    if (!window.confirm("确认举报这条动态？")) return;
+    if (!confirmInlineAction(button, "确认举报动态")) return;
     const { data } = await api("/api/social/report", {
       method: "POST",
       body: JSON.stringify({ type: "post", itemid: button.dataset.id, reason: "动态内容举报" }),
     });
+    button.closest("details")?.removeAttribute("open");
     toastEnv(data, "举报已提交");
+    return;
+  }
+  if (action === "moment-comment-reply") {
+    activateMomentReplyTarget(button);
+    return;
+  }
+  if (action === "moment-cancel-reply") {
+    clearMomentReplyTarget(button.closest('form[data-form="moment-comment"]'));
     return;
   }
   if (action === "moment-comment-like") {
@@ -20909,7 +21292,7 @@ async function handleAction(action, button) {
   }
   if (action === "moment-comment-delete" || action === "moment-comment-forbid") {
     const isDelete = action === "moment-comment-delete";
-    if (!window.confirm(isDelete ? "确认删除这条评论？" : "确认隐藏这条评论？")) return;
+    if (!confirmInlineAction(button, isDelete ? "确认删除" : "确认隐藏")) return;
     const { data } = await api(isDelete ? "/api/moments/comment-delete" : "/api/moments/comment-forbid", {
       method: "POST",
       body: JSON.stringify({ comment_id: button.dataset.id }),
@@ -21125,6 +21508,14 @@ async function handleAction(action, button) {
     await toggleChatAudioPlayback(button);
     return;
   }
+  if (action === "prev-viewer-media") {
+    stepMediaGalleryViewer(-1);
+    return;
+  }
+  if (action === "next-viewer-media") {
+    stepMediaGalleryViewer(1);
+    return;
+  }
   if (action === "close-chat-media") {
     closeChatMediaViewer();
     return;
@@ -21310,7 +21701,7 @@ async function handleAction(action, button) {
     const { data } = await api("/api/social/follow", { method: "POST", body: JSON.stringify({ uid }) });
     if (toastEnv(data, "已关注")) {
       clearRelationshipCache(["follows", "fans"]);
-      button.textContent = "已关注";
+      button.textContent = S.route === "social" && S.socialTab === "fans" ? "已互关" : "已关注";
       button.disabled = true;
       button.dataset.locked = "true";
     }
@@ -21321,7 +21712,16 @@ async function handleAction(action, button) {
     const { data } = await api("/api/social/unfollow", { method: "POST", body: JSON.stringify({ uid }) });
     if (toastEnv(data, "已取消关注")) {
       clearRelationshipCache(["follows", "fans"]);
-      await switchSocialTab(S.socialTab, { force: true });
+      const row = button.closest("[data-friend-row]");
+      const surface = button.closest(".social-filter-surface");
+      if (row && surface && surface.querySelectorAll("[data-friend-row]").length > 1) {
+        row.remove();
+        const remaining = surface.querySelectorAll("[data-friend-row]").length;
+        const countEl = surface.querySelector("[data-social-count]");
+        if (countEl) countEl.textContent = `共 ${remaining} 人`;
+      } else {
+        await switchSocialTab(S.socialTab, { force: true });
+      }
     }
     return;
   }
@@ -21335,7 +21735,16 @@ async function handleAction(action, button) {
       S.blockedPrivateMessagePeers.delete(uid);
       clearRelationshipCache("black");
       await refreshMessagePolicy();
-      await switchSocialTab("black", { force: true });
+      const row = button.closest("[data-friend-row]");
+      const surface = button.closest(".social-filter-surface");
+      if (row && surface && surface.querySelectorAll("[data-friend-row]").length > 1) {
+        row.remove();
+        const remaining = surface.querySelectorAll("[data-friend-row]").length;
+        const countEl = surface.querySelector("[data-social-count]");
+        if (countEl) countEl.textContent = `共 ${remaining} 人`;
+      } else {
+        await switchSocialTab("black", { force: true });
+      }
     }
     return;
   }
@@ -21858,11 +22267,32 @@ async function handleProductForm(form, submitter, submittedValues = null) {
   if (kind === "moment-comment") {
     const text = String(values.text || "").trim();
     if (!text) throw new Error("请输入评论内容");
+    const currentUid = String(S.user?.uid || S.user?.id || "");
+    const mainId = String(values.main_id || "0").trim() || "0";
+    const subId = String(values.sub_id || "0").trim() || "0";
+    const parentCommentId = String(
+      values.parent_comment_id || (subId !== "0" ? subId : mainId !== "0" ? mainId : "")
+    ).trim();
+    const commentBody = {
+      text,
+      postid: values.postid,
+      author_id: values.author_id,
+      main_id: mainId,
+      main_owner: String(values.main_owner || "0").trim() || "0",
+      sub_id: subId,
+      sub_comment: String(values.sub_comment || "0").trim() || "0",
+      author_reply: currentUid && currentUid === String(values.author_id || "") ? "1" : "0",
+    };
+    if (parentCommentId && parentCommentId !== "0") {
+      commentBody.parent_comment_id = parentCommentId;
+    }
+    const isReplySubmit = mainId !== "0" || Boolean(parentCommentId && parentCommentId !== "0");
     const { data } = await api("/api/moments/comment", {
       method: "POST",
-      body: JSON.stringify({ text, postid: values.postid, author_id: values.author_id }),
+      body: JSON.stringify(commentBody),
     });
-    if (toastEnv(data, "评论已发送")) {
+    if (toastEnv(data, isReplySubmit ? "回复已发送" : "评论已发送")) {
+      clearMomentReplyTarget(form);
       form.reset();
       const card = form.closest("[data-post-card]");
       const count = card?.querySelector("[data-comment-count]");
@@ -22352,8 +22782,10 @@ function scheduleFriendFilter(input) {
   S.friendFilterFrame = requestAnimationFrame(() => {
     S.friendFilterFrame = 0;
     if (!surface?.isConnected) return;
+    const rows = surface.querySelectorAll("[data-friend-row]");
+    if (!rows.length) return;
     let visible = 0;
-    surface.querySelectorAll("[data-friend-row]").forEach((row) => {
+    rows.forEach((row) => {
       const match = !query || String(row.dataset.searchText || "").includes(query);
       const hidden = !match;
       if (row.hidden !== hidden) row.hidden = hidden;
@@ -22364,6 +22796,7 @@ function scheduleFriendFilter(input) {
       if (group.hidden !== hidden) group.hidden = hidden;
     });
     surface.querySelector("#friend-search-empty")?.classList.toggle("hide", visible > 0);
+    surface.querySelector("[data-social-search-empty]")?.classList.toggle("hide", visible > 0);
   });
 }
 
@@ -22388,7 +22821,7 @@ document.addEventListener("input", (event) => {
     scheduleMessageSearch();
     return;
   }
-  const input = event.target.closest && event.target.closest("#friend-filter");
+  const input = event.target.closest && event.target.closest("#friend-filter, [data-social-filter]");
   if (!input) return;
   scheduleFriendFilter(input);
 });
@@ -22631,6 +23064,13 @@ document.addEventListener("keyup", (event) => {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (event.repeat || event.isComposing) return;
+    const commentForm = event.target?.closest?.('form[data-form="moment-comment"]');
+    const replyBanner = commentForm?.querySelector("[data-reply-banner]");
+    if (commentForm && replyBanner && !replyBanner.hidden) {
+      event.preventDefault();
+      clearMomentReplyTarget(commentForm);
+      return;
+    }
     if (S.messageSearchOpen && document.querySelector(".message-search-view")) {
       event.preventDefault();
       messageSearchBack();
@@ -22694,7 +23134,27 @@ document.addEventListener("click", (event) => {
     else go(target);
     return;
   }
-  if (!actionButton) return;
+  if (!actionButton) {
+    const galleryImg = event.target.closest && event.target.closest(".moment-media-grid img[data-moment-gallery-index]");
+    if (galleryImg) {
+      const grid = galleryImg.closest(".moment-media-grid");
+      const urls = [...(grid?.querySelectorAll("img[data-moment-gallery-index]") || [])]
+        .map((img) => img.getAttribute("src") || "")
+        .filter(Boolean);
+      if (urls.length) {
+        event.preventDefault();
+        openMediaGalleryViewer(urls, Number(galleryImg.dataset.momentGalleryIndex || 0), "动态图片");
+        return;
+      }
+    }
+    const posterVideo = event.target.closest && event.target.closest('video[data-moment-video="true"]');
+    if (posterVideo && !posterVideo.getAttribute("src") && posterVideo.dataset.videoState === "poster") {
+      event.preventDefault();
+      void startMomentVideoPlayback(posterVideo);
+      return;
+    }
+    return;
+  }
   event.preventDefault();
   void withPending(actionButton, () => handleAction(actionButton.dataset.action, actionButton));
 });
@@ -22716,6 +23176,25 @@ document.addEventListener("submit", (event) => {
     return;
   }
   void withPending(submitter, () => handleProductForm(form, submitter));
+});
+
+document.addEventListener("keydown", (event) => {
+  if (
+    event.key !== "Enter" ||
+    !(event.ctrlKey || event.metaKey) ||
+    event.shiftKey ||
+    event.altKey ||
+    event.repeat ||
+    event.isComposing
+  ) {
+    return;
+  }
+  const commentInput = event.target.closest && event.target.closest('form[data-form="moment-comment"] input[name="text"]');
+  const commentForm = commentInput?.closest('form[data-form="moment-comment"]');
+  const commentSubmit = commentForm?.querySelector('button[type="submit"]');
+  if (!commentForm || !commentSubmit || commentSubmit.disabled) return;
+  event.preventDefault();
+  commentForm.requestSubmit(commentSubmit);
 });
 
 document.addEventListener("keydown", (event) => {
@@ -22809,17 +23288,62 @@ document.addEventListener(
   true
 );
 
+function pauseOtherPlayingMedia(activeMedia) {
+  document.querySelectorAll("video, audio").forEach((other) => {
+    if (other !== activeMedia && !other.paused) {
+      try {
+        other.pause();
+      } catch {
+        /* Best-effort media mutual exclusion. */
+      }
+    }
+  });
+}
+
+function pauseOffscreenMomentVideos() {
+  const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
+  if (!viewportH) return;
+  document.querySelectorAll('video[data-moment-video="true"]').forEach((video) => {
+    if (video.paused) return;
+    const rect = video.getBoundingClientRect();
+    if (rect.bottom < -48 || rect.top > viewportH + 48) {
+      try {
+        video.pause();
+      } catch {
+        /* Ignore detached video elements. */
+      }
+    }
+  });
+}
+
 document.addEventListener(
   "play",
   (event) => {
+    if (event.target && event.target.matches && event.target.matches("video, audio")) {
+      pauseOtherPlayingMedia(event.target);
+    }
     if (event.target && event.target.matches && event.target.matches('video[data-video-frame-required="true"]')) {
       event.target.dataset.playbackRequested = "1";
-      setMomentVideoState(event.target, "playing");
+      setMomentVideoState(
+        event.target,
+        event.target.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA ? "playing" : "original-loading"
+      );
       setMomentVideoStartVisible(event.target, false);
       cancelPendingVideoFrameCallback(event.target);
       event.target.dataset.videoFramePresented = "0";
       event.target.dataset.videoFrameCheckStartedAt = String(Date.now());
       scheduleVideoFrameCompatibilityCheck(event.target);
+    }
+  },
+  true
+);
+
+document.addEventListener(
+  "playing",
+  (event) => {
+    if (event.target && event.target.matches && event.target.matches('video[data-moment-video="true"]')) {
+      setMomentVideoState(event.target, "playing");
+      setMomentVideoStartVisible(event.target, false);
     }
   },
   true
@@ -22868,7 +23392,14 @@ window.addEventListener("hashchange", () => {
 window.addEventListener("resize", syncVisualViewport, { passive: true });
 window.addEventListener("resize", syncNavigationMode, { passive: true });
 window.addEventListener("resize", () => scheduleMomentViewScan(), { passive: true });
-window.addEventListener("scroll", () => scheduleMomentViewScan(), { passive: true });
+window.addEventListener(
+  "scroll",
+  () => {
+    scheduleMomentViewScan();
+    pauseOffscreenMomentVideos();
+  },
+  { passive: true }
+);
 window.visualViewport?.addEventListener("resize", syncVisualViewport, { passive: true });
 window.visualViewport?.addEventListener("scroll", syncVisualViewport, { passive: true });
 

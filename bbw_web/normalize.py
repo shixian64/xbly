@@ -2042,13 +2042,39 @@ def normalize_comment(item: Any) -> Optional[Dict[str, Any]]:
         "is_forbidden": _bool(_first(d, ["forbid", "is_forbidden"], False)),
         "main_id": str(_first(d, ["mainID", "main_id"], "")),
         "sub_id": str(_first(d, ["subID", "sub_id"], "")),
-        "reply_to_name": str(_first(d, ["sub_nickname", "reply_to_name"], "")),
+        "reply_to_uid": str(
+            _first(d, ["sub_userid", "subID_user", "mainID_user", "reply_to_uid", "to_uid"], "")
+        ),
+        "reply_to_name": str(
+            _first(d, ["sub_nickname", "reply_nickname", "reply_to_name", "to_nickname"], "")
+        ),
         "reply_count": _num(_first(d, ["subcomment_num", "reply_count"], 0)),
     }
 
 
 def normalize_comments(data: Any) -> List[Dict[str, Any]]:
-    return _normalize_many(data, normalize_comment)
+    items = _normalize_many(data, normalize_comment)
+    seen_ids = {str(item.get("id") or "") for item in items if item.get("id")}
+    raw_rows = extract_list(data)
+    for raw in raw_rows:
+        d = _entity_dict(raw, ("comment", "info"))
+        if not d:
+            continue
+        parent_id = str(_first(d, ["id", "comment_id", "commentID"], ""))
+        for nested_key in ("three_class", "sub_comments", "subcomments", "subCommentList", "children", "replies"):
+            nested_raw = d.get(nested_key)
+            if not nested_raw:
+                continue
+            for child in _normalize_many(nested_raw, normalize_comment):
+                cid = str(child.get("id") or "")
+                if cid and cid in seen_ids:
+                    continue
+                if parent_id and not child.get("main_id"):
+                    child["main_id"] = parent_id
+                if cid:
+                    seen_ids.add(cid)
+                items.append(child)
+    return items
 
 
 def normalize_room(item: Any) -> Optional[Dict[str, Any]]:

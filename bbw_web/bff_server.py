@@ -4934,6 +4934,31 @@ class Handler(BaseHTTPRequestHandler):
                 for item in normalized.get("items", [])
                 if isinstance(item, dict) and item.get("uid")
             }
+            profile_cache = getattr(u, "profile_cache", None)
+            if isinstance(profile_cache, dict):
+                now_mono = time.monotonic()
+                for uid in requested:
+                    if uid in by_uid or uid in web_online:
+                        continue
+                    cached_entry = profile_cache.get(uid)
+                    if not isinstance(cached_entry, tuple) or len(cached_entry) != 2:
+                        continue
+                    cached_at, cached_profile = cached_entry
+                    if (
+                        not isinstance(cached_profile, dict)
+                        or now_mono - float(cached_at or 0.0) >= PROFILE_CACHE_TTL_SEC
+                        or str(cached_profile.get("hide_online") or "").strip().lower() in {"1", "true", "yes", "on"}
+                    ):
+                        continue
+                    p_status, p_label, p_online = _presence_status(cached_profile.get("online"))
+                    if p_status != "unknown":
+                        by_uid[uid] = {
+                            "uid": uid,
+                            "status": p_status,
+                            "label": p_label,
+                            "is_online": p_online,
+                            "source": "profile",
+                        }
             for uid in web_online:
                 by_uid[uid] = {
                     "uid": uid,
@@ -4954,7 +4979,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 for uid in requested
             ]
-            available = bool(normalized.get("ok")) or bool(web_online)
+            available = bool(normalized.get("ok")) or bool(web_online) or bool(by_uid)
             unknown_count = sum(1 for item in items if item.get("status") == "unknown")
             payload = {
                 "ok": available,

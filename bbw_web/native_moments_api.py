@@ -578,6 +578,8 @@ def _comment_dict(
     *,
     principal: SocialPrincipal | None = None,
     is_liked: bool = False,
+    reply_to_name: str = "",
+    reply_to_uid: str = "",
 ) -> dict[str, Any]:
     return {
         "id": comment.public_id,
@@ -594,6 +596,8 @@ def _comment_dict(
         "reply_count": comment.reply_count,
         "main_id": comment.parent_public_id,
         "parent_comment_id": comment.parent_public_id,
+        "reply_to_name": reply_to_name,
+        "reply_to_uid": reply_to_uid,
         "is_forbidden": comment.status == "hidden",
         "is_self": _is_self(
             principal,
@@ -822,11 +826,22 @@ def comments(
                 target_type="comment",
                 target_ids=[comment.id for comment in rows],
             )
+            by_public_id = {comment.public_id: comment for comment in rows if comment.public_id}
             items = [
                 _comment_dict(
                     comment,
                     principal=principal,
                     is_liked=comment.id in liked_ids,
+                    reply_to_name=(
+                        by_public_id[comment.parent_public_id].author_display_name
+                        if comment.parent_public_id and comment.parent_public_id in by_public_id
+                        else ""
+                    ),
+                    reply_to_uid=(
+                        by_public_id[comment.parent_public_id].author_upstream_uid
+                        if comment.parent_public_id and comment.parent_public_id in by_public_id
+                        else ""
+                    ),
                 )
                 for comment in rows
             ]
