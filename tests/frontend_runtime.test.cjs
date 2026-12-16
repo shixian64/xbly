@@ -610,6 +610,45 @@ test('JD live: incoming message notifies only after initial live cursor is estab
   assert.equal(notices.length, 1);
 });
 
+test('JD live: sticky gap flag only triggers history backfill on reconnect or epoch rotation', async () => {
+  let cursor = '11111111111111111111111111111111:1';
+  let connected = true;
+  const h = jdLiveContext(async () => ({
+    ok: true,
+    data: { ok: true, connected, cursor, gap: true, items: [] },
+  }));
+  const backfills = [];
+  h.state.route = 'msg';
+  h.state.activePeer = '9';
+  h.context.loadConversationMessages = (peer, opts) => {
+    backfills.push({ peer, opts });
+    return Promise.resolve(true);
+  };
+
+  // Cold initial poll does not trigger extra backfill (route open already loads history)
+  await h.context.pollJdLiveMessages({ force: true });
+  assert.equal(backfills.length, 0);
+
+  // Steady-state poll with sticky gap=true and same epoch must NOT re-trigger backfill
+  cursor = '11111111111111111111111111111111:2';
+  await h.context.pollJdLiveMessages({ force: true });
+  assert.equal(backfills.length, 0);
+
+  // Server receiver epoch rotation triggers automatic history backfill once
+  cursor = '22222222222222222222222222222222:0';
+  await h.context.pollJdLiveMessages({ force: true });
+  assert.equal(backfills.length, 1);
+  assert.equal(backfills[0].peer, '9');
+
+  // Reconnecting after disconnect triggers automatic history backfill once
+  connected = false;
+  await h.context.pollJdLiveMessages({ force: true });
+  assert.equal(backfills.length, 1);
+  connected = true;
+  await h.context.pollJdLiveMessages({ force: true });
+  assert.equal(backfills.length, 2);
+});
+
 test('JD media and outgoing read state helpers normalize attachments and READ/SENT status', () => {
   const ctx = {
     parseJsonValue: value => {

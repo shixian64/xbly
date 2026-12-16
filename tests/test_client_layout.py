@@ -566,5 +566,45 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator("#profile-dialog-body").get_by_text(NAME, exact=True).first.wait_for()
         self.assertEqual(page.locator('#profile-dialog [data-action="retry-profile"]').count(), 0)
 
+    def test_sticky_jd_live_gap_never_loops_refresh_banner_once_history_syncs(self):
+        failed = set()
+        page = self.open_page(fail=failed)
+        page.route(
+            "**/api/im/live*",
+            lambda request: request.fulfill(
+                json={
+                    "ok": True,
+                    "connected": True,
+                    "cursor": "a" * 32 + ":1",
+                    "gap": True,
+                    "has_more": False,
+                    "items": [],
+                }
+            ),
+        )
+        page.locator(".conversation-card").first.click()
+        page.get_by_text("一条测试消息 14", exact=True).first.wait_for()
+        page.evaluate("() => pollJdLiveMessages({ force: true })")
+        banner = page.locator("[data-chat-status-banner]")
+        # Sticky server gap=true must NOT show a false warning when HTTP history succeeded.
+        self.assertTrue(banner.is_hidden())
+
+        # When live HTTP history fails while cached messages are on screen, show refresh banner.
+        failed.add("/api/im/messages")
+        page.evaluate("() => loadConversationMessages('88002', { force: true })")
+        banner.wait_for(state="visible")
+        self.assertIn("断线期间可能遗漏部分消息", banner.inner_text())
+
+        # Clicking "刷新记录" reconciles history and keeps the banner hidden even though
+        # /api/im/live continues returning gap=true.
+        failed.clear()
+        banner.locator('[data-action="reconnect-im"]').click()
+        page.wait_for_function(
+            "() => S.imMessageLoadingPeers.size === 0 && !S.imHistoryGapPeers.has('88002') && document.querySelector('[data-chat-status-banner]')?.hidden === true"
+        )
+        page.get_by_text("聊天记录已同步", exact=True).wait_for()
+        page.evaluate("() => pollJdLiveMessages({ force: true })")
+        self.assertTrue(banner.is_hidden())
+
 if __name__ == "__main__":
     unittest.main()

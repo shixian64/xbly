@@ -3083,6 +3083,11 @@ body.has-toast .message-notice {
   font-weight: 700;
 }
 
+.chat-status-banner > button:disabled {
+  opacity: 0.58;
+  cursor: wait;
+}
+
 .chat-jump-latest {
   position: absolute;
   z-index: 6;

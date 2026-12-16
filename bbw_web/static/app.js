@@ -331,6 +331,7 @@ const S = {
   imMessageLoadingPeers: new Set(),
   imMessageLoadedPeers: new Set(),
   imMessageUnavailablePeers: new Set(),
+  imHistoryGapPeers: new Set(),
   imArchiveLoadedPeers: new Set(),
   imMessageOlderLoadingPeers: new Set(),
   imMessageHistoryExhaustedPeers: new Set(),
@@ -1125,7 +1126,13 @@ function chatStatusBannerState() {
       warn: true,
     };
   }
-  if (S.jdLiveConnected && S.jdLiveGap) {
+  const activePeer = String(S.activePeer || "");
+  if (
+    activePeer &&
+    S.imHistoryGapPeers?.has?.(activePeer) &&
+    peerChatMessageEntries(activePeer).length > 0 &&
+    !S.imMessageLoadingPeers.has(activePeer)
+  ) {
     return {
       text: "断线期间可能遗漏部分消息，可手动刷新补齐记录",
       actionLabel: "刷新记录",
@@ -3824,6 +3831,7 @@ function resetJdLiveMessages() {
   S.jdLiveNextPollAt = 0;
   S.jdLiveConnected = false;
   S.jdLiveGap = false;
+  S.imHistoryGapPeers?.clear?.();
 }
 
 function applyJdLiveMessages(rows) {
@@ -3943,11 +3951,31 @@ function pollJdLiveMessages({ force = false } = {}) {
         updateImConnectionStatus();
         return false;
       }
+      const previousCursor = String(S.jdLiveCursor || "");
+      const previousEpoch = previousCursor.split(":", 1)[0];
+      const wasConnected = S.jdLiveConnected === true;
       applyJdLiveMessages(data.items);
       // Commit the browser cursor only after merging the whole response.
-      S.jdLiveCursor = String(data.cursor || S.jdLiveCursor);
-      S.jdLiveConnected = data.connected === true;
+      const nextCursor = String(data.cursor || S.jdLiveCursor);
+      const nextEpoch = nextCursor.split(":", 1)[0];
+      const nextConnected = data.connected === true;
+      S.jdLiveCursor = nextCursor;
+      S.jdLiveConnected = nextConnected;
       S.jdLiveGap = data.gap === true;
+      // Server JdRealtimeReceiver._interrupted stays true across the lifetime of
+      // a receiver after any idle timeout. Only trigger automatic HTTP history
+      // reconciliation on an actual reconnect or receiver-epoch rotation.
+      const freshLiveInterruption =
+        Boolean(previousCursor) &&
+        data.gap === true &&
+        ((!wasConnected && nextConnected) ||
+          (Boolean(previousEpoch) && Boolean(nextEpoch) && previousEpoch !== nextEpoch));
+      if (freshLiveInterruption) {
+        S.messageLastPeerSyncAt = 0;
+        if (S.route === "msg" && S.activePeer && typeof loadConversationMessages === "function") {
+          void loadConversationMessages(S.activePeer, { force: true });
+        }
+      }
       S.jdLiveNextPollAt = Date.now() + (data.has_more ? 1000 : 5000);
       updateImConnectionStatus();
       return true;
@@ -11253,8 +11281,13 @@ async function loadConversationMessages(peer, { force = false } = {}) {
     const fulfilled = results
       .filter((result) => result.status === "fulfilled")
       .map((result) => result.value);
-    if (liveLoaded) S.imMessageUnavailablePeers.delete(target);
-    else if (!wasLoaded) S.imMessageUnavailablePeers.add(target);
+    if (liveLoaded) {
+      S.imMessageUnavailablePeers.delete(target);
+      S.imHistoryGapPeers?.delete?.(target);
+    } else {
+      if (!wasLoaded) S.imMessageUnavailablePeers.add(target);
+      S.imHistoryGapPeers?.add?.(target);
+    }
     if (!fulfilled.length) return false;
     const incoming = mergePendingMessageRevocations(
       target,
@@ -21872,13 +21905,23 @@ async function handleAction(action, button) {
     return;
   }
   if (action === "reconnect-im") {
-    S.jdLiveGap = false;
+    const peer = String(S.activePeer || "").trim();
     S.imNextReconnectAt = 0;
+    S.messageLastPeerSyncAt = 0;
     updateImConnectionStatus();
-    await Promise.allSettled([
-      runMessageSyncCycle({ force: true }),
-      S.activePeer ? loadConversationMessages(S.activePeer, { force: true }) : Promise.resolve(),
-    ]);
+    await runMessageSyncCycle({ force: true });
+    if (peer && (S.imHistoryGapPeers?.has?.(peer) || !S.imMessageLoadedPeers.has(peer))) {
+      await loadConversationMessages(peer, { force: true });
+    }
+    updateImConnectionStatus();
+    const historyOk = !peer || (!S.imHistoryGapPeers?.has?.(peer) && !S.imMessageUnavailablePeers.has(peer));
+    if (historyOk && (S.imConnected || S.jdLiveConnected)) {
+      toast("聊天记录已同步");
+    } else if (!historyOk) {
+      toast("历史消息同步未成功，请稍后重试", "error", 3600);
+    } else if (S.imLastError) {
+      toast(S.imLastError, "error", 3600);
+    }
     return;
   }
   if (action === "scroll-chat-bottom") {
