@@ -142,6 +142,7 @@ const ADMIN_STATE = {
   selectedUserTab: "profile",
   userDetailGeneration: 0,
   selectedConversation: null,
+  conversationListPage: 1,
   userListReturnFocus: null,
   detailPage: 1,
   detailFilters: {
@@ -291,6 +292,13 @@ class AdminApiError extends Error {
 
 class AdminAuthExpiredError extends AdminApiError {}
 
+class AdminInputError extends AdminApiError {
+  constructor(message, field) {
+    super(message);
+    this.field = field;
+  }
+}
+
 function element(tagName, className = "", text = "") {
   const result = document.createElement(tagName);
   if (className) result.className = className;
@@ -334,6 +342,18 @@ function applyNavigationState() {
   const backdrop = $("admin-sidebar-backdrop");
   if (!shell || !toggle || !backdrop) return;
   const compact = isCompactNavigation();
+  const modal = compact && ADMIN_STATE.sidebarOpen;
+  const sidebar = $("admin-sidebar");
+  for (const node of [shell.querySelector(".admin-topbar"), $("admin-content"), document.querySelector(".admin-skip-link")]) {
+    node.inert = modal;
+  }
+  if (modal) {
+    sidebar.setAttribute("role", "dialog");
+    sidebar.setAttribute("aria-modal", "true");
+  } else {
+    sidebar.removeAttribute("role");
+    sidebar.removeAttribute("aria-modal");
+  }
   if (compact) {
     shell.dataset.sidebarOpen = ADMIN_STATE.sidebarOpen ? "true" : "false";
     delete shell.dataset.sidebarCollapsed;
@@ -355,12 +375,17 @@ function toggleNavigation() {
   if (isCompactNavigation()) ADMIN_STATE.sidebarOpen = !ADMIN_STATE.sidebarOpen;
   else ADMIN_STATE.sidebarCollapsed = !ADMIN_STATE.sidebarCollapsed;
   applyNavigationState();
+  if (ADMIN_STATE.sidebarOpen) {
+    const current = $("admin-navigation").querySelector('[aria-current="page"]');
+    (current || $("admin-sidebar-close")).focus();
+  }
 }
 
-function closeCompactNavigation() {
+function closeCompactNavigation({ restoreFocus = true } = {}) {
   if (!isCompactNavigation() || !ADMIN_STATE.sidebarOpen) return;
   ADMIN_STATE.sidebarOpen = false;
   applyNavigationState();
+  if (restoreFocus) $("admin-sidebar-toggle").focus({ preventScroll: true });
 }
 
 function primaryCell(primary, secondary = "") {
@@ -437,6 +462,12 @@ function fieldLabel(key) {
   return ADMIN_FIELD_LABELS[normalized] || String(key || "字段");
 }
 
+const adminDateFormat = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+});
+const adminNumberFormat = new Intl.NumberFormat("zh-CN");
+
 function formatDate(value) {
   if (value === null || value === undefined || value === "") return "未提供";
   let date;
@@ -447,20 +478,12 @@ function formatDate(value) {
     date = new Date(String(value));
   }
   if (Number.isNaN(date.getTime())) return String(value);
-  return new Intl.DateTimeFormat("zh-CN", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).format(date);
+  return adminDateFormat.format(date);
 }
 
 function formatNumber(value) {
   const numeric = Number(value);
-  return Number.isFinite(numeric) ? new Intl.NumberFormat("zh-CN").format(numeric) : textOrDash(value);
+  return Number.isFinite(numeric) ? adminNumberFormat.format(numeric) : textOrDash(value);
 }
 
 function formatBytes(value) {
@@ -531,6 +554,12 @@ function safeHttpUrl(value) {
   }
 }
 
+function clearToast() {
+  clearTimeout(toast.timer);
+  $("admin-toast").hidden = true;
+  $("admin-toast").textContent = "";
+}
+
 function toast(message, type = "info", duration = 3200) {
   const target = $("admin-toast");
   target.textContent = String(message || "操作完成");
@@ -538,10 +567,7 @@ function toast(message, type = "info", duration = 3200) {
   target.setAttribute("role", type === "error" ? "alert" : "status");
   target.hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => {
-    target.hidden = true;
-    target.textContent = "";
-  }, duration);
+  toast.timer = setTimeout(clearToast, duration);
 }
 
 function localizedAdminMessage(value, fallback = "请求未成功") {
@@ -552,8 +578,8 @@ function localizedAdminMessage(value, fallback = "请求未成功") {
     ["administrator authentication failed", "管理员验证失败"],
     ["administrator bootstrap is incomplete", "管理员初始化尚未完成"],
     ["administrator session is invalid", "管理员会话已失效"],
-    ["administrator password is invalid", "管理员密码错误"],
     ["current administrator password is invalid", "当前管理员密码错误"],
+    ["administrator password is invalid", "管理员密码错误"],
     ["current authenticator code is required", "请输入当前身份验证器验证码"],
     ["current authenticator code is invalid", "当前身份验证器验证码错误"],
     ["invalid authenticator code", "身份验证器验证码错误"],
@@ -567,6 +593,7 @@ function localizedAdminMessage(value, fallback = "请求未成功") {
     ["administrator login rate limit exceeded", "管理员登录请求过于频繁，请稍后重试"],
     ["administrator API rate limit exceeded", "管理请求过于频繁，请稍后重试"],
     ["another administrator password verification is in progress", "另一个管理员密码验证正在进行，请稍后重试"],
+    ["invite expiry must be in the future", "失效时间必须晚于当前时间"],
     ["invitation code was not found", "邀请码不存在"],
     ["user was not found", "用户不存在"],
     ["media object is not available", "媒体当前不可访问"],
@@ -659,8 +686,66 @@ async function adminApi(path, options = {}) {
   }
 }
 
+function clearFormFeedback(form) {
+  const notice = form.querySelector(".admin-form-message");
+  if (!notice) return;
+  notice.textContent = "";
+  delete notice.dataset.type;
+  form.querySelectorAll("[aria-errormessage]").forEach((field) => {
+    field.removeAttribute("aria-invalid");
+    field.removeAttribute("aria-errormessage");
+  });
+}
+
+// Native dialogs are in the browser's top layer. A toast outside them is inert
+// and behind the backdrop regardless of z-index.
+function showFormFeedback(form, message, field = null, type = "error") {
+  let notice = form.querySelector(".admin-form-message");
+  if (!notice) {
+    notice = element("p", "admin-form-message");
+    notice.id = `${form.id || form.closest("dialog").id}-feedback`;
+    form.insertBefore(notice, form.querySelector(".admin-dialog-actions"));
+  }
+  notice.dataset.type = type;
+  notice.setAttribute("role", type === "error" ? "alert" : "status");
+  notice.textContent = message;
+  if (field && field.form === form) {
+    field.setAttribute("aria-invalid", "true");
+    field.setAttribute("aria-errormessage", notice.id);
+    field.focus();
+  }
+  notice.scrollIntoView({ block: "nearest" });
+}
+
+document.addEventListener("input", (event) => {
+  if (event.target.form) clearFormFeedback(event.target.form);
+});
+document.addEventListener("close", (event) => {
+  if (!event.target.matches("dialog") || event.target.open) return;
+  clearFormFeedback(event.target);
+  event.target.querySelector(".admin-dialog-target")?.remove();
+  event.target.removeAttribute("aria-describedby");
+}, true);
+
+// Once a write has been sent, dismissing the confirmation cannot cancel it.
+// Programmatic cleanup (expiry, page hide) still closes and clears the dialog.
+document.addEventListener("cancel", (event) => {
+  if (event.target.matches("dialog") && event.target.querySelector('form[method="post"] [data-pending="true"]')) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+}, true);
+
 async function withPending(button, task) {
   if (!button || button.dataset.pending === "true") return undefined;
+  const form = button.form;
+  const dialog = form?.closest("dialog");
+  const submitting = form?.method === "post" && button.type === "submit";
+  const cancel = submitting && dialog ? form.querySelector('[id$="-cancel"]') : null;
+  const original = button.textContent;
+  if (form) clearFormFeedback(form);
+  if (cancel) cancel.disabled = true;
+  if (submitting) button.textContent = "正在提交…";
   button.dataset.pending = "true";
   button.disabled = true;
   button.setAttribute("aria-busy", "true");
@@ -668,11 +753,18 @@ async function withPending(button, task) {
     return await task();
   } catch (error) {
     if (!(error instanceof AdminAuthExpiredError) && !ADMIN_STATE.pageHidden) {
-      toast(error?.message || "操作失败", "error", 4200);
+      const message = error?.message || "操作失败";
+      if (form && form.isConnected && !form.closest("[hidden]") && (!dialog || dialog.open)) {
+        showFormFeedback(form, message, error?.field);
+      } else {
+        toast(message, "error", 4200);
+      }
     }
     return undefined;
   } finally {
     if (button.isConnected) {
+      if (cancel) cancel.disabled = false;
+      if (submitting) button.textContent = original;
       button.dataset.pending = "false";
       button.disabled = false;
       button.removeAttribute("aria-busy");
@@ -987,13 +1079,22 @@ function clearDataViewDom() {
   ADMIN_STATE.selectedUserId = "";
   ADMIN_STATE.selectedUser = null;
   ADMIN_STATE.selectedConversation = null;
+  ADMIN_STATE.conversationListPage = 1;
   ADMIN_STATE.userListReturnFocus = null;
   ADMIN_STATE.rawDetailVisible = false;
+  clearFieldValues("admin-global-search");
+  for (const id of ["admin-user-summary", "admin-invite-summary", "admin-audit-summary",
+    "admin-user-detail-title", "admin-user-detail-subtitle"]) $(id).textContent = "";
+  ADMIN_STATE.selectedUserTab = "profile";
+  $("admin-user-tabs").querySelectorAll(".admin-tab-count").forEach((count) => count.remove());
   $("admin-user-detail").hidden = true;
   $("admin-user-list-panel").hidden = false;
 }
 
 function clearSensitiveDom({ clearData = true } = {}) {
+  document.querySelectorAll(".admin-form-message").forEach((notice) => clearFormFeedback(notice.closest("form")));
+  document.querySelectorAll(".admin-dialog-target").forEach((target) => target.remove());
+  clearToast();
   clearOneTimeInvite();
   clearTotpEnrollment();
   closeMediaDialog();
@@ -1061,7 +1162,11 @@ function showLogin(message = "") {
   $("admin-login-screen").hidden = false;
   clearInputValues($("admin-login-form"));
   $("admin-login-message").textContent = message;
-  setTimeout(() => $("admin-username").focus(), 0);
+  if (!window.matchMedia("(pointer: coarse)").matches) {
+    setTimeout(() => {
+      if (!$("admin-login-screen").hidden) $("admin-username").focus();
+    }, 0);
+  }
 }
 
 function showApplication() {
@@ -1169,14 +1274,26 @@ function renderLoading(container, text = "正在加载数据") {
   container.replaceChildren(element("div", "admin-loading", text));
 }
 
+function replaceLoaded(container, ...nodes) {
+  container.replaceChildren(...nodes);
+  container.removeAttribute("aria-busy");
+}
+
 function renderEmpty(container, text = "暂无数据") {
   container.removeAttribute("aria-busy");
   container.replaceChildren(element("div", "admin-empty", text));
 }
 
 function renderError(container, error) {
-  container.removeAttribute("aria-busy");
-  container.replaceChildren(element("div", "admin-error-panel", error?.message || "数据加载失败"));
+  const panel = element("div", "admin-error-panel");
+  panel.appendChild(element("p", "", error?.message || "数据加载失败"));
+  const retry = element("button", "admin-button admin-button-secondary admin-button-small", "重新加载");
+  retry.type = "button";
+  // Only the current view's read path may be retried. Never replay a submission.
+  retry.addEventListener("click", () => $("admin-refresh").click());
+  panel.appendChild(retry);
+  replaceLoaded(container, panel);
+  if (!container.closest("[hidden]")) $("admin-page-updated").textContent = "更新失败，请重试";
 }
 
 function appendCellValue(cell, value) {
@@ -1192,6 +1309,8 @@ function renderTable(container, columns, rows, emptyText = "暂无数据") {
     return;
   }
   const table = element("table", "admin-table");
+  const owner = container.closest("[aria-labelledby]");
+  if (owner) table.setAttribute("aria-labelledby", owner.getAttribute("aria-labelledby"));
   table.setAttribute("aria-rowcount", String(rows.length + 1));
   const thead = document.createElement("thead");
   const headerRow = document.createElement("tr");
@@ -1219,16 +1338,24 @@ function renderTable(container, columns, rows, emptyText = "暂无数据") {
 
 function renderPagination(container, meta, onPage) {
   container.replaceChildren();
+  const changePage = (page) => {
+    onPage(page);
+    const results = container.previousElementSibling;
+    if (!results) return;
+    results.tabIndex = -1;
+    results.focus({ preventScroll: true });
+    results.scrollIntoView({ block: "start" });
+  };
   const lastPage = meta.total === null ? null : Math.max(1, Math.ceil(meta.total / meta.limit));
   const actions = element("div", "admin-pagination-actions");
   const previous = element("button", "admin-button admin-button-secondary admin-button-small", "上一页");
   previous.type = "button";
   previous.disabled = meta.page <= 1;
-  previous.addEventListener("click", () => onPage(meta.page - 1));
+  previous.addEventListener("click", () => changePage(meta.page - 1));
   const next = element("button", "admin-button admin-button-secondary admin-button-small", "下一页");
   next.type = "button";
   next.disabled = !meta.hasMore;
-  next.addEventListener("click", () => onPage(meta.page + 1));
+  next.addEventListener("click", () => changePage(meta.page + 1));
   actions.append(previous, next);
   const summary = element(
     "span",
@@ -1311,15 +1438,14 @@ async function loadOverview() {
   const storage = $("admin-overview-storage");
   const health = $("admin-overview-health");
   const jobs = $("admin-overview-jobs");
-  renderLoading(alerts, "正在评估运行状态");
   renderLoading(metrics);
-  renderLoading(storage);
-  renderLoading(health);
-  renderLoading(jobs);
-  const generation = ADMIN_STATE.viewGeneration;
+  // One request supplies the whole overview. Do not repeat its loading/error state five times.
+  const sections = [alerts, storage.closest(".admin-panel-grid"), jobs.closest(".admin-panel")];
+  sections.forEach((section) => { section.hidden = true; });
+  const requestState = beginAdminListRequest("overview");
   try {
     const data = await adminApi(ADMIN_ENDPOINTS.overview);
-    if (generation !== ADMIN_STATE.viewGeneration || ADMIN_STATE.pageHidden) return;
+    if (!isCurrentAdminListRequest(requestState)) return;
     const overview = data.overview || data.data?.overview || data.data || data;
     ADMIN_STATE.overviewSnapshot = overview;
     const users = overview.users || {};
@@ -1379,7 +1505,7 @@ async function loadOverview() {
         dependencyTone
       )
     );
-    metrics.replaceChildren(
+    replaceLoaded(metrics,
       metricCard("用户总数", formatNumber(totalUsers), `${formatNumber(disabledUsers)} 名已停用`),
       metricCard("当前用户会话", formatNumber(knownMetric(sessions, ["web_active"], 0)), "仍在有效期内的本站会话"),
       metricCard("已保存会话", formatNumber(knownMetric(archivedData, ["conversations"], 0)), `${formatNumber(knownMetric(archivedData, ["messages"], 0))} 条消息`),
@@ -1440,14 +1566,12 @@ async function loadOverview() {
       dataMetric("媒体存储", formatBytes(used))
     );
     jobs.appendChild(dataGrid);
+    sections.forEach((section) => { section.hidden = false; });
     markPageUpdated(overview.generated_at || Date.now());
+    return true;
   } catch (error) {
-    if (generation !== ADMIN_STATE.viewGeneration) return;
-    renderError(alerts, error);
+    if (!isCurrentAdminListRequest(requestState)) return;
     renderError(metrics, error);
-    renderError(storage, error);
-    renderError(health, error);
-    renderError(jobs, error);
   }
 }
 
@@ -1514,6 +1638,7 @@ async function loadInvites(page = ADMIN_STATE.invitePage) {
     summary.textContent = resultSummaryText(meta, rows.length, `筛选条件：${stateLabels[state] || state}`);
     renderPagination($("admin-invite-pagination"), meta, (nextPage) => void loadInvites(nextPage));
     markPageUpdated();
+    return true;
   } catch (error) {
     if (isCurrentAdminListRequest(requestState)) {
       renderError(container, error);
@@ -1524,7 +1649,7 @@ async function loadInvites(page = ADMIN_STATE.invitePage) {
 
 async function disableInvite(invite, button) {
   if (!invite?.id) return;
-  if (!window.confirm(`确认禁用邀请码“${invite.label || "未填写用途"}”？禁用后不能恢复使用。`)) return;
+  if (!window.confirm(`确认禁用邀请码“${invite.label || "未填写用途"}”？\n记录编号：${invite.id}\n禁用后不能恢复使用。`)) return;
   await withPending(button, async () => {
     await adminApi(ADMIN_ENDPOINTS.inviteDisable(invite.id), { method: "POST", body: "{}" });
     toast("邀请码已禁用", "success");
@@ -1615,8 +1740,8 @@ async function loadUsers(page = ADMIN_STATE.userPage) {
     const queryLabel = q ? `，关键词“${q}”` : "";
     summary.textContent = resultSummaryText(meta, rows.length, `筛选条件：${statusLabel}${queryLabel}`);
     renderPagination($("admin-user-pagination"), meta, (nextPage) => void loadUsers(nextPage));
-    $("admin-global-search").value = q;
     markPageUpdated();
+    return true;
   } catch (error) {
     if (isCurrentAdminListRequest(requestState)) {
       renderError(container, error);
@@ -1638,6 +1763,8 @@ async function openUserDetail(userId, seed = null, trigger = null) {
   $("admin-user-detail").hidden = false;
   updateUserTabButtons();
   renderUserDetailHeader();
+  $("admin-user-detail-close").focus({ preventScroll: true });
+  $("admin-user-detail").scrollIntoView({ block: "start" });
   await loadUserProfile();
 }
 
@@ -1655,7 +1782,7 @@ async function loadUserProfile() {
     updateUserTabButtons();
     renderUserProfile();
     markPageUpdated();
-    $("admin-user-detail").scrollIntoView({ block: "start", behavior: "smooth" });
+    return true;
   } catch (error) {
     if (isCurrentUserDetailRequest(requestState)) renderError(container, error);
   }
@@ -1717,7 +1844,7 @@ function updateUserTabButtons() {
 function renderUserProfile() {
   const container = $("admin-user-detail-content");
   const user = ADMIN_STATE.selectedUser || {};
-  container.replaceChildren();
+  replaceLoaded(container);
   const profileHeader = element("header", "admin-user-profile-header");
   const profileCopy = element("div");
   profileCopy.append(
@@ -2056,6 +2183,22 @@ function renderUserProfile() {
   $("admin-user-detail-pagination").replaceChildren();
 }
 
+function showUserActionDialog(dialog) {
+  if (dialog.open || !ADMIN_STATE.selectedUserId) return;
+  const header = dialog.querySelector("header");
+  header.querySelector(".admin-dialog-target")?.remove();
+  const description = header.querySelector("p");
+  const target = element("div", "admin-dialog-target");
+  target.id = `${dialog.id}-target`;
+  target.append(
+    element("strong", "", `操作对象：${userDisplayName(ADMIN_STATE.selectedUser)}`),
+    element("span", "", `内部编号：${ADMIN_STATE.selectedUserId}`)
+  );
+  header.insertBefore(target, description);
+  dialog.setAttribute("aria-describedby", [target.id, description?.id].filter(Boolean).join(" "));
+  dialog.showModal();
+}
+
 function openUserStatusDialog(targetStatus) {
   if (!ADMIN_STATE.selectedUserId || !["active", "disabled"].includes(targetStatus)) return;
   ADMIN_STATE.pendingUserStatus = {
@@ -2066,7 +2209,7 @@ function openUserStatusDialog(targetStatus) {
   const disabling = targetStatus === "disabled";
   $("admin-user-status-title").textContent = disabling ? "停用用户" : "重新启用用户";
   $("admin-user-status-description").textContent = disabling
-    ? "该用户的本站会话会被撤销，后台同步会暂停。已有归档数据不会由此操作删除。"
+    ? "将撤销本站会话、暂停同步、关闭个人模型与自动执行设置，并取消相关未开始任务。已归档数据不会删除。"
     : "该用户将恢复登录和后台同步能力。";
   const submit = $("admin-user-status-submit");
   submit.textContent = disabling ? "确认停用用户" : "确认重新启用用户";
@@ -2074,7 +2217,7 @@ function openUserStatusDialog(targetStatus) {
     ? "admin-button admin-button-danger"
     : "admin-button admin-button-primary";
   const dialog = $("admin-user-status-dialog");
-  if (!dialog.open) dialog.showModal();
+  showUserActionDialog(dialog);
   setTimeout(() => $("admin-user-status-reason").focus(), 0);
 }
 
@@ -2100,7 +2243,7 @@ function openUserMediaQuotaDialog() {
   else input.removeAttribute("max");
   input.value = String(Math.ceil(quotaBytes / ADMIN_MEBIBYTE));
   const dialog = $("admin-user-media-quota-dialog");
-  if (!dialog.open) dialog.showModal();
+  showUserActionDialog(dialog);
   setTimeout(() => {
     input.focus();
     input.select();
@@ -2122,7 +2265,7 @@ function openMatchPoolOnlineListDialog(enabled) {
     : "撤销后，非匹配主动私信会在下一次权限检查时关闭；在线列表、资料、好友申请、匹配私信与已有会话仍可使用。";
   $("admin-match-pool-online-list-submit").textContent = enabled ? "确认授权" : "确认撤销授权";
   const dialog = $("admin-match-pool-online-list-dialog");
-  if (!dialog.open) dialog.showModal();
+  showUserActionDialog(dialog);
   setTimeout(() => $("admin-match-pool-online-list-reason").focus(), 0);
 }
 
@@ -2141,7 +2284,7 @@ function openNearbyCustomCityDialog(enabled) {
     : "撤销后，附近的人将恢复使用资料城市；资料没有城市时申请浏览器定位。";
   $("admin-nearby-custom-city-submit").textContent = enabled ? "确认授权" : "确认撤销授权";
   const dialog = $("admin-nearby-custom-city-dialog");
-  if (!dialog.open) dialog.showModal();
+  showUserActionDialog(dialog);
   setTimeout(() => $("admin-nearby-custom-city-reason").focus(), 0);
 }
 
@@ -2186,7 +2329,7 @@ function openUserByokModelRunnerDialog(enabled) {
     ? "确认授权"
     : "确认撤销授权";
   const dialog = $("admin-user-byok-model-runner-dialog");
-  if (!dialog.open) dialog.showModal();
+  showUserActionDialog(dialog);
   setTimeout(() => $("admin-user-byok-model-runner-reason").focus(), 0);
 }
 
@@ -2235,7 +2378,7 @@ function openUserByokAccountActionsDialog(enabled) {
     ? "确认授权动作执行"
     : "确认撤销动作执行授权";
   const dialog = $("admin-user-byok-account-actions-dialog");
-  if (!dialog.open) dialog.showModal();
+  showUserActionDialog(dialog);
   setTimeout(() => $("admin-user-byok-account-actions-reason").focus(), 0);
 }
 
@@ -2286,7 +2429,7 @@ function openUserByokAutonomousAgentDialog(enabled) {
     ? "确认授权无人值守能力"
     : "确认撤销无人值守授权";
   const dialog = $("admin-user-byok-autonomous-agent-dialog");
-  if (!dialog.open) dialog.showModal();
+  showUserActionDialog(dialog);
   setTimeout(() => $("admin-user-byok-autonomous-agent-reason").focus(), 0);
 }
 
@@ -2315,7 +2458,7 @@ async function selectUserTab(tab) {
 }
 
 function detailTableShell(container, title, description = "") {
-  container.replaceChildren();
+  replaceLoaded(container);
   const toolbar = element("div", "admin-detail-toolbar");
   const copy = element("div", "admin-detail-toolbar-copy");
   copy.appendChild(element("h3", "", title));
@@ -2367,6 +2510,8 @@ function optionSelect(options, value = "") {
 
 async function loadUserConversations(page = 1) {
   const requestedPage = Math.max(1, Number(page) || 1);
+  ADMIN_STATE.selectedConversation = null;
+  ADMIN_STATE.conversationListPage = requestedPage;
   ADMIN_STATE.detailPage = requestedPage;
   const requestState = beginUserDetailRequest("messages");
   if (!requestState.userId) return;
@@ -2408,6 +2553,7 @@ async function loadUserConversations(page = 1) {
     const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
     renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadUserConversations(nextPage));
     markPageUpdated();
+    return true;
   } catch (error) {
     if (isCurrentUserDetailRequest(requestState)) renderError(container, error);
   }
@@ -2433,7 +2579,7 @@ async function loadConversationMessages(conversation, page = 1) {
     );
     if (!isCurrentUserDetailRequest(requestState)) return;
     const rows = extractItems(data);
-    container.replaceChildren();
+    replaceLoaded(container);
     const toolbar = element("div", "admin-panel-heading");
     const title = element("div");
     title.append(
@@ -2442,7 +2588,7 @@ async function loadConversationMessages(conversation, page = 1) {
     );
     const back = element("button", "admin-button admin-button-secondary", "返回会话列表");
     back.type = "button";
-    back.addEventListener("click", () => void loadUserConversations(1));
+    back.addEventListener("click", () => void loadUserConversations(ADMIN_STATE.conversationListPage));
     toolbar.append(title, back);
     container.appendChild(toolbar);
     const tableRegion = element("div", "admin-table-region");
@@ -2462,6 +2608,7 @@ async function loadConversationMessages(conversation, page = 1) {
     const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
     renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadConversationMessages(conversation, nextPage));
     markPageUpdated();
+    return true;
   } catch (error) {
     if (isCurrentUserDetailRequest(requestState)) renderError(container, error);
   }
@@ -2544,6 +2691,7 @@ async function loadUserMedia(page = 1) {
     const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
     renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadUserMedia(nextPage));
     markPageUpdated();
+    return true;
   } catch (error) {
     if (isCurrentUserDetailRequest(requestState)) renderError(container, error);
   }
@@ -2646,6 +2794,7 @@ async function loadUserRelationships(page = 1) {
     const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
     renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadUserRelationships(nextPage));
     markPageUpdated();
+    return true;
   } catch (error) {
     if (isCurrentUserDetailRequest(requestState)) renderError(container, error);
   }
@@ -2710,6 +2859,7 @@ async function loadUserActivities(page = 1) {
     const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
     renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadUserActivities(nextPage));
     markPageUpdated();
+    return true;
   } catch (error) {
     if (isCurrentUserDetailRequest(requestState)) renderError(container, error);
   }
@@ -2890,6 +3040,7 @@ async function loadUserAgentRecords(page = 1) {
     const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
     renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadUserAgentRecords(nextPage));
     markPageUpdated();
+    return true;
   } catch (error) {
     if (isCurrentUserDetailRequest(requestState)) renderError(container, error);
   }
@@ -2935,6 +3086,7 @@ async function loadUserRawResponses(page = 1) {
     const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
     renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadUserRawResponses(nextPage));
     markPageUpdated();
+    return true;
   } catch (error) {
     if (isCurrentUserDetailRequest(requestState)) renderError(container, error);
   }
@@ -2993,7 +3145,7 @@ function credentialsUnlocked() {
 
 function renderCredentialsTab() {
   const container = $("admin-user-detail-content");
-  container.replaceChildren();
+  replaceLoaded(container);
   $("admin-user-detail-pagination").replaceChildren();
   const panel = element("div", "admin-sensitive-panel");
   panel.appendChild(
@@ -3053,13 +3205,13 @@ function setUnlockUntil(value, reason) {
       clearUnlockState();
       if (ADMIN_STATE.selectedUserTab === "credentials") renderCredentialsTab();
     } else {
-      updateUnlockStatus();
+      updateUnlockStatus({ renderSummary: false });
     }
   }, 1000);
   updateUnlockStatus();
 }
 
-function updateUnlockStatus() {
+function updateUnlockStatus({ renderSummary = true } = {}) {
   const unlocked = credentialsUnlocked();
   const status = $("admin-unlock-status");
   const lockButton = $("admin-lock-sensitive");
@@ -3073,7 +3225,7 @@ function updateUnlockStatus() {
   } else {
     status.textContent = "敏感访问已锁定";
   }
-  renderSecuritySummary();
+  if (renderSummary) renderSecuritySummary();
 }
 
 async function viewUserCredentials(userId) {
@@ -3257,9 +3409,12 @@ async function loadAudits(page = ADMIN_STATE.auditPage) {
           render: (row) => {
             const details = document.createElement("details");
             details.appendChild(element("summary", "", "查看详细信息"));
-            const pre = element("pre", "admin-data-block");
-            pre.textContent = safeJson(row.details || {});
-            details.appendChild(pre);
+            const payload = row.details || {};
+            details.addEventListener("toggle", () => {
+              if (details.open && !details.querySelector("pre")) {
+                details.appendChild(element("pre", "admin-data-block", safeJson(payload)));
+              }
+            });
             return details;
           },
         },
@@ -3274,6 +3429,7 @@ async function loadAudits(page = ADMIN_STATE.auditPage) {
     summary.textContent = resultSummaryText(meta, rows.length, filters ? `筛选条件：${filters}` : "筛选条件：全部日志");
     renderPagination($("admin-audit-pagination"), meta, (nextPage) => void loadAudits(nextPage));
     markPageUpdated();
+    return true;
   } catch (error) {
     if (isCurrentAdminListRequest(requestState)) {
       renderError(container, error);
@@ -3419,26 +3575,18 @@ function renderByokModelRunnerControl() {
 
 async function loadByokModelRunnerControl({ showLoading = true } = {}) {
   const target = $("admin-byok-model-runner-control");
-  const generation = ADMIN_STATE.viewGeneration;
+  const requestState = beginAdminListRequest("byokModelRunner");
   if (showLoading && target) renderLoading(target, "正在读取模型运行器状态");
   try {
     const data = await adminApi(ADMIN_ENDPOINTS.byokModelRunner);
-    if (
-      generation !== ADMIN_STATE.viewGeneration ||
-      ADMIN_STATE.pageHidden ||
-      ADMIN_STATE.currentView !== "security"
-    ) {
-      return;
-    }
+    if (!isCurrentAdminListRequest(requestState) || ADMIN_STATE.currentView !== "security") return;
     ADMIN_STATE.byokModelRunnerControl =
       data.feature || data.data?.feature || data.data || data;
     renderByokModelRunnerControl();
+    target.removeAttribute("aria-busy");
+    return true;
   } catch (error) {
-    if (
-      generation === ADMIN_STATE.viewGeneration &&
-      ADMIN_STATE.currentView === "security" &&
-      target
-    ) {
+    if (isCurrentAdminListRequest(requestState) && ADMIN_STATE.currentView === "security" && target) {
       ADMIN_STATE.byokModelRunnerControl = null;
       renderError(target, error);
     }
@@ -3520,27 +3668,18 @@ function renderByokAccountActionsControl() {
 
 async function loadByokAccountActionsControl({ showLoading = true } = {}) {
   const target = $("admin-byok-account-actions-control");
-  const generation = ADMIN_STATE.viewGeneration;
+  const requestState = beginAdminListRequest("byokAccountActions");
   if (showLoading && target) renderLoading(target, "正在读取账号动作执行状态");
   try {
     const data = await adminApi(ADMIN_ENDPOINTS.byokAccountActions);
-    if (
-      generation !== ADMIN_STATE.viewGeneration ||
-      ADMIN_STATE.pageHidden ||
-      ADMIN_STATE.currentView !== "security"
-    ) {
-      return;
-    }
+    if (!isCurrentAdminListRequest(requestState) || ADMIN_STATE.currentView !== "security") return;
     ADMIN_STATE.byokAccountActionsControl =
       data.feature || data.data?.feature || data.data || data;
     renderByokAccountActionsControl();
+    target.removeAttribute("aria-busy");
+    return true;
   } catch (error) {
-    if (
-      generation === ADMIN_STATE.viewGeneration &&
-      !ADMIN_STATE.pageHidden &&
-      ADMIN_STATE.currentView === "security" &&
-      target
-    ) {
+    if (isCurrentAdminListRequest(requestState) && ADMIN_STATE.currentView === "security" && target) {
       ADMIN_STATE.byokAccountActionsControl = null;
       renderError(target, error);
     }
@@ -3642,27 +3781,18 @@ function renderByokAutonomousAgentControl() {
 
 async function loadByokAutonomousAgentControl({ showLoading = true } = {}) {
   const target = $("admin-byok-autonomous-agent-control");
-  const generation = ADMIN_STATE.viewGeneration;
+  const requestState = beginAdminListRequest("byokAutonomousAgent");
   if (showLoading && target) renderLoading(target, "正在读取无人值守运营 Agent 状态");
   try {
     const data = await adminApi(ADMIN_ENDPOINTS.byokAutonomousAgent);
-    if (
-      generation !== ADMIN_STATE.viewGeneration ||
-      ADMIN_STATE.pageHidden ||
-      ADMIN_STATE.currentView !== "security"
-    ) {
-      return;
-    }
+    if (!isCurrentAdminListRequest(requestState) || ADMIN_STATE.currentView !== "security") return;
     ADMIN_STATE.byokAutonomousAgentControl =
       data.feature || data.data?.feature || data.data || data;
     renderByokAutonomousAgentControl();
+    target.removeAttribute("aria-busy");
+    return true;
   } catch (error) {
-    if (
-      generation === ADMIN_STATE.viewGeneration &&
-      !ADMIN_STATE.pageHidden &&
-      ADMIN_STATE.currentView === "security" &&
-      target
-    ) {
+    if (isCurrentAdminListRequest(requestState) && ADMIN_STATE.currentView === "security" && target) {
       ADMIN_STATE.byokAutonomousAgentControl = null;
       renderError(target, error);
     }
@@ -3670,46 +3800,65 @@ async function loadByokAutonomousAgentControl({ showLoading = true } = {}) {
 }
 
 async function loadSecurity() {
+  const requestState = beginAdminListRequest("security");
   renderSecurityStatus();
   renderSecuritySummary();
-  await Promise.all([
+  const results = await Promise.all([
     loadByokModelRunnerControl(),
     loadByokAccountActionsControl(),
     loadByokAutonomousAgentControl(),
   ]);
+  if (!isCurrentAdminListRequest(requestState)) return;
+  if (!results.every(Boolean)) {
+    $("admin-page-updated").textContent = "部分状态未更新，请重试";
+    return false;
+  }
   markPageUpdated();
+  return true;
 }
 
 async function refreshCurrentContext({ validateSession = true } = {}) {
-  if (validateSession) await loadAdminMe();
+  const view = ADMIN_STATE.viewGeneration;
+  const detail = ADMIN_STATE.userDetailGeneration;
+  if (validateSession && !(await loadAdminMe())) throw new AdminApiError("会话验证暂时失败，请稍后重试");
+  if (view !== ADMIN_STATE.viewGeneration || detail !== ADMIN_STATE.userDetailGeneration ||
+      !ADMIN_STATE.authenticated || ADMIN_STATE.pageHidden) return false;
   $("admin-page-updated").textContent = "正在更新当前区域";
   if (ADMIN_STATE.currentView !== "users" || !ADMIN_STATE.selectedUserId) {
-    if (ADMIN_STATE.currentView === "overview") await loadOverview();
-    else if (ADMIN_STATE.currentView === "invites") await loadInvites(ADMIN_STATE.invitePage);
-    else if (ADMIN_STATE.currentView === "users") await loadUsers(ADMIN_STATE.userPage);
-    else if (ADMIN_STATE.currentView === "audit") await loadAudits(ADMIN_STATE.auditPage);
-    else if (ADMIN_STATE.currentView === "security") await loadSecurity();
-    return;
+    if (ADMIN_STATE.currentView === "overview") return loadOverview();
+    if (ADMIN_STATE.currentView === "invites") return loadInvites(ADMIN_STATE.invitePage);
+    if (ADMIN_STATE.currentView === "users") return loadUsers(ADMIN_STATE.userPage);
+    if (ADMIN_STATE.currentView === "audit") return loadAudits(ADMIN_STATE.auditPage);
+    if (ADMIN_STATE.currentView === "security") return loadSecurity();
+    return false;
   }
-  if (ADMIN_STATE.selectedUserTab === "profile") await loadUserProfile();
-  else if (ADMIN_STATE.selectedUserTab === "messages") {
+  if (ADMIN_STATE.selectedUserTab === "profile") return loadUserProfile();
+  if (ADMIN_STATE.selectedUserTab === "messages") {
     if (ADMIN_STATE.selectedConversation) {
-      await loadConversationMessages(ADMIN_STATE.selectedConversation, ADMIN_STATE.detailPage);
-    } else {
-      await loadUserConversations(ADMIN_STATE.detailPage);
+      return loadConversationMessages(ADMIN_STATE.selectedConversation, ADMIN_STATE.detailPage);
     }
-  } else if (ADMIN_STATE.selectedUserTab === "media") await loadUserMedia(ADMIN_STATE.detailPage);
-  else if (ADMIN_STATE.selectedUserTab === "relationships") await loadUserRelationships(ADMIN_STATE.detailPage);
-  else if (ADMIN_STATE.selectedUserTab === "activities") await loadUserActivities(ADMIN_STATE.detailPage);
-  else if (ADMIN_STATE.selectedUserTab === "agent") await loadUserAgentRecords(ADMIN_STATE.detailPage);
-  else if (ADMIN_STATE.selectedUserTab === "raw") await loadUserRawResponses(ADMIN_STATE.detailPage);
-  else if (ADMIN_STATE.selectedUserTab === "credentials") renderCredentialsTab();
+    return loadUserConversations(ADMIN_STATE.detailPage);
+  }
+  if (ADMIN_STATE.selectedUserTab === "media") return loadUserMedia(ADMIN_STATE.detailPage);
+  if (ADMIN_STATE.selectedUserTab === "relationships") return loadUserRelationships(ADMIN_STATE.detailPage);
+  if (ADMIN_STATE.selectedUserTab === "activities") return loadUserActivities(ADMIN_STATE.detailPage);
+  if (ADMIN_STATE.selectedUserTab === "agent") return loadUserAgentRecords(ADMIN_STATE.detailPage);
+  if (ADMIN_STATE.selectedUserTab === "raw") return loadUserRawResponses(ADMIN_STATE.detailPage);
+  if (ADMIN_STATE.selectedUserTab === "credentials") {
+    renderCredentialsTab();
+    markPageUpdated();
+    return true;
+  }
+  return false;
 }
 
 async function activateView(view, { force = false, updateHash = true, replaceHash = false } = {}) {
   if (!ADMIN_STATE.authenticated) return;
   const nextView = Object.prototype.hasOwnProperty.call(ADMIN_VIEW_META, view) ? view : "overview";
-  if (!force && ADMIN_STATE.currentView === nextView) return;
+  if (!force && ADMIN_STATE.currentView === nextView) {
+    closeCompactNavigation();
+    return;
+  }
   clearCredentialDisplay();
   if (nextView !== "security" && ADMIN_STATE.totpEnrollment) {
     await cancelPendingTotpEnrollment({ notifyFailure: true });
@@ -3728,7 +3877,7 @@ async function activateView(view, { force = false, updateHash = true, replaceHas
   updateViewContext(nextView);
   $("admin-page-updated").textContent = "正在更新数据";
   if (updateHash) setViewHash(nextView, { replace: replaceHash });
-  closeCompactNavigation();
+  closeCompactNavigation({ restoreFocus: false });
   if (nextView !== "users") invalidateUserDetailRequests();
   document.querySelectorAll(".admin-view[data-view]").forEach((section) => {
     section.hidden = section.dataset.view !== nextView;
@@ -3740,6 +3889,8 @@ async function activateView(view, { force = false, updateHash = true, replaceHas
       else button.removeAttribute("aria-current");
     });
   if (ADMIN_STATE.pageHidden) return;
+  window.scrollTo(0, 0);
+  $("admin-content").focus({ preventScroll: true });
   if (nextView === "overview") await loadOverview();
   else if (nextView === "invites") await loadInvites();
   else if (nextView === "users") {
@@ -3747,16 +3898,20 @@ async function activateView(view, { force = false, updateHash = true, replaceHas
     await loadUsers();
   } else if (nextView === "audit") await loadAudits();
   else if (nextView === "security") await loadSecurity();
-  $("admin-content").focus({ preventScroll: true });
 }
 
-async function copyText(value, successMessage) {
+async function copyText(value, successMessage, form = null) {
   if (!value) throw new AdminApiError("没有可复制的内容");
   if (!navigator.clipboard?.writeText || !window.isSecureContext) {
     throw new AdminApiError("当前浏览器环境不能安全访问剪贴板，请手动选择并复制");
   }
-  await navigator.clipboard.writeText(String(value));
-  toast(successMessage, "success");
+  try {
+    await navigator.clipboard.writeText(String(value));
+  } catch {
+    throw new AdminApiError("浏览器未允许复制，请手动选择并复制");
+  }
+  if (form?.closest("dialog")?.open) showFormFeedback(form, successMessage, null, "success");
+  else if (!form) toast(successMessage, "success");
 }
 
 async function logoutAdmin(message = "") {
@@ -3894,14 +4049,16 @@ $("admin-login-form").addEventListener("submit", (event) => {
       const username = $("admin-username").value.trim();
       const password = $("admin-password").value;
       $("admin-login-message").textContent = "";
-      if (!username || !password) throw new AdminApiError("请输入管理员账号和密码");
+      if (!username) throw new AdminInputError("请输入管理员账号", $("admin-username"));
+      if (username.length < 3) throw new AdminInputError("管理员账号至少需要三个字符", $("admin-username"));
+      if (!password) throw new AdminInputError("请输入管理员密码", $("admin-password"));
       const data = await adminApi(ADMIN_ENDPOINTS.login, {
         method: "POST",
         body: JSON.stringify({ username, password }),
         authOptional: true,
       });
       if (!data || data.ok === false) {
-        $("admin-login-message").textContent = errorMessage(data, "登录失败");
+        showFormFeedback(button.form, errorMessage(data, "账号或密码错误，请重新输入"), $("admin-password"));
         return;
       }
       ADMIN_STATE.authGeneration += 1;
@@ -3925,13 +4082,66 @@ $("admin-logout").addEventListener("click", (event) => {
 
 $("admin-refresh").addEventListener("click", (event) => {
   void withPending(event.currentTarget, async () => {
-    await refreshCurrentContext();
-    toast("当前数据已刷新", "success");
+    clearToast();
+    if (await refreshCurrentContext()) toast("当前数据已刷新", "success");
   });
 });
 
 $("admin-sidebar-toggle").addEventListener("click", toggleNavigation);
+$("admin-sidebar-close").addEventListener("click", closeCompactNavigation);
 $("admin-sidebar-backdrop").addEventListener("click", closeCompactNavigation);
+
+document.querySelector(".admin-skip-link").addEventListener("click", (event) => {
+  event.preventDefault();
+  const target = ADMIN_STATE.authenticated ? $("admin-content") : $("admin-username");
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "start" });
+});
+
+if (typeof ResizeObserver === "function") {
+  const topbar = document.querySelector(".admin-topbar");
+  new ResizeObserver(() => {
+    const size = topbar.offsetHeight;
+    if (size) document.documentElement.style.setProperty("--admin-topbar-size", `${size}px`);
+  }).observe(topbar);
+}
+
+// iOS can pan the visual viewport over an unchanged layout viewport when
+// the keyboard appears. Keep the native dialog centered in the visible area.
+if (window.visualViewport) {
+  const viewport = window.visualViewport;
+  let frame = 0;
+  let lastHeight = 0;
+  const fitDialogs = () => {
+    frame = 0;
+    if (!viewport.height || Math.abs(viewport.scale - 1) > 0.01) return;
+    const height = Math.round(viewport.height);
+    const top = Math.max(0, Math.round(viewport.offsetTop));
+    const covered = Math.max(0, window.innerHeight - top - height);
+    const style = document.documentElement.style;
+    style.setProperty("--admin-visible-height", `${height}px`);
+    style.setProperty("--admin-visible-top", `${top}px`);
+    style.setProperty("--admin-covered-bottom", `${covered}px`);
+    const field = document.activeElement;
+    if (height < lastHeight - 1 && field?.matches("input, textarea, select")) {
+      const card = field.closest("dialog[open] .admin-dialog-card");
+      if (card) {
+        const bounds = card.getBoundingClientRect();
+        const input = field.getBoundingClientRect();
+        if (input.bottom > bounds.bottom) card.scrollTop += input.bottom - bounds.bottom + 8;
+        else if (input.top < bounds.top) card.scrollTop -= bounds.top - input.top + 8;
+      }
+    }
+    lastHeight = height;
+  };
+  const queueFit = () => {
+    if (!frame) frame = window.requestAnimationFrame(fitDialogs);
+  };
+  viewport.addEventListener("resize", queueFit);
+  viewport.addEventListener("scroll", queueFit);
+  window.addEventListener("resize", queueFit);
+  fitDialogs();
+}
 
 $("admin-global-search-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -3975,7 +4185,11 @@ $("admin-invite-create-form").addEventListener("submit", (event) => {
     const maxUses = Number($("admin-invite-max-uses").value);
     const expiresInput = $("admin-invite-expires").value;
     if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 10000) {
-      throw new AdminApiError("最大使用次数必须是 1 到 10000 之间的整数");
+      throw new AdminInputError("最大使用次数必须是 1 到 10000 之间的整数", $("admin-invite-max-uses"));
+    }
+    if ($("admin-invite-expires").validity.badInput ||
+        (expiresInput && !(new Date(expiresInput).getTime() > Date.now()))) {
+      throw new AdminInputError("失效时间必须晚于当前时间", $("admin-invite-expires"));
     }
     const expiresAt = expiresInput ? new Date(expiresInput).toISOString() : null;
     const data = await adminApi(ADMIN_ENDPOINTS.invites, {
@@ -4005,7 +4219,8 @@ $("admin-invite-filter-reset").addEventListener("click", () => {
 });
 
 $("admin-copy-invite").addEventListener("click", (event) => {
-  void withPending(event.currentTarget, () => copyText(ADMIN_STATE.oneTimeInvite, "邀请码已复制，请立即安全保存"));
+  const button = event.currentTarget;
+  void withPending(button, () => copyText(ADMIN_STATE.oneTimeInvite, "邀请码已复制，请立即安全保存", button.form));
 });
 
 $("admin-invite-result-dialog").addEventListener("close", clearOneTimeInvite);
@@ -4013,6 +4228,7 @@ $("admin-invite-result-dialog").addEventListener("cancel", () => setTimeout(clea
 
 $("admin-user-filter-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  $("admin-global-search").value = $("admin-user-query").value.trim();
   closeUserDetail();
   void loadUsers(1);
 });
@@ -4064,7 +4280,7 @@ $("admin-user-status-form").addEventListener("submit", (event) => {
     if (!pending?.userId || !["active", "disabled"].includes(pending.status)) {
       throw new AdminApiError("用户状态操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminApiError("请填写至少三个字符的操作理由");
+    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userStatus(pending.userId), {
       method: "POST",
       body: JSON.stringify({ status: pending.status, reason }),
@@ -4106,19 +4322,19 @@ $("admin-user-media-quota-form").addEventListener("submit", (event) => {
       throw new AdminApiError("媒体额度操作已经失效，请重新打开用户详情");
     }
     if (!Number.isSafeInteger(quotaMib) || quotaMib < 1) {
-      throw new AdminApiError("请输入有效的整数兆字节额度");
+      throw new AdminInputError("请输入有效的整数兆字节额度", $("admin-user-media-quota-mib"));
     }
     const quotaBytes = quotaMib * ADMIN_MEBIBYTE;
     if (!Number.isSafeInteger(quotaBytes)) {
-      throw new AdminApiError("媒体额度数值过大");
+      throw new AdminInputError("媒体额度数值过大", $("admin-user-media-quota-mib"));
     }
     if (quotaBytes < pending.reservedBytes) {
-      throw new AdminApiError("新额度不能低于当前已用空间与有效上传预留之和");
+      throw new AdminInputError("新额度不能低于当前已用空间与有效上传预留之和", $("admin-user-media-quota-mib"));
     }
     if (pending.limitBytes > 0 && quotaBytes > pending.limitBytes) {
-      throw new AdminApiError("新额度不能超过系统媒体总额度");
+      throw new AdminInputError("新额度不能超过系统媒体总额度", $("admin-user-media-quota-mib"));
     }
-    if (reason.length < 3) throw new AdminApiError("请填写至少三个字符的操作理由");
+    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userMediaQuota(pending.userId), {
       method: "POST",
       body: JSON.stringify({ quota_bytes: quotaBytes, reason }),
@@ -4148,8 +4364,9 @@ $("admin-user-login-form").addEventListener("submit", (event) => {
   void withPending(button, async () => {
     const phone = $("admin-user-login-phone").value.trim();
     const reason = $("admin-user-login-reason").value.trim();
-    if (!phone) throw new AdminApiError("请输入手机号");
-    if (reason.length < 3) throw new AdminApiError("请填写至少三个字符的操作理由");
+    if (!phone) throw new AdminInputError("请输入手机号", $("admin-user-login-phone"));
+    if (phone.length < 6) throw new AdminInputError("请输入完整手机号", $("admin-user-login-phone"));
+    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userLogin, {
       method: "POST",
       body: JSON.stringify({ phone, reason }),
@@ -4176,7 +4393,7 @@ $("admin-match-pool-online-list-form").addEventListener("submit", (event) => {
     if (!pending?.userId || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("非匹配主动私信授权操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminApiError("请填写至少三个字符的操作理由");
+    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userMatchPoolOnlineList(pending.userId), {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled, reason }),
@@ -4208,7 +4425,7 @@ $("admin-nearby-custom-city-form").addEventListener("submit", (event) => {
     if (!pending?.userId || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("自定义城市筛选授权操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminApiError("请填写至少三个字符的操作理由");
+    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userNearbyCustomCity(pending.userId), {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled, reason }),
@@ -4239,7 +4456,7 @@ $("admin-byok-model-runner-global-form").addEventListener("submit", (event) => {
     if (!pending || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("BYOK 模型运行器全局开关操作已经失效，请重新打开确认窗口");
     }
-    if (reason.length < 3) throw new AdminApiError("请填写至少三个字符的操作理由");
+    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.byokModelRunner, {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled, reason }),
@@ -4287,7 +4504,7 @@ $("admin-byok-account-actions-global-form").addEventListener("submit", (event) =
     if (!pending || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("模型账号动作执行全局开关操作已经失效，请重新打开确认窗口");
     }
-    if (reason.length < 3) throw new AdminApiError("请填写至少三个字符的操作理由");
+    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.byokAccountActions, {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled, reason }),
@@ -4336,7 +4553,7 @@ $("admin-byok-autonomous-agent-global-form").addEventListener("submit", (event) 
     if (!pending || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("无人值守运营 Agent 全局开关操作已经失效，请重新打开确认窗口");
     }
-    if (reason.length < 3) throw new AdminApiError("请填写至少三个字符的操作理由");
+    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.byokAutonomousAgent, {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled, reason }),
@@ -4383,7 +4600,7 @@ $("admin-user-byok-model-runner-form").addEventListener("submit", (event) => {
     if (!pending?.userId || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("BYOK 模型运行器授权操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminApiError("请填写至少三个字符的操作理由");
+    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userByokModelRunner(pending.userId), {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled, reason }),
@@ -4427,7 +4644,7 @@ $("admin-user-byok-account-actions-form").addEventListener("submit", (event) => 
     if (!pending?.userId || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("模型账号动作执行授权操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminApiError("请填写至少三个字符的操作理由");
+    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userByokAccountActions(pending.userId), {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled, reason }),
@@ -4473,7 +4690,7 @@ $("admin-user-byok-autonomous-agent-form").addEventListener("submit", (event) =>
     if (!pending?.userId || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("无人值守运营 Agent 授权操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminApiError("请填写至少三个字符的操作理由");
+    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userByokAutonomousAgent(pending.userId), {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled, reason }),
@@ -4567,7 +4784,7 @@ $("admin-totp-copy-uri").addEventListener("click", (event) => {
 
 $("admin-totp-confirm-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  const button = event.submitter;
+  const button = event.submitter || event.currentTarget.querySelector('button[type="submit"]');
   void withPending(button, async () => {
     try {
       const code = $("admin-totp-confirm-code").value.trim();
@@ -4627,9 +4844,9 @@ $("admin-unlock-form").addEventListener("submit", (event) => {
       const totpCode = $("admin-unlock-totp").value.trim();
       const reason = $("admin-unlock-reason").value.trim();
       $("admin-unlock-message").textContent = "";
-      if (!password || !/^\d{6}$/.test(totpCode) || !reason) {
-        throw new AdminApiError("请完整填写管理员密码、身份验证器验证码和查看理由");
-      }
+      if (!password) throw new AdminInputError("请输入管理员密码", $("admin-unlock-password"));
+      if (!/^\d{6}$/.test(totpCode)) throw new AdminInputError("请输入六位身份验证器验证码", $("admin-unlock-totp"));
+      if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的查看理由", $("admin-unlock-reason"));
       const pendingUserId = ADMIN_STATE.pendingCredentialUserId;
       const pendingRawResponse = ADMIN_STATE.pendingRawResponse;
       const data = await adminApi(ADMIN_ENDPOINTS.credentialUnlock, {
@@ -4670,12 +4887,29 @@ $("admin-media-dialog").addEventListener("cancel", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && ADMIN_STATE.sidebarOpen) closeCompactNavigation();
+  if (!ADMIN_STATE.sidebarOpen) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeCompactNavigation();
+  } else if (event.key === "Tab") {
+    const buttons = $("admin-sidebar").querySelectorAll("button");
+    const first = buttons[0];
+    const last = buttons[buttons.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
 });
 
 const handleNavigationViewportChange = () => {
+  const focusInDrawer = $("admin-sidebar").contains(document.activeElement);
   ADMIN_STATE.sidebarOpen = false;
   applyNavigationState();
+  if (focusInDrawer) $("admin-sidebar-toggle").focus({ preventScroll: true });
 };
 if (typeof ADMIN_COMPACT_NAV_QUERY.addEventListener === "function") {
   ADMIN_COMPACT_NAV_QUERY.addEventListener("change", handleNavigationViewportChange);

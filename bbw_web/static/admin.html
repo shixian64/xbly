@@ -9,7 +9,7 @@
   <meta http-equiv="Cache-Control" content="no-store" />
   <title>XBLY 管理工作台</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/admin.css?v=20260724-admin-clarity-v7" />
+  <link rel="stylesheet" href="/static/admin.css?v=a630ad889c9d0481" />
 </head>
 <body>
   <a class="admin-skip-link" href="#admin-content">跳到主要内容</a>
@@ -20,8 +20,8 @@
     <div class="admin-login-frame">
       <section class="admin-login-intro" aria-labelledby="admin-login-intro-title">
         <p class="admin-eyebrow">XBLY 管理工作台</p>
-        <h1 id="admin-login-intro-title">让关键管理信息更清晰、更完整</h1>
-        <p>统一掌握用户、邀请、数据资产、审计记录与系统安全状态，在一个工作台完成日常治理。</p>
+        <h1 id="admin-login-intro-title">系统管理</h1>
+        <p>查看运行状态，管理用户和邀请码，追溯关键操作。</p>
         <div class="admin-login-capabilities" aria-label="管理能力">
           <span>用户全景数据</span>
           <span>邀请与准入管理</span>
@@ -32,17 +32,17 @@
       <section class="admin-login-card" aria-labelledby="admin-login-title">
         <header>
           <p class="admin-eyebrow">受限访问</p>
-          <h2 id="admin-login-title">登录系统管理</h2>
+          <h2 id="admin-login-title">管理员登录</h2>
           <p>仅限授权管理员使用。登录、数据查看和敏感操作都会写入审计日志。</p>
         </header>
         <form id="admin-login-form" class="admin-form" method="post" action="/admin" novalidate>
           <div class="admin-field">
             <label for="admin-username">管理员账号</label>
-            <input id="admin-username" name="username" type="text" autocomplete="username" maxlength="80" required />
+            <input id="admin-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" enterkeyhint="next" minlength="3" maxlength="80" required />
           </div>
           <div class="admin-field">
             <label for="admin-password">管理员密码</label>
-            <input id="admin-password" name="password" type="password" autocomplete="current-password" maxlength="1024" required />
+            <input id="admin-password" name="password" type="password" autocomplete="current-password" enterkeyhint="go" maxlength="1024" required />
           </div>
           <button id="admin-login-submit" class="admin-button admin-button-primary admin-button-full" type="submit">登录管理工作台</button>
           <p id="admin-login-message" class="admin-form-message" role="alert"></p>
@@ -56,13 +56,13 @@
       <div class="admin-topbar-leading">
         <button id="admin-sidebar-toggle" class="admin-button admin-button-secondary admin-navigation-toggle" type="button" aria-controls="admin-sidebar" aria-expanded="true">收起导航</button>
         <div class="admin-brand-copy">
-          <h1>XBLY 管理工作台</h1>
+          <h1>XBLY <span>管理工作台</span></h1>
           <p>系统管理</p>
         </div>
       </div>
       <form id="admin-global-search-form" class="admin-global-search" role="search" method="get" action="/admin">
         <label class="admin-visually-hidden" for="admin-global-search">全局搜索用户</label>
-        <input id="admin-global-search" name="search" type="search" maxlength="160" placeholder="搜索昵称、内部编号或上游编号" />
+        <input id="admin-global-search" name="search" type="search" maxlength="160" enterkeyhint="search" placeholder="昵称、内部编号或上游编号" />
         <button class="admin-button admin-button-primary" type="submit">搜索用户</button>
       </form>
       <div class="admin-topbar-session">
@@ -73,18 +73,19 @@
           <span id="admin-unlock-status" class="admin-unlock-status" hidden>敏感访问已锁定</span>
         </div>
         <div class="admin-topbar-actions">
-          <button id="admin-lock-sensitive" class="admin-button admin-button-secondary" type="button" hidden>锁定敏感访问</button>
-          <button id="admin-refresh" class="admin-button admin-button-secondary" type="button">刷新数据</button>
-          <button id="admin-logout" class="admin-button admin-button-danger" type="button">退出登录</button>
+          <button id="admin-lock-sensitive" class="admin-button admin-button-secondary" type="button" aria-label="锁定敏感访问" hidden>锁定<span>敏感访问</span></button>
+          <button id="admin-refresh" class="admin-button admin-button-secondary" type="button" aria-label="刷新数据">刷新<span>数据</span></button>
+          <button id="admin-logout" class="admin-button admin-button-danger" type="button" aria-label="退出登录">退出<span>登录</span></button>
         </div>
       </div>
     </header>
 
     <div class="admin-layout">
-      <button id="admin-sidebar-backdrop" class="admin-sidebar-backdrop" type="button" aria-label="关闭管理导航" hidden><span class="admin-visually-hidden">关闭管理导航</span></button>
+      <button id="admin-sidebar-backdrop" class="admin-sidebar-backdrop" type="button" aria-hidden="true" tabindex="-1" hidden></button>
       <aside id="admin-sidebar" class="admin-sidebar" aria-label="管理功能">
         <div class="admin-sidebar-heading">
           <strong>管理功能</strong>
+          <button id="admin-sidebar-close" class="admin-button admin-button-secondary" type="button" aria-label="关闭管理导航">关闭</button>
         </div>
         <nav id="admin-navigation" class="admin-navigation">
           <div class="admin-navigation-group">
@@ -113,7 +114,7 @@
 
       <main id="admin-content" class="admin-content" tabindex="-1">
         <div class="admin-context-bar" aria-label="数据状态">
-          <p id="admin-page-updated">数据尚未刷新</p>
+          <p id="admin-page-updated" role="status" aria-atomic="true">数据尚未刷新</p>
         </div>
         <section id="admin-view-overview" class="admin-view" data-view="overview" aria-labelledby="admin-overview-title">
           <header class="admin-section-header">
@@ -468,7 +469,7 @@
       </div>
       <div class="admin-field">
         <label for="admin-unlock-reason">查看理由</label>
-        <textarea id="admin-unlock-reason" name="reason" rows="3" maxlength="500" required></textarea>
+        <textarea id="admin-unlock-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
       </div>
       <p id="admin-unlock-message" class="admin-form-message" role="alert"></p>
       <div class="admin-dialog-actions">
@@ -601,7 +602,7 @@
       </header>
       <div class="admin-field">
         <label for="admin-user-login-phone">手机号</label>
-        <input id="admin-user-login-phone" name="phone" type="tel" inputmode="tel" autocomplete="off" maxlength="32" required>
+        <input id="admin-user-login-phone" name="phone" type="tel" inputmode="tel" autocomplete="off" minlength="6" maxlength="32" required>
       </div>
       <div class="admin-field">
         <label for="admin-user-login-reason">操作理由</label>
@@ -699,6 +700,6 @@
     </form>
   </dialog>
 
-  <script src="/static/admin.js?v=39bed52c264d06be"></script>
+  <script src="/static/admin.js?v=a5c8fd8796df71f0"></script>
 </body>
 </html>
