@@ -30,8 +30,15 @@ def live_messages(*, user, identity, persistence, cursor: str = '') -> tuple[int
     try:
         # Do not widen messaging permission when the provider is degraded.
         # Complete owner-bound block snapshots must already exist.
-        if persistence.trusted_message_block_snapshot(identity) is None:
+        block_snapshot = persistence.trusted_message_block_snapshot(identity)
+        if block_snapshot is None:
             return failure('MESSAGE_POLICY_NOT_READY', '私聊安全策略尚未就绪')
+        blocked_peers = {
+            str(uid or '').strip()
+            for key in ('blacklist', 'blacklisted_by')
+            for uid in (block_snapshot.get(key) or ())
+            if str(uid or '').strip()
+        }
         client = getattr(user.native, 'jd_chat', None)
         poll = getattr(client, 'poll_live', None)
         if not callable(poll):
@@ -40,6 +47,7 @@ def live_messages(*, user, identity, persistence, cursor: str = '') -> tuple[int
             batch = poll(cursor, limit=50)
             groups = defaultdict(list)
             allowed = {}
+            refresh_conversations = False
             for raw in batch.get('items', [])[:50]:
                 sender = str(raw.get('fromUserId') or '')
                 recipient = str(raw.get('toUserId') or '')
@@ -51,6 +59,13 @@ def live_messages(*, user, identity, persistence, cursor: str = '') -> tuple[int
                 if peer not in allowed:
                     allowed[peer] = persistence.can_message_peer(identity, peer)
                 if not allowed[peer]:
+                    # A first-time incoming C2C frame from a non-blacklisted sender
+                    # is never exposed directly before /api/im/conversations verifies
+                    # and grants the upstream conversation, but hinting the browser
+                    # to refresh its conversation summary immediately eliminates the
+                    # 25-60s polling delay without leaking sender identity or text.
+                    if sender == peer and peer not in blocked_peers:
+                        refresh_conversations = True
                     continue
                 groups[peer].append(raw)
             envelopes = []
@@ -70,6 +85,7 @@ def live_messages(*, user, identity, persistence, cursor: str = '') -> tuple[int
                 'cursor': str(batch.get('cursor') or ''),
                 'connected': batch.get('connected') is True,
                 'gap': batch.get('gap') is True, 'has_more': batch.get('has_more') is True,
+                'refresh_conversations': refresh_conversations,
                 'history_complete': False,
             }
     except Exception:

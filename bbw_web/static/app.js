@@ -299,6 +299,7 @@ const S = {
   pendingChatScrollUnread: new Map(),
   incomingNoticePeer: "",
   incomingNoticeTimer: null,
+  incomingNotifiedWatermarks: new Map(),
   networkWasOffline: false,
   profileSeq: 0,
   profileController: null,
@@ -319,6 +320,7 @@ const S = {
   jdLiveConnected: false,
   jdLiveGap: false,
   jdLiveGeneration: 0,
+  jdLivePolicyRefreshAt: 0,
   imConnected: false,
   imMode: "", // "sdk" | "rest" | ""
   imConnecting: false,
@@ -1258,11 +1260,14 @@ function dismissIncomingMessageNotice({ peer = "" } = {}) {
   return true;
 }
 
-function notifyIncomingMessage({ peer, name = "", preview = "" } = {}) {
+function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0 } = {}) {
   const target = String(peer || "").trim();
   if (!S.authenticated || !target || isVisibleActiveConversation(target)) return false;
   const notice = $("message-notice");
   if (!notice) return false;
+  const prevWatermark = Number(S.incomingNotifiedWatermarks?.get?.(target) || 0);
+  const nextWatermark = Math.max(prevWatermark, Number(timestamp || 0) || Date.now());
+  S.incomingNotifiedWatermarks?.set?.(target, nextWatermark);
   const conversation = S.conversations.find((item) => conversationPeer(item) === target) || {};
   const cachedDisplay = conversationDisplayName(applyCachedConversationProfile(conversation));
   const cleanName =
@@ -3796,13 +3801,72 @@ function refreshConversationSummary({ force = false } = {}) {
       ) {
         S.conversationAuthorityProvider = "jd-chat";
       }
+      const hadPriorRefresh = S.conversationLastRefreshAt > 0;
+      const prevUnreadByPeer = new Map();
+      const prevTimestampByPeer = new Map();
+      S.conversations.forEach((item) => {
+        const peer = conversationPeer(item);
+        if (!peer) return;
+        prevUnreadByPeer.set(peer, conversationUnreadCount(item));
+        prevTimestampByPeer.set(peer, conversationTimestamp(item));
+      });
       S.conversationLastRefreshAt = Date.now();
       S.conversationNextRefreshAt = 0;
-      return applyConversationSummaries(rows, {
+      const merged = applyConversationSummaries(rows, {
         authority: "live",
         observedAt: Date.now(),
         broadcast: true,
       });
+      if (!hadPriorRefresh) {
+        merged.forEach((item) => {
+          const peer = conversationPeer(item);
+          if (peer && conversationUnreadCount(item) > 0) {
+            S.incomingNotifiedWatermarks?.set?.(peer, Math.max(
+              Number(S.incomingNotifiedWatermarks?.get?.(peer) || 0),
+              conversationTimestamp(item) || Date.now()
+            ));
+          }
+        });
+      } else {
+        let newestCandidate = null;
+        merged.forEach((item) => {
+          const peer = conversationPeer(item);
+          const unread = conversationUnreadCount(item);
+          const ts = conversationTimestamp(item);
+          const prevUnread = Number(prevUnreadByPeer.get(peer) || 0);
+          const prevWatermark = Math.max(
+            Number(prevTimestampByPeer.get(peer) || 0),
+            Number(S.incomingNotifiedWatermarks?.get?.(peer) || 0)
+          );
+          if (
+            !peer ||
+            unread <= prevUnread ||
+            isVisibleActiveConversation(peer) ||
+            (prevWatermark > 0 && ts > 0 && ts <= prevWatermark) ||
+            (prevWatermark > 0 && ts <= 0)
+          ) {
+            return;
+          }
+          if (!newestCandidate || ts >= newestCandidate.ts) {
+            const display = applyCachedConversationProfile(item);
+            newestCandidate = {
+              peer,
+              name: conversationDisplayName(display),
+              preview: conversationPreview(display),
+              ts,
+            };
+          }
+        });
+        if (newestCandidate) {
+          notifyIncomingMessage({
+            peer: newestCandidate.peer,
+            name: newestCandidate.name,
+            preview: newestCandidate.preview,
+            timestamp: newestCandidate.ts,
+          });
+        }
+      }
+      return merged;
     })
     .catch((error) => {
       if (S.conversationRefreshPromise !== task || error?.name === "AbortError" ||
@@ -3831,7 +3895,9 @@ function resetJdLiveMessages() {
   S.jdLiveNextPollAt = 0;
   S.jdLiveConnected = false;
   S.jdLiveGap = false;
+  S.jdLivePolicyRefreshAt = 0;
   S.imHistoryGapPeers?.clear?.();
+  S.incomingNotifiedWatermarks?.clear?.();
 }
 
 function applyJdLiveMessages(rows) {
@@ -3897,6 +3963,7 @@ function applyJdLiveMessages(rows) {
               peer,
               name: String(conversation.nickname || ""),
               preview: String(entry.preview || entry.text || "发来一条新消息"),
+              timestamp: entryTimestamp,
             };
           }
         }
@@ -3974,6 +4041,20 @@ function pollJdLiveMessages({ force = false } = {}) {
         S.messageLastPeerSyncAt = 0;
         if (S.route === "msg" && S.activePeer && typeof loadConversationMessages === "function") {
           void loadConversationMessages(S.activePeer, { force: true });
+        }
+      }
+      if (
+        data.refresh_conversations === true &&
+        Date.now() - Number(S.jdLivePolicyRefreshAt || 0) >= 8000
+      ) {
+        S.jdLivePolicyRefreshAt = Date.now();
+        S.messageLastSummarySyncAt = 0;
+        if (typeof refreshConversationSummary === "function") {
+          void Promise.resolve(refreshConversationSummary({ force: true })).then(() => {
+            if (typeof refreshMessagePolicy === "function") void refreshMessagePolicy();
+          });
+        } else if (typeof refreshMessagePolicy === "function") {
+          void refreshMessagePolicy();
         }
       }
       S.jdLiveNextPollAt = Date.now() + (data.has_more ? 1000 : 5000);
@@ -20550,7 +20631,7 @@ function attachTimHandlers(chat, TIM, credential) {
         }
         const displayName = conversationDisplayName(applyCachedConversationProfile(conversation));
         const notificationName = sender.name || (conversationNameIsPlaceholder(displayName, peer) ? "对方" : displayName);
-        if (!notifyIncomingMessage({ peer, name: notificationName, preview })) {
+        if (!notifyIncomingMessage({ peer, name: notificationName, preview, timestamp: messageTimestampMs(entry) })) {
           toast(`收到 ${notificationName} 的新消息`);
         }
       }
@@ -24122,7 +24203,10 @@ window.addEventListener("focus", () => {
 });
 
 window.addEventListener("pageshow", (event) => {
-  if (event.persisted) syncVisualViewport();
+  if (event.persisted) {
+    resetMobileChatDocumentScroll();
+    syncVisualViewport();
+  }
   if (!event.persisted || !S.authenticated) return;
   try {
     if (S.imMode === "sdk" && S.chat && typeof S.chat.isReady === "function" && !S.chat.isReady()) {

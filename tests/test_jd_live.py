@@ -217,6 +217,19 @@ class LiveApiTests(unittest.TestCase):
         status, body = self.call()
         self.assertEqual(status, 200)
         self.assertEqual(body['items'], [])
+        self.assertTrue(body['refresh_conversations'])
+        self.persistence.archive_jd_live_messages.assert_not_called()
+
+    def test_blacklisted_peer_never_triggers_refresh_conversations_hint(self):
+        self.persistence.can_message_peer.return_value = False
+        self.persistence.trusted_message_block_snapshot.return_value = {
+            'blacklist': ['9'],
+            'blacklisted_by': [],
+        }
+        status, body = self.call()
+        self.assertEqual(status, 200)
+        self.assertEqual(body['items'], [])
+        self.assertFalse(body['refresh_conversations'])
         self.persistence.archive_jd_live_messages.assert_not_called()
 
     def test_foreign_pair_is_rejected_even_if_an_injected_adapter_returns_it(self):

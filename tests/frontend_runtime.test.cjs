@@ -649,6 +649,37 @@ test('JD live: sticky gap flag only triggers history backfill on reconnect or ep
   assert.equal(backfills.length, 2);
 });
 
+test('JD live: refresh_conversations hint immediately reconciles summary and message policy with throttle', async () => {
+  const h = jdLiveContext(async () => ({
+    ok: true,
+    data: {
+      ok: true,
+      connected: true,
+      cursor: '33333333333333333333333333333333:1',
+      refresh_conversations: true,
+      items: [],
+    },
+  }));
+  const steps = [];
+  h.context.refreshConversationSummary = (opts) => {
+    steps.push(['summary', Boolean(opts?.force)]);
+    return Promise.resolve([]);
+  };
+  h.context.refreshMessagePolicy = () => {
+    steps.push(['policy']);
+    return Promise.resolve(true);
+  };
+
+  await h.context.pollJdLiveMessages({ force: true });
+  await Promise.resolve();
+  assert.deepEqual(steps, [['summary', true], ['policy']]);
+
+  // Immediate follow-up poll within 8s cooldown does not spam summary/policy
+  await h.context.pollJdLiveMessages({ force: true });
+  await Promise.resolve();
+  assert.equal(steps.length, 2);
+});
+
 test('JD media and outgoing read state helpers normalize attachments and READ/SENT status', () => {
   const ctx = {
     parseJsonValue: value => {
