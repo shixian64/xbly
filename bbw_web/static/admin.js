@@ -556,16 +556,28 @@ function safeHttpUrl(value) {
 
 function clearToast() {
   clearTimeout(toast.timer);
+  toast.errorLockUntil = 0;
   $("admin-toast").hidden = true;
   $("admin-toast").textContent = "";
 }
 
 function toast(message, type = "info", duration = 3200) {
   const target = $("admin-toast");
+  if (!target) return;
+  const now = Date.now();
+  if (
+    type !== "error" &&
+    !target.hidden &&
+    target.dataset.type === "error" &&
+    Number(toast.errorLockUntil || 0) > now
+  ) {
+    return;
+  }
   target.textContent = String(message || "操作完成");
   target.dataset.type = type;
   target.setAttribute("role", type === "error" ? "alert" : "status");
   target.hidden = false;
+  toast.errorLockUntil = type === "error" ? now + Math.min(1800, duration) : 0;
   clearTimeout(toast.timer);
   toast.timer = setTimeout(clearToast, duration);
 }
@@ -678,7 +690,12 @@ async function adminApi(path, options = {}) {
     }
     if (error instanceof AdminApiError) throw error;
     if (error?.name === "AbortError") throw new AdminApiError("请求超时，请稍后重试");
-    if (error instanceof TypeError) throw new AdminApiError("网络连接失败，请稍后重试");
+    if (error instanceof TypeError) {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        throw new AdminApiError("当前处于离线状态，请检查网络连接后重试");
+      }
+      throw new AdminApiError("网络连接失败，请稍后重试");
+    }
     throw error;
   } finally {
     clearTimeout(timeoutId);
@@ -4932,6 +4949,17 @@ window.addEventListener("pagehide", () => {
 
 window.addEventListener("pageshow", (event) => {
   if (event.persisted && ADMIN_STATE.pageHidden) void restoreVisiblePage();
+});
+
+window.addEventListener("offline", () => {
+  if (!ADMIN_STATE.authenticated || ADMIN_STATE.pageHidden) return;
+  ADMIN_STATE.needsRefresh = true;
+  toast("网络连接已断开，管理操作可能失败", "warn", 4200);
+});
+
+window.addEventListener("online", () => {
+  if (!ADMIN_STATE.authenticated || ADMIN_STATE.pageHidden) return;
+  toast("网络连接已恢复", "success", 2400);
 });
 
 (async function bootAdmin() {

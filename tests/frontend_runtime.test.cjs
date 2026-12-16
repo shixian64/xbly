@@ -585,6 +585,31 @@ test('JD live: active conversation marks incoming live message read', () => {
   assert.equal(h.state.conversations[0].unread_count, 1);
 });
 
+test('JD live: incoming message notifies only after initial live cursor is established', () => {
+  const h = jdLiveContext();
+  const notices = [];
+  h.context.notifyIncomingMessage = payload => {
+    notices.push(payload);
+    return true;
+  };
+  h.state.activePeer = '';
+  h.state.jdLiveCursor = '';
+  h.context.applyJdLiveMessages([liveMessage({ id: 'jd-cold-1', message_id: 'jd-cold-1', text: 'Cold replay' })]);
+  assert.equal(notices.length, 0);
+
+  h.state.jdLiveCursor = 'cursor-1';
+  h.context.applyJdLiveMessages([liveMessage({ id: 'jd-live-2', message_id: 'jd-live-2', text: 'Realtime hello' })]);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].peer, '9');
+  assert.equal(notices[0].preview, 'Realtime hello');
+
+  // Replaying the same message or receiving on the visible active conversation must not re-notify
+  h.context.applyJdLiveMessages([liveMessage({ id: 'jd-live-2', message_id: 'jd-live-2', text: 'Realtime hello' })]);
+  h.state.activePeer = '9';
+  h.context.applyJdLiveMessages([liveMessage({ id: 'jd-live-3', message_id: 'jd-live-3', text: 'In active chat' })]);
+  assert.equal(notices.length, 1);
+});
+
 test('JD media and outgoing read state helpers normalize attachments and READ/SENT status', () => {
   const ctx = {
     parseJsonValue: value => {

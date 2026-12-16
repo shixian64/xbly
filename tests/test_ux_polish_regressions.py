@@ -223,6 +223,20 @@ process.exit(0);
         self.assertIn("@media (min-width: 1280px)", self.app_css)
         self.assertIn("font-size: 16px;", self.app_css)
 
+    def test_mobile_keyboard_isolation_read_labels_and_retry_ux_contracts(self) -> None:
+        self.assertIn("function resetMobileChatDocumentScroll(", self.app_js)
+        self.assertIn("function notifyIncomingMessage(", self.app_js)
+        self.assertIn("function syncChatJumpLatestUi(", self.app_js)
+        self.assertIn('data-action="moment-reload-comments"', self.app_js)
+        self.assertIn('data-action="retry-profile"', self.app_js)
+        self.assertIn('data-action="retry-conversation-list"', self.app_js)
+        self.assertIn(
+            ":root:not(.keyboard-visible) body.chat-conversation-open:not(.message-search-open) .page-root.message-route",
+            self.app_css,
+        )
+        self.assertIn(".chat-read-indicator {\n  display: none;", self.app_css)
+        self.assertIn(".chat-message-state.is-unread", self.app_css)
+
 
 if __name__ == "__main__":
     unittest.main()

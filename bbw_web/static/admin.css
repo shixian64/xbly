@@ -159,6 +159,10 @@ h3 {
   background: rgba(139, 43, 56, 0.97);
 }
 
+.admin-toast[data-type="warn"] {
+  background: rgba(154, 92, 24, 0.97);
+}
+
 .admin-toast[data-type="success"] {
   background: rgba(31, 102, 72, 0.97);
 }

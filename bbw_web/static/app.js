@@ -296,6 +296,10 @@ const S = {
   sdkMessageReadReceiptPending: new Set(),
   sdkMessageReadReceiptReported: new Set(),
   unreadTotal: 0,
+  pendingChatScrollUnread: new Map(),
+  incomingNoticePeer: "",
+  incomingNoticeTimer: null,
+  networkWasOffline: false,
   profileSeq: 0,
   profileController: null,
   chat: null,
@@ -567,6 +571,7 @@ function voiceCallAvailability() {
 
 let visualViewportSyncFrame = 0;
 let chatKeyboardViewportChecks = [];
+let chatKeyboardWasVisible = false;
 const CHAT_LOG_KEYBOARD_SETTLING_UNTIL = new WeakMap();
 let lastViewportHeight = 0;
 let lastViewportOffsetTop = 0;
@@ -580,6 +585,13 @@ let stableVisualViewportWidth = Math.max(
   Number(window.visualViewport?.width || window.innerWidth || 0)
 );
 
+function resetMobileChatDocumentScroll() {
+  if (!usesCoarsePointer() || S.route !== "msg" || !S.activePeer || S.messageSearchOpen) return false;
+  if ((window.scrollY || 0) <= 0 && (document.documentElement.scrollTop || 0) <= 0) return false;
+  window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+  return true;
+}
+
 function syncVisualViewport() {
   if (visualViewportSyncFrame) return;
   visualViewportSyncFrame = requestAnimationFrame(() => {
@@ -591,16 +603,12 @@ function syncVisualViewport() {
     // A transient zero rect is not an open viewport. Keep the last usable geometry.
     if (!Number.isFinite(viewportHeight) || viewportHeight <= 0) return;
     const viewportWidth = Math.max(0, Number(viewport?.width || window.innerWidth || 0));
-    const viewportOffsetTop = Math.max(0, Number(viewport?.offsetTop || 0));
-    const viewportPageTop = Math.max(0, Number.isFinite(viewport?.pageTop)
-      ? viewport.pageTop
-      : (window.scrollY || 0) + viewportOffsetTop);
     const composerFocused = document.activeElement?.matches?.("#im-text") === true;
     const typing = composerFocused || document.activeElement?.matches?.("#message-search-input, #message-search-date");
-    const chatLog = $("im-log");
-    const shouldMaintainChatBottom = Boolean(
-      chatLog && !S.messageSearchOpen && CHAT_LOG_BOTTOM_FOLLOW.get(chatLog) !== false &&
-        (composerFocused || chatLogShouldFollowBottom(chatLog))
+    const viewportOffsetTop = Math.max(0, Number(viewport?.offsetTop || 0));
+    const layoutViewportInset = Math.max(
+      0,
+      Number(window.innerHeight || 0) - viewportHeight - viewportOffsetTop
     );
     const viewportWidthChanged = Math.abs(viewportWidth - stableVisualViewportWidth) > 40;
 
@@ -610,6 +618,25 @@ function syncVisualViewport() {
     } else {
       stableVisualViewportHeight = Math.max(stableVisualViewportHeight, viewportHeight);
     }
+
+    const stableViewportInset = Math.max(0, stableVisualViewportHeight - viewportHeight);
+    const keyboardVisible =
+      usesCoarsePointer() && Boolean(typing) && Math.max(layoutViewportInset, stableViewportInset) > 120;
+    if (keyboardVisible) {
+      chatKeyboardWasVisible = true;
+    } else if (chatKeyboardWasVisible) {
+      chatKeyboardWasVisible = false;
+      if (!typing) resetMobileChatDocumentScroll();
+    }
+
+    const viewportPageTop = Math.max(0, Number.isFinite(viewport?.pageTop)
+      ? viewport.pageTop
+      : (window.scrollY || 0) + viewportOffsetTop);
+    const chatLog = $("im-log");
+    const shouldMaintainChatBottom = Boolean(
+      chatLog && !S.messageSearchOpen && CHAT_LOG_BOTTOM_FOLLOW.get(chatLog) !== false &&
+        (composerFocused || chatLogShouldFollowBottom(chatLog))
+    );
 
     const heightChanged = viewportHeight !== lastViewportHeight;
     const geometryChanged = heightChanged || viewportOffsetTop !== lastViewportOffsetTop ||
@@ -624,13 +651,6 @@ function syncVisualViewport() {
       style.setProperty("--app-viewport-page-top", `${viewportPageTop}px`);
     }
 
-    const layoutViewportInset = Math.max(
-      0,
-      Number(window.innerHeight || 0) - viewportHeight - viewportOffsetTop
-    );
-    const stableViewportInset = Math.max(0, stableVisualViewportHeight - viewportHeight);
-    const keyboardVisible =
-      usesCoarsePointer() && Boolean(typing) && Math.max(layoutViewportInset, stableViewportInset) > 120;
     const rootClasses = document.documentElement.classList;
     const keyboardChanged = keyboardVisible !== rootClasses.contains("keyboard-visible");
     if (chatLog && heightChanged && (keyboardVisible || rootClasses.contains("keyboard-visible"))) {
@@ -649,16 +669,23 @@ function syncVisualViewport() {
   });
 }
 
-function syncChatKeyboardTransition() {
+function syncChatKeyboardTransition({ closing = false } = {}) {
   chatKeyboardViewportChecks.forEach(clearTimeout);
   const log = $("im-log");
-  if (log) CHAT_LOG_KEYBOARD_SETTLING_UNTIL.set(log, Date.now() + 850);
+  if (log) CHAT_LOG_KEYBOARD_SETTLING_UNTIL.set(log, Date.now() + 1150);
+  if (closing && !document.activeElement?.matches?.("#im-text, #message-search-input, #message-search-date")) {
+    resetMobileChatDocumentScroll();
+  }
   syncVisualViewport();
-  // WKWebView can deliver viewport geometry after focus, with a late or missing event.
-  // Only sample during the short focus transition, never poll in the background.
-  chatKeyboardViewportChecks = [70, 170, 320, 500, 760].map((delay) =>
+  // WKWebView (especially iOS Edge/Chrome) can deliver viewport geometry well after focus/blur,
+  // sometimes with a delayed toolbar animation or missing resize event.
+  chatKeyboardViewportChecks = [70, 170, 320, 500, 760, 1100, 1500].map((delay) =>
     setTimeout(() => {
-      if (!document.hidden && S.route === "msg" && S.activePeer) syncVisualViewport();
+      if (document.hidden || S.route !== "msg") return;
+      if (closing && !document.activeElement?.matches?.("#im-text, #message-search-input, #message-search-date")) {
+        resetMobileChatDocumentScroll();
+      }
+      if (S.activePeer || S.messageSearchOpen) syncVisualViewport();
     }, delay)
   );
 }
@@ -668,6 +695,8 @@ function waitForVisualViewportRecovery(targetHeight, timeout = 650) {
   const expectedHeight = Math.max(0, Number(targetHeight || 0));
   const currentHeight = () => Number(viewport?.height || window.innerHeight || 0);
   if (!expectedHeight || currentHeight() >= expectedHeight - 80) {
+    resetMobileChatDocumentScroll();
+    syncVisualViewport();
     return Promise.resolve();
   }
   return new Promise((resolve) => {
@@ -679,6 +708,8 @@ function waitForVisualViewportRecovery(targetHeight, timeout = 650) {
       viewport?.removeEventListener("resize", check);
       window.removeEventListener("resize", check);
       if (timer) clearTimeout(timer);
+      resetMobileChatDocumentScroll();
+      syncVisualViewport();
       resolve();
     };
     const check = () => {
@@ -1078,9 +1109,70 @@ function imConnectionStatusText() {
   return localizedUiText(S.imLastError || "消息服务尚未连接");
 }
 
+function chatStatusBannerState() {
+  if (!S.authenticated || S.route !== "msg" || !S.activePeer) return null;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return {
+      text: "网络连接已断开，恢复后将自动同步消息",
+      actionLabel: "",
+      warn: true,
+    };
+  }
+  if (!S.imConnected && !S.jdLiveConnected && S.imLastError && !S.imConnecting) {
+    return {
+      text: localizedUiText(S.imLastError),
+      actionLabel: "重新同步",
+      warn: true,
+    };
+  }
+  if (S.jdLiveConnected && S.jdLiveGap) {
+    return {
+      text: "断线期间可能遗漏部分消息，可手动刷新补齐记录",
+      actionLabel: "刷新记录",
+      warn: true,
+    };
+  }
+  const active = activeConversation();
+  if (
+    S.imMessageLoadingPeers.has(String(S.activePeer || "")) &&
+    peerChatMessageEntries(S.activePeer).length > 0 &&
+    conversationUnreadCount(active) > 0
+  ) {
+    return {
+      text: "正在同步最新消息…",
+      actionLabel: "",
+      warn: false,
+    };
+  }
+  return null;
+}
+
+function chatStatusBannerHtml() {
+  const state = chatStatusBannerState();
+  return `<div class="chat-status-banner${state?.warn ? " is-warn" : ""}" data-chat-status-banner role="status"${
+    state ? "" : " hidden"
+  }><span>${esc(state?.text || "")}</span>${
+    state?.actionLabel
+      ? `<button type="button" data-action="reconnect-im">${esc(state.actionLabel)}</button>`
+      : `<button type="button" data-action="reconnect-im" hidden>重新同步</button>`
+  }</div>`;
+}
+
 function updateImConnectionStatus() {
   const status = document.getElementById("im-conn-status");
   if (status) status.textContent = imConnectionStatusText();
+  const banner = document.querySelector("[data-chat-status-banner]");
+  if (!banner) return;
+  const state = chatStatusBannerState();
+  banner.hidden = !state;
+  banner.classList.toggle("is-warn", Boolean(state?.warn));
+  const label = banner.querySelector("span");
+  if (label) label.textContent = state?.text || "";
+  const button = banner.querySelector("button");
+  if (button) {
+    button.hidden = !state?.actionLabel;
+    if (state?.actionLabel) button.textContent = state.actionLabel;
+  }
 }
 
 function setImConnectingUi(active, detail = "") {
@@ -1092,14 +1184,107 @@ function setImConnectingUi(active, detail = "") {
   if (sendButton && sendButton.dataset.pending !== "true") sendButton.disabled = S.imConnecting;
 }
 
+function hideToast() {
+  clearTimeout(toast._timer);
+  toast._timer = null;
+  toast._type = "";
+  const el = $("toast");
+  if (el) {
+    el.classList.add("hide");
+    el.classList.remove("error", "warn");
+  }
+  document.body?.classList?.remove("has-toast");
+  document.querySelectorAll(".dialog-toast").forEach((node) => node.remove());
+}
+
+function syncDialogToast(text, type) {
+  document.querySelectorAll(".dialog-toast").forEach((node) => node.remove());
+  const openDialogs = [...(document.querySelectorAll?.("dialog[open]") || [])];
+  const topDialog = openDialogs.at(-1);
+  if (!topDialog) return;
+  const layer = document.createElement("div");
+  layer.className = `dialog-toast${type === "error" ? " error" : type === "warn" ? " warn" : ""}`;
+  layer.setAttribute("role", type === "error" ? "alert" : "status");
+  layer.textContent = text;
+  layer.addEventListener("click", hideToast, { once: true });
+  topDialog.appendChild(layer);
+}
+
 function toast(message, type = "info", ms = 2600) {
   const el = $("toast");
+  if (!el) return;
+  const now = Date.now();
+  if (
+    type === "info" &&
+    toast._type === "error" &&
+    !el.classList.contains("hide") &&
+    now - Number(toast._errorShownAt || 0) < 1800
+  ) {
+    return;
+  }
   const fallback = type === "error" ? "操作失败，请稍后重试" : "操作完成";
-  el.textContent = localizedSystemText(message || fallback, fallback);
+  const resolvedText = localizedSystemText(message || fallback, fallback);
+  el.textContent = resolvedText;
+  el.setAttribute("role", type === "error" ? "alert" : "status");
   el.classList.toggle("error", type === "error");
+  el.classList.toggle("warn", type === "warn");
   el.classList.remove("hide");
+  document.body?.classList?.add("has-toast");
+  toast._type = type;
+  if (type === "error") toast._errorShownAt = now;
+  syncDialogToast(resolvedText, type);
   clearTimeout(toast._timer);
-  toast._timer = setTimeout(() => el.classList.add("hide"), ms);
+  toast._timer = setTimeout(hideToast, ms);
+}
+
+function dismissIncomingMessageNotice({ peer = "" } = {}) {
+  const target = String(peer || "").trim();
+  if (target && S.incomingNoticePeer && S.incomingNoticePeer !== target) return false;
+  clearTimeout(S.incomingNoticeTimer);
+  S.incomingNoticeTimer = null;
+  S.incomingNoticePeer = "";
+  const notice = $("message-notice");
+  if (notice) {
+    notice.classList.add("hide");
+    notice.replaceChildren();
+  }
+  return true;
+}
+
+function notifyIncomingMessage({ peer, name = "", preview = "" } = {}) {
+  const target = String(peer || "").trim();
+  if (!S.authenticated || !target || isVisibleActiveConversation(target)) return false;
+  const notice = $("message-notice");
+  if (!notice) return false;
+  const conversation = S.conversations.find((item) => conversationPeer(item) === target) || {};
+  const cachedDisplay = conversationDisplayName(applyCachedConversationProfile(conversation));
+  const cleanName =
+    (!conversationNameIsPlaceholder(name, target) && String(name || "").trim()) ||
+    (!conversationNameIsPlaceholder(cachedDisplay, target) && cachedDisplay) ||
+    "对方";
+  const cleanPreview = localizedUiText(String(preview || "发来一条新消息").replace(/\s+/g, " ").trim()).slice(0, 64) || "发来一条新消息";
+  S.incomingNoticePeer = target;
+  notice.innerHTML = `<div class="message-notice-copy"><strong>收到 ${esc(
+    cleanName
+  )} 的新消息</strong><span>${esc(
+    cleanPreview
+  )}</span></div><div class="message-notice-actions"><button type="button" class="btn primary small" data-action="open-message-notice" data-uid="${esc(
+    target
+  )}" data-name="${esc(
+    cleanName === "对方" ? "" : cleanName
+  )}">查看</button><button type="button" class="utility-btn" data-action="dismiss-message-notice" aria-label="关闭新消息提示">关闭</button></div>`;
+  notice.classList.remove("hide");
+  clearTimeout(S.incomingNoticeTimer);
+  S.incomingNoticeTimer = setTimeout(() => {
+    dismissIncomingMessageNotice({ peer: target });
+  }, 5200);
+  return true;
+}
+
+function updateDocumentUnreadTitle() {
+  if (typeof document === "undefined") return;
+  const unread = S.authenticated ? Math.max(0, Number(S.unreadTotal || 0)) : 0;
+  document.title = unread > 0 ? `(${unread > 99 ? "99+" : unread}) XBLY` : "XBLY";
 }
 
 function errorInfo(data, fallback = "请求未成功") {
@@ -1297,6 +1482,8 @@ async function api(path, options = {}) {
         }
       });
       showLogin(true, true);
+      if (typeof dismissIncomingMessageNotice === "function") dismissIncomingMessageNotice();
+      if (typeof updateDocumentUnreadTitle === "function") updateDocumentUnreadTitle();
       toast("登录已失效，请重新登录", "error");
       throw new AuthExpiredError("登录已失效");
     }
@@ -3641,8 +3828,10 @@ function resetJdLiveMessages() {
 
 function applyJdLiveMessages(rows) {
   const me = String(S.user?.uid || S.user?.id || "");
+  const hadLiveCursor = Boolean(S.jdLiveCursor);
   const changedPeers = new Set();
   const activeReadPeers = new Set();
+  let latestIncomingNotice = null;
   (Array.isArray(rows) ? rows : []).slice(0, 50).forEach((message) => {
     const sender = String(message?.from || "");
     const recipient = String(message?.to || "");
@@ -3695,6 +3884,13 @@ function applyJdLiveMessages(rows) {
           conversation.unread = conversation.unread_count;
           conversation.unread_observed_at = Date.now();
           conversation.unread_authoritative = true;
+          if (hadLiveCursor) {
+            latestIncomingNotice = {
+              peer,
+              name: String(conversation.nickname || ""),
+              preview: String(entry.preview || entry.text || "发来一条新消息"),
+            };
+          }
         }
       }
       updateConversationPreviewFromMessages(peer);
@@ -3719,6 +3915,9 @@ function applyJdLiveMessages(rows) {
     S.conversations.sort((a, b) => conversationTimestamp(b) - conversationTimestamp(a));
     recalculateUnreadTotal();
     refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+    if (latestIncomingNotice && typeof notifyIncomingMessage === "function") {
+      notifyIncomingMessage(latestIncomingNotice);
+    }
   }
 }
 
@@ -10034,6 +10233,14 @@ function chatMessageRowHtml(entry) {
         )}" title="${esc(revokeAction.title)}">${esc(revokeAction.label)}</button>`
       : ""
   }`;
+  const retryReasonText =
+    entry.delivery === "failed" && entry.retryError
+      ? localizedSystemText(entry.retryError, "")
+      : "";
+  const showRetryReason = Boolean(
+    retryReasonText && !["发送失败", "消息发送失败", "媒体发送失败"].includes(retryReasonText)
+  );
+  const showStateText = Boolean(state && !(state.className === "is-read" && readTime));
   const metaHtml = `${
     sentTime
       ? `<time class="chat-message-time"${sentTime.datetime ? ` datetime="${esc(sentTime.datetime)}"` : ""} title="${esc(
@@ -10046,7 +10253,9 @@ function chatMessageRowHtml(entry) {
           `消息已读时间：${readTime.title}`
         )}">已读 ${esc(readTime.label)}</time>`
       : ""
-  }${state && !state.indicator ? `<span class="chat-message-state ${esc(state.className)}">${esc(state.label)}</span>` : ""}${
+  }${showStateText ? `<span class="chat-message-state ${esc(state.className)}"${retryReasonText ? ` title="${esc(retryReasonText)}"` : ""}>${esc(state.label)}</span>` : ""}${
+    showRetryReason ? `<span class="chat-retry-reason" title="${esc(retryReasonText)}">${esc(retryReasonText)}</span>` : ""
+  }${
     canRetry
       ? `<button type="button" class="chat-message-action retry" data-action="retry-chat-message" data-message-id="${esc(
           entry.id
@@ -10090,11 +10299,11 @@ function chatLogHtml() {
     !S.imMessageLoadedPeers.has(S.activePeer) &&
     allEntries.every((entry) => entry.revoked)
   ) {
-    return `<div class="chat-line system">正在加载聊天记录…</div>`;
+    return `<div class="chat-line system is-loading" role="status">正在加载聊天记录…</div>`;
   }
   if (!allEntries.length) {
     if (S.activePeer && S.imMessageLoadingPeers.has(S.activePeer)) {
-      return `<div class="chat-line system">正在加载聊天记录…</div>`;
+      return `<div class="chat-line system is-loading" role="status">正在加载聊天记录…</div>`;
     }
     if (S.imMessageUnavailablePeers.has(activePeer)) {
       return `<div class="chat-line system"><span>聊天记录暂时无法加载</span><button type="button" class="btn secondary small" data-action="retry-chat-history">重新加载</button></div>`;
@@ -10485,9 +10694,28 @@ function cancelChatLogAutoScroll(log = $("im-log"), { preserveUserIntent = false
   return true;
 }
 
+function syncChatJumpLatestUi(log = $("im-log")) {
+  const button = document.querySelector("[data-chat-jump-latest]");
+  if (!button) return;
+  const peer = String(S.activePeer || "");
+  if (!peer || !log || chatLogIsNearBottom(log, 120)) {
+    if (peer) S.pendingChatScrollUnread.delete(peer);
+    button.hidden = true;
+    button.classList.remove("has-unread");
+    return;
+  }
+  const unread = Math.max(0, Number(S.pendingChatScrollUnread.get(peer) || 0));
+  button.hidden = false;
+  button.classList.toggle("has-unread", unread > 0);
+  button.textContent =
+    unread > 0 ? `有 ${unread > 99 ? "99+" : unread} 条新消息 · 查看最新` : "回到底部";
+}
+
 function scrollChatLogToBottom(log = $("im-log")) {
   if (!log) return;
   cancelChatLogScheduledScroll(log);
+  const peer = String(S.activePeer || "");
+  if (peer) S.pendingChatScrollUnread.delete(peer);
   const generation = Number(CHAT_LOG_AUTO_SCROLL_GENERATIONS.get(log) || 0) + 1;
   CHAT_LOG_AUTO_SCROLL_GENERATIONS.set(log, generation);
   CHAT_LOG_BOTTOM_FOLLOW.set(log, true);
@@ -10500,6 +10728,7 @@ function scrollChatLogToBottom(log = $("im-log")) {
     }
     log.scrollTop = log.scrollHeight;
     CHAT_LOG_LAST_SCROLL_TOP.set(log, Number(log.scrollTop || 0));
+    syncChatJumpLatestUi(log);
     return true;
   };
   scroll();
@@ -10591,7 +10820,15 @@ function addImMessage(text, type = "system", peer = "", meta = {}) {
   if (log && changed) {
     const shouldStickToBottom = type === "mine" || chatLogShouldFollowBottom(log);
     if (!renderChatMessageIncrementally(log, renderedEntry)) renderChatLog(log);
-    if (shouldStickToBottom) scrollChatLogToBottom(log);
+    if (shouldStickToBottom) {
+      scrollChatLogToBottom(log);
+    } else if (type !== "mine" && entry.peer && entry.peer === String(S.activePeer || "")) {
+      S.pendingChatScrollUnread.set(
+        entry.peer,
+        Number(S.pendingChatScrollUnread.get(entry.peer) || 0) + 1
+      );
+      syncChatJumpLatestUi(log);
+    }
   }
   return renderedEntry;
 }
@@ -10964,7 +11201,10 @@ async function loadConversationMessages(peer, { force = false } = {}) {
   const wasLoaded = S.imMessageLoadedPeers.has(target);
   const shouldLoadArchive = force || !S.imArchiveLoadedPeers.has(target);
   S.imMessageLoadingPeers.add(target);
-  if (!wasLoaded && S.activePeer === target) refreshChatLog();
+  if (S.activePeer === target) {
+    if (!wasLoaded) refreshChatLog();
+    updateImConnectionStatus();
+  }
   const me = String(S.user?.uid || S.user?.id || "");
   const tasks = [
     api(`/api/im/messages?peer=${encodeURIComponent(target)}`, { timeout: 8000 }).then(({ data, ok }) => {
@@ -11052,6 +11292,7 @@ async function loadConversationMessages(peer, { force = false } = {}) {
     if (sessionGeneration === S.sessionGeneration) {
       S.imMessageLoadingPeers.delete(target);
       if (!wasLoaded && S.activePeer === target) refreshChatLog();
+      if (S.activePeer === target) updateImConnectionStatus();
     }
   }
 }
@@ -11227,6 +11468,7 @@ function recalculateUnreadTotal() {
   );
   updateUnreadBadges();
   syncMessageReadAction();
+  updateDocumentUnreadTitle();
 }
 
 function activeConversation() {
@@ -11359,10 +11601,10 @@ function isSystemCustomerServicePeer(peer) {
 function conversationListHtml() {
   if (S.conversations.length) return S.conversations.map(conversationCard).join("");
   if (S.conversationNextRefreshAt) {
-    return `<div class="empty-state" role="status"><div><strong>聊天列表暂时无法加载</strong><span>稍后会自动重试</span></div></div>`;
+    return `<div class="empty-state" role="status"><div><strong>聊天列表暂时无法加载</strong><span>稍后会自动重试，也可以立即重新请求</span><button type="button" class="btn secondary small" data-action="retry-conversation-list">立即重试</button></div></div>`;
   }
   if (!S.conversationLastRefreshAt && (S.conversationRefreshPromise || S.conversationArchivePromise)) {
-    return `<div class="empty-state" role="status"><span>正在加载聊天列表…</span></div>`;
+    return `<div class="loading-state" role="status"><span>正在加载聊天列表…</span></div>`;
   }
   return `<div class="empty-state"><div><strong>还没有聊天记录</strong><span>可以从通讯录或身边的人开始一段对话</span><button type="button" class="btn soft small" data-action="social-open-tab" data-tab="friends">打开通讯录</button></div></div>`;
 }
@@ -12412,6 +12654,8 @@ function startConversationDeleteConfirmation(button) {
 
 function closeActiveConversationForRemoval() {
   if (!S.activePeer) return;
+  const previousPeer = String(S.activePeer || "");
+  S.pendingChatScrollUnread.delete(previousPeer);
   finishVoiceRecording(null, true);
   closeFlashViewer();
   closeChatMediaViewer();
@@ -12422,12 +12666,17 @@ function closeActiveConversationForRemoval() {
   restoreChatComposerDraft("");
   restoreChatMessageQuote("");
   S.activePeerName = "";
+  resetMobileChatDocumentScroll();
 }
 
 function closeActiveMessageConversation() {
+  const fromHistory = Boolean(arguments[0]?.fromHistory);
   if (!S.activePeer) return false;
   S.conversationListCollapsed = false;
   closeActiveConversationForRemoval();
+  if (!fromHistory && S.route === "msg" && history.state?.bbwChatSubstate === "peer") {
+    history.replaceState({ ...history.state, bbwChatSubstate: "list", peer: "" }, "", location.hash);
+  }
   refreshMessageConversationRegion({ refreshList: false });
   return true;
 }
@@ -13091,7 +13340,7 @@ function chatComposerHtml() {
             }">更多</button>`
           : ""
       }
-      <button type="submit" class="btn primary chat-send-button" title="按 Ctrl+回车发送" ${
+      <button type="submit" class="btn primary chat-send-button" title="按 Ctrl+回车 或 Cmd+回车 发送" ${
         S.imConnecting ? "disabled" : ""
       }>发送</button>
     </div>
@@ -13138,7 +13387,9 @@ function chatPaneHtml() {
   )}</p></div><div class="chat-head-actions"><button type="button" class="utility-btn" data-action="open-conversation-message-search" aria-label="查找聊天记录" title="查找聊天记录"><span>查找<span class="chat-action-detail">聊天记录</span></span></button><button type="button" class="utility-btn" data-action="export-chat-record" aria-label="导出聊天记录" title="导出聊天记录"><span>导出<span class="chat-action-detail">聊天记录</span></span></button><button type="button" class="utility-btn chat-profile" data-action="open-profile" data-uid="${esc(
     S.activePeer
   )}">资料</button></div></div>
+    ${chatStatusBannerHtml()}
     <div class="chat-log ui-scrollbar" id="im-log" aria-live="polite">${chatLogHtml()}</div>
+    <button type="button" class="chat-jump-latest" data-chat-jump-latest data-action="scroll-chat-bottom" hidden>回到底部</button>
     ${
       isSystemCustomerServicePeer(S.activePeer)
         ? '<div class="chat-readonly-notice">系统客服消息无需回复</div>'
@@ -13368,7 +13619,13 @@ function setChatComposerDraft(value) {
   return next;
 }
 
-function consumeSubmittedChatDraft(peer, submittedDraft, submittedDraftRevision, submittedPeerDraftRevision) {
+function consumeSubmittedChatDraft(
+  peer,
+  submittedDraft,
+  submittedDraftRevision,
+  submittedPeerDraftRevision,
+  { keepFocus = true } = {}
+) {
   const input = $("im-text");
   const draftUnchanged =
     String(S.activePeer || "") === peer &&
@@ -13391,7 +13648,7 @@ function consumeSubmittedChatDraft(peer, submittedDraft, submittedDraftRevision,
   if (input && clearVisibleDraft) {
     input.value = "";
     syncChatComposerInput(input);
-    input.focus({ preventScroll: true });
+    if (keepFocus) input.focus({ preventScroll: true });
   }
   return clearVisibleDraft;
 }
@@ -18963,7 +19220,10 @@ async function loadMoreProfileMoments(button) {
   const feed = $("profile-moment-feed");
   if (!uid || !/^\d+$/.test(page) || !section || !feed || section.dataset.uid !== uid) return;
   const params = new URLSearchParams({ uid, page });
-  const { data } = await api(`/api/moments/posts?${params.toString()}`);
+  const { data } = requireApiSuccess(
+    await api(`/api/moments/posts?${params.toString()}`),
+    "更多动态暂时无法加载"
+  );
   if (!button.isConnected || section.dataset.uid !== uid) return;
   requireProfileMomentsEnvelope(data, uid);
   const posts = itemsOf(data);
@@ -19013,12 +19273,26 @@ async function openProfile(uid, { chatOrigin = "" } = {}) {
   const [profileResult] = await Promise.allSettled(tasks);
   if (controller.signal.aborted || seq !== S.profileSeq) return;
   S.profileController = null;
+  const renderProfileRetryError = (reason) => {
+    const message = localizedSystemText(reason, "用户资料暂时无法加载");
+    body.innerHTML = `<div class="error-state"><div><strong>用户资料暂时没有加载成功</strong><span>${esc(
+      message
+    )}</span><button type="button" class="btn secondary small" data-action="retry-profile" data-uid="${esc(
+      target
+    )}"${chatOrigin ? ` data-chat-origin="${esc(chatOrigin)}"` : ""}>重新加载</button></div></div>`;
+  };
   if (profileResult.status !== "fulfilled") {
     if (profileResult.reason instanceof AuthExpiredError || profileResult.reason?.name === "AbortError") return;
-    body.innerHTML = errorState(profileResult.reason?.message || "资料读取失败");
+    renderProfileRetryError(profileResult.reason?.message || "资料读取失败");
     return;
   }
-  const data = profileResult.value.data;
+  let data;
+  try {
+    data = requireApiSuccess(profileResult.value, "用户资料暂时无法加载").data;
+  } catch (error) {
+    renderProfileRetryError(error?.message || "用户资料暂时无法加载");
+    return;
+  }
   const user = itemsOf(data)[0];
   if (!user) {
     const info = errorInfo(data, "未找到用户");
@@ -20243,7 +20517,9 @@ function attachTimHandlers(chat, TIM, credential) {
         }
         const displayName = conversationDisplayName(applyCachedConversationProfile(conversation));
         const notificationName = sender.name || (conversationNameIsPlaceholder(displayName, peer) ? "对方" : displayName);
-        toast(`收到 ${notificationName} 的新消息`);
+        if (!notifyIncomingMessage({ peer, name: notificationName, preview })) {
+          toast(`收到 ${notificationName} 的新消息`);
+        }
       }
       refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     });
@@ -21018,6 +21294,9 @@ async function logout({ notifyServer = true } = {}) {
     S.sdkMessageReadReceiptPending.clear();
     S.sdkMessageReadReceiptReported.clear();
     S.unreadTotal = 0;
+    S.pendingChatScrollUnread.clear();
+    dismissIncomingMessageNotice();
+    updateDocumentUnreadTitle();
     S.messageLastPolicySyncAt = 0;
     S.messageLastSummarySyncAt = 0;
     S.messageLastPeerSyncAt = 0;
@@ -21039,8 +21318,12 @@ async function loadMomentComments(card, { force = false } = {}) {
   if (!card) return;
   const panel = card.querySelector("[data-comment-panel]");
   if (!panel) return;
+  const toggleBtn = card.querySelector('[data-action="moment-toggle-comments"]');
   panel.classList.remove("hide");
+  toggleBtn?.setAttribute("aria-expanded", "true");
   if (panel.dataset.loaded === "1" && !force) return;
+  const seq = String(Number(panel.dataset.loadSeq || 0) + 1);
+  panel.dataset.loadSeq = seq;
   panel.innerHTML = loadingState("正在读取评论…");
   const params = new URLSearchParams({
     postid: card.dataset.postId || "",
@@ -21048,9 +21331,23 @@ async function loadMomentComments(card, { force = false } = {}) {
     hide_comment: card.dataset.hideComment || "0",
     page: "1",
   });
-  const { data } = await api(`/api/moments/comments?${params.toString()}`);
-  panel.innerHTML = momentCommentsHtml(data, card, card.dataset.commentForbid === "1");
-  panel.dataset.loaded = "1";
+  try {
+    const { data } = requireApiSuccess(
+      await api(`/api/moments/comments?${params.toString()}`),
+      "评论暂时无法加载"
+    );
+    if (!panel.isConnected || panel.dataset.loadSeq !== seq) return;
+    panel.innerHTML = momentCommentsHtml(data, card, card.dataset.commentForbid === "1");
+    panel.dataset.loaded = "1";
+  } catch (error) {
+    if (!panel.isConnected || panel.dataset.loadSeq !== seq) return;
+    if (error instanceof AuthExpiredError || error?.name === "AbortError") return;
+    delete panel.dataset.loaded;
+    const detail = localizedSystemText(error?.message || String(error), "请稍后重试");
+    panel.innerHTML = `<div class="error-state"><div><strong>评论暂时无法加载</strong><span>${esc(
+      detail
+    )}</span><button type="button" class="btn secondary small" data-action="moment-reload-comments">重新加载评论</button></div></div>`;
+  }
 }
 
 function momentCardForButton(button) {
@@ -21305,9 +21602,14 @@ async function handleAction(action, button) {
     const panel = card?.querySelector("[data-comment-panel]");
     if (panel && panel.dataset.loaded === "1" && !panel.classList.contains("hide")) {
       panel.classList.add("hide");
+      button.setAttribute("aria-expanded", "false");
       return;
     }
     await loadMomentComments(card);
+    return;
+  }
+  if (action === "moment-reload-comments") {
+    await loadMomentComments(momentCardForButton(button), { force: true });
     return;
   }
   if (action === "moment-like") {
@@ -21328,7 +21630,10 @@ async function handleAction(action, button) {
     const cursor = button.dataset.cursor || "";
     const params = new URLSearchParams(tab === "我的" ? { tab, page: cursor } : { tab, cursor });
     if (S.momentsSearch && tab !== "我的") params.set("search", S.momentsSearch);
-    const { data } = await api(`/api/moments/posts?${params.toString()}`);
+    const { data } = requireApiSuccess(
+      await api(`/api/moments/posts?${params.toString()}`),
+      "更多动态暂时无法加载"
+    );
     const fetchedPosts = itemsOf(data);
     const feed = $("moment-feed");
     if (!fetchedPosts.length) {
@@ -21468,7 +21773,7 @@ async function handleAction(action, button) {
     }
     return;
   }
-  if (action === "open-profile") {
+  if (action === "open-profile" || action === "retry-profile") {
     return openProfile(button.dataset.uid, {
       chatOrigin: button.dataset.chatOrigin || "",
     });
@@ -21555,6 +21860,36 @@ async function handleAction(action, button) {
     if (S.route === "msg" && S.activePeer && S.imMessageUnavailablePeers.has(S.activePeer)) {
       await loadConversationMessages(S.activePeer, { force: true });
     }
+    return;
+  }
+  if (action === "retry-conversation-list") {
+    S.conversationNextRefreshAt = 0;
+    refreshEmptyConversationState();
+    await Promise.allSettled([
+      refreshConversationSummary({ force: true }),
+      loadArchivedConversationSummary({ force: true }),
+    ]);
+    return;
+  }
+  if (action === "reconnect-im") {
+    S.jdLiveGap = false;
+    S.imNextReconnectAt = 0;
+    updateImConnectionStatus();
+    await Promise.allSettled([
+      runMessageSyncCycle({ force: true }),
+      S.activePeer ? loadConversationMessages(S.activePeer, { force: true }) : Promise.resolve(),
+    ]);
+    return;
+  }
+  if (action === "scroll-chat-bottom") {
+    const peer = String(S.activePeer || "");
+    if (peer) S.pendingChatScrollUnread.delete(peer);
+    scrollChatLogToBottom($("im-log"));
+    syncChatJumpLatestUi($("im-log"));
+    return;
+  }
+  if (action === "dismiss-message-notice") {
+    dismissIncomingMessageNotice();
     return;
   }
   if (action === "retry-chat-message") {
@@ -21805,6 +22140,11 @@ async function handleAction(action, button) {
     await jumpToMessageSearchResult(button.dataset.resultIndex);
     return;
   }
+  if (action === "open-message-notice") {
+    dismissIncomingMessageNotice();
+    button.dataset.chatOrigin = "conversation";
+    action = "open-chat";
+  }
   if (action === "open-chat" || action === "select-conversation") {
     const uid = String(button.dataset.uid || "").trim();
     if (!uid) throw new Error("缺少对方 UID");
@@ -21816,6 +22156,7 @@ async function handleAction(action, button) {
       toast("当前无法打开与该用户的私聊", "error", 4200);
       return;
     }
+    const hadActivePeer = Boolean(S.activePeer);
     if (uid !== S.activePeer) {
       S.imComposerPanel = "";
       setChatComposerDraft($("im-text")?.value ?? S.imComposerDraft);
@@ -21823,6 +22164,8 @@ async function handleAction(action, button) {
       finishVoiceRecording(null, true);
       closeFlashViewer();
     }
+    dismissIncomingMessageNotice({ peer: uid });
+    S.pendingChatScrollUnread.delete(uid);
     S.activePeer = uid;
     restoreChatComposerDraft(uid);
     restoreChatMessageQuote(uid);
@@ -21840,6 +22183,13 @@ async function handleAction(action, button) {
     if (S.route !== "msg") {
       go("msg", { force: true });
     } else {
+      const usesMobileSinglePane = window.matchMedia(
+        "(max-width: 640px), (max-height: 560px) and (max-width: 960px) and (any-pointer: coarse)"
+      ).matches;
+      if (usesMobileSinglePane && !hadActivePeer && history.state?.bbwChatSubstate !== "peer") {
+        history.pushState({ ...(history.state || {}), bbwChatSubstate: "peer", peer: uid }, "", location.hash);
+      }
+      resetMobileChatDocumentScroll();
       void loadConversationMessages(uid, { force: true });
       refreshMessageConversationRegion({
         focusComposer: action === "select-conversation" && !usesCoarsePointer(),
@@ -22644,6 +22994,7 @@ async function handleProductForm(form, submitter, submittedValues = null) {
   }
   if (kind === "im-send") {
     const peer = String(values.peer || S.activePeer || "").trim();
+    const composerWasFocused = document.activeElement?.matches?.("#im-text") === true;
     const submittedDraft = String(values.text || "");
     setChatComposerDraft(submittedDraft);
     const submittedDraftRevision = S.imComposerDraftRevision;
@@ -22652,7 +23003,12 @@ async function handleProductForm(form, submitter, submittedValues = null) {
       peer === String(S.activePeer || "") ? S.imQuote : S.imQuoteDrafts.get(peer)
     );
     const text = submittedDraft.trim();
-    if (!peer || !text) throw new Error("请输入对方 UID 和消息内容");
+    if (!peer) throw new Error("请先选择聊天对象");
+    if (!text) {
+      $("im-text")?.focus({ preventScroll: true });
+      toast("请输入消息内容", "info", 2000);
+      return;
+    }
     if (isSystemCustomerServicePeer(peer)) throw new Error("系统客服消息无需回复");
     const submittedConversation = S.conversations.find((item) => conversationPeer(item) === peer) || {};
     const submittedPeerName =
@@ -22673,7 +23029,9 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     scheduleChatAssistRefresh(peer, 900);
     S.chatAssistSuggestions.delete(peer);
     if (peer === String(S.activePeer || "")) refreshChatAgentAssistRegion();
-    consumeSubmittedChatDraft(peer, submittedDraft, submittedDraftRevision, submittedPeerDraftRevision);
+    consumeSubmittedChatDraft(peer, submittedDraft, submittedDraftRevision, submittedPeerDraftRevision, {
+      keepFocus: !usesCoarsePointer() || composerWasFocused,
+    });
     clearChatMessageQuote(peer);
     if (peer === String(S.activePeer || "")) document.querySelector(".chat-compose-quote")?.remove();
     return sendTask;
@@ -22807,6 +23165,8 @@ async function completeBrowserLogin(data) {
   S.imMessageOlderLoadingPeers.clear();
   S.imMessageHistoryExhaustedPeers.clear();
   S.imMessageArchiveCursors.clear();
+  S.pendingChatScrollUnread.clear();
+  dismissIncomingMessageNotice();
   resetMessageSearchState();
   S.imAudioSourceRefreshes.clear();
   S.imVoiceTranscriptLoading.clear();
@@ -23040,6 +23400,7 @@ document.addEventListener(
     if (currentTop <= 72) {
       void loadOlderConversationMessages(S.activePeer, log);
     }
+    syncChatJumpLatestUi(log);
   },
   { passive: true, capture: true }
 );
@@ -23056,8 +23417,20 @@ document.addEventListener("focusin", (event) => {
 });
 
 document.addEventListener("focusout", (event) => {
-  if (event.target?.matches?.("#im-text") && usesCoarsePointer()) syncChatKeyboardTransition();
-  else if (event.target?.matches?.("#message-search-input, #message-search-date")) setTimeout(syncVisualViewport, 0);
+  if (event.target?.matches?.("#im-text") && usesCoarsePointer()) {
+    syncChatKeyboardTransition({ closing: true });
+    setTimeout(() => {
+      if (!document.activeElement?.matches?.("#im-text, #message-search-input, #message-search-date")) {
+        resetMobileChatDocumentScroll();
+        syncVisualViewport();
+      }
+    }, 60);
+  } else if (event.target?.matches?.("#message-search-input, #message-search-date")) {
+    setTimeout(() => {
+      resetMobileChatDocumentScroll();
+      syncVisualViewport();
+    }, 0);
+  }
 });
 
 document.addEventListener("change", (event) => {
@@ -23391,7 +23764,7 @@ document.addEventListener("keydown", (event) => {
 document.addEventListener("keydown", (event) => {
   if (
     event.key !== "Enter" ||
-    !event.ctrlKey ||
+    (!event.ctrlKey && !event.metaKey) ||
     event.shiftKey ||
     event.altKey ||
     event.repeat ||
@@ -23576,6 +23949,30 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && $("sidebar").classList.contains("open")) closeDrawer(true);
 });
 
+$("toast")?.addEventListener("click", hideToast);
+document.addEventListener(
+  "close",
+  (event) => {
+    if (event.target?.matches?.("dialog")) {
+      event.target.querySelectorAll(".dialog-toast").forEach((node) => node.remove());
+    }
+  },
+  true
+);
+
+window.addEventListener("popstate", (event) => {
+  if (
+    S.authenticated &&
+    S.route === "msg" &&
+    hashRoute() === "msg" &&
+    S.activePeer &&
+    messageConversationUsesSinglePane() &&
+    event.state?.bbwChatSubstate !== "peer"
+  ) {
+    closeActiveMessageConversation({ fromHistory: true });
+  }
+});
+
 window.addEventListener("hashchange", () => {
   if (S.authenticated) void activateRoute(hashRoute());
 });
@@ -23595,9 +23992,23 @@ window.addEventListener(
 window.visualViewport?.addEventListener("resize", syncVisualViewport, { passive: true });
 window.visualViewport?.addEventListener("scroll", syncVisualViewport, { passive: true });
 
+window.addEventListener("offline", () => {
+  S.networkWasOffline = true;
+  updateImConnectionStatus();
+  if (S.authenticated && !document.hidden) {
+    toast("网络连接已断开，恢复后将自动同步", "warn", 3800);
+  }
+});
+
 window.addEventListener("online", () => {
+  const recoveredFromOffline = S.networkWasOffline;
+  S.networkWasOffline = false;
+  updateImConnectionStatus();
   if (S.authenticated) restorePendingFlashAcknowledgements();
   if (!S.authenticated || document.hidden) return;
+  if (recoveredFromOffline) {
+    toast("网络已恢复，正在同步最新消息", "info", 2400);
+  }
   S.failedAvatarUrls.clear();
   S.conversationAvatarRetryAt.clear();
   S.conversationFailedAvatarSources.forEach((_source, peer) => {

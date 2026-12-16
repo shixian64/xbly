@@ -68,7 +68,9 @@ class ClientLayoutTests(unittest.TestCase):
             if path == "/api/me":
                 payload["user"] = {"logged_in": not login, "nickname": "测试窗口", "uid": "88001"}
             elif path == "/api/im/message-policy":
-                payload.update(allowed_peers=["88002"], blocked_peers=[], match_peers=[])
+                payload.update(allowed_peers=["88002", "88099"], blocked_peers=[], match_peers=[])
+            elif path == "/api/profile/user":
+                payload["items"] = [{"id": "88002", "uid": "88002", "nickname": NAME}]
             elif path == "/api/im/conversations":
                 payload["items"] = [{
                     "peer_id": "88002", "uid": "88002", "nickname": NAME, "timestamp": now - 100,
@@ -442,6 +444,127 @@ class ClientLayoutTests(unittest.TestCase):
         page.wait_for_function("() => S.imMessageOlderLoadingPeers.size===0")
         page.evaluate("() => new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))")
         self.assert_composer_in_view(page, 250, 70)
+
+    def test_ios_keyboard_close_with_stale_viewport_metrics_never_leaves_top_blank_gap(self):
+        page, input = self.open_mobile_chat(393, 852)
+        page.add_style_tag(content="html {min-height: 1180px;}")
+        page.evaluate("window.scrollTo(0, 330)")
+        input.focus()
+        self.set_keyboard_metrics(page, 400, 20)
+        self.assert_composer_in_view(page, 400, 20)
+        # Simulate iOS Edge CWKWebView blurring the input without emitting a final
+        # visualViewport resize event, leaving visualViewport height/offsetTop stale.
+        page.evaluate("() => document.getElementById('im-text').blur()")
+        page.wait_for_function("""() => {
+          const root = document.querySelector('.page-root.message-route');
+          const rect = root.getBoundingClientRect();
+          return !document.documentElement.classList.contains('keyboard-visible') &&
+                 getComputedStyle(root).position === 'fixed' &&
+                 Math.abs(rect.top) < 2 &&
+                 Math.abs(rect.bottom - window.innerHeight) < 2 &&
+                 window.scrollY === 0;
+        }""")
+        composer_rect = input.bounding_box()
+        self.assertGreater(composer_rect["y"], 700)
+        self.assertLessEqual(composer_rect["y"] + composer_rect["height"], 852)
+
+    def test_outgoing_read_labels_jump_latest_pill_incoming_banner_and_mobile_back(self):
+        page, _ = self.open_mobile_chat(393, 750)
+        page.evaluate("""() => {
+          const now = Date.now();
+          addImMessage("已读消息测试", "mine", "88002", {
+            id: "out-read-1", peer: "88002", type: "mine", kind: "text",
+            text: "已读消息测试", timestamp: now - 3000, delivery: "sent",
+            peerRead: true, source: "tim", provider: "tim",
+          });
+          addImMessage("未读消息测试", "mine", "88002", {
+            id: "out-unread-2", peer: "88002", type: "mine", kind: "text",
+            text: "未读消息测试", timestamp: now - 2000, delivery: "sent",
+            peerRead: false, source: "tim", provider: "tim",
+          });
+          addImMessage("失败消息测试", "mine", "88002", {
+            id: "out-fail-3", peer: "88002", type: "mine", kind: "text",
+            text: "失败消息测试", timestamp: now - 1000, delivery: "failed",
+            retryError: "网络超时",
+          });
+        }""")
+        self.assertEqual(
+            page.locator('#im-log .chat-message-row.mine .chat-message-state.is-read').inner_text(),
+            "已读",
+        )
+        self.assertEqual(
+            page.locator('#im-log .chat-message-row.mine .chat-message-state.is-unread').inner_text(),
+            "未读",
+        )
+        self.assertIn(
+            "网络超时",
+            page.locator('#im-log .chat-message-row.mine .chat-retry-reason').inner_text(),
+        )
+        self.assertTrue(
+            page.locator("#im-log .chat-read-indicator").first.evaluate(
+                "el => getComputedStyle(el).display === 'none'"
+            )
+        )
+
+        # Scroll away from bottom -> floating jump pill appears and reflects new unread count
+        page.evaluate("""() => {
+          const log = document.getElementById('im-log');
+          log.scrollTop = 0;
+          log.dispatchEvent(new Event('scroll'));
+        }""")
+        pill = page.locator("[data-chat-jump-latest]")
+        pill.wait_for(state="visible")
+        self.assertEqual(pill.inner_text(), "回到底部")
+        page.evaluate("""() => {
+          S.pendingChatScrollUnread.set('88002', 2);
+          syncChatJumpLatestUi(document.getElementById('im-log'));
+        }""")
+        self.assertIn("2 条新消息", pill.inner_text())
+        pill.click()
+        page.wait_for_function("() => document.querySelector('[data-chat-jump-latest]')?.hidden === true")
+
+        # Incoming message notice from another peer & unread title badge
+        page.evaluate("""() => {
+          const conv = ensureConversationForPeer('88099', { name: '远方好友' });
+          conv.unread_count = 3;
+          recalculateUnreadTotal();
+          notifyIncomingMessage({ peer: '88099', name: '远方好友', preview: '晚上一起散步吗' });
+        }""")
+        self.assertEqual(page.title(), "(3) XBLY")
+        notice = page.locator("#message-notice")
+        self.assertFalse(notice.evaluate("el => el.classList.contains('hide')"))
+        self.assertIn("远方好友", notice.inner_text())
+        self.assertIn("晚上一起散步吗", notice.inner_text())
+        notice.locator('[data-action="open-message-notice"]').click()
+        page.wait_for_function("() => S.activePeer === '88099' && document.getElementById('message-notice').classList.contains('hide')")
+
+        # Browser Back on mobile single-pane chat returns to conversation list without leaving /#/msg
+        page.go_back()
+        page.wait_for_function("() => location.hash === '#/msg' && !S.activePeer && !document.body.classList.contains('chat-conversation-open')")
+
+    def test_profile_dialog_retry_and_top_layer_error_toast_priority(self):
+        failed = {"/api/profile/user"}
+        page = self.open_page(fail=failed)
+        page.locator(".conversation-card").first.click()
+        page.locator('[data-action="open-profile"]').first.click()
+        retry = page.locator('#profile-dialog [data-action="retry-profile"]')
+        retry.wait_for()
+        self.assertIn("用户资料暂时没有加载成功", page.locator("#profile-dialog-body").inner_text())
+
+        # Error toast projects inside open <dialog> top layer and resists immediate info overwrite
+        page.evaluate("""() => {
+          toast('资料读取异常，请稍后重试', 'error', 4000);
+          toast('后台静默同步完成', 'info', 2000);
+        }""")
+        dialog_toast = page.locator("#profile-dialog .dialog-toast.error")
+        dialog_toast.wait_for()
+        self.assertEqual(dialog_toast.get_attribute("role"), "alert")
+        self.assertIn("资料读取异常", dialog_toast.inner_text())
+
+        failed.clear()
+        retry.click()
+        page.locator("#profile-dialog-body").get_by_text(NAME, exact=True).first.wait_for()
+        self.assertEqual(page.locator('#profile-dialog [data-action="retry-profile"]').count(), 0)
 
 if __name__ == "__main__":
     unittest.main()
