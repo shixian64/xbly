@@ -449,6 +449,7 @@ function jdLiveContext(call) {
       text: raw.text, type: raw.from === me ? 'mine' : '', timestamp: raw.timestamp }),
     messagesReferToSameMessage: (a, b) => a.id === b.id || Boolean(a.client_message_id && a.client_message_id === b.client_message_id),
     isVisibleActiveConversation: peer => peer === state.activePeer,
+    markConversationRead: peer => state.readConversationPeers.set(peer, Date.now()),
     ensureConversationForPeer: peer => {
       let conversation = state.conversations.find(item => item.peer_id === peer);
       if (!conversation) { conversation = { peer_id: peer, unread_count: 0 }; state.conversations.push(conversation); }
@@ -470,7 +471,7 @@ function jdLiveContext(call) {
     refreshMessageConversationRegion: () => { refreshes++; }, updateImConnectionStatus: () => {},
   };
   vm.createContext(context);
-  vm.runInContext(['resetJdLiveMessages', 'applyJdLiveMessages', 'pollJdLiveMessages'].map(name => fn(app, name)).join('\n'), context);
+  vm.runInContext(['conversationUnreadAuthoritative', 'resetJdLiveMessages', 'applyJdLiveMessages', 'pollJdLiveMessages'].map(name => fn(app, name)).join('\n'), context);
   return { context, state, allowed, rendered, refreshes: () => refreshes };
 }
 function liveMessage(overrides = {}) {

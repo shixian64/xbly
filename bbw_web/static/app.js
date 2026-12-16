@@ -326,6 +326,7 @@ const S = {
   imPendingRevocations: new Map(),
   imMessageLoadingPeers: new Set(),
   imMessageLoadedPeers: new Set(),
+  imMessageUnavailablePeers: new Set(),
   imArchiveLoadedPeers: new Set(),
   imMessageOlderLoadingPeers: new Set(),
   imMessageHistoryExhaustedPeers: new Set(),
@@ -565,6 +566,8 @@ function voiceCallAvailability() {
 }
 
 let visualViewportSyncFrame = 0;
+let lastViewportHeight = 0;
+let lastViewportOffsetTop = 0;
 let stableVisualViewportHeight = Math.max(
   0,
   Number(window.visualViewport?.height || window.innerHeight || 0)
@@ -575,28 +578,35 @@ let stableVisualViewportWidth = Math.max(
 );
 
 function syncVisualViewport() {
-  if (visualViewportSyncFrame) cancelAnimationFrame(visualViewportSyncFrame);
+  if (visualViewportSyncFrame) return;
   visualViewportSyncFrame = requestAnimationFrame(() => {
     visualViewportSyncFrame = 0;
     const viewport = window.visualViewport;
+    // A pinch also resizes the visual viewport. Let the browser pan without reflowing the app.
+    if (viewport && Math.abs(viewport.scale - 1) > 0.01) return;
     const viewportHeight = Math.max(0, Number(viewport?.height || window.innerHeight || 0));
     const viewportWidth = Math.max(0, Number(viewport?.width || window.innerWidth || 0));
     const viewportOffsetTop = Math.max(0, Number(viewport?.offsetTop || 0));
     const composerFocused = document.activeElement?.matches?.("#im-text") === true;
+    const typing = composerFocused || document.activeElement?.matches?.("#message-search-input, #message-search-date");
     const chatLog = $("im-log");
     const shouldMaintainChatBottom = Boolean(
-      chatLog && (composerFocused || chatLogShouldFollowBottom(chatLog))
+      chatLog && !S.messageSearchOpen && CHAT_LOG_BOTTOM_FOLLOW.get(chatLog) !== false &&
+        (composerFocused || chatLogShouldFollowBottom(chatLog))
     );
     const viewportWidthChanged = Math.abs(viewportWidth - stableVisualViewportWidth) > 40;
 
-    if (viewportWidthChanged || !composerFocused) {
+    if (viewportWidthChanged || !typing) {
       stableVisualViewportHeight = viewportHeight;
       stableVisualViewportWidth = viewportWidth;
     } else {
       stableVisualViewportHeight = Math.max(stableVisualViewportHeight, viewportHeight);
     }
 
-    if (viewportHeight) {
+    const geometryChanged = viewportHeight !== lastViewportHeight || viewportOffsetTop !== lastViewportOffsetTop;
+    if (viewportHeight && geometryChanged) {
+      lastViewportHeight = viewportHeight;
+      lastViewportOffsetTop = viewportOffsetTop;
       document.documentElement.style.setProperty("--app-viewport-height", `${viewportHeight}px`);
       document.documentElement.style.setProperty("--app-viewport-offset-top", `${viewportOffsetTop}px`);
     }
@@ -607,15 +617,15 @@ function syncVisualViewport() {
     );
     const stableViewportInset = Math.max(0, stableVisualViewportHeight - viewportHeight);
     const keyboardVisible =
-      usesCoarsePointer() && composerFocused && Math.max(layoutViewportInset, stableViewportInset) > 120;
-    document.documentElement.classList.toggle("keyboard-visible", keyboardVisible);
+      usesCoarsePointer() && Boolean(typing) && Math.max(layoutViewportInset, stableViewportInset) > 120;
+    const rootClasses = document.documentElement.classList;
+    const keyboardChanged = keyboardVisible !== rootClasses.contains("keyboard-visible");
+    rootClasses.toggle("keyboard-visible", keyboardVisible);
+    if (!geometryChanged && !viewportWidthChanged && !keyboardChanged) return;
 
+    if (composerFocused && (keyboardChanged || viewportWidthChanged)) syncChatComposerInput();
     if (shouldMaintainChatBottom && S.route === "msg" && S.activePeer) {
-      requestAnimationFrame(() => {
-        if (composerFocused || chatLogShouldFollowBottom(chatLog)) {
-          scrollChatLogToBottom(chatLog);
-        }
-      });
+      scheduleChatLogBottomMaintenance(chatLog);
     }
   });
 }
@@ -2770,6 +2780,7 @@ function setLoginMode(mode) {
     const on = button.dataset.mode === S.loginMode;
     button.classList.toggle("on", on);
     button.setAttribute("aria-selected", String(on));
+    button.tabIndex = on ? 0 : -1;
   });
 }
 
@@ -3503,6 +3514,12 @@ async function hydrateStaleConversationPreviews() {
   return task;
 }
 
+function refreshEmptyConversationState() {
+  if (S.route !== "msg" || !S.authenticated || S.conversations.length) return;
+  const list = $("conversation-list");
+  if (list) renderConversationList(list);
+}
+
 function loadArchivedConversationSummary({ force = false } = {}) {
   const now = Date.now();
   if (S.conversationArchivePromise) return S.conversationArchivePromise;
@@ -3511,16 +3528,20 @@ function loadArchivedConversationSummary({ force = false } = {}) {
   }
   const showAllAtRequest = S.showAllConversations;
   const task = api(`/api/archive/conversations?limit=100${conversationSummaryQuery("&")}`, { timeout: 5000 })
-    .then(({ data }) => {
+    .then((result) => {
       if (showAllAtRequest !== S.showAllConversations) return S.conversations;
+      const { data } = requireApiSuccess(result, "归档列表暂时不可用");
       S.conversationArchiveLoadedAt = Date.now();
       return applyConversationSummaries(itemsOf(data), { authority: "archive" });
     })
     .catch(() => S.conversations)
     .finally(() => {
-      if (S.conversationArchivePromise === task) S.conversationArchivePromise = null;
+      if (S.conversationArchivePromise !== task) return;
+      S.conversationArchivePromise = null;
+      refreshEmptyConversationState();
     });
   S.conversationArchivePromise = task;
+  refreshEmptyConversationState();
   return task;
 }
 
@@ -3557,19 +3578,22 @@ function refreshConversationSummary({ force = false } = {}) {
       });
     })
     .catch((error) => {
-      if (showAllAtRequest !== S.showAllConversations) return S.conversations;
+      if (S.conversationRefreshPromise !== task || error?.name === "AbortError" ||
+          !S.authenticated || showAllAtRequest !== S.showAllConversations) return S.conversations;
       S.conversationNextRefreshAt = Date.now() + Math.max(
         CONVERSATION_REFRESH_ERROR_MS,
         Number(error?.retryAfterMs || 0)
       );
-      return S.conversations.length
-        ? S.conversations
-        : loadArchivedConversationSummary({ force: true });
+      // The sync cycle already requested the archive in parallel. Reuse that request or its TTL.
+      return S.conversations.length ? S.conversations : loadArchivedConversationSummary();
     })
     .finally(() => {
-      if (S.conversationRefreshPromise === task) S.conversationRefreshPromise = null;
+      if (S.conversationRefreshPromise !== task) return;
+      S.conversationRefreshPromise = null;
+      refreshEmptyConversationState();
     });
   S.conversationRefreshPromise = task;
+  refreshEmptyConversationState();
   return task;
 }
 
@@ -3866,14 +3890,51 @@ function syncMineTabUI(route = S.route) {
   if (panel) panel.setAttribute("aria-labelledby", `mine-tab-${route}`);
 }
 
-function centerActiveRelationshipTab() {
-  requestAnimationFrame(() => {
-    const tabs = root().querySelector(".relationship-tabs");
-    const active = tabs?.querySelector(".tab-chip.on");
-    if (!tabs || !active) return;
-    tabs.scrollLeft = Math.max(0, active.offsetLeft - (tabs.clientWidth - active.offsetWidth) / 2);
+// Keep the active tab in its own scroller, without scrolling the document or stealing focus.
+function revealTab(tab) {
+  const tabs = tab?.closest('[role="tablist"]');
+  if (!tabs?.clientWidth || tabs.scrollWidth <= tabs.clientWidth) return;
+  const bounds = tabs.getBoundingClientRect();
+  const box = tab.getBoundingClientRect();
+  if (box.left < bounds.left + 3 || box.right > bounds.right - 3) {
+    tabs.scrollLeft += box.left - bounds.left - (tabs.clientWidth - box.width) / 2;
+  }
+}
+
+let tabLayoutFrame = 0;
+function syncVisibleTabs() {
+  if (tabLayoutFrame) return;
+  tabLayoutFrame = requestAnimationFrame(() => {
+    tabLayoutFrame = 0;
+    root().querySelectorAll('[role="tablist"]').forEach((list) => {
+      const selected = list.querySelector('[role="tab"][aria-selected="true"]');
+      if (!selected) return;
+      list.querySelectorAll('[role="tab"]').forEach((item) => {
+        const index = item === selected ? 0 : -1;
+        if (item.tabIndex !== index) item.tabIndex = index;
+      });
+      revealTab(selected);
+    });
   });
 }
+
+// Manual activation: arrow keys move focus, Enter/Space use the existing action.
+document.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  const current = event.target.closest?.('[role="tab"]');
+  const list = current?.closest('[role="tablist"]');
+  if (!list) return;
+  const tabs = [...list.querySelectorAll('[role="tab"]:not(:disabled)')].filter((tab) => tab.getClientRects().length);
+  const index = tabs.indexOf(current);
+  if (index < 0) return;
+  const direction = event.key === "ArrowRight" ? 1 : -1;
+  const next = event.key === "Home" ? tabs[0]
+    : event.key === "End" ? tabs[tabs.length - 1] : tabs[(index + direction + tabs.length) % tabs.length];
+  event.preventDefault();
+  next.focus({ preventScroll: true });
+  revealTab(next);
+});
 
 function navigationMode() {
   if (!window.matchMedia("(max-width: 960px)").matches) return "side";
@@ -3899,6 +3960,7 @@ function applyNavigationAccessibility(mode = navigationMode()) {
 }
 
 function syncNavigationMode() {
+  syncVisibleTabs();
   const mode = navigationMode();
   if (mode !== "drawer") {
     $("sidebar").classList.remove("open");
@@ -4015,11 +4077,11 @@ async function switchMineTab(id, { force = false, replace = false, pageData = nu
   const previousRoute = S.route;
   const previousRouteKey = routeCacheKey(previousRoute);
   const previousPanelKey = minePanelCacheKey(previousRoute);
-  const previousPanelDom = {
+  const previousPanelDom = tabPanelReady(panel) ? {
     nodes: [...panel.childNodes],
     scrollTop: Number(panel.scrollTop || 0),
-  };
-  rememberPanelDomSnapshot(previousPanelKey, panel);
+  } : null;
+  leaveTabPanel(previousPanelKey, panel);
   discardCurrentRouteDomSnapshot();
   if (S.routeController) S.routeController.abort();
   const controller = new AbortController();
@@ -4030,6 +4092,7 @@ async function switchMineTab(id, { force = false, replace = false, pageData = nu
   document.body.classList.remove("message-route-active", "chat-conversation-open");
   syncNav();
   syncMineTabUI(target);
+  syncVisibleTabs();
   closeDrawer();
   closeProfileDialog();
 
@@ -4053,7 +4116,7 @@ async function switchMineTab(id, { force = false, replace = false, pageData = nu
     if (!force && cached.fresh) {
       rememberPanelDomSnapshot(panelKey, panel);
       rememberCurrentPageSnapshot(routeKey);
-      root().focus({ preventScroll: true });
+      if (!document.activeElement?.matches?.('[role="tab"]')) root().focus({ preventScroll: true });
       return;
     }
   } else {
@@ -4068,6 +4131,7 @@ async function switchMineTab(id, { force = false, replace = false, pageData = nu
     const html = await page(controller.signal, { force, data: pageData });
     if (controller.signal.aborted || seq !== S.routeSeq || S.route !== target) return;
     if (!panelDomRestored || cached?.html !== html) panel.innerHTML = html;
+    clearViewProgress(panel);
     rememberPanelSnapshot(panelKey, html);
     rememberPanelDomSnapshot(panelKey, panel);
     rememberCurrentPageSnapshot(routeKey);
@@ -4076,10 +4140,16 @@ async function switchMineTab(id, { force = false, replace = false, pageData = nu
   } catch (error) {
     if (error?.name === "AbortError" || seq !== S.routeSeq || S.route !== target) return;
     if (error instanceof AuthExpiredError) return;
+    clearViewProgress(panel);
     if (cached) {
       rememberPanelDomSnapshot(panelKey, panel);
       rememberCurrentPageSnapshot(routeKey);
       toast("页面已显示缓存内容，后台更新失败", "error", 3600);
+      return;
+    }
+    if (!previousPanelDom) {
+      // The interrupted tab had only a loading placeholder. Keep the current route retryable.
+      panel.innerHTML = errorState(error?.message || String(error), target);
       return;
     }
     S.route = previousRoute;
@@ -4088,13 +4158,12 @@ async function switchMineTab(id, { force = false, replace = false, pageData = nu
     rememberCurrentPageSnapshot(previousRouteKey);
     syncNav();
     syncMineTabUI(previousRoute);
+    syncVisibleTabs();
     history.replaceState(null, "", routeHash(previousRoute));
     toast(error?.message || "页面加载失败，请稍后重试", "error", 4200);
   } finally {
     if (seq === S.routeSeq) {
-      panel.classList.remove("is-loading");
-      panel.classList.remove("is-refreshing");
-      panel.removeAttribute("aria-busy");
+      clearViewProgress(panel);
     }
   }
 }
@@ -4167,6 +4236,7 @@ function rememberRouteDomSnapshot(key = S.routeDomKey) {
   }
   if (!page || !target || !page.childNodes.length) return;
   S.routeDomCache.delete(target);
+  if (page.querySelector('[role="tabpanel"][aria-busy="true"]')) return;
   S.routeDomCache.set(target, {
     nodes: [...page.childNodes],
     time: Date.now(),
@@ -4208,6 +4278,23 @@ function restoreRouteDomSnapshot(key, entry) {
     window.scrollTo({ top: Math.max(0, Number(entry.scrollY || 0)), behavior: "auto" });
   });
   return true;
+}
+
+function clearViewProgress(panel) {
+  panel?.classList.remove("is-loading", "is-refreshing");
+  panel?.removeAttribute("aria-busy");
+}
+
+function tabPanelReady(panel) {
+  return !panel.hasAttribute("aria-busy") && !panel.querySelector('[role="tabpanel"][aria-busy="true"]') &&
+    !panel.firstElementChild?.matches(".loading-state, .tab-panel-loading");
+}
+
+function leaveTabPanel(key, panel) {
+  // A fast return to a cached view must clear the previous request's progress
+  // immediately: its stale finally block is deliberately ignored.
+  if (tabPanelReady(panel)) rememberPanelDomSnapshot(key, panel);
+  clearViewProgress(panel);
 }
 
 function rememberPanelDomSnapshot(key, panel) {
@@ -4285,6 +4372,7 @@ function rememberCurrentPageSnapshot(key = routeCacheKey(S.route)) {
     clearViewCacheKey("agent");
     return;
   }
+  syncVisibleTabs();
   if (S.route !== "msg") {
     S.pageCache.set(key, { html: root().innerHTML, time: Date.now() });
     trimDomCache(S.pageCache, PAGE_CACHE_LIMIT);
@@ -4449,6 +4537,7 @@ async function activateRoute(id, { force = false } = {}) {
   const matchResultRevision = S.matchResultRevision;
   S.routeController = controller;
   S.route = target;
+  clearViewProgress(root());
   if (target !== "match" || S.matchTab !== "match") stopMatchStatusPolling();
   root().classList.toggle("message-route", target === "msg");
   document.body.classList.toggle("message-route-active", target === "msg");
@@ -4468,7 +4557,7 @@ async function activateRoute(id, { force = false } = {}) {
   if (routeDomRestored) {
     S.routeDomKey = cacheKey;
     root().focus({ preventScroll: true });
-    centerActiveRelationshipTab();
+    syncVisibleTabs();
     hydrateRenderedRoute(target, controller.signal, seq);
     void refreshVisiblePeerPresence();
     if (target === "msg") {
@@ -4505,7 +4594,7 @@ async function activateRoute(id, { force = false } = {}) {
     root().innerHTML = cached.html;
     S.routeDomKey = cacheKey;
     root().focus({ preventScroll: true });
-    centerActiveRelationshipTab();
+    syncVisibleTabs();
     hydrateRenderedRoute(target, controller.signal, seq);
     void refreshVisiblePeerPresence();
     if (!force && cached.fresh) {
@@ -4537,7 +4626,7 @@ async function activateRoute(id, { force = false } = {}) {
       }
     }
     root().focus({ preventScroll: true });
-    centerActiveRelationshipTab();
+    syncVisibleTabs();
     hydrateRenderedRoute(target, controller.signal, seq);
     if (target === "msg") {
       syncChatComposerInput();
@@ -4568,6 +4657,7 @@ async function activateRoute(id, { force = false } = {}) {
       errorState(error.message || String(error), target)
     );
     S.routeDomKey = cacheKey;
+    syncVisibleTabs();
     if (target !== "agent") rememberRouteDomSnapshot(cacheKey);
     if (S.authenticatedServicesPending) scheduleAuthenticatedServices(1000);
   } finally {
@@ -6304,7 +6394,10 @@ function renderHydratedConversationProfiles() {
     if (activeName && !conversationNameIsPlaceholder(activeName, S.activePeer)) {
       S.activePeerName = activeName;
       const heading = document.querySelector(".chat-head h2");
-      if (heading) heading.textContent = activeName;
+      if (heading) {
+        heading.textContent = activeName;
+        heading.title = activeName;
+      }
     }
     refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   }
@@ -9970,6 +10063,9 @@ function chatLogHtml() {
     if (S.activePeer && S.imMessageLoadingPeers.has(S.activePeer)) {
       return `<div class="chat-line system">正在加载聊天记录…</div>`;
     }
+    if (S.imMessageUnavailablePeers.has(activePeer)) {
+      return `<div class="chat-line system"><span>聊天记录暂时无法加载</span><button type="button" class="btn secondary small" data-action="retry-chat-history">重新加载</button></div>`;
+    }
     if (S.activePeer && S.imMessageLoadedPeers.has(S.activePeer)) {
       return `<div class="chat-line system">暂无历史消息</div>`;
     }
@@ -10831,6 +10927,7 @@ async function loadConversationMessages(peer, { force = false } = {}) {
   if (!target || S.imMessageLoadingPeers.has(target)) return false;
   const targetConversation = S.conversations.find((item) => conversationPeer(item) === target);
   if (!force && S.imMessageLoadedPeers.has(target) && conversationUnreadCount(targetConversation) <= 0) return true;
+  const sessionGeneration = S.sessionGeneration;
   const wasLoaded = S.imMessageLoadedPeers.has(target);
   const shouldLoadArchive = force || !S.imArchiveLoadedPeers.has(target);
   S.imMessageLoadingPeers.add(target);
@@ -10877,11 +10974,14 @@ async function loadConversationMessages(peer, { force = false } = {}) {
   }
   try {
     const results = await Promise.allSettled(tasks);
+    if (sessionGeneration !== S.sessionGeneration) return false;
     const liveLoaded = results[0]?.status === "fulfilled" ||
       (sdkTaskIndex >= 0 && results[sdkTaskIndex]?.status === "fulfilled");
     const fulfilled = results
       .filter((result) => result.status === "fulfilled")
       .map((result) => result.value);
+    if (liveLoaded) S.imMessageUnavailablePeers.delete(target);
+    else if (!wasLoaded) S.imMessageUnavailablePeers.add(target);
     if (!fulfilled.length) return false;
     const incoming = mergePendingMessageRevocations(
       target,
@@ -10916,8 +11016,10 @@ async function loadConversationMessages(peer, { force = false } = {}) {
     }
     return liveLoaded;
   } finally {
-    S.imMessageLoadingPeers.delete(target);
-    if (!wasLoaded && S.activePeer === target) refreshChatLog();
+    if (sessionGeneration === S.sessionGeneration) {
+      S.imMessageLoadingPeers.delete(target);
+      if (!wasLoaded && S.activePeer === target) refreshChatLog();
+    }
   }
 }
 
@@ -11218,9 +11320,14 @@ function isSystemCustomerServicePeer(peer) {
 }
 
 function conversationListHtml() {
-  return S.conversations.length
-    ? S.conversations.map(conversationCard).join("")
-    : `<div class="empty-state"><div><strong>还没有聊天记录</strong><span>可以从通讯录或身边的人开始一段对话</span><button type="button" class="btn soft small" data-action="social-open-tab" data-tab="friends">打开通讯录</button></div></div>`;
+  if (S.conversations.length) return S.conversations.map(conversationCard).join("");
+  if (S.conversationNextRefreshAt) {
+    return `<div class="empty-state" role="status"><div><strong>聊天列表暂时无法加载</strong><span>稍后会自动重试</span></div></div>`;
+  }
+  if (!S.conversationLastRefreshAt && (S.conversationRefreshPromise || S.conversationArchivePromise)) {
+    return `<div class="empty-state" role="status"><span>正在加载聊天列表…</span></div>`;
+  }
+  return `<div class="empty-state"><div><strong>还没有聊天记录</strong><span>可以从通讯录或身边的人开始一段对话</span><button type="button" class="btn soft small" data-action="social-open-tab" data-tab="friends">打开通讯录</button></div></div>`;
 }
 
 function conversationSelectionPeers() {
@@ -11306,6 +11413,7 @@ function stopMessageSearchRequest({ invalidate = true } = {}) {
 }
 
 function setMessageSearchBackgroundInactive(inactive = S.messageSearchOpen) {
+  document.body.classList.toggle("message-search-open", Boolean(inactive));
   const layout = document.querySelector(".message-page > .conversation-layout");
   if (!layout) return false;
   const disabled = Boolean(inactive);
@@ -11316,6 +11424,7 @@ function setMessageSearchBackgroundInactive(inactive = S.messageSearchOpen) {
 }
 
 function resetMessageSearchState() {
+  document.body.classList.remove("message-search-open");
   stopMessageSearchRequest();
   S.messageSearchOpen = false;
   S.messageSearchRootScope = "global";
@@ -11419,7 +11528,12 @@ function messageSearchBack() {
     if (messageSearchCriteriaPresent()) scheduleMessageSearch(0);
     return true;
   }
-  return closeMessageSearch();
+  const opener = S.messageSearchRootScope === "global"
+    ? "open-global-message-search"
+    : "open-conversation-message-search";
+  const closed = closeMessageSearch();
+  if (closed) document.querySelector(`[data-action="${opener}"]`)?.focus({ preventScroll: true });
+  return closed;
 }
 
 function messageSearchTitle() {
@@ -12978,14 +13092,13 @@ function chatPaneHtml() {
   }
   const conversation = activeConversation() || {};
   const canSendPrivateMessage = canStartPrivateChat(S.activePeer);
-  return `<div class="chat-head"><button type="button" class="utility-btn mobile-only" data-action="close-conversation">返回</button>${expandListButton}<div class="chat-head-copy"><h2>${esc(
-    S.activePeerName || `用户 ${S.activePeer}`
-  )}</h2><p class="chat-peer-presence">${presenceBadgeHtml(
+  const displayName = esc(S.activePeerName || `用户 ${S.activePeer}`);
+  return `<div class="chat-head"><button type="button" class="utility-btn mobile-only" data-action="close-conversation">返回</button>${expandListButton}<div class="chat-head-copy"><h2 title="${displayName}">${displayName}</h2><p class="chat-peer-presence">${presenceBadgeHtml(
     S.activePeer,
     { ...(conversation.user || {}), ...conversation },
     "presence-compact",
     true
-  )}</p></div><div class="chat-head-actions"><button type="button" class="utility-btn" data-action="open-conversation-message-search">查找聊天记录</button><button type="button" class="utility-btn" data-action="export-chat-record">导出聊天记录</button><button type="button" class="utility-btn chat-profile" data-action="open-profile" data-uid="${esc(
+  )}</p></div><div class="chat-head-actions"><button type="button" class="utility-btn" data-action="open-conversation-message-search" aria-label="查找聊天记录" title="查找聊天记录"><span>查找<span class="chat-action-detail">聊天记录</span></span></button><button type="button" class="utility-btn" data-action="export-chat-record" aria-label="导出聊天记录" title="导出聊天记录"><span>导出<span class="chat-action-detail">聊天记录</span></span></button><button type="button" class="utility-btn chat-profile" data-action="open-profile" data-uid="${esc(
     S.activePeer
   )}">资料</button></div></div>
     <div class="chat-log ui-scrollbar" id="im-log" aria-live="polite">${chatLogHtml()}</div>
@@ -16879,7 +16992,7 @@ async function loadDiscoveryPanel(tab, { force = false } = {}) {
   const previousCacheKey = discoveryPanelCacheKey(S.nearbyTab);
   const panel = $("discovery-panel");
   if (!panel || S.route !== "nearby") return;
-  rememberPanelDomSnapshot(previousCacheKey, panel);
+  leaveTabPanel(previousCacheKey, panel);
   discardCurrentRouteDomSnapshot();
   S.nearbyTab = activeTab;
   S.nearbyLoadSeq += 1;
@@ -16916,11 +17029,13 @@ async function loadDiscoveryPanel(tab, { force = false } = {}) {
     const nextHtml = discoveryPanelHtml(data, activeTab);
     if (!panelDomRestored || cached?.html !== nextHtml) panel.innerHTML = nextHtml;
     const html = panel.innerHTML;
+    clearViewProgress(panel);
     rememberPanelSnapshot(cacheKey, html);
     rememberPanelDomSnapshot(cacheKey, panel);
     rememberCurrentPageSnapshot(routeCacheKey("nearby"));
   } catch (error) {
     if (error?.name === "AbortError" || seq !== S.nearbyLoadSeq || S.route !== "nearby") return;
+    clearViewProgress(panel);
     if (cached) {
       rememberPanelDomSnapshot(cacheKey, panel);
       rememberCurrentPageSnapshot(routeCacheKey("nearby"));
@@ -16933,9 +17048,7 @@ async function loadDiscoveryPanel(tab, { force = false } = {}) {
   } finally {
     if (S.nearbyController === controller) S.nearbyController = null;
     if (seq === S.nearbyLoadSeq && panel.isConnected) {
-      panel.classList.remove("is-loading");
-      panel.classList.remove("is-refreshing");
-      panel.removeAttribute("aria-busy");
+      clearViewProgress(panel);
     }
   }
 }
@@ -17119,7 +17232,7 @@ async function pageMatching(signal) {
     api("/api/match/history?page=1", { signal }),
   ]);
   if (statusResult.status !== "fulfilled") throw statusResult.reason;
-  const { data } = statusResult.value;
+  const { data } = requireApiSuccess(statusResult.value, "匹配状态暂时无法加载");
   const historyData =
     historyResult.status === "fulfilled"
       ? historyResult.value.data
@@ -17359,12 +17472,15 @@ async function switchMomentsTab(tab, { force = false } = {}) {
   }
   if (S.momentsTab === activeTab && !force) return;
 
-  const previousTab = S.momentsTab;
+  const previousTab = tabPanelReady(panel) ? S.momentsTab : null;
   const previousCacheKey = routeCacheKey("moments");
   suspendMomentVideos(panel, { cancelCompat: true });
-  rememberPanelDomSnapshot(previousCacheKey, panel);
+  leaveTabPanel(previousCacheKey, panel);
   discardCurrentRouteDomSnapshot();
   const seq = ++S.momentsFeedSeq;
+  S.routeController?.abort();
+  const controller = new AbortController();
+  S.routeController = controller;
   disconnectMomentViewTracking();
   S.momentsTab = activeTab;
   syncMomentsTabUI(activeTab);
@@ -17391,19 +17507,21 @@ async function switchMomentsTab(tab, { force = false } = {}) {
   else panel.classList.add("is-loading");
 
   try {
-    const view = await loadMomentsTab(activeTab);
-    if (seq !== S.momentsFeedSeq || S.route !== "moments" || S.momentsTab !== activeTab) return;
+    const view = await loadMomentsTab(activeTab, controller.signal);
+    if (controller.signal.aborted || seq !== S.momentsFeedSeq || S.route !== "moments" || S.momentsTab !== activeTab) return;
     const nextHtml = momentsTabPanelHtml(view);
     if (!panelDomRestored || cached?.html !== nextHtml) panel.innerHTML = nextHtml;
     const html = panel.innerHTML;
+    clearViewProgress(panel);
     rememberPanelSnapshot(cacheKey, html, { view });
     rememberPanelDomSnapshot(cacheKey, panel);
     syncMomentsTabUI(activeTab, view.data);
     observeMomentCards(panel);
     rememberCurrentPageSnapshot(cacheKey);
   } catch (error) {
-    if (seq !== S.momentsFeedSeq || S.route !== "moments") return;
+    if (controller.signal.aborted || seq !== S.momentsFeedSeq || S.route !== "moments") return;
     if (error instanceof AuthExpiredError) return;
+    clearViewProgress(panel);
     if (cached) {
       observeMomentCards(panel);
       rememberPanelDomSnapshot(cacheKey, panel);
@@ -17411,15 +17529,18 @@ async function switchMomentsTab(tab, { force = false } = {}) {
       toast("已显示缓存动态，最新内容暂时无法更新", "error", 3600);
       return;
     }
+    if (!previousTab) {
+      panel.innerHTML = errorState(error?.message || String(error), "moments");
+      return;
+    }
     S.momentsTab = previousTab;
     syncMomentsTabUI(previousTab);
+    syncVisibleTabs();
     observeMomentCards(panel);
     toast(error?.message || "动态加载失败，请稍后重试", "error", 4200);
   } finally {
     if (seq === S.momentsFeedSeq && S.route === "moments") {
-      panel.classList.remove("is-loading");
-      panel.classList.remove("is-refreshing");
-      panel.removeAttribute("aria-busy");
+      clearViewProgress(panel);
     }
   }
 }
@@ -17456,7 +17577,7 @@ async function loadSocialTab(tab, signal) {
       api("/api/social/friend-apply?page=1&summary=1", { signal }),
     ]);
     if (friendResult.status !== "fulfilled") throw friendResult.reason;
-    const friends = itemsOf(friendResult.value.data);
+    const friends = itemsOf(requireApiSuccess(friendResult.value, "通讯录暂时无法加载").data);
     seedEntityPresence(friends);
     rememberMessagePolicyAllowedPeers(friends);
     syncPrivateMessageControls({ refreshChat: false });
@@ -17469,7 +17590,7 @@ async function loadSocialTab(tab, signal) {
       friendPlaceholder
     )}" autocomplete="off" /></div>${friendListHtml(friends)}</section>`;
   } else if (activeTab === "apply") {
-    const { data } = await api("/api/social/friend-apply", { signal });
+    const { data } = requireApiSuccess(await api("/api/social/friend-apply", { signal }), "好友申请暂时无法加载");
     seedEntityPresence(itemsOf(data));
     applyCount = Number(data?.pending_incoming_count || 0);
     applyHasMore = data?.has_more === true;
@@ -17516,7 +17637,7 @@ async function loadSocialTab(tab, signal) {
       fans: ["我的粉丝", "关注你的人会显示在这里"],
       black: ["黑名单", "可以在这里解除屏蔽"],
     };
-    const { data } = await api(paths[activeTab], { signal });
+    const { data } = requireApiSuccess(await api(paths[activeTab], { signal }), "关系列表暂时无法加载");
     const tabItems = itemsOf(data);
     if (activeTab === "black") replaceBlockedPrivateMessagePeers(tabItems);
     else seedEntityPresence(tabItems);
@@ -17615,7 +17736,7 @@ async function switchSocialTab(tab, { visitorTab = S.visitorTab, force = false }
   if (sameView && !force) return;
 
   const previousCacheKey = routeCacheKey("social");
-  rememberPanelDomSnapshot(previousCacheKey, panel);
+  leaveTabPanel(previousCacheKey, panel);
   discardCurrentMinePanelDomSnapshot();
   discardCurrentRouteDomSnapshot();
   if (S.routeController) S.routeController.abort();
@@ -17657,6 +17778,7 @@ async function switchSocialTab(tab, { visitorTab = S.visitorTab, force = false }
     const view = await loadSocialTab(activeTab, controller.signal);
     if (controller.signal.aborted || seq !== S.routeSeq || S.route !== "social" || S.socialTab !== activeTab) return;
     if (!panelDomRestored || cached?.html !== view.body) panel.innerHTML = view.body;
+    clearViewProgress(panel);
     rememberPanelSnapshot(cacheKey, view.body, {
       applyCount: view.applyCount,
       applyHasMore: view.applyHasMore,
@@ -17669,6 +17791,7 @@ async function switchSocialTab(tab, { visitorTab = S.visitorTab, force = false }
   } catch (error) {
     if (error?.name === "AbortError" || seq !== S.routeSeq || S.route !== "social") return;
     if (error instanceof AuthExpiredError) return;
+    clearViewProgress(panel);
     if (cached) {
       rememberPanelDomSnapshot(cacheKey, panel);
       rememberPanelElementSnapshot(minePanelCacheKey("social"), $("mine-tab-panel"));
@@ -17679,9 +17802,7 @@ async function switchSocialTab(tab, { visitorTab = S.visitorTab, force = false }
     panel.innerHTML = errorState(error?.message || String(error), "social");
   } finally {
     if (seq === S.routeSeq && S.route === "social") {
-      panel.classList.remove("is-loading");
-      panel.classList.remove("is-refreshing");
-      panel.removeAttribute("aria-busy");
+      clearViewProgress(panel);
     }
   }
 }
@@ -17743,7 +17864,7 @@ async function switchMatchHubTab(tab) {
   if (S.matchTab === activeTab && !force) return;
 
   const previousCacheKey = routeCacheKey("match");
-  rememberPanelDomSnapshot(previousCacheKey, panel);
+  leaveTabPanel(previousCacheKey, panel);
   discardCurrentRouteDomSnapshot();
   if (S.routeController) S.routeController.abort();
   const controller = new AbortController();
@@ -17784,6 +17905,7 @@ async function switchMatchHubTab(tab) {
     if (controller.signal.aborted || seq !== S.routeSeq || S.route !== "match" || S.matchTab !== activeTab) return;
     if (activeTab === "match" && resultRevision !== S.matchResultRevision) return;
     if (!panelDomRestored || cached?.html !== content) panel.innerHTML = content;
+    clearViewProgress(panel);
     rememberPanelSnapshot(cacheKey, content);
     rememberPanelDomSnapshot(cacheKey, panel);
     rememberCurrentPageSnapshot(cacheKey);
@@ -17792,6 +17914,7 @@ async function switchMatchHubTab(tab) {
   } catch (error) {
     if (error?.name === "AbortError" || seq !== S.routeSeq || S.route !== "match") return;
     if (error instanceof AuthExpiredError) return;
+    clearViewProgress(panel);
     if (cached) {
       rememberPanelDomSnapshot(cacheKey, panel);
       rememberCurrentPageSnapshot(cacheKey);
@@ -17801,15 +17924,13 @@ async function switchMatchHubTab(tab) {
     panel.innerHTML = errorState(error?.message || String(error), "match");
   } finally {
     if (seq === S.routeSeq && S.route === "match") {
-      panel.classList.remove("is-loading");
-      panel.classList.remove("is-refreshing");
-      panel.removeAttribute("aria-busy");
+      clearViewProgress(panel);
     }
   }
 }
 
 async function pageWallet(signal) {
-  const { data } = await api("/api/wallet", { signal });
+  const { data } = requireApiSuccess(await api("/api/wallet", { signal }), "资产信息暂时无法加载");
   if (data.user) applyUser(data.user);
   const user = data.user || S.user || {};
   const membership = data.membership || user;
@@ -17828,7 +17949,7 @@ async function pageWallet(signal) {
 }
 
 async function pageTasks(signal) {
-  const { data } = await api("/api/tasks", { signal });
+  const { data } = requireApiSuccess(await api("/api/tasks", { signal }), "任务列表暂时无法加载");
   const tasks = itemsOf(data);
   resetMomentViewTaskAssist();
   return `<section class="hero-card"><div class="hero-copy"><p class="eyebrow">成长任务</p><h2>每一次认真参与，都值得一点奖励</h2><p>任务进度由服务端统计，领取结果以服务端为准。</p></div></section>
@@ -17858,7 +17979,7 @@ function profileGenderOptions(value) {
 }
 
 async function pageMe(signal) {
-  const { data } = await api("/api/profile/me", { signal });
+  const { data } = requireApiSuccess(await api("/api/profile/me", { signal }), "个人资料暂时无法加载");
   const user = { ...(S.user || {}), ...(data.user || {}) };
   if (data.user) applyUser(user);
   const name = user.nickname || "乐园用户";
@@ -20804,6 +20925,7 @@ async function logout({ notifyServer = true } = {}) {
     S.imPendingRevocations.clear();
     S.imMessageLoadingPeers.clear();
     S.imMessageLoadedPeers.clear();
+    S.imMessageUnavailablePeers.clear();
     S.imArchiveLoadedPeers.clear();
     S.imMessageOlderLoadingPeers.clear();
     S.imMessageHistoryExhaustedPeers.clear();
@@ -21119,7 +21241,10 @@ async function handleAction(action, button) {
     const tab = normalizeMatchTab(button.dataset.tab);
     return switchMatchHubTab(tab);
   }
-  if (action === "nearby-tab") return loadDiscoveryPanel(button.dataset.tab);
+  if (action === "nearby-tab") {
+    if (button.dataset.tab !== S.nearbyTab) return loadDiscoveryPanel(button.dataset.tab);
+    return;
+  }
   if (action === "nearby-refresh") return loadDiscoveryPanel(S.nearbyTab, { force: true });
   if (action === "moment-tab") {
     const tab = normalizeMomentsTab(button.dataset.tab);
@@ -21387,6 +21512,12 @@ async function handleAction(action, button) {
   }
   if (action === "edit-revoked-message") {
     editRevokedMessage(button.dataset.messageId);
+    return;
+  }
+  if (action === "retry-chat-history") {
+    if (S.route === "msg" && S.activePeer && S.imMessageUnavailablePeers.has(S.activePeer)) {
+      await loadConversationMessages(S.activePeer, { force: true });
+    }
     return;
   }
   if (action === "retry-chat-message") {
@@ -22634,6 +22765,7 @@ async function completeBrowserLogin(data) {
   S.imPendingRevocations.clear();
   S.imMessageLoadingPeers.clear();
   S.imMessageLoadedPeers.clear();
+  S.imMessageUnavailablePeers.clear();
   S.imArchiveLoadedPeers.clear();
   S.imMessageOlderLoadingPeers.clear();
   S.imMessageHistoryExhaustedPeers.clear();
@@ -22872,6 +23004,7 @@ document.addEventListener(
 );
 
 document.addEventListener("focusin", (event) => {
+  if (event.target?.matches?.("#message-search-input, #message-search-date")) syncVisualViewport();
   if (usesCoarsePointer() && event.target?.matches?.("#im-text")) {
     S.imVoiceMode = false;
     closeChatComposerPanelForKeyboard();
@@ -22882,7 +23015,7 @@ document.addEventListener("focusin", (event) => {
 });
 
 document.addEventListener("focusout", (event) => {
-  if (event.target?.matches?.("#im-text")) setTimeout(syncVisualViewport, 0);
+  if (event.target?.matches?.("#im-text, #message-search-input, #message-search-date")) setTimeout(syncVisualViewport, 0);
 });
 
 document.addEventListener("change", (event) => {
@@ -23156,6 +23289,13 @@ document.addEventListener("click", (event) => {
     return;
   }
   event.preventDefault();
+  // Tab panels already show progress. Disabling the tab drops keyboard focus and
+  // can persist a disabled control in the next cached page.
+  if (actionButton.matches('[role="tab"]')) {
+    void handleAction(actionButton.dataset.action, actionButton).catch((error) => reportAsyncError(error));
+    syncVisibleTabs();
+    return;
+  }
   void withPending(actionButton, () => handleAction(actionButton.dataset.action, actionButton));
 });
 
@@ -23476,6 +23616,7 @@ window.addEventListener("focus", () => {
 });
 
 window.addEventListener("pageshow", (event) => {
+  if (event.persisted) syncVisualViewport();
   if (!event.persisted || !S.authenticated) return;
   try {
     if (S.imMode === "sdk" && S.chat && typeof S.chat.isReady === "function" && !S.chat.isReady()) {
