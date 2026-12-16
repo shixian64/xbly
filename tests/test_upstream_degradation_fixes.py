@@ -235,5 +235,83 @@ class UpstreamDegradationResilienceTests(unittest.TestCase):
         self.assertEqual(res["peer_errors"], 0)
 
 
+
+class LogAuditRemediationRegressionTests(unittest.TestCase):
+    def test_protocol_redis_endpoint_defaults_to_applet_host(self) -> None:
+        from bbw_protocol import client as protocol_client
+        from bbw_protocol.app import BeibeiwuApp
+
+        self.assertEqual(protocol_client.REDIS, protocol_client.APPLET)
+        app = BeibeiwuApp()
+        self.assertTrue(
+            app.client.redis_url("removeXiaobeiMatch").startswith(
+                protocol_client.APPLET + "?"
+            )
+        )
+        captured_urls = []
+        app.client.call_url = lambda url, *args, **kwargs: captured_urls.append(url)
+        app.misc.front_or_back("1")
+        self.assertEqual(
+            captured_urls,
+            [app.client.redis_url("xiaobeifrontorback", i="999999")],
+        )
+
+    def test_archive_batch_skips_reenqueue_when_job_already_finished(self) -> None:
+        import uuid
+        from bbw_web.persistence import RuntimePersistence
+
+        enqueued = []
+
+        class FakeQueueWithStatus:
+            def __init__(self, status: str | None) -> None:
+                self.status = status
+
+            def fetch_job(self, _job_id: str):
+                if self.status is None:
+                    return None
+                return SimpleNamespace(get_status=lambda **_kw: self.status)
+
+            def enqueue(self, *args, **kwargs):
+                enqueued.append((args, kwargs))
+
+        identity = SimpleNamespace(
+            user_id=uuid.uuid4(),
+            external_account_id=uuid.uuid4(),
+            upstream_uid="42",
+        )
+        payloads = [{"idempotency_key": "web-message:test:1"}]
+        p = RuntimePersistence.__new__(RuntimePersistence)
+
+        p.default_queue = FakeQueueWithStatus("finished")
+        self.assertFalse(
+            p.enqueue_message_archive_batch(
+                identity=identity, payloads=payloads, client_ip="127.0.0.1"
+            )
+        )
+        self.assertEqual(enqueued, [])
+
+        p.default_queue = FakeQueueWithStatus("failed")
+        self.assertTrue(
+            p.enqueue_message_archive_batch(
+                identity=identity, payloads=payloads, client_ip="127.0.0.1"
+            )
+        )
+        self.assertEqual(len(enqueued), 1)
+
+    def test_retryable_dependency_failure_logs_at_warning_level(self) -> None:
+        from bbw_protocol.client import ApiResult
+        from bbw_web import bff_server
+
+        with patch.object(bff_server.LOGGER, "warning") as warning:
+            bff_server._dependency_call(
+                lambda: ApiResult(False, 503, "", code="UPSTREAM", kind="error"),
+                provider="beibeiwu",
+                domain="presence",
+                request_id="req-warn",
+            )
+        warning.assert_called_once()
+        self.assertIn('"outcome": "retryable_failure"', warning.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()

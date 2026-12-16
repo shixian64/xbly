@@ -235,6 +235,7 @@ const S = {
   voiceMatchFinalizing: false,
   voiceMatchDisabledCleanupPromise: null,
   voiceMatchDisabledCleanupGeneration: -1,
+  voiceMatchDisabledCleanupRetryAfter: 0,
   nearbyTab: "online",
   nearbyFilters: {
     online: { gender: "不限", property: "不限", age: "不限", city: "" },
@@ -20095,9 +20096,12 @@ async function cancelVoiceMatch({ quiet = false, refresh = true } = {}) {
   if (refresh) await refreshVoiceMatchStats();
 }
 
+const VOICE_MATCH_DISABLED_CLEANUP_RETRY_MS = 120000;
+
 function cleanupDisabledVoiceMatchQueue() {
   if (VOICE_MATCH_ENABLED || !S.authenticated) return Promise.resolve(false);
   if (S.voiceMatchDisabledCleanupGeneration === S.sessionGeneration) return Promise.resolve(true);
+  if (Date.now() < (S.voiceMatchDisabledCleanupRetryAfter || 0)) return Promise.resolve(false);
   if (S.voiceMatchDisabledCleanupPromise) return S.voiceMatchDisabledCleanupPromise;
   const generation = S.sessionGeneration;
   const request = api("/api/match/voice/cancel", {
@@ -20108,15 +20112,25 @@ function cleanupDisabledVoiceMatchQueue() {
   })
     .then(({ data, ok }) => {
       const cleaned = Boolean(ok && data?.ok !== false && data?.remote_ok !== false);
-      if (cleaned && generation === S.sessionGeneration && S.authenticated) {
-        S.voiceMatchDisabledCleanupGeneration = generation;
-        S.voiceMatchServerState = voiceMatchServerState({ state: "idle", active: false });
-        S.voiceMatchPeer = null;
-        S.voiceMatchPhase = "idle";
+      if (generation === S.sessionGeneration && S.authenticated) {
+        if (cleaned) {
+          S.voiceMatchDisabledCleanupGeneration = generation;
+          S.voiceMatchDisabledCleanupRetryAfter = 0;
+          S.voiceMatchServerState = voiceMatchServerState({ state: "idle", active: false });
+          S.voiceMatchPeer = null;
+          S.voiceMatchPhase = "idle";
+        } else {
+          S.voiceMatchDisabledCleanupRetryAfter = Date.now() + VOICE_MATCH_DISABLED_CLEANUP_RETRY_MS;
+        }
       }
       return cleaned;
     })
-    .catch(() => false)
+    .catch(() => {
+      if (generation === S.sessionGeneration && S.authenticated) {
+        S.voiceMatchDisabledCleanupRetryAfter = Date.now() + VOICE_MATCH_DISABLED_CLEANUP_RETRY_MS;
+      }
+      return false;
+    })
     .finally(() => {
       if (S.voiceMatchDisabledCleanupPromise === request) {
         S.voiceMatchDisabledCleanupPromise = null;
@@ -24274,7 +24288,7 @@ window.addEventListener("pagehide", (event) => {
         void fetch("/api/heartbeat/stop", { ...options, body: "{}" }).catch(() => {});
       }
     }
-    if (!event.persisted && !VOICE_MATCH_ENABLED) {
+    if (!event.persisted && !VOICE_MATCH_ENABLED && S.voiceMatchDisabledCleanupGeneration !== S.sessionGeneration) {
       void fetch("/api/match/voice/cancel", {
         ...options,
         body: JSON.stringify({ force_remote: true }),

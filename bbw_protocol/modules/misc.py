@@ -52,7 +52,7 @@ class MiscAPI:
         if deadline is not None:
             call_options["deadline"] = deadline
         return self.c.call_url(
-            "https://redis.banghua.xin/app/index.php?i=999999&c=entry&a=webapp&do=xiaobeifrontorback&m=rediscache",
+            self.c.redis_url("xiaobeifrontorback", i="999999"),
             myid=s.uid,
             frontorback=frontorback,
             phonebrand=getattr(s, "phonebrand", None) or "Android",

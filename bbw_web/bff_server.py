@@ -204,7 +204,7 @@ def _dependency_call(
     finally:
         log = (
             LOGGER.warning
-            if outcome in {"short_circuit", "deadline_exceeded", "exception"}
+            if outcome in {"short_circuit", "deadline_exceeded", "exception", "retryable_failure"}
             else LOGGER.info
         )
         log(

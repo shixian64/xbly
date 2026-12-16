@@ -754,6 +754,12 @@ return 1
                             "utf-8"
                         )
                     ).hexdigest()
+                    product_job_id = f"product-event-batch-{owner_user_id}-{digest}"
+                    if self._job_already_active_or_finished(
+                        self.default_queue, product_job_id
+                    ):
+                        self._product_event_enqueued += len(items)
+                        continue
                     self.default_queue.enqueue(
                         "bbw_web.jobs.record_product_events_batch",
                         str(owner_user_id),
@@ -886,6 +892,12 @@ return 1
                             "utf-8"
                         )
                     ).hexdigest()
+                    history_job_id = f"history-response-batch-{owner_user_id}-{digest}"
+                    if self._job_already_active_or_finished(
+                        self.im_ingest_queue, history_job_id
+                    ):
+                        self._history_response_enqueued += len(items)
+                        continue
                     self.im_ingest_queue.enqueue(
                         "bbw_web.jobs.ingest_history_responses_batch",
                         str(owner_user_id),
@@ -3728,6 +3740,36 @@ return 1
                 return False
             raise
 
+    @staticmethod
+    def _job_already_active_or_finished(queue: Any, job_id: str) -> bool:
+        fetch_job = getattr(queue, "fetch_job", None)
+        if not callable(fetch_job):
+            return False
+        try:
+            existing = fetch_job(job_id)
+        except Exception:
+            return False
+        if existing is None:
+            return False
+        get_status = getattr(existing, "get_status", None)
+        if not callable(get_status):
+            return False
+        try:
+            status = get_status(refresh=False)
+        except TypeError:
+            status = get_status()
+        except Exception:
+            return False
+        if not isinstance(status, str):
+            return False
+        return status.strip().lower() in {
+            "queued",
+            "started",
+            "deferred",
+            "scheduled",
+            "finished",
+        }
+
     def enqueue_message_archive_batch(
         self,
         *,
@@ -3744,6 +3786,8 @@ return 1
             "\n".join(idempotency_keys).encode("utf-8")
         ).hexdigest()
         job_id = f"archive-message-batch-{identity.user_id}-{digest}"
+        if self._job_already_active_or_finished(self.default_queue, job_id):
+            return False
         try:
             self.default_queue.enqueue(
                 "bbw_web.jobs.archive_message_batch_job",

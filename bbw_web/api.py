@@ -2428,7 +2428,8 @@ async def security_headers(request: Request, call_next: Any) -> Response:
     duration_ms = round((time.monotonic() - started_at) * 1000, 2)
     response.headers["Server-Timing"] = f"app;dur={duration_ms:.2f}"
     if request.url.path not in {"/livez", "/readyz", "/healthz"} or status_code >= 400:
-        LOGGER.info(
+        http_log = LOGGER.warning if status_code >= 500 else LOGGER.info
+        http_log(
             json.dumps(
                 {
                     "event": "http_request",

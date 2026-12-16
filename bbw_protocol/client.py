@@ -6,6 +6,7 @@ import inspect
 import json
 import math
 import mimetypes
+import os
 import threading
 import time
 import uuid
@@ -20,7 +21,7 @@ from . import sign
 from .session import Session
 
 APPLET = "https://applet.banghua.xin/app/index.php"
-REDIS = "https://redis.banghua.xin/app/index.php"
+REDIS = os.getenv("BBW_PROTOCOL_REDIS_URL", APPLET).strip() or APPLET
 SMS_URL = "https://applet.banghua.xin/sms_beibeiwu.php"
 TXIM_SIGN = "https://applet.banghua.xin/tximsign.php"
 RONG_REGISTER = (

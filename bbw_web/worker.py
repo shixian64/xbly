@@ -21,6 +21,9 @@ def main() -> int:
     # consuming jobs when the active/historical keyring is invalid.
     if any(name not in TRANSCODE_ONLY_QUEUES for name in settings.rq_queues):
         CredentialCipher.from_settings(settings)
+        import bbw_web.jobs  # noqa: F401
+    if any(name in TRANSCODE_ONLY_QUEUES for name in settings.rq_queues):
+        import bbw_web.moment_video  # noqa: F401
     connection = Redis.from_url(settings.redis_url)
     queues = [Queue(name, connection=connection) for name in settings.rq_queues]
     # Let RQ generate a unique worker name. A fixed name makes the normal worker
