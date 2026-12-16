@@ -8527,6 +8527,27 @@ html.keyboard-visible body.chat-conversation-open .chat-composer {
   }
 }
 
+/* Keep the native text caret in document space instead of a fixed layer on touch screens. */
+@media (max-width: 960px) and (any-pointer: coarse) {
+  :root body.chat-conversation-open:not(.message-search-open) .page-root.message-route {
+    --chat-top-inset: 0px;
+    position: absolute;
+    top: calc(var(--app-viewport-page-top, 0px) + var(--chat-top-inset));
+    height: calc(var(--app-viewport-height, 100dvh) - var(--chat-top-inset));
+    overflow: clip;
+  }
+
+  body.chat-conversation-open:not(.message-search-open) :is(.message-page, .conversation-layout, .chat-pane) {
+    overflow: clip;
+  }
+}
+
+@media (max-height: 560px) and (max-width: 960px) and (min-aspect-ratio: 4 / 3) and (any-pointer: coarse) {
+  html:not(.keyboard-visible) body.chat-conversation-open:not(.message-search-open) .page-root.message-route {
+    --chat-top-inset: calc(52px + var(--safe-top));
+  }
+}
+
 @media (max-width: 390px) {
   .login-brand {
     display: block;

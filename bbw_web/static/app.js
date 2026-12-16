@@ -566,8 +566,11 @@ function voiceCallAvailability() {
 }
 
 let visualViewportSyncFrame = 0;
+let chatKeyboardViewportChecks = [];
+const CHAT_LOG_KEYBOARD_SETTLING_UNTIL = new WeakMap();
 let lastViewportHeight = 0;
 let lastViewportOffsetTop = 0;
+let lastViewportPageTop = 0;
 let stableVisualViewportHeight = Math.max(
   0,
   Number(window.visualViewport?.height || window.innerHeight || 0)
@@ -584,9 +587,14 @@ function syncVisualViewport() {
     const viewport = window.visualViewport;
     // A pinch also resizes the visual viewport. Let the browser pan without reflowing the app.
     if (viewport && Math.abs(viewport.scale - 1) > 0.01) return;
-    const viewportHeight = Math.max(0, Number(viewport?.height || window.innerHeight || 0));
+    const viewportHeight = Number(viewport ? viewport.height : window.innerHeight);
+    // A transient zero rect is not an open viewport. Keep the last usable geometry.
+    if (!Number.isFinite(viewportHeight) || viewportHeight <= 0) return;
     const viewportWidth = Math.max(0, Number(viewport?.width || window.innerWidth || 0));
     const viewportOffsetTop = Math.max(0, Number(viewport?.offsetTop || 0));
+    const viewportPageTop = Math.max(0, Number.isFinite(viewport?.pageTop)
+      ? viewport.pageTop
+      : (window.scrollY || 0) + viewportOffsetTop);
     const composerFocused = document.activeElement?.matches?.("#im-text") === true;
     const typing = composerFocused || document.activeElement?.matches?.("#message-search-input, #message-search-date");
     const chatLog = $("im-log");
@@ -603,12 +611,17 @@ function syncVisualViewport() {
       stableVisualViewportHeight = Math.max(stableVisualViewportHeight, viewportHeight);
     }
 
-    const geometryChanged = viewportHeight !== lastViewportHeight || viewportOffsetTop !== lastViewportOffsetTop;
-    if (viewportHeight && geometryChanged) {
+    const heightChanged = viewportHeight !== lastViewportHeight;
+    const geometryChanged = heightChanged || viewportOffsetTop !== lastViewportOffsetTop ||
+      viewportPageTop !== lastViewportPageTop;
+    if (geometryChanged) {
       lastViewportHeight = viewportHeight;
       lastViewportOffsetTop = viewportOffsetTop;
-      document.documentElement.style.setProperty("--app-viewport-height", `${viewportHeight}px`);
-      document.documentElement.style.setProperty("--app-viewport-offset-top", `${viewportOffsetTop}px`);
+      lastViewportPageTop = viewportPageTop;
+      const style = document.documentElement.style;
+      style.setProperty("--app-viewport-height", `${viewportHeight}px`);
+      style.setProperty("--app-viewport-offset-top", `${viewportOffsetTop}px`);
+      style.setProperty("--app-viewport-page-top", `${viewportPageTop}px`);
     }
 
     const layoutViewportInset = Math.max(
@@ -620,14 +633,34 @@ function syncVisualViewport() {
       usesCoarsePointer() && Boolean(typing) && Math.max(layoutViewportInset, stableViewportInset) > 120;
     const rootClasses = document.documentElement.classList;
     const keyboardChanged = keyboardVisible !== rootClasses.contains("keyboard-visible");
+    if (chatLog && heightChanged && (keyboardVisible || rootClasses.contains("keyboard-visible"))) {
+      const settlingUntil = CHAT_LOG_KEYBOARD_SETTLING_UNTIL.get(chatLog) || 0;
+      CHAT_LOG_KEYBOARD_SETTLING_UNTIL.set(chatLog, Math.max(settlingUntil, Date.now() + 200));
+    }
     rootClasses.toggle("keyboard-visible", keyboardVisible);
     if (!geometryChanged && !viewportWidthChanged && !keyboardChanged) return;
 
-    if (composerFocused && (keyboardChanged || viewportWidthChanged)) syncChatComposerInput();
+    if (composerFocused && (keyboardChanged || viewportWidthChanged || (keyboardVisible && heightChanged))) {
+      syncChatComposerInput();
+    }
     if (shouldMaintainChatBottom && S.route === "msg" && S.activePeer) {
       scheduleChatLogBottomMaintenance(chatLog);
     }
   });
+}
+
+function syncChatKeyboardTransition() {
+  chatKeyboardViewportChecks.forEach(clearTimeout);
+  const log = $("im-log");
+  if (log) CHAT_LOG_KEYBOARD_SETTLING_UNTIL.set(log, Date.now() + 850);
+  syncVisualViewport();
+  // WKWebView can deliver viewport geometry after focus, with a late or missing event.
+  // Only sample during the short focus transition, never poll in the background.
+  chatKeyboardViewportChecks = [70, 170, 320, 500, 760].map((delay) =>
+    setTimeout(() => {
+      if (!document.hidden && S.route === "msg" && S.activePeer) syncVisualViewport();
+    }, delay)
+  );
 }
 
 function waitForVisualViewportRecovery(targetHeight, timeout = 650) {
@@ -11159,6 +11192,10 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
       renderChatLog(log);
       const restorePosition = () => {
         if (!log.isConnected || String(S.activePeer || "") !== target) return;
+        if (chatLogShouldFollowBottom(log)) {
+          scrollChatLogToBottom(log);
+          return;
+        }
         log.scrollTop = Math.max(0, previousTop + log.scrollHeight - previousHeight);
       };
       restorePosition();
@@ -22944,6 +22981,7 @@ document.addEventListener("input", (event) => {
   if (composerInput) {
     setChatComposerDraft(composerInput.value);
     const resized = syncChatComposerInput(composerInput);
+    if (usesCoarsePointer()) syncVisualViewport();
     if (resized && S.route === "msg" && S.activePeer) requestAnimationFrame(() => scrollChatLogToBottom());
     return;
   }
@@ -22993,8 +23031,11 @@ document.addEventListener(
     } else if (chatLogIsNearBottom(log)) {
       CHAT_LOG_BOTTOM_FOLLOW.set(log, true);
       CHAT_LOG_USER_SCROLL_INTENT_UNTIL.delete(log);
-    } else if (hasUserIntent || movedUp) {
+    } else if (hasUserIntent || (movedUp && Date.now() > (CHAT_LOG_KEYBOARD_SETTLING_UNTIL.get(log) || 0))) {
       cancelChatLogAutoScroll(log, { preserveUserIntent: hasUserIntent });
+    } else if (movedUp) {
+      // The keyboard can clamp scrollTop without a user gesture.
+      scheduleChatLogBottomMaintenance(log);
     }
     if (currentTop <= 72) {
       void loadOlderConversationMessages(S.activePeer, log);
@@ -23009,13 +23050,14 @@ document.addEventListener("focusin", (event) => {
     S.imVoiceMode = false;
     closeChatComposerPanelForKeyboard();
     syncChatComposerInput(event.target);
-    syncVisualViewport();
+    syncChatKeyboardTransition();
     requestAnimationFrame(() => scrollChatLogToBottom());
   }
 });
 
 document.addEventListener("focusout", (event) => {
-  if (event.target?.matches?.("#im-text, #message-search-input, #message-search-date")) setTimeout(syncVisualViewport, 0);
+  if (event.target?.matches?.("#im-text") && usesCoarsePointer()) syncChatKeyboardTransition();
+  else if (event.target?.matches?.("#message-search-input, #message-search-date")) setTimeout(syncVisualViewport, 0);
 });
 
 document.addEventListener("change", (event) => {
@@ -23148,7 +23190,7 @@ document.addEventListener(
   "pointermove",
   (event) => {
     const chatLog = event.target.closest && event.target.closest("#im-log");
-    if (chatLog) noteChatLogUserScrollIntent(chatLog);
+    if (chatLog && event.buttons) noteChatLogUserScrollIntent(chatLog);
     moveConversationSwipe(event);
     moveVoiceRecording(event);
   },
@@ -23162,7 +23204,16 @@ document.addEventListener(
   },
   { passive: true, capture: true }
 );
+document.addEventListener("touchmove", (event) => {
+  const chatLog = event.target.closest?.("#im-log");
+  if (chatLog) noteChatLogUserScrollIntent(chatLog);
+}, { passive: true, capture: true });
 document.addEventListener("pointerup", (event) => {
+  if (event.pointerType === "touch" && event.target?.matches?.("#im-text") &&
+      document.activeElement === event.target) {
+    // Reopening the system keyboard on an already-focused editor need not fire focusin.
+    syncChatKeyboardTransition();
+  }
   finishConversationSwipe(event);
   finishVoiceRecording(event);
   if (S.imFlashHold) closeFlashViewer();
@@ -23535,6 +23586,7 @@ window.addEventListener("resize", () => scheduleMomentViewScan(), { passive: tru
 window.addEventListener(
   "scroll",
   () => {
+    if (S.route === "msg" && S.activePeer) syncVisualViewport();
     scheduleMomentViewScan();
     pauseOffscreenMomentVideos();
   },

@@ -32,7 +32,7 @@ class ClientLayoutTests(unittest.TestCase):
         cls.browser = browser_type.launch(executable_path=override or None)
         cls.addClassCleanup(cls.browser.close)
 
-    def open_page(self, width=375, height=667, *, route="msg", mobile=True, login=False, fail=None, hold_list=None):
+    def open_page(self, width=375, height=667, *, route="msg", mobile=True, login=False, fail=None, hold_list=None, hold_older=None):
         context = self.browser.new_context(
             viewport={"width": width, "height": height}, is_mobile=mobile,
             has_touch=mobile, locale="zh-CN", service_workers="block",
@@ -54,6 +54,10 @@ class ClientLayoutTests(unittest.TestCase):
                 return request.fulfill(path=STATIC / filename)
             if not path.startswith("/api/"):
                 return request.fulfill(status=404, body="")
+            if hold_older is not None and path == "/api/im/messages" and "before=" in url.query:
+                hold_older.append(request)
+                page.evaluate("() => { window.testOlderRequestHeld = true; }")
+                return
             if hold_list is not None and path == "/api/im/conversations":
                 hold_list.append(request)
                 return
@@ -88,7 +92,7 @@ class ClientLayoutTests(unittest.TestCase):
         # A desktop engine has no real iPhone keyboard. Move the visible rectangle explicitly.
         page.evaluate("""async ([height, offsetTop, scale]) => {
           const v = window.visualViewport;
-          for (const [key, value] of Object.entries({height, offsetTop, scale})) {
+          for (const [key, value] of Object.entries({height, offsetTop, pageTop: window.scrollY + offsetTop, scale})) {
             Object.defineProperty(v, key, {configurable:true, value});
           }
           v.dispatchEvent(new Event('resize'));
@@ -295,6 +299,149 @@ class ClientLayoutTests(unittest.TestCase):
         ))
         self.assertTrue(page.evaluate("document.documentElement.scrollWidth<=innerWidth"))
 
+
+    @staticmethod
+    def set_keyboard_metrics(page, height, offset, *, notify=True):
+        page.evaluate("""([height, offsetTop, notify]) => {
+          const v=window.visualViewport;
+          for (const [key,value] of Object.entries({height, offsetTop})) {
+            Object.defineProperty(v,key,{configurable:true,value});
+          }
+          Object.defineProperty(v,"pageTop",{configurable:true,get:()=>window.scrollY + offsetTop});
+          if (notify) v.dispatchEvent(new Event('resize'));
+        }""", [height, offset, notify])
+
+    def open_mobile_chat(self, width=393, height=750):
+        page = self.open_page(width, height)
+        page.locator(".conversation-card").first.tap()
+        page.get_by_text("一条测试消息 14", exact=True).first.wait_for()
+        return page, page.locator("#im-text")
+
+    def assert_composer_in_view(self, page, height, offset):
+        target = """([h,y]) => {
+          const area=document.querySelector('.page-root.message-route').getBoundingClientRect();
+          const input=document.querySelector('#im-text');
+          const field=input.getBoundingClientRect();
+          const last=document.querySelector('#im-log .chat-message-row:last-child').getBoundingClientRect();
+          const log=document.querySelector('#im-log').getBoundingClientRect();
+          return Math.abs(area.top-y)<2 && Math.abs(area.bottom-(y+h))<2 &&
+                 field.top>=y && field.bottom<=y+h && last.top>=log.top-1 && last.bottom<=log.bottom+1 &&
+                 document.elementFromPoint(field.x+field.width/2,field.y+field.height/2)===input;
+        }"""
+        try:
+            page.wait_for_function(target, arg=[height, offset], timeout=2500)
+        except Exception as error:
+            layout = page.evaluate("""() => {
+              const box=s=>document.querySelector(s)?.getBoundingClientRect().toJSON();
+              return {y:scrollY, viewport:[visualViewport.height, visualViewport.offsetTop, visualViewport.pageTop],
+                mode:document.documentElement.className, focus:document.activeElement?.id,
+                pane:box('.page-root.message-route'), field:box('#im-text'),
+                bounds:box('#im-log'), last:box('#im-log .chat-message-row:last-child'),
+                scrollTop:document.getElementById('im-log')?.scrollTop,
+                scrollHeight:document.getElementById('im-log')?.scrollHeight,
+                follow:chatLogShouldFollowBottom(document.getElementById('im-log')),
+                userScroll:chatLogHasRecentUserScrollIntent(document.getElementById('im-log')),
+                beforeGuard:typeof CHAT_LOG_KEYBOARD_SETTLING_UNTIL!=="undefined" ? (CHAT_LOG_KEYBOARD_SETTLING_UNTIL.get(document.getElementById('im-log'))||0)-Date.now() : null};
+            }""")
+            self.fail(f"Expected the chat and editor inside viewport y={offset}..{offset+height}: {layout} ({type(error).__name__})")
+
+    def test_ios_keyboard_geometry_arrives_without_resize_event(self):
+        page, input = self.open_mobile_chat()
+        input.tap()
+        page.wait_for_timeout(160)
+        self.set_keyboard_metrics(page, 252, 84, notify=False)
+        self.assert_composer_in_view(page, 252, 84)
+
+    def test_ios_zero_height_does_not_snap_back_over_keyboard(self):
+        page, input = self.open_mobile_chat()
+        input.tap()
+        self.set_keyboard_metrics(page, 260, 78)
+        self.assert_composer_in_view(page, 260, 78)
+        self.set_keyboard_metrics(page, 0, 0)
+        # Observe after the browser has had time to apply the invalid sample.
+        page.evaluate("() => new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))")
+        self.assert_composer_in_view(page, 260, 78)
+        self.set_keyboard_metrics(page, 285, 40)
+        self.assert_composer_in_view(page, 285, 40)
+
+    def test_ios_fullscreen_chat_moves_in_document_space(self):
+        page, input = self.open_mobile_chat()
+        # A genuine document scroll, plus an independent native viewport pan.
+        page.add_style_tag(content="html {min-height: 960px;}")
+        page.evaluate("window.scrollTo(0,75)")
+        input.focus()
+        self.set_keyboard_metrics(page, 268, 50)
+        page.wait_for_timeout(120)
+        self.assertGreater(page.evaluate("scrollY"), 0)
+        self.assertEqual(page.locator(".page-root.message-route").evaluate(
+            "el=>getComputedStyle(el).position"), "absolute")
+        self.assert_composer_in_view(page, 268, 50)
+
+    def test_ios_keyboard_chinese_draft_and_latest_stay_visible_through_transition(self):
+        page, input = self.open_mobile_chat()
+        input.tap()
+        page.evaluate("""() => {
+          const input=document.getElementById('im-text');
+          input.dispatchEvent(new CompositionEvent("compositionstart",{bubbles:true}));
+          input.value="待选中文";
+          input.setSelectionRange(2,3);
+          input.dispatchEvent(new InputEvent("input",{bubbles:true,data:"中文",isComposing:true,inputType:"insertCompositionText"}));
+          window.initialDraftInput=input;
+        }""")
+        self.set_keyboard_metrics(page, 268, 50)
+        self.assert_composer_in_view(page, 268, 50)
+        self.set_keyboard_metrics(page, 208, 65)
+        self.assert_composer_in_view(page, 208, 65)
+        self.assertEqual(input.input_value(), "待选中文")
+        self.assertTrue(input.evaluate("e=>e===initialDraftInput&&e===document.activeElement&&e.selectionStart===2&&e.selectionEnd===3"))
+        self.assertTrue(page.locator('.chat-send-button').evaluate(
+            "e=>{const r=e.getBoundingClientRect();return r.bottom<=273 && document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)===e}"))
+        page.evaluate("""() => {
+          const input=document.activeElement;
+          input.dispatchEvent(new CompositionEvent("compositionend",{bubbles:true,data:"中文"}));
+          input.blur();
+        }""")
+        page.wait_for_timeout(150)
+        self.set_keyboard_metrics(page, 750, 0, notify=False)
+        self.assert_composer_in_view(page, 750, 0)
+        self.assertEqual(input.input_value(), "待选中文")
+
+    def test_ios_refocusing_same_editor_rechecks_keyboard_metrics(self):
+        page, input = self.open_mobile_chat()
+        input.tap()
+        # The previous opening has settled; the native keyboard may close while
+        # leaving the WebKit editor focused.
+        page.wait_for_timeout(850)
+        self.assertTrue(input.evaluate("e=>e===document.activeElement"))
+        input.tap()
+        page.wait_for_timeout(160)
+        self.set_keyboard_metrics(page, 252, 80, notify=False)
+        self.assert_composer_in_view(page, 252, 80)
+
+    def test_ios_late_older_history_reply_does_not_hide_latest_after_keyboard_opens(self):
+        older = []
+        page = self.open_page(393, 750, hold_older=older)
+        page.locator(".conversation-card").first.tap()
+        page.get_by_text("一条测试消息 14", exact=True).first.wait_for()
+        input = page.locator("#im-text")
+        input.tap()
+        if not older:
+            # Hold the historical page at its old offset, before returning to latest.
+            with page.expect_request(lambda req: "/api/im/messages?" in req.url and "before=" in req.url):
+                page.evaluate("""() => {
+                  const log=document.getElementById("im-log");
+                  log.scrollTop=0;
+                  window.pendingOlder=loadOlderConversationMessages(S.activePeer,log);
+                }""")
+        page.wait_for_function("() => window.testOlderRequestHeld===true")
+        self.assertEqual(len(older), 1)
+        page.evaluate("() => scrollChatLogToBottom()")
+        self.set_keyboard_metrics(page, 250, 70)
+        self.assert_composer_in_view(page, 250, 70)
+        older[0].fulfill(json={"ok": True, "items": []})
+        page.wait_for_function("() => S.imMessageOlderLoadingPeers.size===0")
+        page.evaluate("() => new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))")
+        self.assert_composer_in_view(page, 250, 70)
 
 if __name__ == "__main__":
     unittest.main()
