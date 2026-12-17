@@ -5106,7 +5106,7 @@ function conversationAvatarHtml(url) {
   const primarySrc = mediaUrl(validAvatarValue(url));
   const fallback = mediaUrl(validAvatarValue(fallbackUrl));
   const src = conversationAvatarDisplaySource(primarySrc || fallback, target);
-  if (!src) return "";
+  if (!src) return '<span class="avatar avatar-empty" aria-hidden="true"></span>';
   const fallbackMarkup =
     fallback && fallback !== src
       ? ` data-avatar-fallback="${esc(fallback)}"`
@@ -5121,7 +5121,10 @@ function conversationAvatarHtml(url) {
 
 function revealLoadedAvatar(image) {
   const avatar = image?.closest?.(".avatar");
-  if (avatar) avatar.classList.remove("avatar-loading");
+  if (avatar) {
+    avatar.classList.remove("avatar-loading");
+    avatar.classList.remove("avatar-empty");
+  }
   const conversationItem = image?.closest?.("[data-conversation-item][data-uid]");
   const peer = String(conversationItem?.dataset?.uid || "").trim();
   const source = avatarFailureSource(image?.currentSrc || image?.src || "");
@@ -5294,11 +5297,21 @@ function invalidateConversationAvatar(peer, failedSource) {
 }
 
 function discardFailedAvatar(image) {
+  const retainBlankSlot = Boolean(
+    image?.closest?.(".conversation-card, .message-search-group")
+  );
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
     const conversationList = image?.closest?.(".conversation-list");
     if (conversationList) CONVERSATION_LIST_RENDER_HTML.delete(conversationList);
     const avatar = image?.closest?.(".avatar");
     const card = avatar?.parentElement?.classList?.contains("user-card") ? avatar.parentElement : null;
+    if (retainBlankSlot && avatar) {
+      delete avatar.dataset.pendingAvatarSrc;
+      avatar.classList.remove("avatar-loading");
+      avatar.classList.add("avatar-empty");
+      image?.remove?.();
+      return;
+    }
     avatar?.remove();
     if (card && !card.querySelector(".avatar")) card.classList.remove("has-avatar");
     return;
@@ -5316,6 +5329,13 @@ function discardFailedAvatar(image) {
   }
   const avatar = image?.closest?.(".avatar");
   const card = avatar?.parentElement?.classList?.contains("user-card") ? avatar.parentElement : null;
+  if (retainBlankSlot && avatar) {
+    delete avatar.dataset.pendingAvatarSrc;
+    avatar.classList.remove("avatar-loading");
+    avatar.classList.add("avatar-empty");
+    image?.remove?.();
+    return;
+  }
   avatar?.remove();
   if (card && !card.querySelector(".avatar")) card.classList.remove("has-avatar");
 }

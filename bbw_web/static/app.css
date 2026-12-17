@@ -1995,6 +1995,11 @@ body.has-toast .message-notice {
   opacity: 0;
 }
 
+.avatar.avatar-empty {
+  background: transparent;
+  pointer-events: none;
+}
+
 .avatar-sm {
   width: 38px;
   height: 38px;

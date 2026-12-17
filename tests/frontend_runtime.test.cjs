@@ -1107,3 +1107,104 @@ test('compareMessageOrder orders clock-skewed JD and optimistic messages by sequ
   const sortedTim = [timOut, timIn].sort(ctx.compareMessageOrder);
   assert.deepEqual(sortedTim.map((m) => m.id), ['42_111_1754910000', '42_222_1754910060']);
 });
+
+test("conversation list preserves blank avatar placeholder slot on missing or failed avatar", () => {
+  const vm = require("node:vm");
+  const context = vm.createContext({
+    MEDIA_BASE: "https://oss.banghua.xin",
+    APK_MEDIA_ORIGIN_RE: /^(?:https?:)?\/\/(?:oss\.banghua\.xin)(?=[/?#]|$)/i,
+    LOCAL_PRIVATE_MEDIA_PATH_RE: /^\/api\/media\/(?:native\/)?[0-9a-f-]+\/content(?:[?#].*)?$/i,
+    INVALID_AVATAR_VALUES: new Set(["0", "false", "nil", "none", "null", "undefined", "[]", "{}", "[object object]"]),
+    AVATAR_FAILURE_COOLDOWN_MS: 300000,
+    AVATAR_FAILURE_CACHE_LIMIT: 512,
+    AVATAR_RETRY_QUERY_PARAM: "__bbw_avatar_retry",
+    CONVERSATION_LIST_RENDER_HTML: new WeakMap(),
+    navigator: { onLine: true },
+    Date,
+    S: {
+      failedAvatarUrls: new Map(),
+      conversationFailedAvatarSources: new Map(),
+      conversationAvatarRetryTokens: new Map(),
+    },
+    esc: (v) => String(v ?? ""),
+    stripAvatarRetryQuery: (v) => String(v ?? ""),
+    mediaUrl: (v) => String(v ?? "").trim(),
+    invalidateConversationAvatar: () => {},
+  });
+  for (const name of [
+    "avatarFailureSource",
+    "avatarRetryUrlIsSafe",
+    "conversationAvatarDisplaySource",
+    "pruneFailedAvatarUrls",
+    "avatarUrlCoolingDown",
+    "rememberFailedAvatarUrl",
+    "validAvatarValue",
+    "avatarHtml",
+    "conversationAvatarHtml",
+    "discardFailedAvatar",
+  ]) {
+    vm.runInContext(fn(app, name), context);
+  }
+  assert.equal(context.avatarHtml(""), "");
+  assert.equal(
+    context.conversationAvatarHtml("", "10086", ""),
+    '<span class="avatar avatar-empty" aria-hidden="true"></span>'
+  );
+
+  let convAvatarRemoved = false;
+  let convImgRemoved = false;
+  const convClasses = new Set(["avatar"]);
+  const convAvatar = {
+    dataset: { pendingAvatarSrc: "https://oss.banghua.xin/a.jpg" },
+    parentElement: { classList: { contains: () => false } },
+    classList: {
+      add: (c) => convClasses.add(c),
+      remove: (c) => convClasses.delete(c),
+    },
+    remove: () => {
+      convAvatarRemoved = true;
+    },
+  };
+  const convImg = {
+    src: "https://oss.banghua.xin/a.jpg",
+    dataset: {},
+    closest: (sel) => {
+      if (sel === ".avatar") return convAvatar;
+      if (sel.includes(".conversation-card")) return {};
+      if (sel.includes("[data-conversation-item]")) return { dataset: { uid: "10086" } };
+      return null;
+    },
+    remove: () => {
+      convImgRemoved = true;
+    },
+  };
+  context.discardFailedAvatar(convImg);
+  assert.equal(convAvatarRemoved, false);
+  assert.equal(convImgRemoved, true);
+  assert.equal(convClasses.has("avatar-empty"), true);
+
+  let userCardAvatarRemoved = false;
+  const userCardClasses = new Set(["user-card", "has-avatar"]);
+  const userCard = {
+    classList: {
+      contains: (c) => userCardClasses.has(c),
+      remove: (c) => userCardClasses.delete(c),
+    },
+    querySelector: () => null,
+  };
+  const userAvatar = {
+    dataset: {},
+    parentElement: userCard,
+    remove: () => {
+      userCardAvatarRemoved = true;
+    },
+  };
+  const userImg = {
+    src: "https://oss.banghua.xin/b.jpg",
+    dataset: {},
+    closest: (sel) => (sel === ".avatar" ? userAvatar : null),
+  };
+  context.discardFailedAvatar(userImg);
+  assert.equal(userCardAvatarRemoved, true);
+  assert.equal(userCardClasses.has("has-avatar"), false);
+});
