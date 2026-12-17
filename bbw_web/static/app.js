@@ -3661,7 +3661,13 @@ async function loadConversationPreview(peer, activityTimestamp, { refreshList = 
     if (
       index < 0 ||
       compareConversationPreviewRevision(
-        { preview_timestamp: previewTimestamp, preview_sequence: latest.sequence },
+        {
+          preview_timestamp: previewTimestamp,
+          preview_sequence: latest.sequence,
+          source: latest.source,
+          provider: latest.provider,
+          message_id: latest.id,
+        },
         current
       ) < 0
     ) {
@@ -3937,10 +3943,22 @@ function applyJdLiveMessages(rows) {
         priorAuthoritativeZero ? priorTimestamp : 0
       );
       const entryTimestamp = Number(entry.timestamp || 0);
+      const priorSequence =
+        typeof conversationActivitySequence === "function"
+          ? conversationActivitySequence(conversation)
+          : 0;
+      const entrySequence =
+        typeof conversationSequenceValue === "function"
+          ? conversationSequenceValue(entry.sequence)
+          : Number(entry.sequence || 0) || 0;
       conversation.source = "jd_chat";
       conversation.provider = "jd-chat";
       conversation.jd_unread_authoritative = true;
       conversation.timestamp = Math.max(priorTimestamp, entryTimestamp);
+      if (entrySequence >= priorSequence && entrySequence > 0) {
+        conversation.activity_sequence = String(entrySequence);
+      }
+      const newerByJdSequence = priorSequence > 0 && entrySequence > priorSequence;
       if (!duplicate && entry.type !== "mine") {
         if (active) {
           conversation.unread_count = 0;
@@ -3948,7 +3966,7 @@ function applyJdLiveMessages(rows) {
           conversation.unread_observed_at = Date.now();
           conversation.unread_authoritative = true;
           activeReadPeers.add(peer);
-        } else if (entryTimestamp > readThrough) {
+        } else if (entryTimestamp > readThrough || newerByJdSequence) {
           if (typeof forgetConversationReadThrough === "function") {
             forgetConversationReadThrough(peer);
           } else {
@@ -3988,7 +4006,17 @@ function applyJdLiveMessages(rows) {
     }
   });
   if (changedPeers.size) {
-    S.conversations.sort((a, b) => conversationTimestamp(b) - conversationTimestamp(a));
+    S.conversations.sort((a, b) => {
+      if (
+        typeof isJdConversationRevisionItem === "function" &&
+        typeof conversationActivitySequence === "function"
+      ) {
+        const aSeq = isJdConversationRevisionItem(a) ? conversationActivitySequence(a) : 0;
+        const bSeq = isJdConversationRevisionItem(b) ? conversationActivitySequence(b) : 0;
+        if (aSeq > 0 && bSeq > 0 && aSeq !== bSeq) return bSeq - aSeq;
+      }
+      return conversationTimestamp(b) - conversationTimestamp(a);
+    });
     recalculateUnreadTotal();
     refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     if (latestIncomingNotice && typeof notifyIncomingMessage === "function") {
@@ -6357,10 +6385,30 @@ function conversationActivitySourceRank(item) {
   return 0;
 }
 
+function isJdConversationRevisionItem(item) {
+  if (!item || typeof item !== "object") return false;
+  const tag = `${String(item.source || "").toLowerCase()}|${String(item.provider || "").toLowerCase()}|${String(item.preview_source || "").toLowerCase()}`;
+  if (tag.includes("jd_chat") || tag.includes("jd-chat") || item.jd_unread_authoritative === true) {
+    return true;
+  }
+  const mid = String(item.message_id || item.msg_key || item.msg_uid || "").trim();
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(mid);
+}
+
 function compareConversationActivityRevision(left, right) {
+  const leftSeq = conversationActivitySequence(left);
+  const rightSeq = conversationActivitySequence(right);
+  if (
+    leftSeq > 0 &&
+    rightSeq > 0 &&
+    leftSeq !== rightSeq &&
+    (isJdConversationRevisionItem(left) || isJdConversationRevisionItem(right))
+  ) {
+    return leftSeq - rightSeq;
+  }
   const byTime = conversationTimestamp(left) - conversationTimestamp(right);
   if (byTime) return byTime;
-  const bySequence = conversationActivitySequence(left) - conversationActivitySequence(right);
+  const bySequence = leftSeq - rightSeq;
   if (bySequence) return bySequence;
   const byObservation = conversationUnreadObservedAt(left) - conversationUnreadObservedAt(right);
   if (byObservation) return byObservation;
@@ -6374,9 +6422,19 @@ function conversationPreviewSequence(item) {
 }
 
 function compareConversationPreviewRevision(left, right) {
+  const leftSeq = conversationPreviewSequence(left);
+  const rightSeq = conversationPreviewSequence(right);
+  if (
+    leftSeq > 0 &&
+    rightSeq > 0 &&
+    leftSeq !== rightSeq &&
+    (isJdConversationRevisionItem(left) || isJdConversationRevisionItem(right))
+  ) {
+    return leftSeq - rightSeq;
+  }
   const byTime = conversationPreviewTimestamp(left) - conversationPreviewTimestamp(right);
   if (byTime) return byTime;
-  return conversationPreviewSequence(left) - conversationPreviewSequence(right);
+  return leftSeq - rightSeq;
 }
 
 function conversationPreviewAuthoritative(item) {
@@ -6636,7 +6694,12 @@ function mergeConversationSources(history, cached) {
   });
   return filterDismissedConversations(
     [...byPeer.values()]
-      .sort((a, b) => conversationTimestamp(b) - conversationTimestamp(a))
+      .sort((a, b) => {
+        const aSeq = isJdConversationRevisionItem(a) ? conversationActivitySequence(a) : 0;
+        const bSeq = isJdConversationRevisionItem(b) ? conversationActivitySequence(b) : 0;
+        if (aSeq > 0 && bSeq > 0 && aSeq !== bSeq) return bSeq - aSeq;
+        return conversationTimestamp(b) - conversationTimestamp(a);
+      })
       .map(applyCachedConversationProfile)
   );
 }
@@ -9784,11 +9847,70 @@ function messagesReferToSameMessage(left, right) {
 }
 
 function compareMessageOrder(a, b) {
+  const aJdSeq = effectiveJdMessageSequence(a);
+  const bJdSeq = effectiveJdMessageSequence(b);
+  const aTier = aJdSeq > 0 ? 1 : 0;
+  const bTier = bJdSeq > 0 ? 1 : 0;
+  if (aTier !== bTier) return aTier - bTier;
+  if (aTier && aJdSeq !== bJdSeq) return aJdSeq - bJdSeq;
   const byTime = Number(a?.timestamp || 0) - Number(b?.timestamp || 0);
   if (byTime) return byTime;
   const bySequence = conversationSequenceValue(a?.sequence) - conversationSequenceValue(b?.sequence);
   if (bySequence) return bySequence;
   return String(a?.msgKey || a?.id || "").localeCompare(String(b?.msgKey || b?.id || ""));
+}
+
+const JD_UUID_MESSAGE_KEY_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isJdSequenceAuthoritativeMessage(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  const provider = String(entry.provider || "").trim().toLowerCase();
+  const source = String(entry.source || "").trim().toLowerCase();
+  if (provider === "web-local" || source === "web-local") return false;
+  if (
+    provider === "jd-chat" ||
+    provider === "jd_chat" ||
+    source === "jd_chat" ||
+    source === "jd-chat" ||
+    source === "jd_live"
+  ) {
+    return true;
+  }
+  const candidates = [entry.canonicalMessageId, entry.msgKey, entry.id];
+  return candidates.some((val) => JD_UUID_MESSAGE_KEY_RE.test(String(val || "").trim()));
+}
+
+function effectiveJdMessageSequence(entry) {
+  if (!entry || typeof entry !== "object") return 0;
+  const explicitOrder = Number(entry.orderSequence || 0);
+  if (Number.isFinite(explicitOrder) && explicitOrder > 0) return explicitOrder;
+  const seq = conversationSequenceValue(entry.sequence || timMessageSequence(entry));
+  if (seq > 0 && isJdSequenceAuthoritativeMessage(entry)) return seq;
+  const localFloor = Number(entry.localSequenceFloor || 0);
+  if (Number.isFinite(localFloor) && localFloor > 0) return localFloor;
+  return 0;
+}
+
+function nextLocalPeerSequenceFloor(peer) {
+  const target = String(peer || "").trim();
+  if (!target) return 0;
+  let maxJdSeq = 0;
+  const list = Array.isArray(S.imMessages) ? S.imMessages : [];
+  for (const entry of list) {
+    if (!entry || entry.type === "system" || String(entry.peer || "") !== target) continue;
+    const seq = effectiveJdMessageSequence(entry);
+    if (seq > maxJdSeq) maxJdSeq = Math.floor(seq);
+  }
+  if (maxJdSeq <= 0 && Array.isArray(S.conversations)) {
+    const conv = S.conversations.find((item) => conversationPeer(item) === target);
+    if (conv && isJdConversationRevisionItem(conv)) {
+      maxJdSeq = Math.max(conversationActivitySequence(conv), conversationPreviewSequence(conv));
+    }
+  }
+  if (maxJdSeq <= 0) return 0;
+  S.imLocalSequenceSubcounter = (Number(S.imLocalSequenceSubcounter || 0) % 900000) + 1;
+  return maxJdSeq + S.imLocalSequenceSubcounter * 1e-6;
 }
 
 function timMessagePeer(message, me = String(S.user?.uid || S.user?.id || "")) {
@@ -10381,7 +10503,9 @@ function chatMessageRowHtml(entry) {
     entry.id
   )}" data-message-random="${esc(
     entry.messageRandom || timMessageRandom(entry)
-  )}" data-message-sequence="${esc(entry.sequence || timMessageSequence(entry))}" data-message-timestamp="${esc(
+  )}" data-message-sequence="${esc(entry.sequence || timMessageSequence(entry))}" data-message-order-seq="${esc(
+    effectiveJdMessageSequence(entry) || ""
+  )}" data-message-timestamp="${esc(
     entry.timestamp
   )}" data-message-key="${esc(entry.msgKey || "")}" data-message-identity="${esc(
     messageIdentityKey(entry)
@@ -10653,6 +10777,7 @@ function renderedChatMessageOrderEntry(row) {
     id: row?.dataset.messageId || "",
     msgKey: row?.dataset.messageKey || "",
     sequence: row?.dataset.messageSequence || "",
+    orderSequence: Number(row?.dataset.messageOrderSeq || 0),
     timestamp: Number(row?.dataset.messageTimestamp || 0),
   };
 }
@@ -11212,6 +11337,10 @@ function mergePeerMessages(peer, incoming) {
             rawMessage: authority?.rawMessage || entry.rawMessage || previous.rawMessage || null,
             msgKey: authority?.msgKey || entry.msgKey || previous.msgKey || "",
             sequence: authority?.sequence || entry.sequence || previous.sequence || "",
+            localSequenceFloor:
+              conversationSequenceValue(authority?.sequence || entry.sequence || previous.sequence) > 0
+                ? 0
+                : Math.max(Number(entry.localSequenceFloor || 0), Number(previous.localSequenceFloor || 0)),
             messageRandom: authority?.messageRandom || entry.messageRandom || previous.messageRandom || "",
             direction: timMessageDirection(authority) || timMessageDirection(entry) || timMessageDirection(previous),
             kind: authority?.kind || supplement?.kind || entry.kind || previous.kind,
@@ -11677,7 +11806,13 @@ function updateConversationActivity(
   if (!conversation) return null;
   conversation.last_message = String(lastMessage || "");
   conversation.content = conversation.last_message;
-  conversation.timestamp = Date.now();
+  const nowActivityMs = Date.now();
+  const priorActivityMs = conversationTimestamp(conversation);
+  const skewFloorMs =
+    priorActivityMs > nowActivityMs && priorActivityMs <= nowActivityMs + 10 * 60 * 1000
+      ? priorActivityMs + 1
+      : 0;
+  conversation.timestamp = Math.max(nowActivityMs, skewFloorMs);
   if (conversation.last_message) {
     conversation.activity_sequence = "";
     conversation.preview_timestamp = conversation.timestamp;
@@ -14532,6 +14667,7 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
     ...(previous || {}),
     id: pendingID,
     clientMessageId: pendingID,
+    localSequenceFloor: previous?.localSequenceFloor || nextLocalPeerSequenceFloor(target),
     msgKey: "",
     text: content,
     kind: "text",
@@ -15052,6 +15188,9 @@ async function sendTimMediaFile(kind, file, meta = {}) {
     ...(previous || {}),
     id: pendingID,
     clientMessageId: previous?.clientMessageId || pendingID,
+    localSequenceFloor:
+      previous?.localSequenceFloor ||
+      (typeof nextLocalPeerSequenceFloor === "function" ? nextLocalPeerSequenceFloor(peer) : 0),
     text: "",
     kind,
     objectName:
@@ -15350,6 +15489,7 @@ async function sendFlashPhoto(file, { retryMessageId = "", peer: requestedPeer =
   const pending = {
     ...(previous || {}),
     id: pendingID,
+    localSequenceFloor: previous?.localSequenceFloor || nextLocalPeerSequenceFloor(peer),
     text: "点击查看5秒闪图",
     kind: "flash",
     objectName: "TIMTextElem",
@@ -15458,6 +15598,7 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
   const pending = {
     ...(previous || {}),
     id: pendingID,
+    localSequenceFloor: previous?.localSequenceFloor || nextLocalPeerSequenceFloor(peer),
     text: "",
     kind: "face",
     objectName: "TIMFaceElem",

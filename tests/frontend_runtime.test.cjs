@@ -1016,3 +1016,94 @@ test('handleChatComposerPaste sends clipboard screenshot only when plain text is
   assert.match(sentFiles[0].name, /^paste-\d+-1\.png$/);
   assert.equal(sentFiles[0].peer, '5279');
 });
+test('compareMessageOrder orders clock-skewed JD and optimistic messages by sequence while keeping TIM by timestamp', () => {
+  const state = { imMessages: [], conversations: [], imLocalSequenceSubcounter: 0 };
+  const ctx = {
+    S: state,
+    conversationPeer: (item) => String(item?.peer_id || ''),
+    timMessageSequence: (msg) => String(msg?.sequence || ''),
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    [
+      'conversationSequenceValue',
+      'conversationActivitySequence',
+      'conversationPreviewSequence',
+      'isJdConversationRevisionItem',
+      'compareMessageOrder',
+      'isJdSequenceAuthoritativeMessage',
+      'effectiveJdMessageSequence',
+      'nextLocalPeerSequenceFloor',
+    ]
+      .map((name) => fn(app, name))
+      .join('\n') + '\nconst JD_UUID_MESSAGE_KEY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;',
+    ctx
+  );
+
+  // 1. Real +37s fast peer clock skew: incoming has future timestamp, outgoing replies have smaller timestamp but higher JD sequence
+  const peerFast1 = {
+    id: '11111111-5973-4f8a-9d7e-111111111111',
+    peer: '5279',
+    provider: 'tim', // even when loaded from /api/archive/messages with DB provider "tim"!
+    source: 'archive',
+    sequence: '36385675',
+    timestamp: 1797487849818,
+  };
+  const peerFast2 = {
+    id: '22222222-2ce6-469c-b529-222222222222',
+    peer: '5279',
+    provider: 'jd-chat',
+    source: 'jd_chat',
+    sequence: '36385690',
+    timestamp: 1797487863688, // +37s ahead!
+  };
+  state.imMessages.push(peerFast1, peerFast2);
+
+  // Optimistic local reply sent at 14:10:39 (24s earlier than peerFast2.timestamp!) before server sequence arrives
+  const optimisticReply = {
+    id: 'local-text-1',
+    peer: '5279',
+    source: 'local',
+    sequence: '',
+    localSequenceFloor: ctx.nextLocalPeerSequenceFloor('5279'),
+    timestamp: 1797487839450,
+  };
+  const optimisticReply2 = {
+    id: 'local-image-2',
+    peer: '5279',
+    source: 'jd_chat',
+    provider: 'jd-chat',
+    sequence: '',
+    localSequenceFloor: ctx.nextLocalPeerSequenceFloor('5279'),
+    timestamp: 1797487840100,
+  };
+  // Persisted reply from slow-clock peer (-166s behind!) with higher JD sequence
+  const peerSlowIncoming = {
+    id: '33333333-65e5-4c14-990d-333333333333',
+    peer: '5279',
+    provider: 'jd-chat',
+    source: 'jd_chat',
+    sequence: '36385897',
+    timestamp: 1797487700000, // 2.5 minutes behind!
+  };
+
+  const sortedJd = [peerSlowIncoming, optimisticReply2, peerFast2, optimisticReply, peerFast1].sort(
+    ctx.compareMessageOrder
+  );
+  assert.deepEqual(
+    sortedJd.map((m) => m.id),
+    [
+      '11111111-5973-4f8a-9d7e-111111111111',
+      '22222222-2ce6-469c-b529-222222222222',
+      'local-text-1',
+      'local-image-2',
+      '33333333-65e5-4c14-990d-333333333333',
+    ]
+  );
+
+  // 2. Historical TIM messages (per-sender non-monotonic MsgSeq) still sort strictly by server timestamp
+  const timIn = { id: '42_111_1754910000', provider: 'tim', source: 'archive', sequence: '2704240911', timestamp: 1754910000000 };
+  const timOut = { id: '42_222_1754910060', provider: 'tim', source: 'archive', sequence: '1743490002', timestamp: 1754910060000 };
+  const sortedTim = [timOut, timIn].sort(ctx.compareMessageOrder);
+  assert.deepEqual(sortedTim.map((m) => m.id), ['42_111_1754910000', '42_222_1754910060']);
+});

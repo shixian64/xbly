@@ -352,5 +352,82 @@ class BffImageSendRouteAndTelemetryTests(unittest.TestCase):
         self.assertEqual(snapshot_request_metrics()["upstream_calls"], 0)
 
 
+
+class JdClockSkewOrderingTests(unittest.TestCase):
+    def test_jd_message_and_conversation_envelopes_order_by_sequence_despite_client_clock_skew(self) -> None:
+        envelope = bff_server._jd_message_envelope(
+            {
+                "ok": True,
+                "data": [
+                    {
+                        "messageId": "aaaaaaaa-1111-4111-8111-111111111111",
+                        "fromUserId": 5279,
+                        "toUserId": 467615,
+                        "type": "TEXT",
+                        "content": "incoming +37s ahead",
+                        "sequence": 36385690,
+                        "timestamp": 1797487863688,
+                    },
+                    {
+                        "messageId": "bbbbbbbb-2222-4222-8222-222222222222",
+                        "fromUserId": 467615,
+                        "toUserId": 5279,
+                        "type": "TEXT",
+                        "content": "outgoing reply with accurate clock",
+                        "sequence": 36385717,
+                        "timestamp": 1797487839450,
+                    },
+                    {
+                        "messageId": "cccccccc-3333-4333-8333-333333333333",
+                        "fromUserId": 5279,
+                        "toUserId": 467615,
+                        "type": "TEXT",
+                        "content": "incoming -166s slow clock",
+                        "sequence": 36385897,
+                        "timestamp": 1797487700000,
+                    },
+                ],
+            },
+            "467615",
+            "5279",
+        )
+        self.assertEqual(
+            [row["id"] for row in envelope["items"]],
+            [
+                "aaaaaaaa-1111-4111-8111-111111111111",
+                "bbbbbbbb-2222-4222-8222-222222222222",
+                "cccccccc-3333-4333-8333-333333333333",
+            ],
+        )
+
+        conv_client = SimpleNamespace(
+            conversations=lambda **_kw: SimpleNamespace(
+                ok=True,
+                data=[
+                    {
+                        "messageId": "11111111-1111-4111-8111-111111111111",
+                        "fromUserId": 1001,
+                        "toUserId": 467615,
+                        "type": "TEXT",
+                        "content": "older seq but fast clock",
+                        "sequence": 36385690,
+                        "timestamp": 1797487900000,
+                    },
+                    {
+                        "messageId": "22222222-2222-4222-8222-222222222222",
+                        "fromUserId": 1002,
+                        "toUserId": 467615,
+                        "type": "TEXT",
+                        "content": "newer seq but slow clock",
+                        "sequence": 36385897,
+                        "timestamp": 1797487700000,
+                    },
+                ],
+            )
+        )
+        conv_env = bff_server._jd_recent_conversation_envelope(SimpleNamespace(), conv_client, "467615")
+        self.assertEqual([c["peer_id"] for c in conv_env["items"]], ["1002", "1001"])
+
+
 if __name__ == "__main__":
     unittest.main()

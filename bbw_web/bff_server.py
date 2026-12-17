@@ -2301,12 +2301,14 @@ def _jd_recent_conversation_envelope(
         if previous is None:
             by_peer[peer] = item
             continue
+        prev_seq = _conversation_sequence_value(previous.get("activity_sequence"))
         previous_key = (
+            1 if prev_seq > 0 else 0,
+            prev_seq,
             _conversation_summary_time(previous.get("timestamp")),
-            _conversation_sequence_value(previous.get("activity_sequence")),
             str(previous.get("message_id") or ""),
         )
-        current_key = (activity_time, sequence, message_id)
+        current_key = (1 if sequence > 0 else 0, sequence, activity_time, message_id)
         if current_key > previous_key:
             by_peer[peer] = item
         elif current_key == previous_key:
@@ -2318,13 +2320,18 @@ def _jd_recent_conversation_envelope(
                 int(previous.get("unread_count") or 0), unread
             )
 
+    def _jd_conv_order_key(conv_item: Mapping[str, Any]) -> Tuple[int, int, float, str]:
+        seq_val = _conversation_sequence_value(conv_item.get("activity_sequence"))
+        return (
+            1 if seq_val > 0 else 0,
+            seq_val,
+            _conversation_summary_time(conv_item.get("timestamp")),
+            str(conv_item.get("message_id") or ""),
+        )
+
     items = sorted(
         by_peer.values(),
-        key=lambda item: (
-            _conversation_summary_time(item.get("timestamp")),
-            _conversation_sequence_value(item.get("activity_sequence")),
-            str(item.get("message_id") or ""),
-        ),
+        key=_jd_conv_order_key,
         reverse=True,
     )
     cache = profile_cache if profile_cache is not None else {}
@@ -2686,6 +2693,19 @@ def _tim_message_sort_key(item: Mapping[str, Any]) -> Tuple[float, int, str]:
     )
 
 
+def _jd_message_sort_key(item: Mapping[str, Any]) -> Tuple[int, int, float, int, str]:
+    seq = _conversation_sequence_value(
+        item.get("sequence") or item.get("msg_sequence") or item.get("MsgSeq")
+    )
+    return (
+        1 if seq > 0 else 0,
+        seq,
+        _tim_epoch_sort_value(item.get("timestamp") or item.get("time")),
+        seq,
+        str(item.get("msg_key") or item.get("id") or ""),
+    )
+
+
 def _jd_media_preview_label(message_type: Any) -> str:
     type_lower = str(message_type or "").strip().lower()
     if type_lower in {"image", "picture", "3"}:
@@ -2984,7 +3004,7 @@ def _jd_message_envelope(result: Any, account_uid: str, peer_uid: str) -> Dict[s
                 if str(merged.get("status") or "").strip().upper() != "READ":
                     merged["status"] = "READ"
             items_by_id[mid] = merged
-    items = sorted(items_by_id.values(), key=_tim_message_sort_key)
+    items = sorted(items_by_id.values(), key=_jd_message_sort_key)
     return {
         "ok": True,
         "items": items,
