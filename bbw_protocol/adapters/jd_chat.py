@@ -22,8 +22,27 @@ from typing import Any, Optional
 
 import httpx
 
+from ..telemetry import measure_upstream_call
+
 
 JD_CHAT_BASE = "https://test.banghua.xin"
+
+
+def _safe_jd_attachment_url(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not (0 < len(text) <= 2048) or any(ord(ch) < 32 for ch in text):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return ""
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+        return ""
+    if parsed.username or parsed.password or "token=" in parsed.query.lower():
+        return ""
+    return text
 
 
 # The Android Retrofit service returns a bare JSON list today.  Older test and
@@ -245,10 +264,11 @@ class JdChatClient:
                     request_timeout = max(0.1, float(timeout))
                 except (TypeError, ValueError, OverflowError):
                     request_timeout = self.timeout
-            response = self._http.request(
-                method, self.base_url + "/" + path.lstrip("/"),
-                headers=headers, json=json_body, params=params, timeout=request_timeout,
-            )
+            with measure_upstream_call():
+                response = self._http.request(
+                    method, self.base_url + "/" + path.lstrip("/"),
+                    headers=headers, json=json_body, params=params, timeout=request_timeout,
+                )
             raw = response.text
             try:
                 payload = response.json()
@@ -269,6 +289,119 @@ class JdChatClient:
             else:
                 error = "" if ok else raw[:500]
             return JdChatResult(ok, response.status_code, payload, error, raw)
+        except Exception as exc:
+            return JdChatResult(False, -1, error_info=str(exc))
+
+    def upload_single_file(
+        self,
+        file_bytes: bytes,
+        *,
+        filename: str,
+        content_type: str,
+        directory: str = "chat/images",
+        timeout: Optional[float] = None,
+    ) -> JdChatResult:
+        """Upload one file through APK v162 ``POST /api/upload/single?directory=...``."""
+        token = self._access_token()
+        if not token:
+            return JdChatResult(False, error_info="当前会话缺少聊天 token")
+        raw_bytes = bytes(file_bytes or b"")
+        if not raw_bytes:
+            return JdChatResult(False, 400, error_info="上传文件内容为空")
+        safe_name = str(filename or "image.jpg").replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if not safe_name or any(ord(ch) < 32 for ch in safe_name):
+            safe_name = "image.jpg"
+        safe_mime = str(content_type or "application/octet-stream").split(";", 1)[0].strip() or "application/octet-stream"
+        safe_dir = str(directory or "chat/images").strip() or "chat/images"
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        request_timeout = max(self.timeout, 45.0)
+        if timeout is not None:
+            try:
+                request_timeout = max(1.0, float(timeout))
+            except (TypeError, ValueError, OverflowError):
+                request_timeout = max(self.timeout, 45.0)
+        try:
+            with measure_upstream_call():
+                response = self._http.post(
+                    self.base_url + "/api/upload/single",
+                    params={"directory": safe_dir},
+                    headers=headers,
+                    files={"file": (safe_name, raw_bytes, safe_mime)},
+                    timeout=request_timeout,
+                )
+            raw = response.text
+            try:
+                payload = response.json()
+            except Exception:
+                payload = {"raw": raw}
+            ok = 200 <= response.status_code < 300
+            error = ""
+            vo: dict[str, Any] = {}
+            if isinstance(payload, Mapping):
+                if payload.get("ok") is False or payload.get("success") is False:
+                    ok = False
+                code = payload.get("code")
+                if code is not None:
+                    try:
+                        if int(code) != 200:
+                            ok = False
+                    except (TypeError, ValueError):
+                        ok = False
+                nested = payload.get("data")
+                if isinstance(nested, Mapping):
+                    vo = dict(nested)
+                elif "url" in payload:
+                    vo = dict(payload)
+                if not ok:
+                    error = str(
+                        payload.get("message")
+                        or payload.get("error")
+                        or payload.get("errorInfo")
+                        or ""
+                    )[:300]
+            else:
+                ok = False
+                error = raw[:300]
+            if not ok:
+                return JdChatResult(False, response.status_code, payload, error or "文件上传失败", raw)
+            url = _safe_jd_attachment_url(vo.get("url"))
+            if not url:
+                return JdChatResult(False, 502, payload, "上传服务未返回有效的媒体地址", raw)
+            raw_versions = vo.get("versions")
+            versions: dict[str, str] = {}
+            if isinstance(raw_versions, Mapping):
+                for k, v in list(raw_versions.items())[:12]:
+                    key_str = str(k or "").strip()
+                    safe_v = _safe_jd_attachment_url(v)
+                    if key_str and len(key_str) <= 64 and safe_v:
+                        versions[key_str] = safe_v
+            thumbnail_url = (
+                versions.get("thumbnail")
+                or versions.get("_q30")
+                or _safe_jd_attachment_url(vo.get("thumbnailUrl") or vo.get("thumbnail_url"))
+                or url
+            )
+
+            def _positive_int(val: Any, default: int = 0) -> int:
+                try:
+                    num = int(val)
+                    return num if num > 0 else default
+                except (TypeError, ValueError, OverflowError):
+                    return default
+
+            normalized = {
+                "id": str(vo.get("id") or "").strip()[:128],
+                "url": url,
+                "thumbnailUrl": thumbnail_url,
+                "thumbnail_url": thumbnail_url,
+                "mimeType": str(vo.get("mimeType") or vo.get("mime_type") or safe_mime).strip()[:160] or safe_mime,
+                "fileName": str(vo.get("originalName") or vo.get("filename") or safe_name).strip()[:255] or safe_name,
+                "size": _positive_int(vo.get("size") if vo.get("size") is not None else vo.get("propertySize"), len(raw_bytes)),
+                "width": _positive_int(vo.get("width"), 0),
+                "height": _positive_int(vo.get("height"), 0),
+                "versions": versions,
+            }
+            return JdChatResult(True, response.status_code, normalized, "", raw)
         except Exception as exc:
             return JdChatResult(False, -1, error_info=str(exc))
 
@@ -409,6 +542,162 @@ class JdChatClient:
             # is useful on deployments that persist metadata and harmless on
             # deployments that discard it.
             message["clientMessageId"] = client_id
+        return self._send_ws_chat_message(
+            message,
+            sender_id=sender_id,
+            token=token,
+            device_id=device_id,
+            client_id=client_id,
+        )
+
+    def send_image(
+        self,
+        sender_id: str,
+        receiver_id: str,
+        *,
+        image_url: str,
+        thumbnail_url: str = "",
+        mime_type: str = "image/jpeg",
+        file_name: str = "",
+        size: int = 0,
+        width: int = 0,
+        height: int = 0,
+        versions: Optional[Mapping[str, Any]] = None,
+        attachment_id: str = "",
+        client_message_id: str = "",
+    ) -> JdChatResult:
+        """Send an APK v162 ``IMAGE`` message over the JD WebSocket.
+
+        Unlike text, legacy ``/api/im/messages/send`` only accepts plain text
+        fields, so rich messages must not fall back to that endpoint.
+        """
+        ws_sender = self.send_image_ws
+        try:
+            return ws_sender(
+                sender_id,
+                receiver_id,
+                image_url=image_url,
+                thumbnail_url=thumbnail_url,
+                mime_type=mime_type,
+                file_name=file_name,
+                size=size,
+                width=width,
+                height=height,
+                versions=versions,
+                attachment_id=attachment_id,
+                client_message_id=client_message_id,
+            )
+        except Exception as exc:
+            return JdChatResult(
+                False,
+                502,
+                {
+                    "delivery_uncertain": True,
+                    "ws_sent": True,
+                    "messageId": self.message_id_for_client(sender_id, receiver_id, client_message_id),
+                    "clientMessageId": str(client_message_id or ""),
+                    "client_message_id": str(client_message_id or ""),
+                },
+                str(exc),
+            )
+
+    def send_image_ws(
+        self,
+        sender_id: str,
+        receiver_id: str,
+        *,
+        image_url: str,
+        thumbnail_url: str = "",
+        mime_type: str = "image/jpeg",
+        file_name: str = "",
+        size: int = 0,
+        width: int = 0,
+        height: int = 0,
+        versions: Optional[Mapping[str, Any]] = None,
+        attachment_id: str = "",
+        device_id: str = "",
+        client_message_id: str = "",
+    ) -> JdChatResult:
+        """Send an ``IMAGE`` ChatMessage with APK-compatible ``Attachment`` over ``/ws/chat``."""
+        token = self._access_token()
+        try:
+            sender, receiver = int(str(sender_id)), int(str(receiver_id))
+        except (TypeError, ValueError):
+            return JdChatResult(False, error_info="聊天用户 ID 必须是数字")
+        safe_url = _safe_jd_attachment_url(image_url)
+        if not token or not safe_url:
+            return JdChatResult(False, error_info="聊天凭证或图片地址为空")
+        safe_thumb = _safe_jd_attachment_url(thumbnail_url) or safe_url
+        safe_mime = str(mime_type or "image/jpeg").split(";", 1)[0].strip()[:160] or "image/jpeg"
+        safe_name = str(file_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()[:255]
+        safe_name = "".join(ch for ch in safe_name if ord(ch) >= 32)
+        att_id = str(attachment_id or "").strip()[:128] or str(uuid.uuid4())
+        att_id = "".join(ch for ch in att_id if ord(ch) >= 32) or str(uuid.uuid4())
+        attachment: dict[str, Any] = {
+            "id": att_id,
+            "url": safe_url,
+            "thumbnailUrl": safe_thumb,
+            "mimeType": safe_mime,
+        }
+        if safe_name:
+            attachment["fileName"] = safe_name
+        try:
+            size_int = int(size or 0)
+        except (TypeError, ValueError, OverflowError):
+            size_int = 0
+        if size_int > 0:
+            attachment["size"] = size_int
+        try:
+            width_int = int(width or 0)
+        except (TypeError, ValueError, OverflowError):
+            width_int = 0
+        try:
+            height_int = int(height or 0)
+        except (TypeError, ValueError, OverflowError):
+            height_int = 0
+        if width_int > 0:
+            attachment["width"] = width_int
+        if height_int > 0:
+            attachment["height"] = height_int
+        if isinstance(versions, Mapping):
+            clean_versions = {
+                str(k).strip(): _safe_jd_attachment_url(v)
+                for k, v in list(versions.items())[:12]
+                if str(k or "").strip() and len(str(k).strip()) <= 64 and _safe_jd_attachment_url(v)
+            }
+            if clean_versions:
+                attachment["versions"] = clean_versions
+
+        client_id = str(client_message_id or "").strip()[:512]
+        message: dict[str, Any] = {
+            "messageId": self.message_id_for_client(sender_id, receiver_id, client_id),
+            "fromUserId": sender,
+            "toUserId": receiver,
+            "content": "",
+            "type": "IMAGE",
+            "timestamp": int(time.time() * 1000),
+            "status": "SENT",
+            "attachments": [attachment],
+        }
+        if client_id:
+            message["clientMessageId"] = client_id
+        return self._send_ws_chat_message(
+            message,
+            sender_id=sender_id,
+            token=token,
+            device_id=device_id,
+            client_id=client_id,
+        )
+
+    def _send_ws_chat_message(
+        self,
+        message: dict[str, Any],
+        *,
+        sender_id: str,
+        token: str,
+        device_id: str = "",
+        client_id: str = "",
+    ) -> JdChatResult:
         session_device = str(getattr(self.session, "device_id", "") or "").strip()
         if not session_device:
             seed = str(getattr(self.session, "uid", "") or sender_id or token)

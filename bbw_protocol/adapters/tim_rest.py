@@ -6,6 +6,8 @@ Docs: https://cloud.tencent.com/document/product/269/2282
 
 from __future__ import annotations
 
+from ..telemetry import measure_upstream_call
+
 import hashlib
 import json
 import math
@@ -175,12 +177,13 @@ class TimRestClient:
                 retryable=True,
             )
         try:
-            response = self._http.post(
-                url,
-                content=payload,
-                headers={"Content-Type": "application/json; charset=utf-8"},
-                timeout=self._split_timeout(effective_timeout),
-            )
+            with measure_upstream_call():
+                response = self._http.post(
+                    url,
+                    content=payload,
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                    timeout=self._split_timeout(effective_timeout),
+                )
             raw = response.content.decode("utf-8", errors="replace")
         except httpx.TimeoutException:
             return RestResult(

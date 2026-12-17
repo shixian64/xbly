@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import time
 
@@ -15,6 +17,7 @@ AGENT_DISPATCH_INTERVAL_SECONDS = 10
 AGENT_CONTROL_QUEUE = "agent-control"
 AGENT_DISPATCH_JOB = "bbw_web.jobs.schedule_due_agent_runs"
 AGENT_DISPATCH_JOB_ID = "agent-dispatch-due-v1"
+LOGGER = logging.getLogger(__name__)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -80,10 +83,25 @@ def _agent_tick(agent_control_queue: Queue) -> None:
 def main() -> int:
     redis_url = os.getenv("BBW_REDIS_URL", "redis://redis:6379/0")
     redis_prefix = os.getenv("BBW_REDIS_PREFIX", "bbw").strip(": ") or "bbw"
-    redis = Redis.from_url(redis_url)
+    redis = Redis.from_url(redis_url, health_check_interval=30)
     queue = Queue("sync", connection=redis)
     agent_control_queue = Queue(AGENT_CONTROL_QUEUE, connection=redis)
     lock_name = f"{redis_prefix}:scheduler:leader"
+    LOGGER.warning(
+        json.dumps(
+            {
+                "event": "scheduler_started",
+                "agent_background_enabled": _env_bool(
+                    "BBW_AI_AGENT_BACKGROUND_ENABLED", False
+                ),
+                "agent_interval_seconds": AGENT_DISPATCH_INTERVAL_SECONDS,
+                "poll_seconds": SCHEDULER_POLL_SECONDS,
+                "redis_prefix": redis_prefix,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
     last_sync_slot = -1
     last_agent_slot = -1
     while True:
@@ -95,20 +113,32 @@ def main() -> int:
         if not sync_due and not agent_due:
             time.sleep(SCHEDULER_POLL_SECONDS)
             continue
-        lock = redis.lock(lock_name, timeout=LOCK_TTL_SECONDS, blocking_timeout=1)
-        if lock.acquire(blocking=False):
-            try:
-                if sync_due:
-                    _tick(queue)
-                    last_sync_slot = sync_slot
-                if agent_due:
-                    _agent_tick(agent_control_queue)
-                    last_agent_slot = agent_slot
-            finally:
+        try:
+            lock = redis.lock(lock_name, timeout=LOCK_TTL_SECONDS, blocking_timeout=1)
+            if lock.acquire(blocking=False):
                 try:
-                    lock.release()
-                except Exception:
-                    pass
+                    if sync_due:
+                        _tick(queue)
+                        last_sync_slot = sync_slot
+                    if agent_due:
+                        _agent_tick(agent_control_queue)
+                        last_agent_slot = agent_slot
+                finally:
+                    try:
+                        lock.release()
+                    except Exception:
+                        pass
+        except Exception as exc:
+            LOGGER.warning(
+                json.dumps(
+                    {
+                        "event": "scheduler_tick_failed",
+                        "error_type": type(exc).__name__,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
         time.sleep(SCHEDULER_POLL_SECONDS)
 
 

@@ -551,7 +551,11 @@ return 1
         self.presence_coordinator = PresenceCoordinator(
             max_workers=settings.presence_workers,
         )
-        self.redis = Redis.from_url(settings.redis_url, decode_responses=False)
+        self.redis = Redis.from_url(
+            settings.redis_url,
+            decode_responses=False,
+            health_check_interval=30,
+        )
         self.cipher = CredentialCipher.from_settings(settings)
         self.phone_hmac_key = settings.load_phone_hmac_key()
         self.session_hmac_key = settings.load_session_hmac_key()
@@ -765,6 +769,7 @@ return 1
                         str(owner_user_id),
                         [item.payload for item in items],
                         job_id=f"product-event-batch-{owner_user_id}-{digest}",
+                        description=f"record_product_events_batch count={len(items)}",
                         job_timeout=180,
                         result_ttl=600,
                         failure_ttl=86400,
@@ -913,6 +918,7 @@ return 1
                         job_id=(
                             f"history-response-batch-{owner_user_id}-{digest}"
                         ),
+                        description=f"ingest_history_responses_batch count={len(items)}",
                         job_timeout=600,
                         result_ttl=600,
                         failure_ttl=86400,
@@ -2873,9 +2879,10 @@ return 1
             except Exception as exc:
                 if "already exists" not in str(exc).lower():
                     LOGGER.warning(
-                        "TIM mirror enqueue failed; delivery_id=%s",
-                        result.tim_mirror.delivery_id,
-                    )
+                    "TIM mirror enqueue failed; delivery_id=%s error_type=%s",
+                    result.tim_mirror.delivery_id,
+                    type(exc).__name__,
+                )
         return result
 
     def remember_agent_external_text_message(
@@ -3077,9 +3084,10 @@ return 1
             except Exception as exc:
                 if "already exists" not in str(exc).lower():
                     LOGGER.warning(
-                        "TIM text revoke enqueue failed; delivery_id=%s",
-                        result.tim_mirror.delivery_id,
-                    )
+                    "TIM text revoke enqueue failed; delivery_id=%s error_type=%s",
+                    result.tim_mirror.delivery_id,
+                    type(exc).__name__,
+                )
         return result
 
     def can_message_peer(self, identity: UserIdentity, peer: Any) -> bool:
@@ -3550,6 +3558,7 @@ return 1
         if method_upper == "POST" and path in {
             "/api/im/rest/send",
             "/api/im/flash/send",
+            "/api/im/image/send",
         }:
             peer = _message_peer_uid(
                 request_data.get("to")
@@ -3727,6 +3736,7 @@ return 1
                 str(identity.external_account_id),
                 payload,
                 job_id=job_id,
+                description="archive_message",
                 job_timeout=180,
                 result_ttl=600,
                 failure_ttl=7 * 86400,
@@ -3795,6 +3805,7 @@ return 1
                 str(identity.external_account_id),
                 payloads,
                 job_id=job_id,
+                description=f"archive_message_batch count={len(payloads)}",
                 job_timeout=180,
                 result_ttl=600,
                 failure_ttl=7 * 86400,
@@ -3980,6 +3991,7 @@ return 1
                         query,
                         response_data,
                         job_id=f"social-snapshot-{identity.user_id}-{snapshot_digest}",
+                        description=f"ingest_social_snapshot path={path[:64]}",
                         result_ttl=600,
                         failure_ttl=86400,
                     )

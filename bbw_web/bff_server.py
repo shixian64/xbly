@@ -19,6 +19,7 @@ import socket
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.cookies import SimpleCookie
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from bbw_prod.telemetry import measure_upstream_call, record_gate_wait  # noqa: E402
 from bbw_web import normalize as N  # noqa: E402
 from bbw_web import flash_photo as F  # noqa: E402
 from bbw_web.dependency_health import (  # noqa: E402
@@ -171,11 +173,12 @@ def _dependency_call(
     try:
         if breakers is not None:
             breakers.before_call(provider, domain)
-        result = method(
-            *args,
-            **kwargs,
-            **_budget_kwargs(timeout, deadline),
-        )
+        with measure_upstream_call():
+            result = method(
+                *args,
+                **kwargs,
+                **_budget_kwargs(timeout, deadline),
+            )
         ok = bool(
             result.get("ok", False)
             if isinstance(result, Mapping)
@@ -3541,6 +3544,29 @@ class Handler(BaseHTTPRequestHandler):
         except F.FlashPhotoError as exc:
             raise RequestBodyError(exc.status, exc.message) from exc
 
+    def chat_image_multipart_body(self) -> Tuple[Dict[str, str], F.UploadPart]:
+        """Read the bounded multipart route used by C2C chat image upload."""
+        raw_length = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError) as exc:
+            raise RequestBodyError(400, "invalid Content-Length") from exc
+        if length <= 0:
+            raise RequestBodyError(400, "请选择图片")
+        if length > F.MAX_FLASH_MULTIPART_BYTES:
+            raise RequestBodyError(413, "图片文件过大")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise RequestBodyError(400, "incomplete request body")
+        try:
+            return F.parse_multipart(
+                self.headers.get("Content-Type") or "",
+                raw,
+                label="图片",
+            )
+        except F.FlashPhotoError as exc:
+            raise RequestBodyError(exc.status, exc.message) from exc
+
     def sid(self) -> Optional[str]:
         """Read the browser credential from the HttpOnly cookie only."""
         raw = self.headers.get("Cookie") or ""
@@ -3569,6 +3595,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._held_user_lock = user.request_gate.acquire_write()
                 wait_ms = (time.monotonic() - started_at) * 1000
                 if mode in {"read", "write"}:
+                    record_gate_wait(wait_ms)
                     log = LOGGER.warning if wait_ms >= 500 else LOGGER.info
                     log(
                         json.dumps(
@@ -3599,14 +3626,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         started_at = time.monotonic()
         self._held_peer_lock = acquire(peers)
-        LOGGER.info(
+        wait_ms = (time.monotonic() - started_at) * 1000
+        record_gate_wait(wait_ms)
+        log = LOGGER.warning if wait_ms >= 500 else LOGGER.info
+        log(
             json.dumps(
                 {
                     "event": "peer_gate_acquired",
                     "request_id": str(getattr(self, "_request_id", "") or "")[:64],
                     "path": urlparse(str(getattr(self, "path", "") or "")).path[:256],
                     "peer_count": len(peers),
-                    "wait_ms": round((time.monotonic() - started_at) * 1000, 2),
+                    "wait_ms": round(wait_ms, 2),
                 },
                 ensure_ascii=False,
                 sort_keys=True,
@@ -5060,9 +5090,20 @@ class Handler(BaseHTTPRequestHandler):
                         request_id=request_id,
                         activity_since=activity_since,
                     )
-                except Exception:
+                except Exception as exc:
                     # Do not turn a transient JD outage into a blank list when
                     # the legacy provider is still usable.
+                    LOGGER.warning(
+                        json.dumps(
+                            {
+                                "event": "jd_conversations_fallback",
+                                "error_type": type(exc).__name__,
+                                "request_id": request_id[:64],
+                            },
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        )
+                    )
                     jd_payload = None
             try:
                 if jd_payload is not None:
@@ -5413,9 +5454,12 @@ class Handler(BaseHTTPRequestHandler):
         if path in {"/api/call", "/api/call-redis", "/api/face/manual"} and not LAB_ENABLED:
             return self.ok({"ok": False, "error": "lab endpoint disabled"}, 404)
         flash_upload: Optional[F.UploadPart] = None
+        chat_image_upload: Optional[F.UploadPart] = None
         try:
             if path == "/api/im/flash/send":
                 data, flash_upload = self.flash_multipart_body()
+            elif path == "/api/im/image/send":
+                data, chat_image_upload = self.chat_image_multipart_body()
             else:
                 data = self.body()
         except RequestBodyError as e:
@@ -6659,6 +6703,360 @@ class Handler(BaseHTTPRequestHandler):
                     return self.ok(payload, 200 if payload.get("ok") else 502)
                 except F.FlashPhotoError as exc:
                     return self.ok({"ok": False, "error": exc.message}, exc.status)
+
+            if path == "/api/im/image/send":
+                if chat_image_upload is None:
+                    return self.ok({"ok": False, "error": "请选择图片"}, 400)
+                from_uid = str(app.session.uid or "").strip()
+                if not from_uid:
+                    return self.ok({"ok": False, "error": "当前会话无 uid"}, 400)
+                if not self._allow_sensitive_action(
+                    "im-image-send",
+                    str(from_uid or sid or "-"),
+                    limit=20,
+                    window_sec=60.0,
+                ):
+                    return
+                try:
+                    to_uid = F.validate_peer(
+                        data.get("to")
+                        or data.get("peer")
+                        or data.get("targetId")
+                        or data.get("target_id")
+                    )
+                    capabilities = Handler.web_user_capabilities(self, u)
+                    if not Handler.can_message_peer(self, u, to_uid):
+                        return Handler.deny_private_message(self, capabilities)
+                    if str(getattr(u, "authentication_source", "") or "") == "local":
+                        return self.ok(
+                            {
+                                "ok": False,
+                                "code": "LOCAL_MEDIA_CHANNEL_UNAVAILABLE",
+                                "error": "当前登录模式暂不支持直接发送图片",
+                                "retryable": False,
+                            },
+                            409,
+                        )
+                    prepared = F.prepare_chat_image_upload(chat_image_upload)
+                except F.FlashPhotoError as exc:
+                    return self.ok({"ok": False, "error": exc.message}, exc.status)
+
+                client_message_id = str(
+                    data.get("client_message_id")
+                    or data.get("client_message_key")
+                    or data.get("idempotency_key")
+                    or ""
+                ).strip()[:512]
+                if not client_message_id:
+                    entropy = (
+                        f"{from_uid}\x00{to_uid}\x00{prepared.size}\x00{time.time_ns()}"
+                    ).encode("utf-8")
+                    client_message_id = (
+                        "legacy-web-img-" + hashlib.sha256(entropy).hexdigest()[:44]
+                    )
+
+                jd_chat = getattr(u.native, "jd_chat", None)
+                if jd_chat is None or not callable(getattr(jd_chat, "send_image", None)):
+                    return self.ok(
+                        {
+                            "ok": False,
+                            "code": "JD_IMAGE_CHANNEL_UNAVAILABLE",
+                            "error": "图片消息通道暂时不可用，请稍后重试",
+                            "retryable": True,
+                        },
+                        503,
+                    )
+
+                upload_meta: Optional[Dict[str, Any]] = None
+                upload_error_msg = "图片上传失败，请稍后重试"
+                upload_status = 502
+                uploader = getattr(jd_chat, "upload_single_file", None)
+                can_oss_fallback = True
+                if callable(uploader):
+                    try:
+                        up_res = uploader(
+                            prepared.data,
+                            filename=prepared.filename,
+                            content_type=prepared.content_type,
+                            directory="chat/images",
+                        )
+                    except Exception:
+                        up_res = None
+                    if up_res is not None and _jd_result_ok(up_res):
+                        up_dict = _jd_result_to_dict(up_res)
+                        up_data = up_dict.get("data") if isinstance(up_dict.get("data"), Mapping) else up_dict
+                        raw_url = _jd_safe_http_url(up_data.get("url"))
+                        if raw_url:
+                            raw_thumb = (
+                                _jd_safe_http_url(up_data.get("thumbnailUrl") or up_data.get("thumbnail_url"))
+                                or raw_url
+                            )
+                            raw_versions = up_data.get("versions")
+                            clean_versions = (
+                                {
+                                    str(k): _jd_safe_http_url(v)
+                                    for k, v in raw_versions.items()
+                                    if isinstance(k, str) and _jd_safe_http_url(v)
+                                }
+                                if isinstance(raw_versions, Mapping)
+                                else {}
+                            )
+                            upload_meta = {
+                                "id": str(up_data.get("id") or "").strip()[:128],
+                                "url": raw_url,
+                                "thumbnail_url": raw_thumb,
+                                "mime_type": str(up_data.get("mimeType") or prepared.content_type).strip()[:160] or prepared.content_type,
+                                "file_name": str(up_data.get("fileName") or prepared.filename).strip()[:255] or prepared.filename,
+                                "size": int(up_data.get("size") or prepared.size),
+                                "width": int(up_data.get("width") or prepared.width),
+                                "height": int(up_data.get("height") or prepared.height),
+                                "versions": clean_versions,
+                            }
+                    elif up_res is not None:
+                        try:
+                            raw_code = int(
+                                (up_res.get("status_code") or up_res.get("status") or 0)
+                                if isinstance(up_res, Mapping)
+                                else (getattr(up_res, "status_code", 0) or getattr(up_res, "status", 0) or 0)
+                            )
+                        except (TypeError, ValueError, OverflowError):
+                            raw_code = 0
+                        raw_err = str(
+                            up_res.get("error") or up_res.get("error_info") or ""
+                            if isinstance(up_res, Mapping)
+                            else getattr(up_res, "error_info", "") or ""
+                        ).strip()
+                        if 400 <= raw_code < 500 and raw_code not in {408, 429}:
+                            can_oss_fallback = False
+                            upload_status = raw_code if raw_code in {400, 413, 415, 422} else 400
+                            if raw_err:
+                                upload_error_msg = _safe_error(raw_err, "图片未通过上传校验")
+                            else:
+                                upload_error_msg = "图片未通过上传校验"
+
+                if upload_meta is None and can_oss_fallback:
+                    try:
+                        oss_uploaded = F.upload_chat_image_oss(app.im, prepared)
+                        upload_meta = {
+                            "id": "",
+                            "url": str(oss_uploaded["url"]),
+                            "thumbnail_url": str(oss_uploaded.get("thumbnail_url") or oss_uploaded["url"]),
+                            "mime_type": str(oss_uploaded.get("content_type") or prepared.content_type),
+                            "file_name": str(oss_uploaded.get("fileName") or prepared.filename),
+                            "size": int(oss_uploaded.get("size") or prepared.size),
+                            "width": int(oss_uploaded.get("width") or prepared.width),
+                            "height": int(oss_uploaded.get("height") or prepared.height),
+                            "versions": dict(oss_uploaded.get("versions") or {}),
+                        }
+                    except F.FlashPhotoError as exc:
+                        upload_status = exc.status
+                        upload_error_msg = exc.message
+                    except Exception:
+                        upload_status = 502
+                        upload_error_msg = "图片上传失败，请稍后重试"
+
+                if upload_meta is None:
+                    return self.ok(
+                        {
+                            "ok": False,
+                            "code": "IMAGE_UPLOAD_FAILED",
+                            "error": upload_error_msg,
+                            "retryable": upload_status >= 500,
+                        },
+                        upload_status,
+                    )
+
+                attachment_id = str(upload_meta.get("id") or "").strip() or str(uuid.uuid4())
+                media_payload: Dict[str, Any] = {
+                    "url": upload_meta["url"],
+                    "original_url": upload_meta["url"],
+                    "image_url": upload_meta["url"],
+                    "thumbnail": upload_meta["thumbnail_url"],
+                    "thumbnail_url": upload_meta["thumbnail_url"],
+                    "width": int(upload_meta["width"] or prepared.width),
+                    "height": int(upload_meta["height"] or prepared.height),
+                    "size": int(upload_meta["size"] or prepared.size),
+                    "duration": 0,
+                    "mime": upload_meta["mime_type"],
+                    "content_type": upload_meta["mime_type"],
+                    "name": upload_meta["file_name"],
+                    "file_name": upload_meta["file_name"],
+                    "jd_attachment_id": attachment_id,
+                }
+                attachment_wire: Dict[str, Any] = {
+                    "id": attachment_id,
+                    "url": upload_meta["url"],
+                    "thumbnailUrl": upload_meta["thumbnail_url"],
+                    "mimeType": upload_meta["mime_type"],
+                    "fileName": upload_meta["file_name"],
+                    "size": media_payload["size"],
+                }
+                if media_payload["width"] > 0:
+                    attachment_wire["width"] = media_payload["width"]
+                if media_payload["height"] > 0:
+                    attachment_wire["height"] = media_payload["height"]
+                if upload_meta.get("versions"):
+                    attachment_wire["versions"] = dict(upload_meta["versions"])
+
+                try:
+                    jd_result = jd_chat.send_image(
+                        from_uid,
+                        to_uid,
+                        image_url=upload_meta["url"],
+                        thumbnail_url=upload_meta["thumbnail_url"],
+                        mime_type=upload_meta["mime_type"],
+                        file_name=upload_meta["file_name"],
+                        size=media_payload["size"],
+                        width=media_payload["width"],
+                        height=media_payload["height"],
+                        versions=upload_meta.get("versions") or None,
+                        attachment_id=attachment_id,
+                        client_message_id=client_message_id,
+                    )
+                except Exception as exc:
+                    message_id_factory = getattr(jd_chat, "message_id_for_client", None)
+                    try:
+                        provider_message_id = (
+                            str(message_id_factory(from_uid, to_uid, client_message_id))
+                            if callable(message_id_factory)
+                            else ""
+                        )
+                    except Exception:
+                        provider_message_id = ""
+                    jd_result = {
+                        "ok": False,
+                        "status": 502,
+                        "error": str(exc)[:300] or "JD 图片发送结果待确认",
+                        "delivery_uncertain": True,
+                        "ws_sent": True,
+                        "client_message_id": client_message_id,
+                        "message_id": provider_message_id,
+                        "data": {
+                            "delivery_uncertain": True,
+                            "ws_sent": True,
+                            "clientMessageId": client_message_id,
+                            "client_message_id": client_message_id,
+                            "messageId": provider_message_id,
+                        },
+                    }
+
+                if jd_result is not None and _jd_result_ok(jd_result):
+                    payload = _jd_result_to_dict(jd_result)
+                    body = payload.get("data")
+                    message_body = (
+                        body.get("data")
+                        if isinstance(body, Mapping) and isinstance(body.get("data"), Mapping)
+                        else body
+                    )
+                    msg_key = _jd_result_message_id(jd_result)
+                    if not msg_key and isinstance(message_body, Mapping):
+                        msg_key = str(
+                            message_body.get("messageId") or message_body.get("message_id") or ""
+                        ).strip()
+                    timestamp_val = (
+                        (
+                            body.get("timestamp")
+                            or (
+                                message_body.get("timestamp")
+                                if isinstance(message_body, Mapping)
+                                else ""
+                            )
+                        )
+                        if isinstance(body, Mapping)
+                        else ""
+                    ) or int(time.time() * 1000)
+                    conversation_peers = getattr(u, "conversation_message_peers", None)
+                    if conversation_peers is None:
+                        conversation_peers = set()
+                        setattr(u, "conversation_message_peers", conversation_peers)
+                    conversation_peers.add(to_uid)
+                    payload.update(
+                        {
+                            "ok": True,
+                            "from": from_uid,
+                            "to": to_uid,
+                            "target_id": to_uid,
+                            "message": "图片已发送",
+                            "kind": "image",
+                            "message_type": "image",
+                            "native_type": "IMAGE",
+                            "object_name": "TIMImageElem",
+                            "client_message_id": client_message_id,
+                            "canonical_message_id": msg_key,
+                            "message_id": msg_key,
+                            "msg_key": msg_key,
+                            "source": "jd_chat",
+                            "provider": "jd-chat",
+                            "timestamp": timestamp_val,
+                            "media": media_payload,
+                            "attachments": [attachment_wire],
+                        }
+                    )
+                    return self.ok(payload, 200)
+
+                if jd_result is not None and _jd_delivery_rejected(jd_result):
+                    return self.ok(
+                        {
+                            "ok": False,
+                            "code": "JD_MESSAGE_REJECTED",
+                            "error": "消息服务拒绝了本次图片发送",
+                            "retryable": False,
+                            "source": "jd_chat",
+                            "provider": "jd-chat",
+                            "client_message_id": client_message_id,
+                            "message_id": _jd_result_message_id(jd_result),
+                        },
+                        409,
+                    )
+
+                if jd_result is not None and _jd_delivery_uncertain(jd_result):
+                    canonical_id = _jd_result_message_id(jd_result)
+                    conversation_peers = getattr(u, "conversation_message_peers", None)
+                    if conversation_peers is None:
+                        conversation_peers = set()
+                        setattr(u, "conversation_message_peers", conversation_peers)
+                    conversation_peers.add(to_uid)
+                    return self.ok(
+                        {
+                            "ok": True,
+                            "accepted": True,
+                            "delivery": "pending",
+                            "delivery_uncertain": True,
+                            "code": "JD_MESSAGE_DELIVERY_UNCERTAIN",
+                            "error": None,
+                            "message": "图片已提交，正在确认",
+                            "retryable": False,
+                            "from": from_uid,
+                            "to": to_uid,
+                            "target_id": to_uid,
+                            "kind": "image",
+                            "message_type": "image",
+                            "native_type": "IMAGE",
+                            "object_name": "TIMImageElem",
+                            "source": "jd_chat",
+                            "provider": "jd-chat",
+                            "client_message_id": client_message_id,
+                            "canonical_message_id": canonical_id,
+                            "message_id": canonical_id,
+                            "msg_key": canonical_id,
+                            "media": media_payload,
+                            "attachments": [attachment_wire],
+                        },
+                        202,
+                    )
+
+                return self.ok(
+                    {
+                        "ok": False,
+                        "code": "JD_IMAGE_SEND_FAILED",
+                        "error": "图片消息发送失败，请稍后重试",
+                        "retryable": True,
+                        "source": "jd_chat",
+                        "provider": "jd-chat",
+                        "client_message_id": client_message_id,
+                    },
+                    502,
+                )
 
             if path == "/api/im/flash/get":
                 if not self._allow_sensitive_action(

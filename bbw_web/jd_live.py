@@ -1,6 +1,7 @@
 """Authenticated JD live polling: provider event -> durable archive -> browser."""
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections import defaultdict
@@ -88,7 +89,16 @@ def live_messages(*, user, identity, persistence, cursor: str = '') -> tuple[int
                 'refresh_conversations': refresh_conversations,
                 'history_complete': False,
             }
-    except Exception:
-        # Raw errors may contain provider URLs/tokens; do not reflect/log them.
-        LOGGER.warning('JD live poll or archive unavailable')
+    except Exception as exc:
+        # Raw errors may contain provider URLs/tokens; log only the safe class name.
+        LOGGER.warning(
+            json.dumps(
+                {
+                    "event": "jd_live_unavailable",
+                    "error_type": type(exc).__name__,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
         return failure('JD_LIVE_UNAVAILABLE', '实时消息接收或归档暂不可用，请稍后重试')

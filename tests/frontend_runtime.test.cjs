@@ -765,3 +765,254 @@ test('JD media and outgoing read state helpers normalize attachments and READ/SE
   assert.equal(ctx.timPeerReadState({ status: 'sent', provider: 'tim' }, true), null);
   assert.equal(ctx.timPeerReadState({ status: 'READ', provider: 'jd-chat' }, false), null);
 });
+test('sendTimMediaFile routes chat images through /api/im/image/send in non-SDK mode and revokes blob URLs', async () => {
+  const revokedUrls = [];
+  const archived = [];
+  const reconciled = [];
+  const requests = [];
+  const localObjectUrls = new Set();
+  const state = {
+    authenticated: true,
+    sessionGeneration: 1,
+    messagePolicyReady: true,
+    messagePolicyGeneration: 3,
+    activePeer: '5279',
+    activePeerName: '测试好友',
+    imConnected: false,
+    imMode: '',
+    imLastError: '',
+    messageLastPeerSyncAt: 99,
+    imLocalObjectUrls: localObjectUrls,
+    imMessages: [],
+  };
+  let ensureTimMediaCalled = 0;
+  let nextResponse = {
+    ok: true,
+    status: 200,
+    data: {
+      ok: true,
+      message_id: 'jd-img-uuid-1',
+      msg_key: 'jd-img-uuid-1',
+      canonical_message_id: 'jd-img-uuid-1',
+      client_message_id: '',
+      source: 'jd_chat',
+      provider: 'jd-chat',
+      timestamp: 1797488000000,
+      media: {
+        url: 'https://oss.banghua.xin/uploads/chat/images/2026/12/17/sample.jpg',
+        thumbnail: 'https://oss.banghua.xin/uploads/chat/images/2026/12/17/sample_q30.webp',
+        width: 1280,
+        height: 960,
+        size: 65536,
+        mime: 'image/jpeg',
+        name: 'photo.jpg',
+      },
+      attachments: [{
+        id: 'att-uuid-1',
+        url: 'https://oss.banghua.xin/uploads/chat/images/2026/12/17/sample.jpg',
+        thumbnailUrl: 'https://oss.banghua.xin/uploads/chat/images/2026/12/17/sample_q30.webp',
+        mimeType: 'image/jpeg',
+        width: 1280,
+        height: 960,
+        size: 65536,
+      }],
+    },
+  };
+
+  class FakeApiRequestError extends Error {
+    constructor(msg, opts = {}) {
+      super(msg);
+      this.kind = opts.kind || '';
+    }
+  }
+
+  const ctx = {
+    S: state,
+    Blob,
+    File,
+    FormData,
+    ApiRequestError: FakeApiRequestError,
+    URL: {
+      createObjectURL: () => 'blob:https://xbly.shixinn.com/local-img-1',
+      revokeObjectURL: (u) => revokedUrls.push(u),
+    },
+    api: async (url, opts) => {
+      requests.push({ url, opts });
+      const clientId = opts.body.get('client_message_id');
+      const data = { ...nextResponse.data, client_message_id: nextResponse.data.client_message_id || clientId };
+      return { ok: nextResponse.ok, status: nextResponse.status, data };
+    },
+    ensureTimMediaReady: async () => {
+      ensureTimMediaCalled += 1;
+      throw new Error('TIM SDK unavailable');
+    },
+    resolveTimApi: () => null,
+    isSystemCustomerServicePeer: () => false,
+    ensurePrivateChatPermission: async () => true,
+    findChatMessage: (id, peer) => state.imMessages.find((m) => m.id === id && m.peer === peer) || null,
+    localMessageID: (kind) => `local-${kind}-fixed-1`,
+    messagePreview: (entry) => (entry.kind === 'image' ? '[图片]' : entry.text || ''),
+    appendLocalMessage: (entry) => { state.imMessages.push(entry); return entry; },
+    updateLocalMessage: (id, patch) => {
+      const idx = state.imMessages.findIndex((m) => m.id === id || m.clientMessageId === id);
+      if (idx < 0) return null;
+      state.imMessages[idx] = typeof patch === 'function' ? patch(state.imMessages[idx]) : { ...state.imMessages[idx], ...patch };
+      return state.imMessages[idx];
+    },
+    updateConversationActivity: () => {},
+    refreshMessageConversationRegion: () => {},
+    updateImConnectionStatus: () => {},
+    archiveMessageBestEffort: (entry, dir) => archived.push({ entry, dir }),
+    schedulePendingMessageReconciliation: (peer, id) => reconciled.push({ peer, id }),
+    timMessageTimestamp: ({ timestamp }) => timestamp,
+    errorInfo: (resp, fallback) => ({ title: resp?.error || fallback, detail: '' }),
+    mediaUrl: (v) => (typeof v === 'string' && /^(?:https?:|blob:)/i.test(v.trim()) ? v.trim() : ''),
+    isRemoteMessageMediaUrl: (v) => typeof v === 'string' && /^https?:\/\//i.test(v),
+    parseJsonValue: (v) => v,
+    firstMessageValue: (objs, keys, fb = '') => {
+      for (const o of objs) {
+        if (!o || typeof o !== 'object') continue;
+        for (const k of keys) {
+          if (o[k] !== undefined && o[k] !== null && o[k] !== '') return o[k];
+        }
+      }
+      return fb;
+    },
+    numericMessageValue: (v, fb = 0) => (Number.isFinite(Number(v)) ? Number(v) : fb),
+    preferredMessageMediaUrl: (objs, pri, sec) => {
+      for (const keys of [pri, sec]) {
+        for (const o of objs) {
+          if (!o || typeof o !== 'object') continue;
+          for (const k of keys) {
+            const u = typeof o[k] === 'string' ? o[k].trim() : '';
+            if (/^https?:\/\//i.test(u)) return u;
+          }
+        }
+      }
+      return '';
+    },
+    toast: () => {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    [
+      'trackChatObjectUrl',
+      'createChatObjectUrl',
+      'revokeChatObjectUrl',
+      'mediaReferencesUrl',
+      'replaceUploadedLocalMediaUrl',
+      'mergeMediaResult',
+      'createLocalMedia',
+      'normalizeNativeMediaIdentity',
+      'normalizeImageMedia',
+      'normalizeEntryMedia',
+      'sendServerChatImageFile',
+      'sendTimMediaFile',
+    ]
+      .map((name) => fn(app, name))
+      .join('\n'),
+    ctx
+  );
+
+  const file = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], 'photo.jpg', { type: 'image/jpeg' });
+  const sent = await ctx.sendTimMediaFile('image', file, { peer: '5279', width: 1280, height: 960 });
+
+  assert.equal(ensureTimMediaCalled, 0);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/im/image/send');
+  assert.equal(requests[0].opts.body.get('to'), '5279');
+  assert.equal(requests[0].opts.body.get('client_message_id'), 'local-image-fixed-1');
+  assert.equal(state.imConnected, true);
+  assert.equal(state.imMode, 'rest');
+  assert.equal(sent.id, 'jd-img-uuid-1');
+  assert.equal(sent.clientMessageId, 'local-image-fixed-1');
+  assert.equal(sent.provider, 'jd-chat');
+  assert.equal(sent.source, 'jd_chat');
+  assert.equal(sent.delivery, 'sent');
+  assert.equal(sent.media.url, 'https://oss.banghua.xin/uploads/chat/images/2026/12/17/sample.jpg');
+  assert.equal(sent.media.thumbnail, 'https://oss.banghua.xin/uploads/chat/images/2026/12/17/sample_q30.webp');
+  assert.deepEqual(revokedUrls, ['blob:https://xbly.shixinn.com/local-img-1']);
+  assert.equal(archived.length, 1);
+  assert.equal(reconciled.length, 0);
+
+  // Uncertain 202 delivery marks pending and schedules reconciliation instead of archiving
+  state.imMessages = [];
+  nextResponse = {
+    ok: true,
+    status: 202,
+    data: {
+      ok: true,
+      accepted: true,
+      delivery: 'pending',
+      delivery_uncertain: true,
+      message_id: 'jd-img-uuid-2',
+      msg_key: 'jd-img-uuid-2',
+      source: 'jd_chat',
+      provider: 'jd-chat',
+      media: {
+        url: 'https://oss.banghua.xin/uploads/chat/images/2026/12/17/pending.jpg',
+        thumbnail: 'https://oss.banghua.xin/uploads/chat/images/2026/12/17/pending_q30.webp',
+      },
+    },
+  };
+  const pendingSent = await ctx.sendTimMediaFile('image', file, { peer: '5279' });
+  assert.equal(pendingSent.delivery, 'pending');
+  assert.equal(archived.length, 1);
+  assert.equal(reconciled.length, 1);
+  assert.equal(reconciled[0].id, 'jd-img-uuid-2');
+});
+
+test('handleChatComposerPaste sends clipboard screenshot only when plain text is absent and confirmed', async () => {
+  const sentFiles = [];
+  let prevented = 0;
+  const ctx = {
+    S: { activePeer: '5279' },
+    Blob,
+    File,
+    TIM_IMAGE_FILE_EXTENSION_RE: /\.(?:jpe?g|png|gif|webp|avif)$/i,
+    TIM_IMAGE_MIME_TYPES: new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/avif']),
+    CHAT_FILE_MIME_BY_EXTENSION: { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' },
+    MIME_DEFAULT_IMAGE_EXTENSION: { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' },
+    window: { confirm: () => true },
+    normalizeChatPickerFile: (_k, f) => f,
+    validateChatFile: () => {},
+    readImageMetadata: async () => ({ width: 800, height: 600, localUrl: 'blob:test' }),
+    sendTimMediaFile: async (kind, file, meta) => sentFiles.push({ kind, name: file.name, type: file.type, peer: meta.peer }),
+    toast: () => {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    ['normalizePastedChatImageFile', 'handleChatComposerPaste'].map((name) => fn(app, name)).join('\n'),
+    ctx
+  );
+
+  const rawBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+  // When plain text is present (e.g. rich text copy), do not intercept paste
+  const textPasteHandled = await ctx.handleChatComposerPaste({
+    target: { closest: (sel) => (sel === '#im-text' ? {} : null) },
+    preventDefault: () => { prevented += 1; },
+    clipboardData: {
+      getData: () => 'copied text',
+      items: [{ kind: 'file', type: 'image/png', getAsFile: () => rawBlob }],
+    },
+  });
+  assert.equal(textPasteHandled, false);
+  assert.equal(prevented, 0);
+  assert.equal(sentFiles.length, 0);
+
+  // Screenshot-only clipboard paste synthesizes filename and sends image
+  const imgPasteHandled = await ctx.handleChatComposerPaste({
+    target: { closest: (sel) => (sel === '#im-text' ? {} : null) },
+    preventDefault: () => { prevented += 1; },
+    clipboardData: {
+      getData: () => '',
+      items: [{ kind: 'file', type: 'image/png', getAsFile: () => rawBlob }],
+    },
+  });
+  assert.equal(imgPasteHandled, true);
+  assert.equal(prevented, 1);
+  assert.equal(sentFiles.length, 1);
+  assert.equal(sentFiles[0].kind, 'image');
+  assert.match(sentFiles[0].name, /^paste-\d+-1\.png$/);
+  assert.equal(sentFiles[0].peer, '5279');
+});

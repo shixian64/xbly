@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import re
 import secrets
 import time
+import uuid
 from dataclasses import dataclass
 from email.parser import BytesHeaderParser
 from email.policy import default as EMAIL_POLICY
@@ -58,6 +60,17 @@ class ImageInfo:
     size: int
 
 
+@dataclass(frozen=True)
+class PreparedChatImage:
+    filename: str
+    extension: str
+    content_type: str
+    data: bytes
+    size: int
+    width: int
+    height: int
+
+
 _BOUNDARY_RE = re.compile(
     r'(?:^|;)\s*boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))',
     re.IGNORECASE,
@@ -72,7 +85,12 @@ _KNOWN_OSS_HOSTS = {
 }
 
 
-def parse_multipart(content_type: str, body: bytes) -> Tuple[Dict[str, str], UploadPart]:
+def parse_multipart(
+    content_type: str,
+    body: bytes,
+    *,
+    label: str = "闪图",
+) -> Tuple[Dict[str, str], UploadPart]:
     """Parse one bounded browser ``FormData`` payload without ``cgi``.
 
     Only a single part named ``file`` is accepted.  Text fields are deliberately
@@ -81,9 +99,9 @@ def parse_multipart(content_type: str, body: bytes) -> Tuple[Dict[str, str], Upl
 
     media_type = str(content_type or "").split(";", 1)[0].strip().lower()
     if media_type != "multipart/form-data":
-        raise FlashPhotoError("闪图上传必须使用 multipart/form-data", status=415)
+        raise FlashPhotoError(f"{label}上传必须使用 multipart/form-data", status=415)
     if len(body) > MAX_FLASH_MULTIPART_BYTES:
-        raise FlashPhotoError("闪图文件过大", status=413)
+        raise FlashPhotoError(f"{label}文件过大", status=413)
 
     match = _BOUNDARY_RE.search(str(content_type or ""))
     boundary_text = (match.group(1) or match.group(2)) if match else ""
@@ -132,12 +150,12 @@ def parse_multipart(content_type: str, body: bytes) -> Tuple[Dict[str, str], Upl
 
         if filename is not None:
             if name != "file" or upload is not None:
-                raise FlashPhotoError("闪图上传只允许一个 file 字段")
+                raise FlashPhotoError(f"{label}上传只允许一个 file 字段")
             safe_name = str(filename).replace("\\", "/").rsplit("/", 1)[-1].strip()
             if not safe_name or len(safe_name) > 255 or any(ord(ch) < 32 for ch in safe_name):
                 raise FlashPhotoError("文件名无效")
             if len(payload) > MAX_FLASH_IMAGE_BYTES:
-                raise FlashPhotoError("闪图文件过大", status=413)
+                raise FlashPhotoError(f"{label}文件过大", status=413)
             upload = UploadPart(
                 filename=safe_name,
                 content_type=str(headers.get_content_type() or "application/octet-stream").lower(),
@@ -155,7 +173,7 @@ def parse_multipart(content_type: str, body: bytes) -> Tuple[Dict[str, str], Upl
             raise FlashPhotoError(f"multipart 字段 {name} 不是 UTF-8") from exc
 
     if upload is None:
-        raise FlashPhotoError("请选择闪图图片")
+        raise FlashPhotoError("请选择闪图图片" if label == "闪图" else f"请选择{label}")
     return fields, upload
 
 
@@ -295,6 +313,157 @@ def _signed_oss_request(
     if status < 200 or status >= 300:
         raise FlashPhotoError("OSS 上传失败", status=502)
     return status, response_headers
+
+
+def _is_avif_magic(data: bytes) -> bool:
+    return (
+        len(data) >= 16
+        and data[4:8] == b"ftyp"
+        and (b"avif" in data[8:32].lower() or b"avis" in data[8:32].lower())
+    )
+
+
+def _safe_chat_image_filename(raw_name: str, extension: str) -> str:
+    cleaned = str(raw_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 and ch not in {'"', "'", ";"})
+    stem = cleaned.rsplit(".", 1)[0].strip() if "." in cleaned else cleaned
+    if not stem:
+        stem = f"image-{int(time.time() * 1000)}"
+    return f"{stem[:180]}.{extension}"
+
+
+def prepare_chat_image_upload(upload: UploadPart) -> PreparedChatImage:
+    """Validate and normalize a chat image upload, transcoding AVIF for APK compatibility."""
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    Image.MAX_IMAGE_PIXELS = 40_000_000
+    data = bytes(upload.data or b"")
+    size = len(data)
+    if size <= 0:
+        raise FlashPhotoError("图片文件为空", status=400)
+    if size > MAX_FLASH_IMAGE_BYTES:
+        raise FlashPhotoError("图片文件过大", status=413)
+
+    is_avif = _is_avif_magic(data)
+    if is_avif:
+        extension, content_type = "avif", "image/avif"
+    elif data.startswith(b"\xff\xd8\xff") and size >= 4:
+        extension, content_type = "jpg", "image/jpeg"
+    elif data.startswith(b"\x89PNG\r\n\x1a\n") and size >= 24 and data[12:16] == b"IHDR":
+        extension, content_type = "png", "image/png"
+    elif data.startswith((b"GIF87a", b"GIF89a")):
+        extension, content_type = "gif", "image/gif"
+    elif size >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        extension, content_type = "webp", "image/webp"
+    else:
+        raise FlashPhotoError("仅支持 JPEG、PNG、GIF、WebP 或 AVIF 图片", status=400)
+
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            raw_w, raw_h = img.size
+            if raw_w <= 0 or raw_h <= 0 or (raw_w * raw_h) > 40_000_000:
+                raise FlashPhotoError("图片尺寸无效或像素过大", status=400)
+            orientation = 1
+            try:
+                orientation = int(img.getexif().get(274, 1) or 1)
+            except Exception:
+                orientation = 1
+            width, height = (raw_h, raw_w) if orientation in {5, 6, 7, 8} else (raw_w, raw_h)
+            if is_avif:
+                transposed = ImageOps.exif_transpose(img)
+                has_alpha = (
+                    transposed.mode in {"RGBA", "LA"}
+                    or (transposed.mode == "P" and "transparency" in transposed.info)
+                )
+                out = io.BytesIO()
+                if has_alpha:
+                    transposed.convert("RGBA").save(out, format="PNG", optimize=True)
+                    extension, content_type = "png", "image/png"
+                else:
+                    transposed.convert("RGB").save(out, format="JPEG", quality=90, optimize=True)
+                    extension, content_type = "jpg", "image/jpeg"
+                data = out.getvalue()
+                size = len(data)
+                width, height = transposed.size
+                if size <= 0 or size > MAX_FLASH_IMAGE_BYTES:
+                    raise FlashPhotoError("图片转换后超过大小限制", status=413)
+    except FlashPhotoError:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
+        raise FlashPhotoError("图片文件无法解析或已损坏", status=400) from exc
+
+    return PreparedChatImage(
+        filename=_safe_chat_image_filename(upload.filename, extension),
+        extension=extension,
+        content_type=content_type,
+        data=data,
+        size=size,
+        width=int(width),
+        height=int(height),
+    )
+
+
+def upload_chat_image_oss(
+    im_api: Any,
+    prepared: PreparedChatImage,
+    *,
+    opener: Any = None,
+) -> Dict[str, Any]:
+    """Fallback OSS uploader producing APK v162 chat image paths and WebP thumbnails."""
+    day_prefix = time.strftime("%Y/%m/%d")
+    stem = uuid.uuid4().hex
+    object_key = f"uploads/chat/images/{day_prefix}/{stem}.{prepared.extension}"
+    _signed_oss_request(
+        im_api,
+        "PUT",
+        object_key,
+        data=prepared.data,
+        content_type=prepared.content_type,
+        opener=opener,
+    )
+    primary_url = _object_url(object_key)
+    thumbnail_url = primary_url
+    versions: Dict[str, str] = {}
+    if prepared.extension != "gif":
+        try:
+            from PIL import Image, ImageOps
+
+            with Image.open(io.BytesIO(prepared.data)) as img:
+                thumb = ImageOps.exif_transpose(img)
+                if max(thumb.size) > 1280:
+                    thumb.thumbnail((1280, 1280))
+                if thumb.mode not in {"RGB", "RGBA"}:
+                    thumb = thumb.convert("RGBA" if "A" in thumb.mode else "RGB")
+                buf = io.BytesIO()
+                thumb.save(buf, format="WEBP", quality=30)
+                thumb_bytes = buf.getvalue()
+            if 0 < len(thumb_bytes) <= MAX_FLASH_IMAGE_BYTES:
+                thumb_key = f"uploads/chat/images/{day_prefix}/{stem}_q30.webp"
+                _signed_oss_request(
+                    im_api,
+                    "PUT",
+                    thumb_key,
+                    data=thumb_bytes,
+                    content_type="image/webp",
+                    opener=opener,
+                )
+                thumbnail_url = _object_url(thumb_key)
+                versions["_q30"] = thumbnail_url
+        except Exception:
+            thumbnail_url = primary_url
+    return {
+        "path": object_key,
+        "url": primary_url,
+        "thumbnailUrl": thumbnail_url,
+        "thumbnail_url": thumbnail_url,
+        "mimeType": prepared.content_type,
+        "content_type": prepared.content_type,
+        "fileName": prepared.filename,
+        "size": prepared.size,
+        "width": prepared.width,
+        "height": prepared.height,
+        "versions": versions,
+    }
 
 
 def upload_image(im_api: Any, data: bytes, *, opener: Any = None) -> Dict[str, Any]:

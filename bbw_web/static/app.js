@@ -14824,6 +14824,203 @@ function createLocalMedia(file, kind, meta = {}) {
   return { url, name: file.name || "文件", size: file.size };
 }
 
+const MIME_DEFAULT_IMAGE_EXTENSION = Object.freeze({
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/png": "png",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/avif": "avif",
+});
+
+function normalizePastedChatImageFile(rawFile, index = 0) {
+  if (!(rawFile instanceof Blob) || !rawFile.size) return null;
+  const mime = String(rawFile.type || "").trim().toLowerCase().split(";", 1)[0];
+  const ext = MIME_DEFAULT_IMAGE_EXTENSION[mime] || "";
+  const rawName = rawFile instanceof File ? String(rawFile.name || "").trim() : "";
+  const hasAllowedExt = rawName && TIM_IMAGE_FILE_EXTENSION_RE.test(rawName);
+  if (rawFile instanceof File && hasAllowedExt && TIM_IMAGE_MIME_TYPES.has(mime)) {
+    return rawFile;
+  }
+  const fallbackExt = ext || (hasAllowedExt ? rawName.split(".").pop().toLowerCase() : "png");
+  const fallbackMime = TIM_IMAGE_MIME_TYPES.has(mime)
+    ? mime
+    : CHAT_FILE_MIME_BY_EXTENSION[fallbackExt] || "image/png";
+  const finalName = hasAllowedExt ? rawName : `paste-${Date.now()}-${index + 1}.${fallbackExt}`;
+  try {
+    return new File([rawFile], finalName, {
+      type: fallbackMime,
+      lastModified: Date.now(),
+    });
+  } catch {
+    return rawFile instanceof File ? rawFile : null;
+  }
+}
+
+async function handleChatComposerPaste(event) {
+  const input = event?.target?.closest ? event.target.closest("#im-text") : null;
+  if (!input) return false;
+  const clipboard = event.clipboardData;
+  if (!clipboard) return false;
+  const plainText = typeof clipboard.getData === "function" ? String(clipboard.getData("text/plain") || "") : "";
+  if (plainText.trim()) return false;
+  const candidateBlobs = [];
+  if (clipboard.items && clipboard.items.length) {
+    Array.from(clipboard.items).forEach((item) => {
+      if (item && item.kind === "file" && String(item.type || "").toLowerCase().startsWith("image/")) {
+        const blob = typeof item.getAsFile === "function" ? item.getAsFile() : null;
+        if (blob) candidateBlobs.push(blob);
+      }
+    });
+  }
+  if (!candidateBlobs.length && clipboard.files && clipboard.files.length) {
+    Array.from(clipboard.files).forEach((file) => {
+      if (file && String(file.type || "").toLowerCase().startsWith("image/")) {
+        candidateBlobs.push(file);
+      }
+    });
+  }
+  const files = candidateBlobs
+    .map((blob, idx) => normalizePastedChatImageFile(blob, idx))
+    .filter(Boolean);
+  if (!files.length) return false;
+  event.preventDefault();
+  const peer = String(S.activePeer || "").trim();
+  if (!peer) {
+    toast("请先选择聊天对象", "error", 3600);
+    return true;
+  }
+  const promptText =
+    files.length > 1
+      ? `确认向当前会话发送剪贴板中的 ${files.length} 张图片？`
+      : "确认向当前会话发送剪贴板中的图片？";
+  if (typeof window.confirm === "function" && !window.confirm(promptText)) {
+    return true;
+  }
+  for (const selected of files) {
+    const file = normalizeChatPickerFile("image", selected);
+    validateChatFile("image", file);
+    const meta = await readImageMetadata(file);
+    if (meta.metadataWarning) toast(meta.metadataWarning, "info", 4200);
+    await sendTimMediaFile("image", file, { ...meta, peer });
+  }
+  return true;
+}
+
+async function sendServerChatImageFile(options = {}) {
+  const { peer, file, pendingID, pending, localMedia, policyGeneration } = options;
+  if (!S.messagePolicyReady || S.messagePolicyGeneration !== policyGeneration) {
+    throw new Error("私聊安全策略已更新，请重试");
+  }
+  const wasDisconnected = !S.imConnected;
+  const form = new FormData();
+  form.append("to", peer);
+  form.append("peer", peer);
+  form.append("target_id", peer);
+  form.append("client_message_id", pendingID);
+  form.append("file", file, file.name || `image-${Date.now()}.jpg`);
+
+  let restSendAttempted = false;
+  try {
+    updateLocalMessage(pendingID, (entry) => ({ ...entry, progress: 0.2 }));
+    restSendAttempted = true;
+    const { data, ok } = await api("/api/im/image/send", {
+      method: "POST",
+      body: form,
+      timeout: 90000,
+    });
+    restSendAttempted = false;
+    const response = data && typeof data === "object" ? data : {};
+    if (!ok || response.ok === false) {
+      const info = errorInfo(response, "图片发送失败");
+      throw new Error([info.title, info.detail || response.error_info].filter(Boolean).join(" · "));
+    }
+    const pendingConfirmation = response.delivery_uncertain === true || response.delivery === "pending";
+    if (wasDisconnected) {
+      S.imConnected = true;
+      S.imMode = "rest";
+      S.imLastError = "";
+      S.messageLastPeerSyncAt = 0;
+      updateImConnectionStatus();
+    }
+    const rawMedia = response.media && typeof response.media === "object" ? response.media : {};
+    const normalizedRemote = {
+      ...normalizeEntryMedia("image", rawMedia, response),
+      name: String(rawMedia.name || rawMedia.file_name || file.name || "").slice(0, 255),
+      mime: String(rawMedia.mime || rawMedia.content_type || file.type || "").slice(0, 128),
+    };
+    const mergedMedia = replaceUploadedLocalMediaUrl(
+      localMedia.url,
+      mergeMediaResult(localMedia, normalizedRemote),
+      normalizedRemote
+    );
+    const resolvedId = String(response.message_id || response.msg_uid || pendingID);
+    const replacement = {
+      ...pending,
+      id: resolvedId,
+      canonicalMessageId: String(response.canonical_message_id || response.message_id || ""),
+      clientMessageId: String(response.client_message_id || pendingID),
+      msgKey: String(response.msg_key || response.message_id || response.msg_uid || ""),
+      text: "",
+      kind: "image",
+      objectName: "TIMImageElem",
+      payload: { ...rawMedia },
+      attachments: Array.isArray(response.attachments) ? response.attachments : [],
+      media: mergedMedia,
+      type: "mine",
+      direction: "out",
+      peer,
+      timestamp: timMessageTimestamp({ timestamp: response.timestamp || pending.timestamp || Date.now() }),
+      source:
+        pendingConfirmation && !response.message_id && !response.msg_uid
+          ? "local"
+          : String(response.source || "jd_chat"),
+      provider:
+        pendingConfirmation && !response.message_id && !response.msg_uid
+          ? ""
+          : String(response.provider || "jd-chat"),
+      rawMessage: null,
+      peerRead: false,
+      delivery: pendingConfirmation ? "pending" : "sent",
+      progress: pendingConfirmation ? 0 : 1,
+      retryFile: null,
+      retryMeta: null,
+      retryError: "",
+    };
+    replacement.preview = messagePreview(replacement);
+    updateLocalMessage(pendingID, replacement);
+    if (!mediaReferencesUrl(replacement.media, localMedia.url)) revokeChatObjectUrl(localMedia.url);
+    updateConversationActivity(peer, {
+      name: S.activePeerName || `用户 ${peer}`,
+      lastMessage: replacement.preview,
+      unreadCount: 0,
+    });
+    refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+    if (pendingConfirmation) schedulePendingMessageReconciliation(peer, replacement.id);
+    else archiveMessageBestEffort(replacement, "outgoing");
+    return replacement;
+  } catch (error) {
+    if (
+      restSendAttempted &&
+      error instanceof ApiRequestError &&
+      ["timeout", "network", "offline", "invalid-response"].includes(error.kind)
+    ) {
+      const unresolved = {
+        ...pending,
+        delivery: "pending",
+        progress: 0,
+        retryError: "发送结果待确认，请勿重复发送",
+      };
+      updateLocalMessage(pendingID, unresolved);
+      refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+      schedulePendingMessageReconciliation(peer, pendingID);
+      toast("图片发送结果待确认，请勿重复发送", "info", 4200);
+      return unresolved;
+    }
+    throw error;
+  }
+}
+
 async function sendTimMediaFile(kind, file, meta = {}) {
   const peer = String(meta.peer || S.activePeer || "").trim();
   if (!peer) {
@@ -14854,6 +15051,7 @@ async function sendTimMediaFile(kind, file, meta = {}) {
   const pending = {
     ...(previous || {}),
     id: pendingID,
+    clientMessageId: previous?.clientMessageId || pendingID,
     text: "",
     kind,
     objectName:
@@ -14881,6 +15079,19 @@ async function sendTimMediaFile(kind, file, meta = {}) {
   });
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   try {
+    if (
+      kind === "image" &&
+      !(S.imConnected && S.imMode === "sdk" && S.chat && resolveTimApi())
+    ) {
+      return await sendServerChatImageFile({
+        peer,
+        file,
+        pendingID,
+        pending,
+        localMedia,
+        policyGeneration,
+      });
+    }
     const { chat, TIM } = await ensureTimMediaReady();
     if (!S.messagePolicyReady || S.messagePolicyGeneration !== policyGeneration) {
       throw new Error("私聊安全策略已更新，请重试");
@@ -23634,6 +23845,12 @@ document.addEventListener("change", (event) => {
     .finally(() => {
       if (input.isConnected) input.disabled = false;
     });
+});
+
+document.addEventListener("paste", (event) => {
+  void handleChatComposerPaste(event).catch((error) => {
+    if (error?.name !== "AbortError") toast(error?.message || "图片粘贴发送失败", "error", 4200);
+  });
 });
 
 document.addEventListener(

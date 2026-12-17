@@ -39,6 +39,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 
+from bbw_prod.telemetry import request_telemetry_scope, snapshot_request_metrics
 from bbw_web import bff_server as legacy
 from bbw_web.store import SessionStore, close_web_runtime
 
@@ -275,7 +276,7 @@ class RequestBodyLimitMiddleware:
         limit = max_json if self._is_json_content_type(content_type) else max_request
         if scope.get("path") in {"/admin", "/admin/"}:
             limit = min(limit, max_json)
-        if scope.get("path") == "/api/im/flash/send":
+        if scope.get("path") in {"/api/im/flash/send", "/api/im/image/send"}:
             limit = min(
                 limit,
                 int(getattr(settings, "media_max_image_bytes", 20 * 1024 * 1024))
@@ -2008,6 +2009,7 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
         "/api/im/conversations",
         "/api/im/rest/send",
         "/api/im/flash/send",
+        "/api/im/image/send",
     }
     if identity is not None and path in message_policy_paths:
         try:
@@ -2335,6 +2337,7 @@ async def security_headers(request: Request, call_next: Any) -> Response:
                     ) + 1
                     login_start_admitted = True
     response: Response
+    req_metrics_state: dict[str, Any] = {}
     try:
         if reject_login_start:
             response = JSONResponse(
@@ -2349,7 +2352,8 @@ async def security_headers(request: Request, call_next: Any) -> Response:
                 headers={"Retry-After": "3"},
             )
         else:
-            response = await call_next(request)
+            with request_telemetry_scope() as req_metrics_state:
+                response = await call_next(request)
     except RuntimeError as exc:
         if str(exc) != "No response returned.":
             LOGGER.exception(
@@ -2447,6 +2451,11 @@ async def security_headers(request: Request, call_next: Any) -> Response:
         duration_ms >= SLOW_HTTP_REQUEST_MS
         and request.url.path.startswith(("/api/", "/admin"))
     ):
+        phase = snapshot_request_metrics(req_metrics_state)
+        local_ms = round(
+            max(0.0, duration_ms - phase["gate_wait_ms"] - phase["upstream_ms"]),
+            2,
+        )
         LOGGER.warning(
             json.dumps(
                 {
@@ -2457,6 +2466,10 @@ async def security_headers(request: Request, call_next: Any) -> Response:
                     "status": status_code,
                     "duration_ms": duration_ms,
                     "threshold_ms": SLOW_HTTP_REQUEST_MS,
+                    "gate_wait_ms": phase["gate_wait_ms"],
+                    "upstream_ms": phase["upstream_ms"],
+                    "upstream_calls": phase["upstream_calls"],
+                    "local_ms": local_ms,
                 },
                 ensure_ascii=False,
                 sort_keys=True,
@@ -2540,7 +2553,7 @@ def begin_drain(request: Request, response: Response) -> dict[str, Any]:
             "pending_logins": pending_logins,
             "retry_after": retry_after,
         }
-    LOGGER.info(
+    LOGGER.warning(
         json.dumps(
             {
                 "event": "application_draining",
@@ -2565,7 +2578,7 @@ def resume_after_drain(request: Request) -> dict[str, bool]:
     with request.app.state.deploy_lock:
         request.app.state.draining = False
         request.app.state.accepting_logins = True
-    LOGGER.info(
+    LOGGER.warning(
         json.dumps(
             {
                 "event": "application_resumed",
@@ -2984,15 +2997,18 @@ async def moment_video_service_error(
     headers = {"Cache-Control": "no-store"}
     if exc.retry_after > 0:
         headers["Retry-After"] = str(exc.retry_after)
+    error_log_payload: dict[str, Any] = {
+        "event": "moment_video_service_error",
+        "request_id": request_id,
+        "code": exc.code,
+        "status": exc.status_code,
+        "retryable": exc.retryable,
+    }
+    if exc.__cause__ is not None:
+        error_log_payload["error_type"] = type(exc.__cause__).__name__
     LOGGER.warning(
         json.dumps(
-            {
-                "event": "moment_video_service_error",
-                "request_id": request_id,
-                "code": exc.code,
-                "status": exc.status_code,
-                "retryable": exc.retryable,
-            },
+            error_log_payload,
             ensure_ascii=False,
             sort_keys=True,
         )

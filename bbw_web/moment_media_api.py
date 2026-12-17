@@ -81,12 +81,18 @@ def _service_error(
 
 
 def _log_event(request: Request, event: str, **fields: Any) -> None:
+    event_name = str(event or "moment_video")
     payload = {
-        "event": str(event or "moment_video"),
+        "event": event_name,
         "request_id": str(getattr(request.state, "request_id", ""))[:64],
         **fields,
     }
-    LOGGER.info(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    log_fn = (
+        LOGGER.warning
+        if event_name in {"moment_video_source_rejected"}
+        else LOGGER.info
+    )
+    log_fn(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
 
 def _persistence(request: Request) -> Any:
@@ -403,7 +409,7 @@ def prepare_moment_video(body: PrepareMomentVideo, request: Request) -> dict[str
         error_code, retryable = _job_failure_details(queue, asset_id)
         rolling_deploy_mismatch = error_code == "SOURCE_IDENTITY_MISMATCH"
         if rolling_deploy_mismatch:
-            LOGGER.info(
+            LOGGER.warning(
                 "retrying moment video after rolling deploy asset_id=%s",
                 asset_id,
             )
@@ -472,6 +478,7 @@ def prepare_moment_video(body: PrepareMomentVideo, request: Request) -> dict[str
             asset_id,
             source_url,
             job_id=job_id_for_asset(asset_id),
+            description=f"transcode_moment_video asset={asset_id}",
             job_timeout=1800,
             result_ttl=86400,
             failure_ttl=3600,

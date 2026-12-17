@@ -19,6 +19,7 @@ import httpx
 
 from . import sign
 from .session import Session
+from .telemetry import measure_upstream_call
 
 APPLET = "https://applet.banghua.xin/app/index.php"
 REDIS = os.getenv("BBW_PROTOCOL_REDIS_URL", APPLET).strip() or APPLET
@@ -436,13 +437,14 @@ class ProtocolClient:
             )
         else:
             try:
-                response = self._http.request(
-                    method,
-                    url,
-                    content=data if method != "GET" else None,
-                    headers=hdrs,
-                    timeout=self._split_timeout(effective_timeout),
-                )
+                with measure_upstream_call():
+                    response = self._http.request(
+                        method,
+                        url,
+                        content=data if method != "GET" else None,
+                        headers=hdrs,
+                        timeout=self._split_timeout(effective_timeout),
+                    )
                 raw = response.content.decode("utf-8", errors="replace")
                 rh = {k: v for k, v in response.headers.items()}
                 result = _parse_result(response.status_code, raw, rh)

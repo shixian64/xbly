@@ -1814,9 +1814,12 @@ def mirror_tim_message_delivery(
         if callable(close):
             try:
                 close()
-            except Exception:
+            except Exception as close_exc:
                 # Cleanup must never turn an accepted send into another retry.
-                LOGGER.warning("Failed to close TIM mirror transport")
+                LOGGER.warning(
+                    "Failed to close TIM mirror transport; error_type=%s",
+                    type(close_exc).__name__,
+                )
 
     upstream_message_id = _tim_mirror_upstream_id(result)
     status = _mark_tim_mirror_delivered(
@@ -4947,8 +4950,11 @@ def sync_account_history(
         if callable(close):
             try:
                 close()
-            except Exception:
-                LOGGER.warning("Failed to close TIM history transport")
+            except Exception as close_exc:
+                LOGGER.warning(
+                    "Failed to close TIM history transport; error_type=%s",
+                    type(close_exc).__name__,
+                )
 
 
 def _media_hosts(settings: Settings) -> tuple[str, ...]:
