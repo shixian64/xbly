@@ -1,7 +1,48 @@
 services:
-  app:
+  # Local zero-downtime blue-green gateway on the Tailscale backend address.
+  # Holds ${BBW_TAILSCALE_IP}:${BBW_BACKEND_PORT} open continuously while
+  # hot-switching traffic between `app` (blue) and `app-green` (green).
+  backend-gateway:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      XDG_DATA_HOME: /tmp/caddy-data
+      XDG_CONFIG_HOME: /tmp/caddy-config
+      BACKEND_ACTIVE_UPSTREAM: ${BACKEND_ACTIVE_UPSTREAM:-app:8000}
+      BACKEND_STANDBY_UPSTREAM: ${BACKEND_STANDBY_UPSTREAM:-app-green:8000}
+    volumes:
+      - ./docker/Caddyfile.backend:/etc/caddy/Caddyfile:ro
+    tmpfs:
+      - /tmp:size=16m,mode=1777
     ports:
       - "${BBW_TAILSCALE_IP:?set BBW_TAILSCALE_IP}:${BBW_BACKEND_PORT:-18000}:8000"
+    networks:
+      - public
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8000/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: 96m
+    mem_reservation: 48m
+    cpus: 0.25
+    pids_limit: 64
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # The public TLS entrypoint remains on the edge host. Assigning a profile
   # keeps Caddy out of a normal backend-only `docker compose up -d`.

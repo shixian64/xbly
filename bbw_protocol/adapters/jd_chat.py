@@ -242,6 +242,15 @@ class JdChatClient:
                 self._live_receiver = receiver
             return receiver.poll(cursor, limit=limit)
 
+    def poll_live_controls(self, cursor: str = "", *, limit: int = 50) -> dict[str, Any]:
+        with self._live_lock:
+            if self._closed or self._live_receiver is None:
+                return {"items": [], "cursor": ""}
+            poll_ctrl = getattr(self._live_receiver, "poll_controls", None)
+            if not callable(poll_ctrl):
+                return {"items": [], "cursor": ""}
+            return poll_ctrl(cursor, limit=limit)
+
     def _request(
         self,
         method: str,
@@ -731,7 +740,7 @@ class JdChatClient:
                     url,
                     **websocket_headers(websockets.connect, token),
                     ping_interval=30,
-                    close_timeout=2,
+                    close_timeout=0.08,
                 )
                 async with ws_cm as ws:
                     # Once the frame has been handed to the socket, a timeout
@@ -801,39 +810,40 @@ class JdChatClient:
                 }
 
         try:
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                ack = asyncio.run(run())
-            else:
-                box: list[Any] = []
-                errors: list[BaseException] = []
-                def worker() -> None:
-                    try:
-                        box.append(asyncio.run(run()))
-                    except BaseException as exc:
-                        errors.append(exc)
-                thread = threading.Thread(target=worker, daemon=True)
-                thread.start(); thread.join(self.timeout + 2)
-                if errors:
-                    raise errors[0]
-                if not box:
-                    sent = bool(
-                        delivery_state.get("sent")
-                        or delivery_state.get("send_started")
-                    )
-                    return JdChatResult(
-                        False,
-                        504,
-                        {
-                            "data": message,
-                            "ack": None,
-                            "delivery_uncertain": True,
-                            "ws_sent": sent,
-                        },
-                        "WebSocket send timed out",
-                    )
-                ack = box[0]
+            with measure_upstream_call():
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    ack = asyncio.run(run())
+                else:
+                    box: list[Any] = []
+                    errors: list[BaseException] = []
+                    def worker() -> None:
+                        try:
+                            box.append(asyncio.run(run()))
+                        except BaseException as exc:
+                            errors.append(exc)
+                    thread = threading.Thread(target=worker, daemon=True)
+                    thread.start(); thread.join(self.timeout + 2)
+                    if errors:
+                        raise errors[0]
+                    if not box:
+                        sent = bool(
+                            delivery_state.get("sent")
+                            or delivery_state.get("send_started")
+                        )
+                        return JdChatResult(
+                            False,
+                            504,
+                            {
+                                "data": message,
+                                "ack": None,
+                                "delivery_uncertain": True,
+                                "ws_sent": sent,
+                            },
+                            "WebSocket send timed out",
+                        )
+                    ack = box[0]
             if isinstance(ack, Mapping) and ack.get("_timeout"):
                 return JdChatResult(
                     False,
@@ -1132,7 +1142,7 @@ class JdChatClient:
                 **websocket_headers(websockets.connect, token),
                 open_timeout=effective_timeout,
                 ping_interval=30,
-                close_timeout=1,
+                close_timeout=0.05,
             )
             sent_ids: list[str] = []
             async with ws_cm as ws:
@@ -1142,7 +1152,7 @@ class JdChatClient:
                     )
                     sent_ids.append(frame["messageId"])
                 try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=0.12)
+                    raw = await asyncio.wait_for(ws.recv(), timeout=0.03)
                     item = json.loads(raw) if isinstance(raw, str) else raw
                     if isinstance(item, dict):
                         nested = item.get("data") if isinstance(item.get("data"), dict) else item
@@ -1166,29 +1176,30 @@ class JdChatClient:
             }
 
         try:
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                outcome = asyncio.run(asyncio.wait_for(run(), timeout=effective_timeout + 1.0))
-            else:
-                box: dict[str, Any] = {}
+            with measure_upstream_call():
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    outcome = asyncio.run(asyncio.wait_for(run(), timeout=effective_timeout + 1.0))
+                else:
+                    box: dict[str, Any] = {}
 
-                def worker() -> None:
-                    try:
-                        box["value"] = asyncio.run(
-                            asyncio.wait_for(run(), timeout=effective_timeout + 1.0)
-                        )
-                    except BaseException as exc:
-                        box["error"] = exc
+                    def worker() -> None:
+                        try:
+                            box["value"] = asyncio.run(
+                                asyncio.wait_for(run(), timeout=effective_timeout + 1.0)
+                            )
+                        except BaseException as exc:
+                            box["error"] = exc
 
-                thread = threading.Thread(target=worker, daemon=True)
-                thread.start()
-                thread.join(effective_timeout + 1.2)
-                if thread.is_alive():
-                    return JdChatResult(False, error_info="已读回执发送超时")
-                if "error" in box:
-                    raise box["error"]
-                outcome = box.get("value") or {"ok": False}
+                    thread = threading.Thread(target=worker, daemon=True)
+                    thread.start()
+                    thread.join(effective_timeout + 1.2)
+                    if thread.is_alive():
+                        return JdChatResult(False, error_info="已读回执发送超时")
+                    if "error" in box:
+                        raise box["error"]
+                    outcome = box.get("value") or {"ok": False}
         except Exception:
             return JdChatResult(False, error_info="实时已读回执通道暂不可用")
 
@@ -1211,6 +1222,83 @@ class JdChatClient:
             sender_id,
             [peer_id],
             read_message_id=read_message_id,
+            timeout=timeout,
+        )
+
+    def users_batch(
+        self,
+        user_ids: Any,
+        *,
+        timeout: Optional[float] = None,
+        deadline: Any = None,
+    ) -> JdChatResult:
+        """Fetch brief user display profiles via APK v162 ``GET /api/users/batch?ids=...``."""
+        del deadline
+        if isinstance(user_ids, (str, int)):
+            raw_list = str(user_ids).split(",")
+        else:
+            try:
+                raw_list = list(user_ids or [])
+            except TypeError:
+                raw_list = []
+        clean_ids: list[str] = []
+        seen: set[int] = set()
+        for raw_uid in raw_list[:100]:
+            try:
+                uid_int = int(str(raw_uid).strip())
+            except (TypeError, ValueError):
+                continue
+            if uid_int <= 0 or uid_int in seen:
+                continue
+            seen.add(uid_int)
+            clean_ids.append(str(uid_int))
+        if not clean_ids:
+            return JdChatResult(True, 200, [])
+        return self._request(
+            "GET",
+            "/api/users/batch",
+            params={"ids": ",".join(clean_ids)},
+            timeout=timeout,
+        )
+
+    def user_profile(
+        self,
+        user_id: Any,
+        *,
+        timeout: Optional[float] = None,
+        deadline: Any = None,
+    ) -> JdChatResult:
+        """Fetch ``ProfileResponse`` (including ``isOnline`` / ``lastSeenAt``) via ``GET /api/profile/{userId}``."""
+        del deadline
+        try:
+            uid_int = int(str(user_id).strip())
+            if uid_int <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return JdChatResult(False, 400, error_info="用户 ID 格式不正确")
+        return self._request("GET", f"/api/profile/{uid_int}", timeout=timeout)
+
+    def recall_message(
+        self,
+        message_id: str,
+        *,
+        timeout: Optional[float] = None,
+        deadline: Any = None,
+    ) -> JdChatResult:
+        """Recall an outgoing JD message via APK v162 ``POST /api/messages/recall/{messageId}``."""
+        del deadline
+        clean_id = str(message_id or "").strip()
+        if (
+            not clean_id
+            or len(clean_id) > 256
+            or "/" in clean_id
+            or any(ord(ch) < 33 for ch in clean_id)
+        ):
+            return JdChatResult(False, 400, error_info="消息标识不合法")
+        encoded_id = urllib.parse.quote(clean_id, safe="")
+        return self._request(
+            "POST",
+            f"/api/messages/recall/{encoded_id}",
             timeout=timeout,
         )
 

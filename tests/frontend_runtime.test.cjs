@@ -1208,3 +1208,122 @@ test("conversation list preserves blank avatar placeholder slot on missing or fa
   assert.equal(userCardAvatarRemoved, true);
   assert.equal(userCardClasses.has("has-avatar"), false);
 });
+test("JD live: allowHidden polls in background tabs and applies control_cursor receipts and revocations", async () => {
+  const calls = [];
+  const h = jdLiveContext(async (url) => {
+    calls.push(url);
+    if (calls.length === 1) {
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          connected: true,
+          cursor: "epoch1:1",
+          control_cursor: "epoch1:2",
+          items: [],
+          read_receipt_peers: ["9"],
+          revoked_messages: [{ peer: "9", message_id: "m-out-2", from: "42" }],
+        },
+      };
+    }
+    return {
+      ok: true,
+      data: {
+        ok: true,
+        connected: true,
+        cursor: "epoch1:1",
+        control_cursor: "epoch1:2",
+        items: [],
+      },
+    };
+  });
+  h.context.document.hidden = true;
+  h.state.imMessages.push(
+    { id: "m-out-1", peer: "9", type: "mine", kind: "text", text: "你好", peerRead: false },
+    { id: "m-out-2", peer: "9", type: "mine", kind: "text", text: "撤回前文本", revoked: false }
+  );
+  // Default foreground poll skips hidden tab
+  assert.equal(await h.context.pollJdLiveMessages({ force: true }), false);
+  assert.equal(calls.length, 0);
+
+  // Background keepalive poll with allowHidden=true succeeds and updates receipts/revocations
+  assert.equal(await h.context.pollJdLiveMessages({ allowHidden: true }), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0], "/api/im/live?cursor=");
+  assert.equal(h.state.jdLiveControlCursor, "epoch1:2");
+  assert.equal(h.state.imMessages[0].peerRead, true);
+  assert.equal(h.state.imMessages[1].revoked, true);
+  assert.equal(h.state.imMessages[1].recalledText, "撤回前文本");
+
+  // Next poll forwards control_cursor
+  assert.equal(await h.context.pollJdLiveMessages({ force: true, allowHidden: true }), true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1], "/api/im/live?cursor=epoch1%3A1&control_cursor=epoch1%3A2");
+});
+
+test("applyConversationReadOverride uses JD sequence first under slow and fast peer clocks", () => {
+  const state = {
+    readConversationPeers: new Map(),
+    readConversationSequences: new Map(),
+  };
+  const ctx = vm.createContext({
+    S: state,
+    Number,
+    String,
+    Math,
+    Date,
+    persistReadConversationPeers: () => {},
+    rememberConversationReadThrough: (peer, ts) => {
+      state.readConversationPeers.set(peer, ts);
+      return ts;
+    },
+  });
+  for (const name of [
+    "conversationSequenceValue",
+    "conversationActivitySequence",
+    "isJdConversationRevisionItem",
+    "conversationTimestamp",
+    "conversationReadThroughTimestamp",
+    "applyConversationReadOverride",
+  ]) {
+    vm.runInContext(fn(app, name), ctx);
+  }
+
+  // 1. Slow-clock JD unread message (-165s behind server read_through_at) without local click override preserves unread
+  const slowUnread = {
+    peer_id: "99",
+    source: "jd_chat",
+    provider: "jd-chat",
+    timestamp: 1800000000000 - 165000,
+    activity_sequence: "305",
+    read_through_at: 1800000000000,
+    unread_count: 2,
+    unread: 2,
+    unread_authoritative: true,
+  };
+  const preserved = ctx.applyConversationReadOverride("99", slowUnread);
+  assert.equal(preserved.unread_count, 2);
+
+  // 2. After local click marks sequence 305 read, fast-clock stale summary (+37s) at sequence 305 stays 0
+  state.readConversationPeers.set("99", 1800000000000);
+  state.readConversationSequences.set("99", 305);
+  const fastStale = {
+    ...slowUnread,
+    timestamp: 1800000000000 + 37000,
+    activity_sequence: "305",
+  };
+  const clamped = ctx.applyConversationReadOverride("99", fastStale);
+  assert.equal(clamped.unread_count, 0);
+
+  // 3. Genuine newer JD message at sequence 306 with slow clock (-165s) clears local override and shows unread
+  const newerSlow = {
+    ...slowUnread,
+    timestamp: 1800000000000 - 160000,
+    activity_sequence: "306",
+    unread_count: 1,
+    unread: 1,
+  };
+  const reopened = ctx.applyConversationReadOverride("99", newerSlow);
+  assert.equal(reopened.unread_count, 1);
+  assert.equal(state.readConversationSequences.has("99"), false);
+});

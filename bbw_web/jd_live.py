@@ -11,7 +11,7 @@ from bbw_web import bff_server as legacy
 LOGGER = logging.getLogger(__name__)
 
 
-def live_messages(*, user, identity, persistence, cursor: str = '') -> tuple[int, dict]:
+def live_messages(*, user, identity, persistence, cursor: str = '', control_cursor: str = '') -> tuple[int, dict]:
     """Called after the normal durable-session and API-rate-limit checks.
 
     The cursor is session-buffer-local, never a user selector. Only an existing
@@ -28,6 +28,8 @@ def live_messages(*, user, identity, persistence, cursor: str = '') -> tuple[int
         return failure('JD_LIVE_IDENTITY_MISMATCH', '消息身份已变化，请重新登录', 401)
     if cursor and not re.fullmatch(r'[0-9a-f]{32}:[0-9]{1,18}', cursor):
         return failure('INVALID_LIVE_CURSOR', '实时消息游标无效', 400)
+    if control_cursor and not re.fullmatch(r'[0-9a-f]{32}:[0-9]{1,18}', control_cursor):
+        return failure('INVALID_LIVE_CURSOR', '实时控制游标无效', 400)
     try:
         # Do not widen messaging permission when the provider is degraded.
         # Complete owner-bound block snapshots must already exist.
@@ -81,14 +83,53 @@ def live_messages(*, user, identity, persistence, cursor: str = '') -> tuple[int
                 result = persistence.archive_jd_live_messages(identity, envelopes)
                 if result.get('ok') is not True:
                     raise RuntimeError('JD live archive did not commit')
-            return 200, {
+            read_receipt_peers = []
+            revoked_messages = []
+            next_control_cursor = ''
+            poll_controls = getattr(client, 'poll_live_controls', None)
+            if callable(poll_controls):
+                ctrl_batch = poll_controls(control_cursor, limit=50)
+                next_control_cursor = str(ctrl_batch.get('cursor') or '')
+                seen_rcpt = set()
+                for ctrl in ctrl_batch.get('items', [])[:50]:
+                    c_sender = str(ctrl.get('fromUserId') or '')
+                    c_recipient = str(ctrl.get('toUserId') or '')
+                    if account not in {c_sender, c_recipient} or c_sender == c_recipient:
+                        continue
+                    c_peer = c_recipient if c_sender == account else c_sender
+                    if not c_peer or c_peer == legacy.SYSTEM_CUSTOMER_SERVICE_UID or c_peer in blocked_peers:
+                        continue
+                    if c_peer not in allowed:
+                        allowed[c_peer] = persistence.can_message_peer(identity, c_peer)
+                    if not allowed[c_peer]:
+                        continue
+                    c_type = str(ctrl.get('type') or '').upper()
+                    if c_type == 'READ_RECEIPT' and c_sender == c_peer and c_peer not in seen_rcpt:
+                        seen_rcpt.add(c_peer)
+                        read_receipt_peers.append(c_peer)
+                    elif c_type == 'RECALL_MESSAGE':
+                        target_mid = str(ctrl.get('targetMessageId') or '').strip()
+                        if target_mid:
+                            revoked_messages.append({
+                                'peer': c_peer,
+                                'message_id': target_mid,
+                                'from': c_sender,
+                            })
+            response_payload = {
                 'ok': True, 'items': items, 'count': len(items), 'provider': 'jd-chat',
                 'cursor': str(batch.get('cursor') or ''),
                 'connected': batch.get('connected') is True,
                 'gap': batch.get('gap') is True, 'has_more': batch.get('has_more') is True,
-                'refresh_conversations': refresh_conversations,
+                'refresh_conversations': bool(refresh_conversations or revoked_messages),
                 'history_complete': False,
             }
+            if next_control_cursor:
+                response_payload['control_cursor'] = next_control_cursor
+            if read_receipt_peers:
+                response_payload['read_receipt_peers'] = read_receipt_peers
+            if revoked_messages:
+                response_payload['revoked_messages'] = revoked_messages
+            return 200, response_payload
     except Exception as exc:
         # Raw errors may contain provider URLs/tokens; log only the safe class name.
         LOGGER.warning(

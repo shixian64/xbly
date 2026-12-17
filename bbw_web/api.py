@@ -1209,9 +1209,12 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
         from bbw_web.jd_live import live_messages
 
         web_user = legacy.STORE.get(sid) if sid and legacy.STORE is not None else None
+        raw_ctrl_cursor = str(request.query_params.get("control_cursor") or "")
+        live_kwargs = {"control_cursor": raw_ctrl_cursor} if raw_ctrl_cursor else {}
         status, payload = live_messages(
             user=web_user, identity=identity, persistence=persistence,
             cursor=str(request.query_params.get("cursor") or ""),
+            **live_kwargs,
         )
         return JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
 

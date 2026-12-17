@@ -72,12 +72,8 @@ if [[ "$dependencies_ready" != true ]]; then
 fi
 
 cd "$PROJECT_DIR"
-# Docker may auto-restore a container before tailscaled has assigned the
-# published host address.  In that case the container can be healthy while its
-# port/network endpoint was never created; force reconciliation now that the
-# Tailscale address is confirmed to be available.
 if ! /usr/bin/docker compose "${COMPOSE_ARGS[@]}" \
-    up -d --no-deps --no-build --force-recreate app >/dev/null 2>&1; then
+    up -d --no-deps --no-build app >/dev/null 2>&1; then
     log "failed to start the app container"
     exit 1
 fi
@@ -100,8 +96,24 @@ if [[ "$app_healthy" != true ]]; then
     exit 1
 fi
 
-if ! /usr/bin/curl --noproxy '*' --fail --silent --show-error \
-    --max-time 8 "http://$TAILSCALE_IP:$BACKEND_PORT/readyz" >/dev/null; then
+# Reconcile backend-gateway after Tailscale IP is up so the published host port
+# binding (100.83.127.12:18000) is guaranteed to exist.
+if ! /usr/bin/docker compose "${COMPOSE_ARGS[@]}" \
+    up -d --no-deps --no-build --force-recreate backend-gateway >/dev/null 2>&1; then
+    log "failed to start backend-gateway"
+    exit 1
+fi
+
+gateway_ready=false
+for _attempt in $(/usr/bin/seq 1 20); do
+    if /usr/bin/curl --noproxy '*' --fail --silent --show-error \
+        --max-time 5 "http://$TAILSCALE_IP:$BACKEND_PORT/readyz" >/dev/null 2>&1; then
+        gateway_ready=true
+        break
+    fi
+    /usr/bin/sleep 1
+done
+if [[ "$gateway_ready" != true ]]; then
     log "backend readiness endpoint failed"
     exit 1
 fi

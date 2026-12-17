@@ -289,6 +289,7 @@ const S = {
   conversationBatchDeleteTimer: null,
   conversationBatchDeleteStage: "idle",
   readConversationPeers: new Map(),
+  readConversationSequences: new Map(),
   readConversationAccount: "",
   conversationAuthorityProvider: "",
   conversationReadReportTimers: new Map(),
@@ -301,6 +302,7 @@ const S = {
   incomingNoticePeer: "",
   incomingNoticeTimer: null,
   incomingNotifiedWatermarks: new Map(),
+  incomingNotifiedSequences: new Map(),
   networkWasOffline: false,
   profileSeq: 0,
   profileController: null,
@@ -316,6 +318,8 @@ const S = {
   imNotReadyHandler: null,
   imKickedHandler: null,
   jdLiveCursor: "",
+  jdLiveControlCursor: "",
+  backgroundMessageKeepaliveTimer: null,
   jdLivePollPromise: null,
   jdLiveNextPollAt: 0,
   jdLiveConnected: false,
@@ -332,6 +336,8 @@ const S = {
   imMessages: [],
   imPendingRevocations: new Map(),
   imMessageLoadingPeers: new Set(),
+  imMessageLoadingPromises: new Map(),
+  imMessagePendingForcePeers: new Set(),
   imMessageLoadedPeers: new Set(),
   imMessageUnavailablePeers: new Set(),
   imHistoryGapPeers: new Set(),
@@ -1261,7 +1267,7 @@ function dismissIncomingMessageNotice({ peer = "" } = {}) {
   return true;
 }
 
-function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0 } = {}) {
+function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0, sequence = 0 } = {}) {
   const target = String(peer || "").trim();
   if (!S.authenticated || !target || isVisibleActiveConversation(target)) return false;
   const notice = $("message-notice");
@@ -1269,6 +1275,11 @@ function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0 } 
   const prevWatermark = Number(S.incomingNotifiedWatermarks?.get?.(target) || 0);
   const nextWatermark = Math.max(prevWatermark, Number(timestamp || 0) || Date.now());
   S.incomingNotifiedWatermarks?.set?.(target, nextWatermark);
+  const seqNum = Number(sequence || 0);
+  if (Number.isFinite(seqNum) && seqNum > 0) {
+    const prevSeq = Number(S.incomingNotifiedSequences?.get?.(target) || 0);
+    S.incomingNotifiedSequences?.set?.(target, Math.max(prevSeq, seqNum));
+  }
   const conversation = S.conversations.find((item) => conversationPeer(item) === target) || {};
   const cachedDisplay = conversationDisplayName(applyCachedConversationProfile(conversation));
   const cleanName =
@@ -1291,6 +1302,21 @@ function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0 } 
   S.incomingNoticeTimer = setTimeout(() => {
     dismissIncomingMessageNotice({ peer: target });
   }, 5200);
+  if (
+    typeof document !== "undefined" &&
+    document.hidden &&
+    typeof Notification === "function" &&
+    Notification.permission === "granted"
+  ) {
+    try {
+      new Notification(`收到 ${cleanName} 的新消息`, {
+        body: cleanPreview,
+        tag: `xbly-im-${target}`,
+      });
+    } catch {
+      // Ignore environments where the Notification constructor is restricted.
+    }
+  }
   return true;
 }
 
@@ -3466,10 +3492,12 @@ function persistReadConversationPeers() {
   if (!key) return;
   if (!S.readConversationAccount) S.readConversationAccount = account;
   try {
-    localStorage.setItem(
-      key,
-      JSON.stringify([...S.readConversationPeers.entries()].slice(-CONVERSATION_READ_LIMIT))
-    );
+    const seqMap = S.readConversationSequences;
+    const rows = [...S.readConversationPeers.entries()].slice(-CONVERSATION_READ_LIMIT).map(([peer, ts]) => {
+      const seq = Number(seqMap?.get?.(peer) || 0);
+      return seq > 0 ? [peer, ts, seq] : [peer, ts];
+    });
+    localStorage.setItem(key, JSON.stringify(rows));
   } catch {
     // Private browsing can disable localStorage; the in-memory watermark still works.
   }
@@ -3479,6 +3507,7 @@ function syncReadConversationAccount() {
   const account = messageSyncAccountId();
   if (account === S.readConversationAccount) return;
   S.readConversationPeers.clear();
+  S.readConversationSequences?.clear?.();
   S.readConversationAccount = account;
   const key = readConversationStorageKey(account);
   if (!key) return;
@@ -3491,6 +3520,12 @@ function syncReadConversationAccount() {
       const readThrough = Number(entry[1]);
       if (peer && Number.isFinite(readThrough) && readThrough > 0) {
         S.readConversationPeers.set(peer, readThrough);
+      }
+      if (entry.length >= 3) {
+        const readSeq = Number(entry[2]);
+        if (peer && Number.isFinite(readSeq) && readSeq > 0) {
+          (S.readConversationSequences || (S.readConversationSequences = new Map())).set(peer, readSeq);
+        }
       }
     });
   } catch {
@@ -3524,9 +3559,28 @@ function rememberConversationReadThrough(peer, timestamp) {
 
 function forgetConversationReadThrough(peer) {
   const target = String(peer || "").trim();
-  if (!target || !S.readConversationPeers.delete(target)) return false;
+  if (!target) return false;
+  const removedTs = S.readConversationPeers.delete(target);
+  const removedSeq = Boolean(S.readConversationSequences?.delete?.(target));
+  if (!removedTs && !removedSeq) return false;
   persistReadConversationPeers();
   return true;
+}
+
+function latestLoadedPeerMessageSequence(peer) {
+  const target = String(peer || "").trim();
+  if (!target || !Array.isArray(S.imMessages)) return 0;
+  let latest = 0;
+  for (let i = 0; i < S.imMessages.length; i += 1) {
+    const msg = S.imMessages[i];
+    if (String(msg?.peer || "") !== target) continue;
+    const seq =
+      typeof conversationSequenceValue === "function"
+        ? conversationSequenceValue(msg?.sequence)
+        : Number(msg?.sequence || 0) || 0;
+    if (Number.isFinite(seq) && seq > latest) latest = seq;
+  }
+  return latest;
 }
 
 function latestLoadedPeerMessageTimestamp(peer) {
@@ -3811,11 +3865,16 @@ function refreshConversationSummary({ force = false } = {}) {
       const hadPriorRefresh = S.conversationLastRefreshAt > 0;
       const prevUnreadByPeer = new Map();
       const prevTimestampByPeer = new Map();
+      const prevSequenceByPeer = new Map();
       S.conversations.forEach((item) => {
         const peer = conversationPeer(item);
         if (!peer) return;
         prevUnreadByPeer.set(peer, conversationUnreadCount(item));
         prevTimestampByPeer.set(peer, conversationTimestamp(item));
+        prevSequenceByPeer.set(
+          peer,
+          typeof conversationActivitySequence === "function" ? conversationActivitySequence(item) : 0
+        );
       });
       S.conversationLastRefreshAt = Date.now();
       S.conversationNextRefreshAt = 0;
@@ -3832,6 +3891,15 @@ function refreshConversationSummary({ force = false } = {}) {
               Number(S.incomingNotifiedWatermarks?.get?.(peer) || 0),
               conversationTimestamp(item) || Date.now()
             ));
+            const initSeq = typeof conversationActivitySequence === "function"
+              ? conversationActivitySequence(item)
+              : 0;
+            if (initSeq > 0) {
+              S.incomingNotifiedSequences?.set?.(
+                peer,
+                Math.max(Number(S.incomingNotifiedSequences?.get?.(peer) || 0), initSeq)
+              );
+            }
           }
         });
       } else {
@@ -3840,27 +3908,39 @@ function refreshConversationSummary({ force = false } = {}) {
           const peer = conversationPeer(item);
           const unread = conversationUnreadCount(item);
           const ts = conversationTimestamp(item);
+          const seq = typeof conversationActivitySequence === "function"
+            ? conversationActivitySequence(item)
+            : 0;
           const prevUnread = Number(prevUnreadByPeer.get(peer) || 0);
           const prevWatermark = Math.max(
             Number(prevTimestampByPeer.get(peer) || 0),
             Number(S.incomingNotifiedWatermarks?.get?.(peer) || 0)
           );
+          const prevSeqWatermark = Math.max(
+            Number(prevSequenceByPeer.get(peer) || 0),
+            Number(S.incomingNotifiedSequences?.get?.(peer) || 0)
+          );
+          const newerBySeq = seq > 0 && seq > prevSeqWatermark;
           if (
             !peer ||
             unread <= prevUnread ||
             isVisibleActiveConversation(peer) ||
-            (prevWatermark > 0 && ts > 0 && ts <= prevWatermark) ||
-            (prevWatermark > 0 && ts <= 0)
+            (!newerBySeq && prevWatermark > 0 && ts > 0 && ts <= prevWatermark) ||
+            (!newerBySeq && prevWatermark > 0 && ts <= 0)
           ) {
             return;
           }
-          if (!newestCandidate || ts >= newestCandidate.ts) {
+          if (
+            !newestCandidate ||
+            (seq > 0 && newestCandidate.seq > 0 ? seq >= newestCandidate.seq : ts >= newestCandidate.ts)
+          ) {
             const display = applyCachedConversationProfile(item);
             newestCandidate = {
               peer,
               name: conversationDisplayName(display),
               preview: conversationPreview(display),
               ts,
+              seq,
             };
           }
         });
@@ -3870,6 +3950,7 @@ function refreshConversationSummary({ force = false } = {}) {
             name: newestCandidate.name,
             preview: newestCandidate.preview,
             timestamp: newestCandidate.ts,
+            sequence: newestCandidate.seq,
           });
         }
       }
@@ -3898,6 +3979,7 @@ function refreshConversationSummary({ force = false } = {}) {
 function resetJdLiveMessages() {
   S.jdLiveGeneration += 1;
   S.jdLiveCursor = "";
+  S.jdLiveControlCursor = "";
   S.jdLivePollPromise = null;
   S.jdLiveNextPollAt = 0;
   S.jdLiveConnected = false;
@@ -3905,6 +3987,7 @@ function resetJdLiveMessages() {
   S.jdLivePolicyRefreshAt = 0;
   S.imHistoryGapPeers?.clear?.();
   S.incomingNotifiedWatermarks?.clear?.();
+  S.incomingNotifiedSequences?.clear?.();
 }
 
 function applyJdLiveMessages(rows) {
@@ -3971,6 +4054,7 @@ function applyJdLiveMessages(rows) {
             forgetConversationReadThrough(peer);
           } else {
             S.readConversationPeers.delete(peer);
+            S.readConversationSequences?.delete?.(peer);
           }
           conversation.read_through_at = "";
           conversation.unread_count = priorUnread + 1;
@@ -3983,6 +4067,7 @@ function applyJdLiveMessages(rows) {
               name: String(conversation.nickname || ""),
               preview: String(entry.preview || entry.text || "发来一条新消息"),
               timestamp: entryTimestamp,
+              sequence: entrySequence,
             };
           }
         }
@@ -4025,8 +4110,73 @@ function applyJdLiveMessages(rows) {
   }
 }
 
-function pollJdLiveMessages({ force = false } = {}) {
-  if (!S.authenticated || !S.messagePolicyReady || document.hidden) return Promise.resolve(false);
+function applyJdLiveControls(data) {
+  const receiptPeers = Array.isArray(data?.read_receipt_peers) ? data.read_receipt_peers : [];
+  const revokedRows = Array.isArray(data?.revoked_messages) ? data.revoked_messages : [];
+  if (receiptPeers.length && Array.isArray(S.imMessages)) {
+    const peerSet = new Set(
+      receiptPeers.map((item) => String(item || "").trim()).filter(Boolean)
+    );
+    if (peerSet.size) {
+      const observedAt = Date.now();
+      const changedEntries = [];
+      S.imMessages = S.imMessages.map((entry) => {
+        if (entry?.type !== "mine" || !peerSet.has(String(entry?.peer || ""))) return entry;
+        if (entry.peerRead === true) return entry;
+        const next = {
+          ...entry,
+          peerRead: true,
+          readState: "read",
+          readAt: Number(entry.readAt || 0) || observedAt,
+        };
+        changedEntries.push(next);
+        return next;
+      });
+      if (changedEntries.length) {
+        if (typeof refreshChatMessageEntries !== "function" || !refreshChatMessageEntries(changedEntries)) {
+          if (typeof refreshChatLog === "function") refreshChatLog();
+        }
+      }
+    }
+  }
+  if (revokedRows.length && Array.isArray(S.imMessages)) {
+    revokedRows.slice(0, 50).forEach((row) => {
+      const peer = String(row?.peer || "").trim();
+      const targetId = String(row?.message_id || row?.id || "").trim();
+      if (!peer || !targetId) return;
+      const existing = S.imMessages.find(
+        (entry) =>
+          String(entry?.peer || "") === peer &&
+          (String(entry?.id || "") === targetId || String(entry?.msgKey || "") === targetId)
+      );
+      if (existing) {
+        if (!existing.revoked && typeof markLocalMessageRevoked === "function") {
+          markLocalMessageRevoked(existing);
+        }
+      } else if (!S.imMessageLoadedPeers?.has?.(peer) && typeof queuePendingMessageRevocation === "function") {
+        queuePendingMessageRevocation({
+          id: targetId,
+          msgKey: targetId,
+          peer,
+          type: String(row?.from || "") === String(S.user?.uid || S.user?.id || "") ? "mine" : "other",
+          kind: "text",
+          text: "",
+          recalledText: "",
+          media: {},
+          flashId: "",
+          revoked: true,
+          source: "jd_chat",
+          provider: "jd-chat",
+          preview: "[消息已撤回]",
+          timestamp: Date.now(),
+        });
+      }
+    });
+  }
+}
+
+function pollJdLiveMessages({ force = false, allowHidden = false } = {}) {
+  if (!S.authenticated || !S.messagePolicyReady || (document.hidden && !allowHidden)) return Promise.resolve(false);
   if (S.jdLivePollPromise) return S.jdLivePollPromise;
   if (!force && Date.now() < S.jdLiveNextPollAt) return Promise.resolve(false);
   const session = S.sessionGeneration;
@@ -4037,8 +4187,11 @@ function pollJdLiveMessages({ force = false } = {}) {
     S.messagePolicyGeneration === policy && S.jdLiveGeneration === generation &&
     messageSyncAccountId() === account;
   S.jdLiveNextPollAt = Date.now() + 5000;
+  const controlParam = S.jdLiveControlCursor
+    ? `&control_cursor=${encodeURIComponent(S.jdLiveControlCursor)}`
+    : "";
   let task;
-  task = api(`/api/im/live?cursor=${encodeURIComponent(S.jdLiveCursor)}`, { timeout: 8000 })
+  task = api(`/api/im/live?cursor=${encodeURIComponent(S.jdLiveCursor)}${controlParam}`, { timeout: 8000 })
     .then(({ data, ok }) => {
       if (!current()) return false;
       if (!ok || data?.ok !== true) {
@@ -4051,11 +4204,56 @@ function pollJdLiveMessages({ force = false } = {}) {
       const previousEpoch = previousCursor.split(":", 1)[0];
       const wasConnected = S.jdLiveConnected === true;
       applyJdLiveMessages(data.items);
+      if (typeof applyJdLiveControls === "function") {
+        applyJdLiveControls(data);
+      } else if (data && (Array.isArray(data.read_receipt_peers) || Array.isArray(data.revoked_messages))) {
+        const rcptPeers = Array.isArray(data.read_receipt_peers) ? data.read_receipt_peers : [];
+        if (rcptPeers.length && Array.isArray(S.imMessages)) {
+          const peerSet = new Set(rcptPeers.map((p) => String(p || "").trim()).filter(Boolean));
+          const nowTs = Date.now();
+          S.imMessages = S.imMessages.map((entry) =>
+            entry?.type === "mine" && peerSet.has(String(entry?.peer || "")) && entry.peerRead !== true
+              ? { ...entry, peerRead: true, readState: "read", readAt: Number(entry.readAt || 0) || nowTs }
+              : entry
+          );
+        }
+        const revRows = Array.isArray(data.revoked_messages) ? data.revoked_messages : [];
+        if (revRows.length && Array.isArray(S.imMessages)) {
+          revRows.slice(0, 50).forEach((row) => {
+            const peer = String(row?.peer || "").trim();
+            const targetId = String(row?.message_id || row?.id || "").trim();
+            if (!peer || !targetId) return;
+            const idx = S.imMessages.findIndex(
+              (entry) =>
+                String(entry?.peer || "") === peer &&
+                (String(entry?.id || "") === targetId || String(entry?.msgKey || "") === targetId)
+            );
+            if (idx >= 0 && !S.imMessages[idx].revoked) {
+              if (typeof markLocalMessageRevoked === "function") {
+                markLocalMessageRevoked(S.imMessages[idx]);
+              } else {
+                const prev = S.imMessages[idx];
+                S.imMessages[idx] = {
+                  ...prev,
+                  recalledText: prev.recalledText || (prev.kind === "text" ? String(prev.text || "") : ""),
+                  text: "",
+                  media: {},
+                  revoked: true,
+                  preview: "[消息已撤回]",
+                };
+              }
+            }
+          });
+        }
+      }
       // Commit the browser cursor only after merging the whole response.
       const nextCursor = String(data.cursor || S.jdLiveCursor);
       const nextEpoch = nextCursor.split(":", 1)[0];
       const nextConnected = data.connected === true;
       S.jdLiveCursor = nextCursor;
+      if (data.control_cursor) {
+        S.jdLiveControlCursor = String(data.control_cursor);
+      }
       S.jdLiveConnected = nextConnected;
       S.jdLiveGap = data.gap === true;
       // Server JdRealtimeReceiver._interrupted stays true across the lifetime of
@@ -4104,9 +4302,29 @@ function pollJdLiveMessages({ force = false } = {}) {
   return task;
 }
 
+const BACKGROUND_JD_LIVE_KEEPALIVE_MS = 25000;
+
+function stopBackgroundMessageKeepaliveTimer() {
+  clearInterval(S.backgroundMessageKeepaliveTimer);
+  S.backgroundMessageKeepaliveTimer = null;
+}
+
+function startBackgroundMessageKeepaliveTimer() {
+  stopBackgroundMessageKeepaliveTimer();
+  if (!S.authenticated || typeof document === "undefined" || !document.hidden) return;
+  S.backgroundMessageKeepaliveTimer = setInterval(() => {
+    if (!S.authenticated || typeof document === "undefined" || !document.hidden) {
+      stopBackgroundMessageKeepaliveTimer();
+      return;
+    }
+    void pollJdLiveMessages({ allowHidden: true });
+  }, BACKGROUND_JD_LIVE_KEEPALIVE_MS);
+}
+
 function stopMessageSyncTimer() {
   clearInterval(S.messageSyncTimer);
   S.messageSyncTimer = null;
+  stopBackgroundMessageKeepaliveTimer();
 }
 
 function conversationSummarySyncInterval() {
@@ -6549,6 +6767,29 @@ function filterDismissedConversations(items) {
 }
 
 function applyConversationReadOverride(peer, item) {
+  const isJdItem =
+    typeof isJdConversationRevisionItem === "function" && isJdConversationRevisionItem(item);
+  const itemSeq =
+    isJdItem && typeof conversationActivitySequence === "function"
+      ? conversationActivitySequence(item)
+      : 0;
+  const localReadSeq = Number(S.readConversationSequences?.get?.(peer) || 0);
+  if (isJdItem && itemSeq > 0) {
+    if (localReadSeq > 0) {
+      if (itemSeq > localReadSeq) {
+        S.readConversationPeers.delete(peer);
+        S.readConversationSequences?.delete?.(peer);
+        if (typeof persistReadConversationPeers === "function") {
+          persistReadConversationPeers();
+        }
+        return item.read_through_at ? { ...item, read_through_at: "" } : item;
+      }
+      return { ...item, unread_count: 0, unread: 0 };
+    }
+    if (!S.readConversationPeers.has(peer) && item?.unread_authoritative === true) {
+      return item;
+    }
+  }
   const serverReadThrough =
     typeof conversationReadThroughTimestamp === "function"
       ? conversationReadThroughTimestamp(item)
@@ -6572,6 +6813,7 @@ function applyConversationReadOverride(peer, item) {
   );
   if (latest > readThrough) {
     S.readConversationPeers.delete(peer);
+    S.readConversationSequences?.delete?.(peer);
     if (typeof persistReadConversationPeers === "function") {
       persistReadConversationPeers();
     }
@@ -11453,112 +11695,154 @@ function mergePeerMessages(peer, incoming) {
 
 async function loadConversationMessages(peer, { force = false } = {}) {
   const target = String(peer || "").trim();
-  if (!target || S.imMessageLoadingPeers.has(target)) return false;
+  if (!target) return false;
+  if (S.imMessageLoadingPeers.has(target)) {
+    if (force) {
+      (S.imMessagePendingForcePeers || (S.imMessagePendingForcePeers = new Set())).add(target);
+    }
+    const inflight = S.imMessageLoadingPromises?.get?.(target);
+    return inflight || false;
+  }
   const targetConversation = S.conversations.find((item) => conversationPeer(item) === target);
   if (!force && S.imMessageLoadedPeers.has(target) && conversationUnreadCount(targetConversation) <= 0) return true;
   const sessionGeneration = S.sessionGeneration;
   const wasLoaded = S.imMessageLoadedPeers.has(target);
   const shouldLoadArchive = force || !S.imArchiveLoadedPeers.has(target);
+  const archiveLoadedAtMap = S.imArchiveLoadedAt || (S.imArchiveLoadedAt = new Map());
+  const archiveFresh =
+    S.imArchiveLoadedPeers.has(target) &&
+    Date.now() - Number(archiveLoadedAtMap.get(target) || 0) < 45000;
   S.imMessageLoadingPeers.add(target);
   if (S.activePeer === target) {
     if (!wasLoaded) refreshChatLog();
     updateImConnectionStatus();
   }
   const me = String(S.user?.uid || S.user?.id || "");
-  const tasks = [
-    api(`/api/im/messages?peer=${encodeURIComponent(target)}`, { timeout: 8000 }).then(({ data, ok }) => {
-      if (!ok || data?.ok === false) throw new Error("服务器聊天记录暂时不可用");
-      return itemsOf(data).map((item) =>
-        timMessageEntry({ ...item, source: item?.source || "http" }, target, me)
-      );
-    }),
-  ];
-  if (shouldLoadArchive) {
-    tasks.push(
-      api(`/api/archive/messages?peer=${encodeURIComponent(target)}&limit=200`, { timeout: 6000 }).then(
-        ({ data, ok }) => {
-          if (!ok || data?.ok === false) throw new Error("归档聊天记录暂时不可用");
-          S.imArchiveLoadedPeers.add(target);
-          if (!S.imMessageArchiveCursors.has(target)) {
-            const nextCursor = String(data?.next_cursor || "").trim();
-            if (nextCursor) S.imMessageArchiveCursors.set(target, nextCursor);
+  const runPromise = (async () => {
+    const tasks = [
+      api(`/api/im/messages?peer=${encodeURIComponent(target)}`, { timeout: 8000 }).then(({ data, ok }) => {
+        if (!ok || data?.ok === false) throw new Error("服务器聊天记录暂时不可用");
+        const entries = itemsOf(data).map((item) =>
+          timMessageEntry({ ...item, source: item?.source || "http" }, target, me)
+        );
+        if (
+          shouldLoadArchive &&
+          !archiveFresh &&
+          sessionGeneration === S.sessionGeneration &&
+          !(S.imPendingRevocations?.get?.(target)?.length)
+        ) {
+          const earlyChanged = mergePeerMessages(target, entries);
+          S.imMessageLoadedPeers.add(target);
+          S.imMessageUnavailablePeers.delete(target);
+          if (S.activePeer === target && (earlyChanged || !wasLoaded)) {
+            refreshChatLog();
           }
-          return itemsOf(data).map((item) =>
-            timMessageEntry({ ...item, source: "archive" }, target, me)
-          );
         }
-      )
-    );
-  }
-  let sdkTaskIndex = -1;
-  if (S.imMode === "sdk" && S.chat && typeof S.chat.getMessageList === "function") {
-    sdkTaskIndex = tasks.length;
-    tasks.push(
-      withTimeout(
-        S.chat.getMessageList({ conversationID: `C2C${target}`, count: 30 }),
-        8000,
-        "拉取聊天消息"
-      ).then((result) => {
-        const list = result?.data?.messageList || result?.messageList || [];
-        return (Array.isArray(list) ? list : []).map((message) => timMessageEntry(message, target, me));
-      })
-    );
-  }
-  try {
-    const results = await Promise.allSettled(tasks);
-    if (sessionGeneration !== S.sessionGeneration) return false;
-    const liveLoaded = results[0]?.status === "fulfilled" ||
-      (sdkTaskIndex >= 0 && results[sdkTaskIndex]?.status === "fulfilled");
-    const fulfilled = results
-      .filter((result) => result.status === "fulfilled")
-      .map((result) => result.value);
-    if (liveLoaded) {
-      S.imMessageUnavailablePeers.delete(target);
-      S.imHistoryGapPeers?.delete?.(target);
-    } else {
-      if (!wasLoaded) S.imMessageUnavailablePeers.add(target);
-      S.imHistoryGapPeers?.add?.(target);
-    }
-    if (!fulfilled.length) return false;
-    const incoming = mergePendingMessageRevocations(
-      target,
-      fulfilled.flat()
-    );
-    const changed = mergePeerMessages(target, incoming);
-    const archiveCandidates = new Map();
-    incoming.forEach((entry) => {
-      if (["archive", "http", "history"].includes(String(entry.source || "").toLowerCase())) return;
-      const identity = messageIdentityKey(entry);
-      const remoteMedia = archiveRemoteUrl(entry.media?.url) || archiveRemoteUrl(entry.media?.thumbnail);
-      const score = (remoteMedia ? 4 : 0) + (entry.rawMessage ? 2 : 0) + (entry.text ? 1 : 0);
-      const previous = archiveCandidates.get(identity);
-      if (!previous || score > previous.score) archiveCandidates.set(identity, { entry, score });
-    });
-    archiveCandidates.forEach(({ entry }) =>
-      archiveMessageBestEffort(entry, entry.type === "mine" ? "outgoing" : "incoming")
-    );
-    if (liveLoaded) S.imMessageLoadedPeers.add(target);
-    if (S.activePeer === target) {
-      if (changed) refreshChatLog();
-      scheduleSdkMessageReadReceipts(target);
-      scheduleChatAssistRefresh(target, 250);
-      if (liveLoaded && isVisibleActiveConversation(target) &&
-          conversationUnreadCount(activeConversation()) > 0) {
-        markConversationRead(target);
-      } else if (!liveLoaded && !wasLoaded) {
-        toast(S.jdLiveConnected
-          ? "历史消息暂不可用，实时新消息仍可接收"
-          : "最新消息暂不可用，当前仅显示已归档记录", "error", 4000);
+        return entries;
+      }),
+    ];
+    if (shouldLoadArchive) {
+      if (!archiveFresh) {
+        tasks.push(
+          api(`/api/archive/messages?peer=${encodeURIComponent(target)}&limit=200`, { timeout: 6000 }).then(
+            ({ data, ok }) => {
+              if (!ok || data?.ok === false) throw new Error("归档聊天记录暂时不可用");
+              S.imArchiveLoadedPeers.add(target);
+              archiveLoadedAtMap.set(target, Date.now());
+              if (!S.imMessageArchiveCursors.has(target)) {
+                const nextCursor = String(data?.next_cursor || "").trim();
+                if (nextCursor) S.imMessageArchiveCursors.set(target, nextCursor);
+              }
+              return itemsOf(data).map((item) =>
+                timMessageEntry({ ...item, source: "archive" }, target, me)
+              );
+            }
+          )
+        );
       }
     }
-    return liveLoaded;
-  } finally {
-    if (sessionGeneration === S.sessionGeneration) {
-      S.imMessageLoadingPeers.delete(target);
-      if (!wasLoaded && S.activePeer === target) refreshChatLog();
-      if (S.activePeer === target) updateImConnectionStatus();
+    let sdkTaskIndex = -1;
+    if (
+      S.imMode === "sdk" &&
+      S.conversationAuthorityProvider !== "jd-chat" &&
+      !S.jdLiveConnected &&
+      S.chat &&
+      typeof S.chat.getMessageList === "function"
+    ) {
+      sdkTaskIndex = tasks.length;
+      tasks.push(
+        withTimeout(
+          S.chat.getMessageList({ conversationID: `C2C${target}`, count: 30 }),
+          8000,
+          "拉取聊天消息"
+        ).then((result) => {
+          const list = result?.data?.messageList || result?.messageList || [];
+          return (Array.isArray(list) ? list : []).map((message) => timMessageEntry(message, target, me));
+        })
+      );
     }
-  }
+    try {
+      const results = await Promise.allSettled(tasks);
+      if (sessionGeneration !== S.sessionGeneration) return false;
+      const liveLoaded = results[0]?.status === "fulfilled" ||
+        (sdkTaskIndex >= 0 && results[sdkTaskIndex]?.status === "fulfilled");
+      const fulfilled = results
+        .filter((result) => result.status === "fulfilled")
+        .map((result) => result.value);
+      if (liveLoaded) {
+        S.imMessageUnavailablePeers.delete(target);
+        S.imHistoryGapPeers?.delete?.(target);
+      } else {
+        if (!wasLoaded) S.imMessageUnavailablePeers.add(target);
+        S.imHistoryGapPeers?.add?.(target);
+      }
+      if (!fulfilled.length) return false;
+      const incoming = mergePendingMessageRevocations(
+        target,
+        fulfilled.flat()
+      );
+      const changed = mergePeerMessages(target, incoming);
+      const archiveCandidates = new Map();
+      incoming.forEach((entry) => {
+        if (["archive", "http", "history"].includes(String(entry.source || "").toLowerCase())) return;
+        const identity = messageIdentityKey(entry);
+        const remoteMedia = archiveRemoteUrl(entry.media?.url) || archiveRemoteUrl(entry.media?.thumbnail);
+        const score = (remoteMedia ? 4 : 0) + (entry.rawMessage ? 2 : 0) + (entry.text ? 1 : 0);
+        const previous = archiveCandidates.get(identity);
+        if (!previous || score > previous.score) archiveCandidates.set(identity, { entry, score });
+      });
+      archiveCandidates.forEach(({ entry }) =>
+        archiveMessageBestEffort(entry, entry.type === "mine" ? "outgoing" : "incoming")
+      );
+      if (liveLoaded) S.imMessageLoadedPeers.add(target);
+      if (S.activePeer === target) {
+        if (changed) refreshChatLog();
+        scheduleSdkMessageReadReceipts(target);
+        scheduleChatAssistRefresh(target, 250);
+        if (liveLoaded && isVisibleActiveConversation(target) &&
+            conversationUnreadCount(activeConversation()) > 0) {
+          markConversationRead(target);
+        } else if (!liveLoaded && !wasLoaded) {
+          toast(S.jdLiveConnected
+            ? "历史消息暂不可用，实时新消息仍可接收"
+            : "最新消息暂不可用，当前仅显示已归档记录", "error", 4000);
+        }
+      }
+      return liveLoaded;
+    } finally {
+      if (sessionGeneration === S.sessionGeneration) {
+        S.imMessageLoadingPeers.delete(target);
+        S.imMessageLoadingPromises?.delete?.(target);
+        if (!wasLoaded && S.activePeer === target) refreshChatLog();
+        if (S.activePeer === target) updateImConnectionStatus();
+        if (S.imMessagePendingForcePeers?.delete?.(target) && S.activePeer === target) {
+          void loadConversationMessages(target, { force: true });
+        }
+      }
+    }
+  })();
+  (S.imMessageLoadingPromises || (S.imMessageLoadingPromises = new Map())).set(target, runPromise);
+  return runPromise;
 }
 
 function oldestPeerMessageTimestamp(peer) {
@@ -12633,6 +12917,9 @@ async function openPrivateConversation(
   if (S.route !== "msg") {
     go("msg", { force: true });
   } else {
+    if (conversationUnreadCount(conversation) > 0 && isVisibleActiveConversation(target)) {
+      markConversationRead(target);
+    }
     void loadConversationMessages(target, { force: true });
     refreshMessageConversationRegion({ focusComposer, refreshList });
   }
@@ -14159,6 +14446,7 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
     // Do not leave an optimistic zero badge in place after a failed or
     // non-durable report. A later explicit open can retry the read operation.
     S.readConversationPeers.delete(target);
+    S.readConversationSequences?.delete?.(target);
     if (typeof persistReadConversationPeers === "function") {
       persistReadConversationPeers();
     }
@@ -14188,8 +14476,25 @@ function markConversationRead(peer) {
         ? conversationReadThroughTimestamp(current)
         : 0
     ) || Date.now();
+  const readSequence = Math.max(
+    typeof conversationActivitySequence === "function" ? conversationActivitySequence(current) : 0,
+    typeof latestLoadedPeerMessageSequence === "function" ? latestLoadedPeerMessageSequence(target) : 0
+  );
+  let seqUpdated = false;
+  if (readSequence > 0) {
+    const seqMap = S.readConversationSequences || (S.readConversationSequences = new Map());
+    const prevSeq = Number(seqMap.get(target) || 0);
+    if (readSequence > prevSeq) {
+      seqMap.set(target, readSequence);
+      seqUpdated = true;
+    }
+  }
   if (typeof rememberConversationReadThrough === "function") {
+    const prevTs = Number(S.readConversationPeers.get(target) || 0);
     rememberConversationReadThrough(target, readWatermark);
+    if (seqUpdated && readWatermark <= prevTs && typeof persistReadConversationPeers === "function") {
+      persistReadConversationPeers();
+    }
   } else {
     S.readConversationPeers.set(target, readWatermark);
   }
@@ -21737,9 +22042,12 @@ async function logout({ notifyServer = true } = {}) {
     S.imMessages = [];
     S.imPendingRevocations.clear();
     S.imMessageLoadingPeers.clear();
+    S.imMessageLoadingPromises.clear();
+    S.imMessagePendingForcePeers.clear();
     S.imMessageLoadedPeers.clear();
     S.imMessageUnavailablePeers.clear();
     S.imArchiveLoadedPeers.clear();
+    S.imArchiveLoadedAt?.clear?.();
     S.imMessageOlderLoadingPeers.clear();
     S.imMessageHistoryExhaustedPeers.clear();
     S.imMessageArchiveCursors.clear();
@@ -22700,6 +23008,9 @@ async function handleAction(action, button) {
         history.pushState({ ...(history.state || {}), bbwChatSubstate: "peer", peer: uid }, "", location.hash);
       }
       resetMobileChatDocumentScroll();
+      if (conversationUnreadCount(conversation) > 0 && isVisibleActiveConversation(uid)) {
+        markConversationRead(uid);
+      }
       void loadConversationMessages(uid, { force: true });
       refreshMessageConversationRegion({
         focusComposer: action === "select-conversation" && !usesCoarsePointer(),
@@ -24578,6 +24889,7 @@ document.addEventListener("visibilitychange", () => {
   } else {
     scanVisibleMomentCards(root(), { force: true });
     stopMessageSyncTimer();
+    startBackgroundMessageKeepaliveTimer();
   }
 });
 

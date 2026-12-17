@@ -14,7 +14,11 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 # One connection per active Web runtime, with process-wide memory/thread bounds.
 _SLOTS = threading.BoundedSemaphore(32)
-_MESSAGE_TYPES = frozenset({'TEXT', 'IMAGE', 'AUDIO', 'VOICE', 'VIDEO', 'FILE'})
+_MESSAGE_TYPES = frozenset({
+    'TEXT', 'IMAGE', 'AUDIO', 'VOICE', 'VIDEO', 'FILE',
+    'STICKER', 'LINK', 'LOCATION', 'SYSTEM',
+})
+_CONTROL_TYPES = frozenset({'READ_RECEIPT', 'RECALL_MESSAGE'})
 _ATTACHMENT_URL_KEYS = (
     'url', 'thumbnailUrl', 'thumbnail_url', 'videoUrl', 'video_url', 'fileUrl', 'file_url',
 )
@@ -118,6 +122,8 @@ class JdRealtimeReceiver:
         self._connected = False
         self._last_poll = time.monotonic()
         self._events = deque()
+        self._controls = deque()
+        self._control_sequence = 0
         self._bytes = 0
         self._sequence = 0
         self._interrupted = False
@@ -136,7 +142,10 @@ class JdRealtimeReceiver:
         # recursively traverse arbitrary payloads, groups, ACKs or credentials.
         if isinstance(value, dict) and isinstance(value.get('data'), dict) and not value.get('fromUserId'):
             value = value['data']
-        if not isinstance(value, dict) or str(value.get('type') or '').upper() not in _MESSAGE_TYPES:
+        if not isinstance(value, dict):
+            return
+        frame_type = str(value.get('type') or '').upper()
+        if frame_type not in _MESSAGE_TYPES and frame_type not in _CONTROL_TYPES:
             return
         sender = str(value.get('fromUserId') or '')
         recipient = str(value.get('toUserId') or '')
@@ -144,12 +153,43 @@ class JdRealtimeReceiver:
         stamp = value.get('timestamp')
         if (isinstance(stamp, bool) or not isinstance(stamp, (int, float))
                 or not 0 < stamp < 10**14):
-            return
+            if frame_type in _CONTROL_TYPES and stamp is None:
+                stamp = int(time.time() * 1000)
+            else:
+                return
         if (not sender.isascii() or not sender.isdecimal() or not recipient.isascii()
                 or not recipient.isdecimal() or self.uid not in {sender, recipient}
                 or len(sender) > 128 or len(recipient) > 128 or sender == '0' or recipient == '0'
-                or sender == recipient or not mid or len(mid) > 512 or any(ord(c) < 32 for c in mid)
-                or value.get('roomId') or value.get('groupId')):
+                or sender == recipient or value.get('roomId') or value.get('groupId')):
+            return
+        if frame_type in _CONTROL_TYPES:
+            raw_target = str(
+                value.get('targetMessageId')
+                or value.get('originalMessageId')
+                or value.get('original_message_id')
+                or value.get('content')
+                or mid
+                or ''
+            ).strip()
+            if len(raw_target) > 512 or any(ord(c) < 32 for c in raw_target):
+                raw_target = ''
+            ctrl = {
+                'type': frame_type,
+                'fromUserId': value.get('fromUserId'),
+                'toUserId': value.get('toUserId'),
+                'targetMessageId': raw_target,
+                'timestamp': int(stamp) if isinstance(stamp, int) else float(stamp),
+            }
+            ctrl_encoded = json.dumps(ctrl, ensure_ascii=False, separators=(',', ':'))
+            with self._lock:
+                if self._closed:
+                    return
+                self._control_sequence += 1
+                self._controls.append((self._control_sequence, ctrl_encoded))
+                while len(self._controls) > 128:
+                    self._controls.popleft()
+            return
+        if not mid or len(mid) > 512 or any(ord(c) < 32 for c in mid):
             return
         # Allowlist native DTO fields. In particular never return token-bearing
         # extension fields, debug data or an arbitrary server envelope.
@@ -157,6 +197,22 @@ class JdRealtimeReceiver:
             'messageId', 'fromUserId', 'toUserId', 'content', 'type', 'timestamp',
             'status', 'sequence', 'clientMessageId',
         ) if key in value}
+        recall_reason = value.get('recallReason')
+        if isinstance(recall_reason, str) and 0 < len(recall_reason) <= 128 and all(ord(c) >= 32 for c in recall_reason):
+            item['recallReason'] = recall_reason
+        raw_loc = value.get('location')
+        if isinstance(raw_loc, dict):
+            loc_clean = {}
+            for lkey in ('name', 'address', 'title'):
+                lval = raw_loc.get(lkey)
+                if isinstance(lval, str) and 0 < len(lval) <= 256 and all(ord(c) >= 32 for c in lval):
+                    loc_clean[lkey] = lval
+            for nkey in ('latitude', 'longitude'):
+                nval = raw_loc.get(nkey)
+                if not isinstance(nval, bool) and isinstance(nval, (int, float)) and -180.0 <= float(nval) <= 180.0:
+                    loc_clean[nkey] = float(nval)
+            if loc_clean:
+                item['location'] = loc_clean
         attachments = _sanitize_attachments(value.get('attachments'))
         if attachments:
             item['attachments'] = attachments
@@ -196,6 +252,23 @@ class JdRealtimeReceiver:
                 'items': [json.loads(entry[1]) for entry in events],
                 'cursor': f'{self._epoch}:{last}', 'connected': self._connected,
                 'gap': gap or self._interrupted, 'has_more': bool(self._events and self._events[-1][0] > last),
+            }
+
+    def poll_controls(self, cursor: str = '', *, limit: int = 50) -> dict:
+        epoch, separator, raw_sequence = str(cursor or '').partition(':')
+        if cursor and (len(cursor) > 100 or not separator or len(raw_sequence) > 18 or not raw_sequence.isascii() or not raw_sequence.isdecimal()):
+            raise ValueError('invalid control cursor')
+        with self._lock:
+            if self._closed:
+                return {'items': [], 'cursor': ''}
+            after = int(raw_sequence) if cursor and epoch == self._epoch else 0
+            if after > self._control_sequence:
+                after = 0
+            events = [entry for entry in self._controls if entry[0] > after][:max(1, min(int(limit), 50))]
+            last = events[-1][0] if events else after
+            return {
+                'items': [json.loads(entry[1]) for entry in events],
+                'cursor': f'{self._epoch}:{last}',
             }
 
     def _start_locked(self) -> None:
@@ -284,6 +357,7 @@ class JdRealtimeReceiver:
             self._stop.set()
             self._connected = False
             self._events.clear()
+            self._controls.clear()
             self._bytes = 0
             self._token = ''
             loop, task, thread = self._loop, self._task, self._thread

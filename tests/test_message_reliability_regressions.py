@@ -594,5 +594,313 @@ console.log('FRONTEND_REGRESSION_TESTS_OK');
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn("FRONTEND_REGRESSION_TESTS_OK", proc.stdout)
 
+class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
+    def test_outgoing_last_message_does_not_leak_own_avatar_and_hydrates_via_users_batch(self):
+        from bbw_protocol.adapters.jd_chat import JdChatResult
+        from bbw_web import bff_server
+
+        app = SimpleNamespace(
+            session=SimpleNamespace(uid="42"),
+            user_info=lambda _uid: SimpleNamespace(ok=False, data={}),
+        )
+        batch_calls = []
+
+        def fake_users_batch(ids, **_kwargs):
+            batch_calls.append(list(ids))
+            return JdChatResult(
+                True,
+                200,
+                {
+                    "data": [
+                        {
+                            "id": 99,
+                            "nickname": "PeerRealName",
+                            "avatar": "https://oss.banghua.xin/avatars/99.jpg",
+                        }
+                    ]
+                },
+            )
+
+        client = SimpleNamespace(
+            conversations=lambda **_kwargs: JdChatResult(
+                True,
+                200,
+                {
+                    "data": [
+                        {
+                            "id": "msg-out-1",
+                            "fromUserId": 42,
+                            "toUserId": 99,
+                            "fromUserNickname": "MyOwnName",
+                            "fromUserAvatar": "https://oss.banghua.xin/avatars/42.jpg",
+                            "type": "TEXT",
+                            "content": "我刚发出的消息",
+                            "sequence": 120,
+                            "timestamp": 1800000100000,
+                            "unreadCount": 0,
+                        }
+                    ]
+                },
+            ),
+            users_batch=fake_users_batch,
+        )
+        cache = {}
+        env = bff_server._jd_recent_conversation_envelope(
+            app,
+            client,
+            "42",
+            cache,
+        )
+        self.assertIsNotNone(env)
+        items = env["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["peer_id"], "99")
+        self.assertEqual(items[0]["nickname"], "PeerRealName")
+        self.assertEqual(items[0]["avatar"], "https://oss.banghua.xin/avatars/99.jpg")
+        self.assertEqual(batch_calls, [["99"]])
+
+    def test_cached_summaries_merge_by_sequence_first_and_preserve_slow_clock_jd_unread(self):
+        from bbw_web import bff_server
+
+        items = [
+            {
+                "peer_id": "99",
+                "conversation_user": "99",
+                "source": "jd_chat",
+                "provider": "jd-chat",
+                "last_message": "慢时钟手机发来的新消息",
+                "content": "慢时钟手机发来的新消息",
+                "timestamp": 1800000000000 - 165000,
+                "preview_timestamp": 1800000000000 - 165000,
+                "activity_sequence": "205",
+                "preview_sequence": "205",
+                "preview_authoritative": True,
+                "unread_count": 2,
+                "unread_authoritative": True,
+            }
+        ]
+        summaries = {
+            "99": {
+                "last_message": "旧的快时钟缓存消息",
+                "content": "旧的快时钟缓存消息",
+                "preview_timestamp": 1800000000000 + 37000,
+                "preview_sequence": "204",
+                "preview_authoritative": True,
+                "read_through_at": 1800000000000,
+            }
+        }
+        bff_server._attach_cached_conversation_summaries(items, summaries)
+        bff_server._apply_conversation_read_watermarks(items, {"99": 1800000000000})
+        self.assertEqual(items[0]["last_message"], "慢时钟手机发来的新消息")
+        self.assertEqual(items[0]["preview_sequence"], "205")
+        self.assertEqual(items[0]["unread_count"], 2)
+        self.assertFalse(items[0]["preview_stale"])
+
+    def test_realtime_receiver_normalizes_sticker_location_and_separates_control_frames(self):
+        from bbw_protocol.adapters.jd_realtime import JdRealtimeReceiver
+        from bbw_web import jd_live
+
+        receiver = JdRealtimeReceiver(uid="42", token="tok", base_url="https://example.invalid")
+        receiver._start_locked = lambda: None
+        receiver._accept(
+            json.dumps(
+                {
+                    "type": "STICKER",
+                    "messageId": "m-sticker",
+                    "fromUserId": 9,
+                    "toUserId": 42,
+                    "mediaUrl": "https://oss.banghua.xin/stickers/1.gif",
+                    "sequence": 11,
+                    "timestamp": 1800000001000,
+                }
+            )
+        )
+        receiver._accept(
+            json.dumps(
+                {
+                    "type": "READ_RECEIPT",
+                    "fromUserId": 9,
+                    "toUserId": 42,
+                    "messageId": "m-prev",
+                }
+            )
+        )
+        receiver._accept(
+            json.dumps(
+                {
+                    "type": "RECALL_MESSAGE",
+                    "fromUserId": 9,
+                    "toUserId": 42,
+                    "targetMessageId": "m-recalled-1",
+                }
+            )
+        )
+        polled = receiver.poll("")
+        self.assertEqual([item.get("messageId") or item.get("id") for item in polled["items"]], ["m-sticker"])
+        self.assertEqual(polled["items"][0]["type"], "STICKER")
+
+        ctrl = receiver.poll_controls("")
+        self.assertEqual([c["type"] for c in ctrl["items"]], ["READ_RECEIPT", "RECALL_MESSAGE"])
+        self.assertTrue(ctrl["cursor"])
+
+        import threading as _th
+        user = SimpleNamespace(
+            lock=_th.RLock(),
+            app=SimpleNamespace(session=SimpleNamespace(uid="42")),
+            native=SimpleNamespace(
+                jd_chat=SimpleNamespace(
+                    poll_live=lambda cursor="", limit=50: {
+                        "items": polled["items"],
+                        "cursor": polled["cursor"],
+                        "connected": True,
+                        "gap": False,
+                        "has_more": False,
+                    },
+                    poll_live_controls=lambda cursor="", limit=50: receiver.poll_controls(cursor, limit=limit),
+                )
+            ),
+        )
+        persistence = SimpleNamespace(
+            trusted_message_block_snapshot=lambda _id: {"blacklist": [], "blacklisted_by": []},
+            can_message_peer=lambda _id, peer: peer == "9",
+            archive_jd_live_messages=lambda _id, _envs: {"ok": True},
+        )
+        identity = SimpleNamespace(upstream_uid="42", account_uid="42", web_user_id="w1")
+        status, payload = jd_live.live_messages(
+            user=user,
+            identity=identity,
+            persistence=persistence,
+            cursor="",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["read_receipt_peers"], ["9"])
+        self.assertEqual(
+            payload["revoked_messages"],
+            [{"peer": "9", "message_id": "m-recalled-1", "from": "9"}],
+        )
+        self.assertEqual(payload["control_cursor"], ctrl["cursor"])
+        self.assertTrue(payload["refresh_conversations"])
+
+    def test_bff_presence_resolves_from_jd_user_profile_and_respects_hide_online_status(self):
+        from bbw_protocol.adapters.jd_chat import JdChatResult
+        from bbw_web import bff_server
+
+        backend = SimpleNamespace(
+            read_web_presence=lambda _uids: set(),
+            presence_rest_retry_after=lambda: 300,
+            mark_presence_rest_unavailable=lambda _code: None,
+        )
+        profiles_by_uid = {
+            "10": {"userId": 10, "nickname": "U10", "isOnline": True, "hideOnlineStatus": False},
+            "11": {"userId": 11, "nickname": "U11", "isOnline": False, "hideOnlineStatus": False},
+            "12": {"userId": 12, "nickname": "U12", "isOnline": True, "hideOnlineStatus": True},
+        }
+        jd_client = SimpleNamespace(
+            user_profile=lambda uid, **_kw: JdChatResult(
+                True, 200, {"data": profiles_by_uid[str(uid)]}
+            )
+            if str(uid) in profiles_by_uid
+            else JdChatResult(False, 404, error_info="not found")
+        )
+        web_user = SimpleNamespace(
+            app=SimpleNamespace(session=SimpleNamespace(uid="42")),
+            native=SimpleNamespace(tim_rest=SimpleNamespace(), jd_chat=jd_client),
+            profile_cache={},
+        )
+
+        class Harness:
+            path = "/api/im/presence?uids=10,11,12"
+
+            def __init__(self):
+                self.result = None
+
+            def _check_api_origin(self):
+                return True
+
+            def sid(self):
+                return "sid"
+
+            def user(self, _sid):
+                return web_user
+
+            def ok(self, payload, status=200, **_kwargs):
+                self.result = (status, payload)
+                return self.result
+
+        prev_backend = bff_server.PRESENCE_BACKEND
+        prev_store = bff_server.STORE
+        bff_server.PRESENCE_BACKEND = backend
+        bff_server.STORE = SimpleNamespace()
+        try:
+            h = Harness()
+            bff_server.Handler.do_GET(h)
+        finally:
+            bff_server.PRESENCE_BACKEND = prev_backend
+            bff_server.STORE = prev_store
+
+        self.assertIsNotNone(h.result)
+        status, body = h.result
+        self.assertEqual(status, 200)
+        by_uid = {row["uid"]: row for row in body["items"]}
+        self.assertEqual(by_uid["10"]["status"], "online")
+        self.assertTrue(by_uid["10"]["is_online"])
+        self.assertEqual(by_uid["11"]["status"], "offline")
+        self.assertFalse(by_uid["11"]["is_online"])
+        self.assertEqual(by_uid["12"]["status"], "unknown")
+        self.assertEqual(body["retry_after"], 0)
+
+    def test_bff_revoke_uses_jd_recall_message(self):
+        from bbw_protocol.adapters.jd_chat import JdChatResult
+        from bbw_web import bff_server
+
+        recalled_ids = []
+        jd_client = SimpleNamespace(
+            recall_message=lambda mid, **_kw: (
+                recalled_ids.append(mid) or JdChatResult(True, 200, {"ok": True})
+            )
+        )
+        tim_rest = SimpleNamespace(
+            revoke_c2c=Mock(side_effect=AssertionError("TIM revoke_c2c should not be called when JD recall succeeds"))
+        )
+        web_user = SimpleNamespace(
+            app=SimpleNamespace(session=SimpleNamespace(uid="42")),
+            native=SimpleNamespace(jd_chat=jd_client, tim_rest=tim_rest),
+        )
+
+        class Harness:
+            path = "/api/im/rest/revoke"
+
+            def __init__(self):
+                self.response = None
+
+            def _check_api_origin(self):
+                return True
+
+            def body(self):
+                return {"from": "42", "to": "9", "msg_key": "550e8400-e29b-41d4-a716-446655440000"}
+
+            def sid(self):
+                return "sid"
+
+            def user(self, _sid):
+                return web_user
+
+            def ok(self, obj, status=200, **_kwargs):
+                self.response = (status, obj)
+                return self.response
+
+        prev_store = bff_server.STORE
+        bff_server.STORE = SimpleNamespace()
+        try:
+            h = Harness()
+            bff_server.Handler.do_POST(h)
+        finally:
+            bff_server.STORE = prev_store
+        self.assertEqual(recalled_ids, ["550e8400-e29b-41d4-a716-446655440000"])
+        self.assertEqual(h.response[0], 200)
+        self.assertTrue(h.response[1]["ok"])
+        self.assertEqual(h.response[1]["provider"], "jd-chat")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -747,7 +747,9 @@ def _presence_uids(values: Any, limit: int = 100) -> List[str]:
 
 
 def _presence_status(value: Any) -> Tuple[str, str, Optional[bool]]:
-    raw = str(value or "").strip()
+    if isinstance(value, bool):
+        return ("online", "在线", True) if value else ("offline", "离线", False)
+    raw = ("" if value is None else str(value)).strip()
     lowered = raw.lower().replace("_", "").replace("-", "")
     if lowered in {"pushonline", "background", "away", "后台在线"}:
         return "away", "后台在线", True
@@ -2148,6 +2150,10 @@ def _jd_message_object_name(message_type: Any) -> str:
         return "TIMVideoFileElem"
     if lowered in {"file", "6"}:
         return "TIMFileElem"
+    if lowered in {"sticker", "emoji"}:
+        return "TIMFaceElem"
+    if lowered in {"location"}:
+        return "TIMLocationElem"
     return raw or "TIMTextElem"
 
 
@@ -2246,11 +2252,18 @@ def _jd_recent_conversation_envelope(
             _jd_first(raw, ("messageId", "message_id", "msgUID", "msg_uid", "id"))
         )
         message_type = _jd_first(raw, ("type", "messageType", "message_type"), "TEXT")
-        text = _jd_message_text(
-            _jd_first(raw, ("content", "text", "body", "message"), "")
-        )
-        if not text:
-            text = _jd_media_preview_label(message_type)
+        raw_status = str(_jd_first(raw, ("status", "messageStatus", "message_status"), "") or "")
+        if (
+            raw_status.strip().upper() in {"RECALLED", "USER_RECALLED"}
+            or str(message_type or "").strip().upper() == "RECALL_MESSAGE"
+        ):
+            text = "你撤回了一条消息" if sender == account else "对方撤回了一条消息"
+        else:
+            text = _jd_message_text(
+                _jd_first(raw, ("content", "text", "body", "message"), "")
+            )
+            if not text:
+                text = _jd_media_preview_label(message_type)
         unread = max(
             0,
             _jd_number(
@@ -2258,6 +2271,20 @@ def _jd_recent_conversation_envelope(
                 0,
             ),
         )
+        if sender == account:
+            peer_nick = _jd_message_text(
+                _jd_first(raw, ("peerNickname", "toUserNickname", "partnerNickname"), "")
+            )
+            peer_avatar = str(
+                _jd_first(raw, ("peerAvatar", "toUserAvatar", "partnerAvatar"), "") or ""
+            )
+        else:
+            peer_nick = _jd_message_text(
+                _jd_first(raw, ("fromUserNickname", "peerNickname", "partnerNickname", "nickname"), "")
+            )
+            peer_avatar = str(
+                _jd_first(raw, ("fromUserAvatar", "peerAvatar", "partnerAvatar", "avatar"), "") or ""
+            )
         item: Dict[str, Any] = {
             # Keep the conversation key stable even when the latest message id
             # changes between refreshes.
@@ -2266,12 +2293,8 @@ def _jd_recent_conversation_envelope(
             "conversation_type": "C2C",
             "conversation_user": peer,
             "peer_id": peer,
-            "nickname": _jd_message_text(
-                _jd_first(raw, ("fromUserNickname", "nickname", "peerNickname"), "")
-            ) or peer,
-            "avatar": str(
-                _jd_first(raw, ("fromUserAvatar", "avatar", "peerAvatar"), "") or ""
-            ),
+            "nickname": peer_nick or peer,
+            "avatar": peer_avatar,
             "content": text,
             "last_message": text,
             "timestamp": timestamp,
@@ -2336,6 +2359,76 @@ def _jd_recent_conversation_envelope(
     )
     cache = profile_cache if profile_cache is not None else {}
     _attach_cached_conversation_profiles(app, items, cache)
+    batch_method = getattr(client, "users_batch", None)
+    if callable(batch_method) and items and not (deadline is not None and getattr(deadline, "expired", False)):
+        now_mono = time.monotonic()
+        missing_peers: List[str] = []
+        for conv_item in items[:60]:
+            p_uid = str(conv_item.get("peer_id") or "").strip()
+            if not p_uid or not p_uid.isdigit():
+                continue
+            p_nick = str(conv_item.get("nickname") or "").strip()
+            p_ava = str(conv_item.get("avatar") or "").strip()
+            nick_placeholder = not p_nick or p_nick in {p_uid, f"用户 {p_uid}", "用户", "游客"}
+            if not p_ava or nick_placeholder:
+                cached_entry = cache.get(p_uid)
+                if (
+                    isinstance(cached_entry, tuple)
+                    and len(cached_entry) == 2
+                    and now_mono - float(cached_entry[0] or 0.0) < PROFILE_CACHE_ERROR_TTL_SEC
+                ):
+                    continue
+                missing_peers.append(p_uid)
+        if missing_peers:
+            try:
+                batch_timeout = min(float(call_timeout or 2.5), 2.5) if call_timeout else 2.5
+                batch_res = _jd_dependency_call(
+                    batch_method,
+                    missing_peers[:60],
+                    provider="jd-chat",
+                    domain="im-read",
+                    breakers=breakers,
+                    timeout=batch_timeout,
+                    deadline=deadline,
+                    request_id=request_id,
+                )
+                if _jd_result_ok(batch_res):
+                    fetched_at = time.monotonic()
+                    user_rows: List[Dict[str, Any]] = []
+                    raw_batch_data = _jd_result_data(batch_res)
+                    if isinstance(raw_batch_data, Mapping):
+                        inner = raw_batch_data.get("data") or raw_batch_data.get("items") or raw_batch_data.get("list")
+                        if isinstance(inner, (list, tuple)):
+                            user_rows = [dict(r) for r in inner if isinstance(r, Mapping)]
+                    elif isinstance(raw_batch_data, (list, tuple)):
+                        user_rows = [dict(r) for r in raw_batch_data if isinstance(r, Mapping)]
+                    if not user_rows:
+                        user_rows = _jd_collection_rows(raw_batch_data)
+                    seen_batch: Set[str] = set()
+                    for u_row in user_rows:
+                        u_id = _jd_uid(_jd_first(u_row, ("id", "userId", "user_id", "uid")))
+                        if not u_id:
+                            continue
+                        seen_batch.add(u_id)
+                        u_nick = _jd_message_text(_jd_first(u_row, ("nickname", "name", "userName"), ""))
+                        u_ava = str(_jd_first(u_row, ("avatar", "portrait", "faceUrl"), "") or "").strip()
+                        prev_entry = cache.get(u_id)
+                        merged_prof: Dict[str, Any] = (
+                            dict(prev_entry[1])
+                            if isinstance(prev_entry, tuple) and len(prev_entry) == 2 and isinstance(prev_entry[1], Mapping)
+                            else {"id": u_id, "uid": u_id}
+                        )
+                        if u_nick:
+                            merged_prof["nickname"] = u_nick
+                        if u_ava:
+                            merged_prof["avatar"] = u_ava
+                        cache[u_id] = (fetched_at, merged_prof)
+                    for miss_uid in missing_peers[:60]:
+                        if miss_uid not in seen_batch and miss_uid not in cache:
+                            cache[miss_uid] = (fetched_at, None)
+                    _attach_cached_conversation_profiles(app, items, cache)
+            except Exception:
+                pass
     return {
         "ok": True,
         "items": items,
@@ -2360,6 +2453,10 @@ def _attach_cached_conversation_summaries(
 ) -> None:
     for item in items:
         peer = str(item.get("peer_id") or item.get("conversation_user") or "").strip()
+        is_jd_item = (
+            str(item.get("source") or "").strip().lower() == "jd_chat"
+            or str(item.get("provider") or "").strip().lower() == "jd-chat"
+        )
         cached = summaries.get(peer) if peer else None
         if isinstance(cached, Mapping):
             cached_preview = str(cached.get("last_message") or cached.get("content") or "")
@@ -2368,10 +2465,24 @@ def _attach_cached_conversation_summaries(
             current_time = _conversation_summary_time(item.get("preview_timestamp"))
             cached_sequence = _conversation_sequence_value(cached.get("preview_sequence"))
             current_sequence = _conversation_sequence_value(item.get("preview_sequence"))
-            cached_is_newer = (cached_time, cached_sequence) >= (
-                current_time,
-                current_sequence,
-            )
+            if is_jd_item:
+                if current_sequence > 0 and cached_sequence > 0:
+                    cached_is_newer = (cached_sequence, cached_time) >= (
+                        current_sequence,
+                        current_time,
+                    )
+                elif current_sequence > 0 and cached_sequence == 0 and current_preview:
+                    cached_is_newer = False
+                else:
+                    cached_is_newer = (cached_time, cached_sequence) >= (
+                        current_time,
+                        current_sequence,
+                    )
+            else:
+                cached_is_newer = (cached_time, cached_sequence) >= (
+                    current_time,
+                    current_sequence,
+                )
             if cached_preview and (not current_preview or cached_is_newer):
                 item["last_message"] = cached_preview
                 item["content"] = cached_preview
@@ -2385,33 +2496,42 @@ def _attach_cached_conversation_summaries(
             cached_read_through = str(cached.get("read_through_at") or "").strip()
             if cached_read_through:
                 item["read_through_at"] = cached_read_through
-                read_through_time = _conversation_summary_time(cached_read_through)
-                summary_activity = _conversation_summary_time(item.get("timestamp"))
-                if read_through_time > 0 and (
-                    not summary_activity or summary_activity <= read_through_time
-                ):
-                    item["unread_count"] = 0
+                if not (is_jd_item and item.get("unread_authoritative") is True):
+                    read_through_time = _conversation_summary_time(cached_read_through)
+                    summary_activity = _conversation_summary_time(item.get("timestamp"))
+                    if read_through_time > 0 and (
+                        not summary_activity or summary_activity <= read_through_time
+                    ):
+                        item["unread_count"] = 0
         activity_time = _conversation_summary_time(item.get("timestamp"))
         preview_time = _conversation_summary_time(item.get("preview_timestamp"))
         activity_sequence = _conversation_sequence_value(
             item.get("activity_sequence") or item.get("MsgSeq")
         )
         preview_sequence = _conversation_sequence_value(item.get("preview_sequence"))
-        item["preview_stale"] = bool(
-            activity_time
-            and (
-                not preview_time
-                or activity_time > preview_time
-                or (
-                    activity_time == preview_time
-                    and (
-                        (activity_sequence and activity_sequence > preview_sequence)
-                        or item.get("preview_authoritative") is not True
-                        or item.get("preview_timestamp_inferred") is True
+        if (
+            is_jd_item
+            and item.get("preview_authoritative") is True
+            and bool(item.get("last_message") or item.get("content"))
+            and (not activity_sequence or preview_sequence >= activity_sequence)
+        ):
+            item["preview_stale"] = False
+        else:
+            item["preview_stale"] = bool(
+                activity_time
+                and (
+                    not preview_time
+                    or activity_time > preview_time
+                    or (
+                        activity_time == preview_time
+                        and (
+                            (activity_sequence and activity_sequence > preview_sequence)
+                            or item.get("preview_authoritative") is not True
+                            or item.get("preview_timestamp_inferred") is True
+                        )
                     )
                 )
             )
-        )
 
 
 def _apply_conversation_read_watermarks(
@@ -2433,7 +2553,11 @@ def _apply_conversation_read_watermarks(
         if item.get("read_through_at") != raw_watermark:
             item["read_through_at"] = raw_watermark
             changed = True
-        if not activity_time or activity_time <= watermark_time:
+        is_jd_authoritative = (
+            str(item.get("source") or "").strip().lower() == "jd_chat"
+            or str(item.get("provider") or "").strip().lower() == "jd-chat"
+        ) and item.get("unread_authoritative") is True
+        if not is_jd_authoritative and (not activity_time or activity_time <= watermark_time):
             if int(item.get("unread_count") or 0) != 0:
                 item["unread_count"] = 0
                 changed = True
@@ -2716,6 +2840,14 @@ def _jd_media_preview_label(message_type: Any) -> str:
         return "[视频]"
     if type_lower in {"file", "6"}:
         return "[文件]"
+    if type_lower in {"sticker", "emoji"}:
+        return "[表情]"
+    if type_lower in {"location"}:
+        return "[位置]"
+    if type_lower in {"link"}:
+        return "[链接]"
+    if type_lower in {"recall_message", "recalled", "user_recalled"}:
+        return "[已撤回消息]"
     return ""
 
 
@@ -2895,17 +3027,45 @@ def _jd_message_envelope(result: Any, account_uid: str, peer_uid: str) -> Dict[s
         direction = "out" if sender == account else "in" if sender else ""
         kind = "text"
         type_lower = str(message_type or "").strip().lower()
+        raw_status = str(_jd_first(raw, ("status", "messageStatus", "message_status"), "") or "")
+        is_recalled = (
+            raw_status.strip().upper() in {"RECALLED", "USER_RECALLED"}
+            or type_lower == "recall_message"
+        )
+        media = None
         if type_lower in {"image", "picture", "3"}:
             kind = "image"
+            media = _jd_extract_media(raw, kind)
+        elif type_lower in {"sticker", "emoji"}:
+            sticker_media = _jd_extract_media(raw, "image")
+            if sticker_media is not None:
+                kind = "image"
+                media = sticker_media
+            elif not text:
+                text = "[表情]"
         elif type_lower in {"audio", "voice", "sound", "4"}:
             kind = "audio"
+            media = _jd_extract_media(raw, kind)
         elif type_lower in {"video", "5"}:
             kind = "video"
+            media = _jd_extract_media(raw, kind)
         elif type_lower in {"file", "6"}:
             kind = "file"
-        raw_status = str(_jd_first(raw, ("status", "messageStatus", "message_status"), "") or "")
+            media = _jd_extract_media(raw, kind)
+        elif type_lower == "location":
+            raw_loc = raw.get("location")
+            if isinstance(raw_loc, Mapping) and not text:
+                loc_parts = [
+                    str(raw_loc.get("name") or raw_loc.get("title") or "").strip(),
+                    str(raw_loc.get("address") or "").strip(),
+                ]
+                loc_label = " · ".join(p for p in loc_parts if p)
+                text = f"[位置] {loc_label}" if loc_label else "[位置]"
+            elif not text:
+                text = "[位置]"
+        elif type_lower == "link" and not text:
+            text = "[链接]"
         peer_read = _jd_outgoing_peer_read(raw, direction, raw_status)
-        media = _jd_extract_media(raw, kind)
         read_at = str(
             _jd_first(raw, ("readAt", "read_at", "readTime", "read_time"), "") or ""
         ).strip()
@@ -2959,6 +3119,10 @@ def _jd_message_envelope(result: Any, account_uid: str, peer_uid: str) -> Dict[s
                 _jd_number(_jd_first(raw, ("unreadCount", "unread_count"), 0), 0),
             ),
         }
+        if is_recalled:
+            item["revoked"] = True
+            item["isRevoked"] = True
+            item["is_revoked"] = True
         if peer_read is not None:
             item["is_peer_read"] = peer_read
             item["isPeerRead"] = peer_read
@@ -4985,6 +5149,7 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(item, dict) and item.get("uid")
             }
             profile_cache = getattr(u, "profile_cache", None)
+            hidden_presence_uids: Set[str] = set()
             if isinstance(profile_cache, dict):
                 now_mono = time.monotonic()
                 for uid in requested:
@@ -4997,10 +5162,17 @@ class Handler(BaseHTTPRequestHandler):
                     if (
                         not isinstance(cached_profile, dict)
                         or now_mono - float(cached_at or 0.0) >= PROFILE_CACHE_TTL_SEC
-                        or str(cached_profile.get("hide_online") or "").strip().lower() in {"1", "true", "yes", "on"}
                     ):
                         continue
-                    p_status, p_label, p_online = _presence_status(cached_profile.get("online"))
+                    if str(cached_profile.get("hide_online") or "").strip().lower() in {"1", "true", "yes", "on"}:
+                        hidden_presence_uids.add(uid)
+                        continue
+                    raw_cached_online = (
+                        cached_profile.get("online")
+                        if cached_profile.get("online") not in (None, "")
+                        else cached_profile.get("is_online")
+                    )
+                    p_status, p_label, p_online = _presence_status(raw_cached_online)
                     if p_status != "unknown":
                         by_uid[uid] = {
                             "uid": uid,
@@ -5009,6 +5181,108 @@ class Handler(BaseHTTPRequestHandler):
                             "is_online": p_online,
                             "source": "profile",
                         }
+            jd_chat_presence = getattr(getattr(u, "native", None), "jd_chat", None)
+            jd_user_profile = getattr(jd_chat_presence, "user_profile", None)
+            jd_presence_targets = [
+                uid
+                for uid in requested
+                if uid not in by_uid
+                and uid not in web_online
+                and uid not in hidden_presence_uids
+                and uid.isdigit()
+            ][:16]
+            if (
+                jd_presence_targets
+                and callable(jd_user_profile)
+                and not (presence_deadline is not None and getattr(presence_deadline, "expired", False))
+            ):
+                jd_breakers = getattr(self, "_request_dependency_breakers", None)
+                jd_req_id = str(getattr(self, "_request_id", "") or "")
+                jd_call_timeout = min(float(presence_timeout or 2.0), 2.5) if presence_timeout else 2.0
+
+                def _fetch_jd_presence(target_uid: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+                    if presence_deadline is not None and getattr(presence_deadline, "expired", False):
+                        return target_uid, None
+                    try:
+                        res = _jd_dependency_call(
+                            jd_user_profile,
+                            target_uid,
+                            provider="jd-chat",
+                            domain="presence",
+                            breakers=jd_breakers,
+                            timeout=jd_call_timeout,
+                            deadline=presence_deadline,
+                            request_id=jd_req_id,
+                        )
+                        if not _jd_result_ok(res):
+                            return target_uid, None
+                        raw_data = _jd_result_data(res)
+                        if isinstance(raw_data, Mapping):
+                            inner = raw_data.get("data")
+                            if isinstance(inner, Mapping):
+                                return target_uid, dict(inner)
+                            if any(k in raw_data for k in ("isOnline", "is_online", "userId", "id", "nickname")):
+                                return target_uid, dict(raw_data)
+                    except Exception:
+                        return target_uid, None
+                    return target_uid, None
+
+                with ThreadPoolExecutor(
+                    max_workers=min(4, len(jd_presence_targets)),
+                    thread_name_prefix="bbw-jd-presence",
+                ) as pool:
+                    jd_profiles = list(pool.map(_fetch_jd_presence, jd_presence_targets))
+
+                fetched_mono = time.monotonic()
+                jd_resolved_any = False
+                for target_uid, p_data in jd_profiles:
+                    if not isinstance(p_data, dict):
+                        continue
+                    hide_flag = str(
+                        p_data.get("hideOnlineStatus")
+                        if p_data.get("hideOnlineStatus") is not None
+                        else p_data.get("hide_online") or ""
+                    ).strip().lower() in {"1", "true", "yes", "on"}
+                    raw_is_online = (
+                        p_data.get("isOnline")
+                        if "isOnline" in p_data
+                        else p_data.get("is_online")
+                    )
+                    if isinstance(profile_cache, dict):
+                        prev_cached = profile_cache.get(target_uid)
+                        merged_p: Dict[str, Any] = (
+                            dict(prev_cached[1])
+                            if isinstance(prev_cached, tuple) and len(prev_cached) == 2 and isinstance(prev_cached[1], Mapping)
+                            else {"id": target_uid, "uid": target_uid}
+                        )
+                        if p_data.get("nickname"):
+                            merged_p["nickname"] = str(p_data["nickname"]).strip()
+                        if p_data.get("avatar"):
+                            merged_p["avatar"] = str(p_data["avatar"]).strip()
+                        if p_data.get("lastSeenAt"):
+                            merged_p["last_seen_at"] = str(p_data["lastSeenAt"]).strip()
+                        merged_p["hide_online"] = "1" if hide_flag else "0"
+                        if isinstance(raw_is_online, bool):
+                            merged_p["is_online"] = raw_is_online
+                            merged_p["online"] = "在线" if raw_is_online else "离线"
+                        profile_cache[target_uid] = (fetched_mono, merged_p)
+                    if hide_flag:
+                        hidden_presence_uids.add(target_uid)
+                        continue
+                    p_status, p_label, p_online = _presence_status(raw_is_online)
+                    if p_status != "unknown":
+                        jd_resolved_any = True
+                        by_uid[target_uid] = {
+                            "uid": target_uid,
+                            "status": p_status,
+                            "label": p_label,
+                            "is_online": p_online,
+                            "source": "profile",
+                        }
+                if jd_resolved_any:
+                    retry_after = 0
+            if callable(jd_user_profile) and by_uid:
+                retry_after = 0
             for uid in web_online:
                 by_uid[uid] = {
                     "uid": uid,
@@ -6652,6 +6926,47 @@ class Handler(BaseHTTPRequestHandler):
                         },
                         409,
                     )
+                jd_chat_revoke = getattr(u.native, "jd_chat", None)
+                jd_recall = getattr(jd_chat_revoke, "recall_message", None)
+                if callable(jd_recall):
+                    budget_cfg = dict(getattr(self, "_request_budget_config", None) or {})
+                    jd_rev_timeout = max(1.0, min(5.0, float(budget_cfg.get("provider_timeout_seconds") or 4.0)))
+                    jd_rev_res = _jd_dependency_call(
+                        jd_recall,
+                        msg_key,
+                        provider="jd-chat",
+                        domain="im-write",
+                        breakers=getattr(self, "_request_dependency_breakers", None),
+                        timeout=jd_rev_timeout,
+                        request_id=str(getattr(self, "_request_id", "") or ""),
+                    )
+                    if _jd_result_ok(jd_rev_res):
+                        return self.ok(
+                            {
+                                "ok": True,
+                                "from": from_uid,
+                                "to": to_uid,
+                                "msg_key": msg_key,
+                                "provider": "jd-chat",
+                                "source": "jd_chat",
+                                "revoked": True,
+                                "already_revoked": False,
+                                "message": "消息已撤回",
+                            }
+                        )
+                    if _is_tim_rest_suspended() or "-" in msg_key:
+                        err_msg = str(getattr(jd_rev_res, "error_info", "") or "消息无法撤回，可能已超过可撤回时间").strip()
+                        return self.ok(
+                            {
+                                "ok": False,
+                                "from": from_uid,
+                                "to": to_uid,
+                                "msg_key": msg_key,
+                                "provider": "jd-chat",
+                                "error": err_msg,
+                            },
+                            400 if int(getattr(jd_rev_res, "status_code", 0) or 0) in {400, 403, 404} else 502,
+                        )
                 result = u.native.tim_rest.revoke_c2c(from_uid, to_uid, msg_key)
                 out = result.to_dict()
                 out.update({"from": from_uid, "to": to_uid, "msg_key": msg_key})
