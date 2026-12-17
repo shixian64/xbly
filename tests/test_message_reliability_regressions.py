@@ -902,5 +902,453 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         self.assertEqual(h.response[1]["provider"], "jd-chat")
 
 
+    def test_im_messages_converts_before_seconds_to_jd_ms_and_forwards_before_seq(self):
+        from unittest.mock import patch
+        from bbw_protocol.adapters.jd_chat import JdChatResult
+        from bbw_web import bff_server
+
+        history_calls = []
+
+        def fake_history(*, peer_id, limit=50, before=None, before_seq=None, **_kwargs):
+            history_calls.append(
+                {"peer_id": peer_id, "limit": limit, "before": before, "before_seq": before_seq}
+            )
+            return JdChatResult(
+                True,
+                200,
+                [
+                    {
+                        "messageId": "m-older-1",
+                        "fromUserId": 9,
+                        "toUserId": 42,
+                        "content": "更早的历史消息",
+                        "type": "TEXT",
+                        "timestamp": 1797496999000,
+                        "sequence": 87,
+                        "status": "READ",
+                    }
+                ],
+            )
+
+        web_user = SimpleNamespace(
+            uid="42",
+            role="user",
+            is_admin=False,
+            authentication_source="upstream",
+            conversation_message_peers={"9"},
+            app=SimpleNamespace(session=SimpleNamespace(uid="42")),
+            native=SimpleNamespace(jd_chat=SimpleNamespace(history=fake_history)),
+        )
+
+        class Harness:
+            path = "/api/im/messages?peer=9&before=1797497000&before_seq=88"
+            _request_budget_config = {}
+            _request_dependency_breakers = None
+            _request_id = "req-hist-1"
+
+            def __init__(self):
+                self.result = None
+
+            def _check_api_origin(self):
+                return True
+
+            def sid(self):
+                return "sid"
+
+            def user(self, _sid):
+                return web_user
+
+            def ok(self, payload, status=200, **_kwargs):
+                self.result = (status, payload)
+                return self.result
+
+        prev_store = bff_server.STORE
+        bff_server.STORE = SimpleNamespace()
+        try:
+            with patch.object(bff_server.Handler, "can_view_message_peer", return_value=True):
+                h = Harness()
+                bff_server.Handler.do_GET(h)
+        finally:
+            bff_server.STORE = prev_store
+
+        self.assertEqual(len(history_calls), 1)
+        self.assertEqual(history_calls[0]["peer_id"], "9")
+        self.assertEqual(history_calls[0]["before"], 1797497000000)
+        self.assertEqual(history_calls[0]["before_seq"], 88)
+        self.assertEqual(h.result[0], 200)
+        self.assertEqual(len(h.result[1]["items"]), 1)
+        self.assertEqual(h.result[1]["items"][0]["id"], "m-older-1")
+
+    def test_jd_conversation_users_batch_uses_full_profile_cache_ttl_for_avatarless_peers(self):
+        from bbw_protocol.adapters.jd_chat import JdChatResult
+        from bbw_web import bff_server
+
+        batch_calls = []
+
+        def fake_users_batch(ids, **_kwargs):
+            batch_calls.append(list(ids))
+            return JdChatResult(
+                True,
+                200,
+                [{"id": 501, "nickname": "无头像用户", "avatar": ""}],
+            )
+
+        raw_rows = [
+            {
+                "messageId": "m-pin-1",
+                "fromUserId": 42,
+                "toUserId": 501,
+                "content": "我发出的最后一条消息",
+                "type": "TEXT",
+                "timestamp": 1797498000000,
+                "sequence": 12,
+                "unreadCount": 0,
+                "isPinned": True,
+                "pinnedAt": 1797497500000,
+            }
+        ]
+        client = SimpleNamespace(
+            conversations=lambda **_kw: JdChatResult(True, 200, raw_rows),
+            users_batch=fake_users_batch,
+        )
+        fake_app = SimpleNamespace(user=None)
+        profile_cache = {}
+
+        env1 = bff_server._jd_recent_conversation_envelope(
+            fake_app, client, "42", profile_cache=profile_cache
+        )
+        self.assertIsNotNone(env1)
+        self.assertEqual(len(batch_calls), 1)
+        self.assertEqual(env1["items"][0]["peer_id"], "501")
+        self.assertEqual(env1["items"][0]["nickname"], "无头像用户")
+        self.assertEqual(env1["items"][0]["avatar"], "")
+        self.assertTrue(env1["items"][0]["is_pinned"])
+        self.assertEqual(env1["items"][0]["pinned_at"], 1797497500000)
+
+        # Simulate 120 seconds elapsed (> PROFILE_CACHE_ERROR_TTL_SEC=60s, < PROFILE_CACHE_TTL_SEC=900s)
+        ts_cached, cached_profile = profile_cache["501"]
+        profile_cache["501"] = (ts_cached - 120.0, cached_profile)
+
+        env2 = bff_server._jd_recent_conversation_envelope(
+            fake_app, client, "42", profile_cache=profile_cache
+        )
+        self.assertIsNotNone(env2)
+        # Must NOT re-invoke GET /api/users/batch every 60s for avatarless users!
+        self.assertEqual(len(batch_calls), 1)
+        self.assertEqual(env2["items"][0]["nickname"], "无头像用户")
+
+    def test_jd_quote_round_trip_across_ws_sender_realtime_and_envelope(self):
+        from bbw_protocol.adapters.jd_chat import JdChatClient, JdChatResult, _normalize_jd_quote
+        import json
+        from bbw_protocol.adapters.jd_realtime import JdRealtimeReceiver
+        from bbw_web import bff_server
+
+        norm = _normalize_jd_quote(
+            {
+                "message_id": "orig-uuid-99",
+                "sender_uid": "5279",
+                "sender_name": "小贝好友",
+                "text": "被引用的文字",
+                "kind": "audio",
+                "thumbnail_url": "https://oss.banghua.xin/thumb.webp",
+            }
+        )
+        self.assertEqual(
+            norm,
+            {
+                "type": "VOICE",
+                "content": "被引用的文字",
+                "messageId": "orig-uuid-99",
+                "fromUserId": 5279,
+                "fromUserNickname": "小贝好友",
+                "thumbnailUrl": "https://oss.banghua.xin/thumb.webp",
+            },
+        )
+
+        adapter = JdChatClient("tok-test")
+        captured_frames = []
+        adapter._send_ws_chat_message = lambda msg, **_kw: (
+            captured_frames.append(msg)
+            or JdChatResult(True, 200, {"messageId": msg["messageId"], "status": "SENT"})
+        )
+        send_res = adapter.send_text(
+            "42",
+            "5279",
+            "回复内容",
+            client_message_id="cli-q-1",
+            quote={
+                "message_id": "orig-uuid-99",
+                "sender_uid": "5279",
+                "sender_name": "小贝好友",
+                "text": "被引用的文字",
+                "kind": "text",
+            },
+        )
+        self.assertTrue(send_res.ok)
+        self.assertEqual(len(captured_frames), 1)
+        self.assertEqual(captured_frames[0]["quote"]["messageId"], "orig-uuid-99")
+        self.assertEqual(captured_frames[0]["quote"]["fromUserId"], 5279)
+
+        rt = JdRealtimeReceiver(uid="42", token="tok", base_url="https://chat.banghua.xin")
+        rt._accept(
+            json.dumps({
+                "type": "TEXT",
+                "messageId": "reply-uuid-1",
+                "fromUserId": 5279,
+                "toUserId": 42,
+                "content": "实时收到带引用的回复",
+                "timestamp": 1797498100000,
+                "sequence": 77,
+                "quote": {
+                    "messageId": "orig-uuid-99",
+                    "fromUserId": 42,
+                    "fromUserNickname": "我",
+                    "content": "原消息内容",
+                    "type": "TEXT",
+                    "thumbnailUrl": "javascript:alert(1)",
+                },
+            })
+        )
+        polled = rt.poll("")
+        self.assertEqual(len(polled["items"]), 1)
+        rt_quote = polled["items"][0]["quote"]
+        self.assertEqual(rt_quote["messageId"], "orig-uuid-99")
+        self.assertNotIn("thumbnailUrl", rt_quote)
+
+        env_payload = bff_server._jd_message_envelope({"ok": True, "data": polled["items"]}, "42", peer_uid="5279")
+        env_msg = env_payload["items"][0]
+        self.assertIsNotNone(env_msg)
+        self.assertEqual(env_msg["quote"]["message_id"], "orig-uuid-99")
+        self.assertEqual(env_msg["quote"]["sender_uid"], "42")
+        self.assertEqual(env_msg["quote"]["text"], "原消息内容")
+
+    def test_bff_media_and_sticker_send_routes_use_apk_v162_contracts(self):
+        from unittest.mock import patch
+        from bbw_protocol.adapters.jd_chat import JdChatClient, JdChatResult
+        from bbw_web import bff_server, flash_photo as F
+
+        upload_calls = []
+        ws_frames = []
+
+        adapter = JdChatClient("tok-media")
+        adapter.upload_single_file = lambda raw, *, filename, content_type, directory, **_kw: (
+            upload_calls.append(
+                {"size": len(raw), "filename": filename, "content_type": content_type, "directory": directory}
+            )
+            or JdChatResult(
+                True,
+                200,
+                {
+                    "url": f"https://oss.banghua.xin/uploads/{directory}/{filename}",
+                    "size": len(raw),
+                    "mimeType": content_type,
+                    "versions": {"aac": f"https://oss.banghua.xin/uploads/{directory}/{filename}"}
+                    if directory == "chat/voice"
+                    else {},
+                },
+            )
+        )
+        adapter._send_ws_chat_message = lambda msg, **_kw: (
+            ws_frames.append(msg)
+            or JdChatResult(True, 200, {"messageId": msg["messageId"], "status": "SENT"})
+        )
+
+        web_user = SimpleNamespace(
+            uid="42",
+            role="user",
+            is_admin=False,
+            authentication_source="upstream",
+            conversation_message_peers={"5279"},
+            app=SimpleNamespace(session=SimpleNamespace(uid="42")),
+            native=SimpleNamespace(jd_chat=adapter),
+        )
+
+        for kind, fname, ctype, expected_dir, expected_ws_type in (
+            ("audio", "note.m4a", "audio/mp4", "chat/voice", "VOICE"),
+            ("video", "clip.mp4", "video/mp4", "chat/videos", "VIDEO"),
+            ("file", "report.pdf", "application/pdf", "chat/files", "FILE"),
+        ):
+            part = F.UploadPart(
+                filename=fname,
+                content_type=ctype,
+                data=b"demo-binary-payload",
+            )
+
+            class MediaHarness:
+                path = "/api/im/media/send"
+                _request_budget_config = {}
+                _request_dependency_breakers = None
+                _request_id = f"req-{kind}"
+
+                def __init__(self):
+                    self.response = None
+
+                def _check_api_origin(self):
+                    return True
+
+                def _allow_sensitive_action(self, *_a, **_kw):
+                    return True
+
+                def chat_media_multipart_body(self):
+                    return (
+                        {
+                            "to": "5279",
+                            "kind": kind,
+                            "duration": "7.5",
+                            "width": "640",
+                            "height": "360",
+                            "client_message_id": f"cli-{kind}-1",
+                        },
+                        part,
+                    )
+
+                def sid(self):
+                    return "sid"
+
+                def user(self, _sid):
+                    return web_user
+
+                def ok(self, obj, status=200, **_kwargs):
+                    self.response = (status, obj)
+                    return self.response
+
+            prev_store = bff_server.STORE
+            bff_server.STORE = SimpleNamespace()
+            try:
+                with patch.object(bff_server.Handler, "can_message_peer", return_value=True):
+                    mh = MediaHarness()
+                    bff_server.Handler.do_POST(mh)
+            finally:
+                bff_server.STORE = prev_store
+
+            self.assertEqual(mh.response[0], 200)
+            self.assertTrue(mh.response[1]["ok"])
+            self.assertEqual(mh.response[1]["native_type"], expected_ws_type)
+            self.assertEqual(upload_calls[-1]["directory"], expected_dir)
+            self.assertEqual(ws_frames[-1]["type"], expected_ws_type)
+            self.assertEqual(ws_frames[-1]["attachments"][0]["fileName"], fname)
+            if kind == "audio":
+                self.assertIn("voiceFormats", ws_frames[-1]["attachments"][0])
+            if kind == "file":
+                self.assertEqual(ws_frames[-1]["content"], fname)
+
+        for sticker_url, expected_status in (
+            ("https://oss.banghua.xin/stickers/happy.webp", 200),
+            ("https://evil.example.com/track.webp", 400),
+        ):
+            class StickerHarness:
+                path = "/api/im/sticker/send"
+
+                def __init__(self):
+                    self.response = None
+
+                def _check_api_origin(self):
+                    return True
+
+                def _allow_sensitive_action(self, *_a, **_kw):
+                    return True
+
+                def body(self):
+                    return {
+                        "to": "5279",
+                        "url": sticker_url,
+                        "name": "开心",
+                        "client_message_id": "cli-stk-1",
+                    }
+
+                def sid(self):
+                    return "sid"
+
+                def user(self, _sid):
+                    return web_user
+
+                def ok(self, obj, status=200, **_kwargs):
+                    self.response = (status, obj)
+                    return self.response
+
+            prev_store = bff_server.STORE
+            bff_server.STORE = SimpleNamespace()
+            try:
+                with patch.object(bff_server.Handler, "can_message_peer", return_value=True):
+                    sh = StickerHarness()
+                    bff_server.Handler.do_POST(sh)
+            finally:
+                bff_server.STORE = prev_store
+            self.assertEqual(sh.response[0], expected_status)
+            if expected_status == 200:
+                self.assertEqual(ws_frames[-1]["type"], "STICKER")
+                self.assertEqual(ws_frames[-1]["attachments"][0]["url"], sticker_url)
+
+    def test_bff_im_stickers_normalizes_and_merges_apk_v162_catalog(self):
+        from bbw_protocol.adapters.jd_chat import JdChatResult
+        from bbw_web import bff_server
+
+        jd_client = SimpleNamespace(
+            stickers=lambda **_kw: JdChatResult(
+                True,
+                200,
+                [
+                    {
+                        "id": 2,
+                        "category": "小贝日常",
+                        "name": "晚安",
+                        "imageUrl": "https://oss.banghua.xin/stickers/night.webp",
+                        "thumbnailUrl": "https://oss.banghua.xin/stickers/night_t.webp",
+                        "sortOrder": 20,
+                    },
+                    {
+                        "id": 1,
+                        "category": "小贝日常",
+                        "name": "早安",
+                        "imageUrl": "https://oss.banghua.xin/stickers/morning.webp",
+                        "thumbnailUrl": "https://oss.banghua.xin/stickers/morning_t.webp",
+                        "sortOrder": 10,
+                    },
+                ],
+            )
+        )
+        web_user = SimpleNamespace(
+            app=SimpleNamespace(im=SimpleNamespace(stickers=lambda: {"groups": []})),
+            native=SimpleNamespace(jd_chat=jd_client),
+        )
+
+        class Harness:
+            path = "/api/im/stickers"
+            _request_dependency_breakers = None
+            _request_id = "req-stk-cat"
+
+            def __init__(self):
+                self.result = None
+
+            def _check_api_origin(self):
+                return True
+
+            def sid(self):
+                return "sid"
+
+            def user(self, _sid):
+                return web_user
+
+            def ok(self, payload, status=200, **_kwargs):
+                self.result = (status, payload)
+                return self.result
+
+        prev_cache = bff_server._JD_STICKERS_CACHE
+        prev_store = bff_server.STORE
+        bff_server._JD_STICKERS_CACHE = (0.0, None)
+        bff_server.STORE = SimpleNamespace()
+        try:
+            h = Harness()
+            bff_server.Handler.do_GET(h)
+        finally:
+            bff_server._JD_STICKERS_CACHE = prev_cache
+            bff_server.STORE = prev_store
+
+        self.assertEqual(h.result[0], 200)
+        body = h.result[1]
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["groups"][0]["group_name"], "小贝日常")
+        self.assertEqual([s["name"] for s in body["groups"][0]["stickers"]], ["早安", "晚安"])
+
 if __name__ == "__main__":
     unittest.main()

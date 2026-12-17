@@ -8930,8 +8930,8 @@ function normalizeMessageQuote(value) {
       payload.message_sequence ?? payload.messageSequence ?? payload.sequence ?? payload.msg_sequence,
       80
     ),
-    sender_uid: bounded(payload.sender_uid ?? payload.senderUid ?? payload.from, 128),
-    sender_name: bounded(payload.sender_name ?? payload.senderName ?? payload.messageSender ?? payload.author, 120),
+    sender_uid: bounded(payload.sender_uid ?? payload.senderUid ?? payload.fromUserId ?? payload.from_user_id ?? payload.from, 128),
+    sender_name: bounded(payload.sender_name ?? payload.senderName ?? payload.fromUserNickname ?? payload.from_user_nickname ?? payload.messageSender ?? payload.author, 120),
     text: bounded(payload.text ?? payload.preview ?? payload.webAbstract ?? payload.messageAbstract ?? payload.content, 500),
     kind: bounded(nativeMessageQuoteKind(payload.kind ?? payload.message_type ?? payload.messageType ?? payload.type), 40),
     sent_at: bounded(payload.sent_at ?? payload.sentAt ?? payload.messageTime ?? payload.timestamp ?? payload.time, 80),
@@ -11845,6 +11845,24 @@ async function loadConversationMessages(peer, { force = false } = {}) {
   return runPromise;
 }
 
+function oldestPeerMessageSequence(peer) {
+  const target = String(peer || "").trim();
+  if (!target || !Array.isArray(S.imMessages)) return 0;
+  let oldest = 0;
+  for (let i = 0; i < S.imMessages.length; i += 1) {
+    const entry = S.imMessages[i];
+    if (String(entry?.peer || "") !== target || entry?.source === "local") continue;
+    const seq =
+      typeof conversationSequenceValue === "function"
+        ? conversationSequenceValue(entry?.sequence)
+        : Number(entry?.sequence || 0) || 0;
+    if (Number.isFinite(seq) && seq > 0 && (oldest === 0 || seq < oldest)) {
+      oldest = seq;
+    }
+  }
+  return oldest;
+}
+
 function oldestPeerMessageTimestamp(peer) {
   const target = String(peer || "");
   const timestamps = S.imMessages
@@ -11900,6 +11918,8 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
   const previousTop = log.scrollTop;
   const me = String(S.user?.uid || S.user?.id || "");
   const beforeSeconds = Math.max(1, Math.floor(oldestTimestamp / 1000));
+  const oldestSequence = typeof oldestPeerMessageSequence === "function" ? oldestPeerMessageSequence(target) : 0;
+  const beforeSeqQuery = oldestSequence > 0 ? `&before_seq=${encodeURIComponent(oldestSequence)}` : "";
   const beforeIso = new Date(oldestTimestamp).toISOString();
   const previousKeys = new Set(
     S.imMessages
@@ -11913,7 +11933,7 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
   const pageSize = 200;
   const tasks = [
     api(
-      `/api/im/messages?peer=${encodeURIComponent(target)}&before=${encodeURIComponent(beforeSeconds)}`,
+      `/api/im/messages?peer=${encodeURIComponent(target)}&before=${encodeURIComponent(beforeSeconds)}${beforeSeqQuery}`,
       { timeout: 8000 }
     ).then(({ data, ok }) => {
       if (!ok || data?.ok === false) throw new Error("服务器聊天记录暂时不可用");
@@ -13336,7 +13356,7 @@ function stickerGroupsFromEnvelope(envelope) {
       const url = mediaUrl(
         firstMessageValue(
           [group],
-          ["thumbnail", "image", "url", "stickerUrl", "sticker_url"],
+          ["thumbnail", "thumbnailUrl", "thumbnail_url", "image", "imageUrl", "image_url", "url", "stickerUrl", "sticker_url"],
           rawData
         )
       );
@@ -13370,11 +13390,12 @@ function stickerGroupsFromEnvelope(envelope) {
         const dimension = dimensions[stickerIndex] && typeof dimensions[stickerIndex] === "object" ? dimensions[stickerIndex] : {};
         const rawData = firstMessageValue(
           [sticker],
-          ["data", "faceKey", "face_key", "url", "image", "stickerUrl", "sticker_url"],
+          ["data", "faceKey", "face_key", "imageUrl", "image_url", "url", "image", "stickerUrl", "sticker_url"],
           ""
         );
         const data = decodeMessageData(rawData);
-        const url = mediaUrl(data || sticker.url || sticker.image);
+        const thumb = mediaUrl(sticker.thumbnailUrl || sticker.thumbnail_url || sticker.thumbnail || "");
+        const url = thumb || mediaUrl(data || sticker.imageUrl || sticker.url || sticker.image);
         if (!data && !url) return null;
         return {
           id: String(sticker.id || sticker.stickerId || `${groupID}-${stickerIndex}`),
@@ -13390,7 +13411,7 @@ function stickerGroupsFromEnvelope(envelope) {
     if (stickers.length) {
       groups.push({
         id: groupID,
-        name: String(group.name || group.groupName || group.package_name || `表情包 ${groupIndex + 1}`),
+        name: String(group.name || group.group_name || group.groupName || group.package_name || `表情包 ${groupIndex + 1}`),
         icon: mediaUrl(group.icon || group.groupIcon || ""),
         stickers,
       });
@@ -15368,6 +15389,98 @@ async function handleChatComposerPaste(event) {
   return true;
 }
 
+async function sendServerChatMediaFile(options = {}) {
+  const { kind, peer, file, pendingID, pending, localMedia, reusableMeta, policyGeneration } = options;
+  if (!S.messagePolicyReady || S.messagePolicyGeneration !== policyGeneration) {
+    throw new Error("私聊安全策略已更新，请重试");
+  }
+  const label = kind === "audio" ? "语音" : kind === "video" ? "视频" : "文件";
+  const ext = kind === "audio" ? "m4a" : kind === "video" ? "mp4" : "bin";
+  const form = new FormData();
+  form.append("to", peer);
+  form.append("peer", peer);
+  form.append("target_id", peer);
+  form.append("kind", kind);
+  form.append("client_message_id", pendingID);
+  if (Number(reusableMeta?.duration || 0) > 0) form.append("duration", String(reusableMeta.duration));
+  if (Number(reusableMeta?.width || 0) > 0) form.append("width", String(reusableMeta.width));
+  if (Number(reusableMeta?.height || 0) > 0) form.append("height", String(reusableMeta.height));
+  form.append("file", file, file.name || `${kind}-${Date.now()}.${ext}`);
+
+  let restSendAttempted = false;
+  try {
+    updateLocalMessage(pendingID, (entry) => ({ ...entry, progress: 0.25 }));
+    restSendAttempted = true;
+    const { data, ok } = await api("/api/im/media/send", {
+      method: "POST",
+      body: form,
+      timeout: 60000,
+    });
+    const response = data && typeof data === "object" ? data : {};
+    if (!ok || response.ok !== true) {
+      const info = errorInfo(response, `${label}发送失败`);
+      throw new Error(info.detail ? `${info.title}：${info.detail}` : info.title);
+    }
+    const pendingConfirmation = response.delivery === "pending" || response.delivery_uncertain === true;
+    const serverMedia = response.media && typeof response.media === "object" ? response.media : {};
+    const mergedMedia = replaceUploadedLocalMediaUrl(
+      localMedia.url,
+      mergeMediaResult(localMedia, serverMedia),
+      serverMedia
+    );
+    const canonicalId = String(response.canonical_message_id || response.message_id || response.msg_key || "").trim();
+    const replacement = {
+      ...pending,
+      id: canonicalId || pendingID,
+      canonicalMessageId: canonicalId,
+      clientMessageId: String(response.client_message_id || pending.clientMessageId || pendingID),
+      msgKey: String(response.msg_key || canonicalId || ""),
+      kind,
+      media: mergedMedia,
+      timestamp: Number(response.timestamp || pending.timestamp || Date.now()),
+      source: pendingConfirmation && !canonicalId ? "local" : String(response.source || "jd_chat"),
+      provider: pendingConfirmation && !canonicalId ? "" : String(response.provider || "jd-chat"),
+      peerRead: false,
+      delivery: pendingConfirmation ? "pending" : "sent",
+      progress: pendingConfirmation ? 0 : 1,
+      retryFile: null,
+      retryMeta: null,
+      retryError: "",
+    };
+    replacement.preview = messagePreview(replacement);
+    updateLocalMessage(pendingID, replacement);
+    if (!mediaReferencesUrl(replacement.media, localMedia.url)) revokeChatObjectUrl(localMedia.url);
+    updateConversationActivity(peer, {
+      name: S.activePeerName || `用户 ${peer}`,
+      lastMessage: replacement.preview,
+      unreadCount: 0,
+    });
+    refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+    if (pendingConfirmation) schedulePendingMessageReconciliation(peer, replacement.id);
+    else archiveMessageBestEffort(replacement, "outgoing");
+    return replacement;
+  } catch (error) {
+    if (
+      restSendAttempted &&
+      error instanceof ApiRequestError &&
+      ["timeout", "network", "offline", "invalid-response"].includes(error.kind)
+    ) {
+      const unresolved = {
+        ...pending,
+        delivery: "pending",
+        progress: 0,
+        retryError: "发送结果待确认，请勿重复发送",
+      };
+      updateLocalMessage(pendingID, unresolved);
+      refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+      schedulePendingMessageReconciliation(peer, pendingID);
+      toast(`${label}发送结果待确认，请勿重复发送`, "info", 4200);
+      return unresolved;
+    }
+    throw error;
+  }
+}
+
 async function sendServerChatImageFile(options = {}) {
   const { peer, file, pendingID, pending, localMedia, policyGeneration } = options;
   if (!S.messagePolicyReady || S.messagePolicyGeneration !== policyGeneration) {
@@ -15543,18 +15656,29 @@ async function sendTimMediaFile(kind, file, meta = {}) {
   });
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   try {
-    if (
-      kind === "image" &&
-      !(S.imConnected && S.imMode === "sdk" && S.chat && resolveTimApi())
-    ) {
-      return await sendServerChatImageFile({
-        peer,
-        file,
-        pendingID,
-        pending,
-        localMedia,
-        policyGeneration,
-      });
+    if (!(S.imConnected && S.imMode === "sdk" && S.chat && resolveTimApi())) {
+      if (kind === "image") {
+        return await sendServerChatImageFile({
+          peer,
+          file,
+          pendingID,
+          pending,
+          localMedia,
+          policyGeneration,
+        });
+      }
+      if (["audio", "video", "file"].includes(kind)) {
+        return await sendServerChatMediaFile({
+          kind,
+          peer,
+          file,
+          pendingID,
+          pending,
+          localMedia,
+          reusableMeta,
+          policyGeneration,
+        });
+      }
     }
     const { chat, TIM } = await ensureTimMediaReady();
     if (!S.messagePolicyReady || S.messagePolicyGeneration !== policyGeneration) {
@@ -15943,6 +16067,85 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
   if (previous) updateLocalMessage(pendingID, pending);
   else appendLocalMessage(pending);
   try {
+    if (!S.imConnected || S.imMode !== "sdk" || !S.chat || !resolveTimApi()) {
+      if (!S.messagePolicyReady || S.messagePolicyGeneration !== policyGeneration) {
+        throw new Error("私聊安全策略已更新，请重试");
+      }
+      let restStickerAttempted = false;
+      let resp = null;
+      let ok = false;
+      try {
+        restStickerAttempted = true;
+        const apiRes = await api("/api/im/sticker/send", {
+          method: "POST",
+          body: {
+            to: peer,
+            peer,
+            target_id: peer,
+            data: faceData,
+            url: mediaUrl(faceData),
+            index: numericIndex,
+            client_message_id: pendingID,
+          },
+          timeout: 15000,
+        });
+        resp = apiRes.data;
+        ok = apiRes.ok;
+      } catch (stickerErr) {
+        if (
+          restStickerAttempted &&
+          stickerErr instanceof ApiRequestError &&
+          ["timeout", "network", "offline", "invalid-response"].includes(stickerErr.kind)
+        ) {
+          updateLocalMessage(pendingID, {
+            ...pending,
+            delivery: "pending",
+            progress: 0,
+            retryError: "发送结果待确认，请勿重复发送",
+          });
+          refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+          schedulePendingMessageReconciliation(peer, pendingID);
+          toast("表情发送结果待确认，请勿重复发送", "info", 4200);
+          return;
+        }
+        throw stickerErr;
+      }
+      if (!ok || resp?.ok !== true) {
+        const info = errorInfo(resp, "表情包发送失败");
+        throw new Error(info.detail ? `${info.title}：${info.detail}` : info.title);
+      }
+      const canonicalId = String(resp.canonical_message_id || resp.message_id || resp.msg_key || "").trim();
+      const pendingConfirm = resp.delivery === "pending" || resp.delivery_uncertain === true;
+      const archived = {
+        ...pending,
+        id: canonicalId || pendingID,
+        canonicalMessageId: canonicalId,
+        clientMessageId: pendingID,
+        msgKey: String(resp.msg_key || canonicalId || ""),
+        kind: "face",
+        media: mergeMediaResult(pending.media, resp.media || {}),
+        type: "mine",
+        peer,
+        source: pendingConfirm && !canonicalId ? "local" : String(resp.source || "jd_chat"),
+        provider: pendingConfirm && !canonicalId ? "" : String(resp.provider || "jd-chat"),
+        timestamp: Number(resp.timestamp || pending.timestamp || Date.now()),
+        peerRead: false,
+        delivery: pendingConfirm ? "pending" : "sent",
+        progress: pendingConfirm ? 0 : 1,
+        retryMeta: null,
+        retryError: "",
+      };
+      updateLocalMessage(pendingID, archived);
+      if (pendingConfirm) schedulePendingMessageReconciliation(peer, archived.id);
+      else archiveMessageBestEffort(archived, "outgoing");
+      updateConversationActivity(peer, {
+        name: S.activePeerName || `用户 ${peer}`,
+        lastMessage: "[表情包]",
+        unreadCount: 0,
+      });
+      refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+      return;
+    }
     const { chat, TIM } = await ensureTimMediaReady();
     if (!S.messagePolicyReady || S.messagePolicyGeneration !== policyGeneration) {
       throw new Error("私聊安全策略已更新，请重试");

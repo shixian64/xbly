@@ -161,6 +161,94 @@ def _ack_message_id(
     return ""
 
 
+def _normalize_jd_quote(raw_quote: Any) -> Optional[dict[str, Any]]:
+    """Convert a Web or OpenAPI quote dictionary into APK v162 ``QuoteInfo``."""
+    if not isinstance(raw_quote, Mapping):
+        return None
+    inner = raw_quote.get("quote") if isinstance(raw_quote.get("quote"), Mapping) else raw_quote
+    if not isinstance(inner, Mapping):
+        return None
+
+    def clean_str(val: Any, max_len: int) -> str:
+        text = str(val or "").strip()
+        if not text:
+            return ""
+        text = "".join(ch for ch in text if ord(ch) >= 32 or ch in "\n\t")
+        return text[:max_len]
+
+    mid = clean_str(
+        inner.get("messageId")
+        or inner.get("message_id")
+        or inner.get("messageID")
+        or inner.get("id"),
+        256,
+    )
+    content = clean_str(
+        inner.get("content")
+        or inner.get("text")
+        or inner.get("preview")
+        or inner.get("messageAbstract"),
+        500,
+    )
+    sender_raw = (
+        inner.get("fromUserId")
+        if inner.get("fromUserId") is not None
+        else inner.get("sender_uid")
+        if inner.get("sender_uid") is not None
+        else inner.get("senderUid")
+        if inner.get("senderUid") is not None
+        else inner.get("from")
+    )
+    sender_id: Optional[int] = None
+    try:
+        cand_uid = int(str(sender_raw or "").strip())
+        if cand_uid > 0:
+            sender_id = cand_uid
+    except (TypeError, ValueError):
+        sender_id = None
+    sender_nick = clean_str(
+        inner.get("fromUserNickname")
+        or inner.get("sender_name")
+        or inner.get("senderName")
+        or inner.get("messageSender"),
+        120,
+    )
+    raw_kind = clean_str(
+        inner.get("type") or inner.get("kind") or inner.get("messageType") or "TEXT",
+        32,
+    ).upper()
+    kind_map = {
+        "TEXT": "TEXT",
+        "IMAGE": "IMAGE",
+        "PICTURE": "IMAGE",
+        "AUDIO": "VOICE",
+        "VOICE": "VOICE",
+        "SOUND": "VOICE",
+        "VIDEO": "VIDEO",
+        "FILE": "FILE",
+        "FACE": "STICKER",
+        "STICKER": "STICKER",
+        "EMOJI": "STICKER",
+        "LOCATION": "LOCATION",
+    }
+    jd_type = kind_map.get(raw_kind, "TEXT")
+    thumb = clean_str(inner.get("thumbnailUrl") or inner.get("thumbnail_url"), 2048)
+    if thumb and not (thumb.startswith("https://") or thumb.startswith("http://")):
+        thumb = ""
+    if not mid and not content:
+        return None
+    out: dict[str, Any] = {"type": jd_type, "content": content}
+    if mid:
+        out["messageId"] = mid
+    if sender_id is not None:
+        out["fromUserId"] = sender_id
+    if sender_nick:
+        out["fromUserNickname"] = sender_nick
+    if thumb:
+        out["thumbnailUrl"] = thumb
+    return out
+
+
 @dataclass
 class JdChatResult:
     ok: bool
@@ -421,6 +509,7 @@ class JdChatClient:
         content: str,
         *,
         client_message_id: str = "",
+        quote: Optional[Mapping[str, Any]] = None,
     ) -> JdChatResult:
         """Send via the APK-compatible WebSocket, with legacy HTTP fallback.
 
@@ -436,20 +525,19 @@ class JdChatClient:
         # TypeError raised *inside* a compatible implementation must not cause
         # a second invocation (and therefore cannot create a duplicate).
         try:
+            ws_kwargs: dict[str, Any] = {"client_message_id": client_message_id}
+            if quote is not None:
+                ws_kwargs["quote"] = quote
             try:
                 signature = inspect.signature(ws_sender)
-                signature.bind(
-                    sender_id,
-                    receiver_id,
-                    content,
-                    client_message_id=client_message_id,
-                )
+                try:
+                    signature.bind(sender_id, receiver_id, content, **ws_kwargs)
+                except TypeError:
+                    ws_kwargs.pop("quote", None)
+                    signature.bind(sender_id, receiver_id, content, **ws_kwargs)
             except TypeError:
                 result = ws_sender(sender_id, receiver_id, content)
             except (ValueError, AttributeError):
-                # Some proxy callables do not expose a signature; the current
-                # adapter accepts the keyword, so invoke it once and trust its
-                # delivery markers if it reports a failure.
                 result = ws_sender(
                     sender_id,
                     receiver_id,
@@ -461,7 +549,7 @@ class JdChatClient:
                     sender_id,
                     receiver_id,
                     content,
-                    client_message_id=client_message_id,
+                    **ws_kwargs,
                 )
         except Exception as exc:
             # An implementation exception after invocation does not prove the
@@ -529,6 +617,7 @@ class JdChatClient:
         *,
         device_id: str = "",
         client_message_id: str = "",
+        quote: Optional[Mapping[str, Any]] = None,
     ) -> JdChatResult:
         """Send through the same WebSocket path used by APK v162."""
         token = self._access_token()
@@ -539,12 +628,15 @@ class JdChatClient:
         if not token or not str(content or "").strip():
             return JdChatResult(False, error_info="聊天凭证或消息内容为空")
         client_id = str(client_message_id or "").strip()[:512]
-        message = {
+        message: dict[str, Any] = {
             "messageId": self.message_id_for_client(sender_id, receiver_id, client_id),
             "fromUserId": sender, "toUserId": receiver,
             "content": str(content).strip(), "type": "TEXT",
             "timestamp": int(time.time() * 1000), "status": "SENT",
         }
+        normalized_quote = _normalize_jd_quote(quote)
+        if normalized_quote is not None:
+            message["quote"] = normalized_quote
         if client_id:
             # The Android ChatMessage DTO has no client id field, but the JD
             # WebSocket endpoint is tolerant of additional JSON members.  It
@@ -1301,6 +1393,258 @@ class JdChatClient:
             f"/api/messages/recall/{encoded_id}",
             timeout=timeout,
         )
+
+    def send_media(
+        self,
+        sender_id: str,
+        receiver_id: str,
+        *,
+        media_type: str,
+        media_url: str,
+        thumbnail_url: str = "",
+        mime_type: str = "application/octet-stream",
+        file_name: str = "",
+        size: int = 0,
+        duration: float = 0.0,
+        width: int = 0,
+        height: int = 0,
+        versions: Optional[Mapping[str, Any]] = None,
+        caption: str = "",
+        attachment_id: str = "",
+        client_message_id: str = "",
+    ) -> JdChatResult:
+        """Send an APK v162 ``VOICE`` / ``VIDEO`` / ``FILE`` message over the JD WebSocket."""
+        try:
+            return self.send_media_ws(
+                sender_id,
+                receiver_id,
+                media_type=media_type,
+                media_url=media_url,
+                thumbnail_url=thumbnail_url,
+                mime_type=mime_type,
+                file_name=file_name,
+                size=size,
+                duration=duration,
+                width=width,
+                height=height,
+                versions=versions,
+                caption=caption,
+                attachment_id=attachment_id,
+                client_message_id=client_message_id,
+            )
+        except Exception as exc:
+            return JdChatResult(
+                False,
+                502,
+                {
+                    "delivery_uncertain": True,
+                    "ws_sent": True,
+                    "messageId": self.message_id_for_client(sender_id, receiver_id, client_message_id),
+                    "clientMessageId": str(client_message_id or ""),
+                    "client_message_id": str(client_message_id or ""),
+                },
+                str(exc),
+            )
+
+    def send_media_ws(
+        self,
+        sender_id: str,
+        receiver_id: str,
+        *,
+        media_type: str,
+        media_url: str,
+        thumbnail_url: str = "",
+        mime_type: str = "application/octet-stream",
+        file_name: str = "",
+        size: int = 0,
+        duration: float = 0.0,
+        width: int = 0,
+        height: int = 0,
+        versions: Optional[Mapping[str, Any]] = None,
+        caption: str = "",
+        attachment_id: str = "",
+        device_id: str = "",
+        client_message_id: str = "",
+    ) -> JdChatResult:
+        token = self._access_token()
+        try:
+            sender, receiver = int(str(sender_id)), int(str(receiver_id))
+        except (TypeError, ValueError):
+            return JdChatResult(False, error_info="聊天用户 ID 必须是数字")
+        clean_url = str(media_url or "").strip()
+        if not token or not clean_url or any(ord(ch) < 33 for ch in clean_url):
+            return JdChatResult(False, error_info="聊天凭证或媒体地址为空")
+        upper_type = str(media_type or "").strip().upper()
+        if upper_type == "AUDIO":
+            upper_type = "VOICE"
+        if upper_type not in {"VOICE", "VIDEO", "FILE"}:
+            return JdChatResult(False, 400, error_info="不支持的媒体消息类型")
+        client_id = str(client_message_id or "").strip()[:512]
+        att_id = str(attachment_id or "").strip()[:128] or str(uuid.uuid4())
+        default_mime = (
+            "audio/mp4"
+            if upper_type == "VOICE"
+            else "video/mp4"
+            if upper_type == "VIDEO"
+            else "application/octet-stream"
+        )
+        safe_mime = str(mime_type or default_mime).split(";", 1)[0].strip()[:160] or default_mime
+        safe_name = "".join(
+            ch for ch in str(file_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip() if ord(ch) >= 32
+        )[:255]
+        attachment: dict[str, Any] = {
+            "id": att_id,
+            "url": clean_url,
+            "mimeType": safe_mime,
+        }
+        clean_thumb = str(thumbnail_url or "").strip()
+        if clean_thumb and not any(ord(ch) < 33 for ch in clean_thumb):
+            attachment["thumbnailUrl"] = clean_thumb
+        if safe_name:
+            attachment["fileName"] = safe_name
+        if int(size or 0) > 0:
+            attachment["size"] = int(size)
+        if upper_type in {"VOICE", "VIDEO"}:
+            try:
+                dur_val = round(float(duration or 0.0), 2)
+                if dur_val > 0:
+                    attachment["duration"] = dur_val
+            except (TypeError, ValueError):
+                pass
+        if upper_type == "VIDEO":
+            if int(width or 0) > 0:
+                attachment["width"] = int(width)
+            if int(height or 0) > 0:
+                attachment["height"] = int(height)
+        if isinstance(versions, Mapping) and versions:
+            clean_versions = {
+                str(k)[:32]: str(v).strip()
+                for k, v in list(versions.items())[:8]
+                if str(k).strip()
+                and isinstance(v, str)
+                and str(v).strip()
+                and not any(ord(ch) < 33 for ch in str(v).strip())
+            }
+            if clean_versions:
+                if upper_type == "VOICE":
+                    attachment["voiceFormats"] = clean_versions
+                else:
+                    attachment["versions"] = clean_versions
+        content_text = safe_name if upper_type == "FILE" else str(caption or "").strip()[:500]
+        message: dict[str, Any] = {
+            "messageId": self.message_id_for_client(sender_id, receiver_id, client_id),
+            "fromUserId": sender,
+            "toUserId": receiver,
+            "content": content_text,
+            "type": upper_type,
+            "timestamp": int(time.time() * 1000),
+            "status": "SENT",
+            "attachments": [attachment],
+        }
+        if client_id:
+            message["clientMessageId"] = client_id
+        return self._send_ws_chat_message(
+            message,
+            sender_id=sender_id,
+            token=token,
+            device_id=device_id,
+            client_id=client_id,
+        )
+
+    def send_sticker(
+        self,
+        sender_id: str,
+        receiver_id: str,
+        *,
+        sticker_url: str = "",
+        sticker_name: str = "",
+        sticker_id: str = "",
+        mime_type: str = "image/webp",
+        client_message_id: str = "",
+    ) -> JdChatResult:
+        """Send an APK v162 ``STICKER`` message over the JD WebSocket."""
+        try:
+            return self.send_sticker_ws(
+                sender_id,
+                receiver_id,
+                sticker_url=sticker_url,
+                sticker_name=sticker_name,
+                sticker_id=sticker_id,
+                mime_type=mime_type,
+                client_message_id=client_message_id,
+            )
+        except Exception as exc:
+            return JdChatResult(
+                False,
+                502,
+                {
+                    "delivery_uncertain": True,
+                    "ws_sent": True,
+                    "messageId": self.message_id_for_client(sender_id, receiver_id, client_message_id),
+                    "clientMessageId": str(client_message_id or ""),
+                    "client_message_id": str(client_message_id or ""),
+                },
+                str(exc),
+            )
+
+    def send_sticker_ws(
+        self,
+        sender_id: str,
+        receiver_id: str,
+        *,
+        sticker_url: str = "",
+        sticker_name: str = "",
+        sticker_id: str = "",
+        mime_type: str = "image/webp",
+        device_id: str = "",
+        client_message_id: str = "",
+    ) -> JdChatResult:
+        token = self._access_token()
+        try:
+            sender, receiver = int(str(sender_id)), int(str(receiver_id))
+        except (TypeError, ValueError):
+            return JdChatResult(False, error_info="聊天用户 ID 必须是数字")
+        clean_url = str(sticker_url or "").strip()
+        clean_name = "".join(ch for ch in str(sticker_name or sticker_id or "").strip() if ord(ch) >= 32)[:120]
+        if not token or (not clean_url and not clean_name):
+            return JdChatResult(False, error_info="表情数据不完整")
+        client_id = str(client_message_id or "").strip()[:512]
+        message: dict[str, Any] = {
+            "messageId": self.message_id_for_client(sender_id, receiver_id, client_id),
+            "fromUserId": sender,
+            "toUserId": receiver,
+            "content": clean_name or "[表情]",
+            "type": "STICKER",
+            "timestamp": int(time.time() * 1000),
+            "status": "SENT",
+        }
+        if clean_url and not any(ord(ch) < 33 for ch in clean_url):
+            message["attachments"] = [
+                {
+                    "id": str(uuid.uuid4()),
+                    "url": clean_url,
+                    "mimeType": str(mime_type or "image/webp").split(";", 1)[0].strip()[:80] or "image/webp",
+                }
+            ]
+        if client_id:
+            message["clientMessageId"] = client_id
+        return self._send_ws_chat_message(
+            message,
+            sender_id=sender_id,
+            token=token,
+            device_id=device_id,
+            client_id=client_id,
+        )
+
+    def stickers(
+        self,
+        *,
+        timeout: Optional[float] = None,
+        deadline: Any = None,
+    ) -> JdChatResult:
+        """Fetch custom sticker catalog via APK v162 ``GET /api/stickers``."""
+        del deadline
+        return self._request("GET", "/api/stickers", timeout=timeout)
 
     def health(
         self,

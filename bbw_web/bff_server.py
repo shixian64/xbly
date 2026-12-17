@@ -2105,12 +2105,83 @@ def _jd_dependency_call(
     )
 
 
+_JD_STICKERS_CACHE: Tuple[float, Optional[Dict[str, Any]]] = (0.0, None)
+_JD_STICKERS_CACHE_TTL_SEC = 600.0
+
+
+def _normalize_jd_stickers_envelope(result: Any) -> Optional[Dict[str, Any]]:
+    if not _jd_result_ok(result):
+        return None
+    raw_data = _jd_result_data(result)
+    rows: List[Dict[str, Any]] = []
+    if isinstance(raw_data, Mapping):
+        inner = raw_data.get("data") or raw_data.get("items") or raw_data.get("list") or raw_data.get("stickers")
+        if isinstance(inner, (list, tuple)):
+            rows = [dict(r) for r in inner if isinstance(r, Mapping)]
+    elif isinstance(raw_data, (list, tuple)):
+        rows = [dict(r) for r in raw_data if isinstance(r, Mapping)]
+    if not rows:
+        rows = _jd_collection_rows(raw_data)
+    if not rows:
+        return None
+    by_cat: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+    flat_items: List[Dict[str, Any]] = []
+    for idx, row in enumerate(rows[:500]):
+        img_url = _jd_safe_http_url(_jd_first(row, ("imageUrl", "image_url", "url", "stickerUrl"), ""))
+        thumb_url = _jd_safe_http_url(_jd_first(row, ("thumbnailUrl", "thumbnail_url", "thumbnail"), "")) or img_url
+        if not img_url and not thumb_url:
+            continue
+        primary = img_url or thumb_url
+        sid = str(_jd_first(row, ("id", "stickerId", "sticker_id"), idx + 1) or (idx + 1)).strip()[:80]
+        sname = _jd_message_text(_jd_first(row, ("name", "title", "unicode"), ""))[:80] or f"表情 {idx + 1}"
+        cat = _jd_message_text(_jd_first(row, ("category", "groupName", "group_name"), ""))[:60] or "收藏表情"
+        sort_order = _jd_number(_jd_first(row, ("sortOrder", "sort_order", "index"), idx), idx)
+        entry = {
+            "id": sid,
+            "name": sname,
+            "category": cat,
+            "url": primary,
+            "imageUrl": primary,
+            "thumbnail": thumb_url or primary,
+            "thumbnailUrl": thumb_url or primary,
+            "data": primary,
+            "sortOrder": sort_order,
+        }
+        by_cat.setdefault(cat, []).append((sort_order, entry))
+        flat_items.append(entry)
+    if not flat_items:
+        return None
+    groups: List[Dict[str, Any]] = []
+    for g_idx, (cat_name, entries) in enumerate(by_cat.items()):
+        sorted_stickers = [item for _, item in sorted(entries, key=lambda pair: pair[0])]
+        groups.append(
+            {
+                "id": f"jd-{g_idx + 1}",
+                "group_id": g_idx + 1,
+                "name": cat_name,
+                "group_name": cat_name,
+                "icon": sorted_stickers[0]["thumbnail"],
+                "stickers": sorted_stickers,
+            }
+        )
+    return {
+        "ok": True,
+        "provider": "jd-chat",
+        "source": "jd_chat",
+        "groups": groups,
+        "items": flat_items,
+        "list": flat_items,
+        "count": len(flat_items),
+    }
+
+
 def _jd_send_text_once(
     method: Any,
     sender_uid: str,
     receiver_uid: str,
     text: str,
     client_message_id: str,
+    quote: Optional[Mapping[str, Any]] = None,
 ) -> Any:
     """Invoke a JD sender once, adapting old three-argument test doubles.
 
@@ -2119,21 +2190,23 @@ def _jd_send_text_once(
     have written a WebSocket frame.
     """
 
+    kwargs: Dict[str, Any] = {"client_message_id": client_message_id}
+    if quote:
+        kwargs["quote"] = quote
     try:
         signature = inspect.signature(method)
-        signature.bind(
-            sender_uid,
-            receiver_uid,
-            text,
-            client_message_id=client_message_id,
-        )
+        try:
+            signature.bind(sender_uid, receiver_uid, text, **kwargs)
+        except TypeError:
+            kwargs.pop("quote", None)
+            signature.bind(sender_uid, receiver_uid, text, **kwargs)
     except (TypeError, ValueError, AttributeError):
         return method(sender_uid, receiver_uid, text)
     return method(
         sender_uid,
         receiver_uid,
         text,
-        client_message_id=client_message_id,
+        **kwargs,
     )
 
 
@@ -2319,6 +2392,8 @@ def _jd_recent_conversation_envelope(
             "source": "jd_chat",
             "provider": "jd-chat",
             "status": str(_jd_first(raw, ("status", "messageStatus", "message_status"), "") or ""),
+            "is_pinned": bool(raw.get("isPinned") is True or raw.get("is_pinned") is True),
+            "pinned_at": _jd_number(_jd_first(raw, ("pinnedAt", "pinned_at"), 0), 0),
         }
         previous = by_peer.get(peer)
         if previous is None:
@@ -2372,12 +2447,14 @@ def _jd_recent_conversation_envelope(
             nick_placeholder = not p_nick or p_nick in {p_uid, f"用户 {p_uid}", "用户", "游客"}
             if not p_ava or nick_placeholder:
                 cached_entry = cache.get(p_uid)
-                if (
-                    isinstance(cached_entry, tuple)
-                    and len(cached_entry) == 2
-                    and now_mono - float(cached_entry[0] or 0.0) < PROFILE_CACHE_ERROR_TTL_SEC
-                ):
-                    continue
+                if isinstance(cached_entry, tuple) and len(cached_entry) == 2:
+                    entry_ttl = (
+                        PROFILE_CACHE_TTL_SEC
+                        if isinstance(cached_entry[1], Mapping)
+                        else PROFILE_CACHE_ERROR_TTL_SEC
+                    )
+                    if now_mono - float(cached_entry[0] or 0.0) < entry_ttl:
+                        continue
                 missing_peers.append(p_uid)
         if missing_peers:
             try:
@@ -3119,6 +3196,24 @@ def _jd_message_envelope(result: Any, account_uid: str, peer_uid: str) -> Dict[s
                 _jd_number(_jd_first(raw, ("unreadCount", "unread_count"), 0), 0),
             ),
         }
+        raw_quote = raw.get("quote")
+        if isinstance(raw_quote, Mapping):
+            norm_q = normalize_message_quote(
+                {
+                    "message_id": _jd_first(raw_quote, ("messageId", "message_id", "id"), ""),
+                    "sender_uid": _jd_uid(_jd_first(raw_quote, ("fromUserId", "from_user_id", "sender_uid"), "")),
+                    "sender_name": _jd_message_text(
+                        _jd_first(raw_quote, ("fromUserNickname", "sender_name", "senderName"), "")
+                    ),
+                    "text": _jd_message_text(_jd_first(raw_quote, ("content", "text", "preview"), "")),
+                    "kind": str(_jd_first(raw_quote, ("type", "kind"), "text") or "text").lower(),
+                    "thumbnail_url": _jd_safe_http_url(
+                        _jd_first(raw_quote, ("thumbnailUrl", "thumbnail_url"), "")
+                    ),
+                }
+            )
+            if norm_q:
+                item["quote"] = norm_q
         if is_recalled:
             item["revoked"] = True
             item["isRevoked"] = True
@@ -3747,6 +3842,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.headers.get("Content-Type") or "",
                 raw,
                 label="图片",
+            )
+        except F.FlashPhotoError as exc:
+            raise RequestBodyError(exc.status, exc.message) from exc
+
+    def chat_media_multipart_body(self) -> Tuple[Dict[str, str], F.UploadPart]:
+        """Read the bounded multipart route used by C2C voice/video/file upload."""
+        raw_length = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError) as exc:
+            raise RequestBodyError(400, "invalid Content-Length") from exc
+        if length <= 0:
+            raise RequestBodyError(400, "请选择要发送的文件")
+        if length > F.MAX_CHAT_MEDIA_MULTIPART_BYTES:
+            raise RequestBodyError(413, "媒体文件过大（上限 30MB）")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise RequestBodyError(400, "incomplete request body")
+        try:
+            return F.parse_multipart(
+                self.headers.get("Content-Type") or "",
+                raw,
+                label="媒体",
+                max_bytes=F.MAX_CHAT_MEDIA_MULTIPART_BYTES,
+                max_parts=14,
             )
         except F.FlashPhotoError as exc:
             raise RequestBodyError(exc.status, exc.message) from exc
@@ -5321,7 +5441,45 @@ class Handler(BaseHTTPRequestHandler):
             capabilities = Handler.web_user_capabilities(self, u)
             return Handler.deny_broad_im_credentials(self, capabilities)
         if path == "/api/im/stickers":
-            return self.ok(RE(app.im.stickers(), "sticker"))
+            global _JD_STICKERS_CACHE
+            jd_stickers_env: Optional[Dict[str, Any]] = None
+            now_mono = time.monotonic()
+            if _JD_STICKERS_CACHE[1] is not None and now_mono - _JD_STICKERS_CACHE[0] < _JD_STICKERS_CACHE_TTL_SEC:
+                jd_stickers_env = dict(_JD_STICKERS_CACHE[1])
+            else:
+                jd_client_st = getattr(getattr(u, "native", None), "jd_chat", None)
+                jd_stickers_fn = getattr(jd_client_st, "stickers", None)
+                if callable(jd_stickers_fn):
+                    try:
+                        st_res = _jd_dependency_call(
+                            jd_stickers_fn,
+                            provider="jd-chat",
+                            domain="im-read",
+                            breakers=getattr(self, "_request_dependency_breakers", None),
+                            timeout=3.5,
+                            request_id=str(getattr(self, "_request_id", "") or ""),
+                        )
+                        jd_stickers_env = _normalize_jd_stickers_envelope(st_res)
+                        if jd_stickers_env is not None:
+                            _JD_STICKERS_CACHE = (time.monotonic(), dict(jd_stickers_env))
+                    except Exception:
+                        jd_stickers_env = None
+            try:
+                legacy_env = RE(app.im.stickers(), "sticker")
+            except Exception:
+                legacy_env = None
+            if jd_stickers_env is not None:
+                if isinstance(legacy_env, dict) and legacy_env.get("ok") and isinstance(legacy_env.get("groups"), list):
+                    merged_groups = list(jd_stickers_env["groups"]) + [
+                        g for g in legacy_env["groups"] if isinstance(g, Mapping)
+                    ]
+                    merged_env = dict(jd_stickers_env)
+                    merged_env["groups"] = merged_groups
+                    return self.ok(merged_env)
+                return self.ok(jd_stickers_env)
+            if legacy_env is not None:
+                return self.ok(legacy_env)
+            return self.ok({"ok": True, "groups": [], "items": [], "list": [], "count": 0})
         if path == "/api/im/conversations":
             budget_config = dict(
                 getattr(self, "_request_budget_config", None) or {}
@@ -5562,9 +5720,23 @@ class Handler(BaseHTTPRequestHandler):
             raw_around_time = str(q("at", "") or "").strip()
             around_time = int(raw_around_time) if raw_around_time.isdigit() else None
             raw_before_time = str(q("before", "") or "").strip()
-            before_time = int(raw_before_time) if raw_before_time.isdigit() else None
-            if before_time is not None and before_time > 1_000_000_000_000:
-                before_time //= 1000
+            raw_before_int = int(raw_before_time) if raw_before_time.isdigit() else None
+            before_time = (
+                raw_before_int // 1000
+                if raw_before_int is not None and raw_before_int > 1_000_000_000_000
+                else raw_before_int
+            )
+            jd_before_ms = (
+                raw_before_int * 1000
+                if raw_before_int is not None and 0 < raw_before_int < 100_000_000_000
+                else raw_before_int
+            )
+            raw_before_seq = str(q("before_seq", "") or q("beforeSeq", "") or "").strip()
+            jd_before_seq = (
+                int(raw_before_seq)
+                if raw_before_seq.isdigit() and int(raw_before_seq) > 0
+                else None
+            )
             if summary_only and around_time is None:
                 return self.ok({"ok": False, "error": "缺少会话消息时间"}, 400)
             capabilities = Handler.web_user_capabilities(self, u)
@@ -5586,11 +5758,20 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 jd_chat = getattr(u.native, "jd_chat", None)
                 if jd_chat is not None and callable(getattr(jd_chat, "history", None)):
+                    jd_hist_kwargs: Dict[str, Any] = {
+                        "peer_id": str(peer),
+                        "limit": 200 if not summary_only else 50,
+                        "before": jd_before_ms,
+                    }
+                    if jd_before_seq is not None:
+                        try:
+                            if "before_seq" in inspect.signature(jd_chat.history).parameters:
+                                jd_hist_kwargs["before_seq"] = jd_before_seq
+                        except (TypeError, ValueError):
+                            pass
                     jd_result = _jd_dependency_call(
                         jd_chat.history,
-                        peer_id=str(peer),
-                        limit=200 if not summary_only else 50,
-                        before=before_time,
+                        **jd_hist_kwargs,
                         provider="jd-chat",
                         domain="im-read",
                         breakers=breakers,
@@ -5749,11 +5930,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.ok({"ok": False, "error": "lab endpoint disabled"}, 404)
         flash_upload: Optional[F.UploadPart] = None
         chat_image_upload: Optional[F.UploadPart] = None
+        chat_media_upload: Optional[F.UploadPart] = None
         try:
             if path == "/api/im/flash/send":
                 data, flash_upload = self.flash_multipart_body()
             elif path == "/api/im/image/send":
                 data, chat_image_upload = self.chat_image_multipart_body()
+            elif path == "/api/im/media/send":
+                data, chat_media_upload = self.chat_media_multipart_body()
             else:
                 data = self.body()
         except RequestBodyError as e:
@@ -6640,6 +6824,7 @@ class Handler(BaseHTTPRequestHandler):
                             to_uid,
                             text,
                             client_message_id,
+                            quote=quote,
                         )
                     except Exception as exc:
                         # The sender may have written a WebSocket frame before
@@ -7389,6 +7574,342 @@ class Handler(BaseHTTPRequestHandler):
                         "source": "jd_chat",
                         "provider": "jd-chat",
                         "client_message_id": client_message_id,
+                    },
+                    502,
+                )
+
+            if path == "/api/im/media/send":
+                if chat_media_upload is None:
+                    return self.ok({"ok": False, "error": "请选择要发送的文件"}, 400)
+                from_uid = str(app.session.uid or "").strip()
+                if not from_uid:
+                    return self.ok({"ok": False, "error": "当前会话无 uid"}, 400)
+                if not self._allow_sensitive_action(
+                    "im-media-send",
+                    str(from_uid or sid or "-"),
+                    limit=20,
+                    window_sec=60.0,
+                ):
+                    return
+                try:
+                    to_uid = F.validate_peer(
+                        data.get("to")
+                        or data.get("peer")
+                        or data.get("targetId")
+                        or data.get("target_id")
+                    )
+                except F.FlashPhotoError as exc:
+                    return self.ok({"ok": False, "error": exc.message}, exc.status)
+                capabilities = Handler.web_user_capabilities(self, u)
+                if not Handler.can_message_peer(self, u, to_uid):
+                    return Handler.deny_private_message(self, capabilities)
+                if str(getattr(u, "authentication_source", "") or "") == "local":
+                    return self.ok(
+                        {
+                            "ok": False,
+                            "code": "LOCAL_MEDIA_CHANNEL_UNAVAILABLE",
+                            "error": "当前登录模式暂不支持发送富媒体消息",
+                            "retryable": False,
+                        },
+                        409,
+                    )
+                raw_bytes = bytes(chat_media_upload.data or b"")
+                if not raw_bytes:
+                    return self.ok({"ok": False, "error": "上传文件内容为空"}, 400)
+                raw_mime = str(chat_media_upload.content_type or "application/octet-stream").split(";", 1)[0].strip().lower()
+                req_kind = str(data.get("kind") or "").strip().lower()
+                if req_kind not in {"audio", "voice", "video", "file"}:
+                    if raw_mime.startswith("audio/"):
+                        req_kind = "audio"
+                    elif raw_mime.startswith("video/"):
+                        req_kind = "video"
+                    else:
+                        req_kind = "file"
+                if req_kind == "voice":
+                    req_kind = "audio"
+                max_allowed = 20 * 1024 * 1024 if req_kind == "audio" else F.MAX_CHAT_MEDIA_BYTES
+                if len(raw_bytes) > max_allowed:
+                    return self.ok({"ok": False, "error": "文件体积超出发送上限"}, 413)
+                jd_type_by_kind = {"audio": "VOICE", "video": "VIDEO", "file": "FILE"}
+                dir_by_kind = {"audio": "chat/voice", "video": "chat/videos", "file": "chat/files"}
+                obj_by_kind = {"audio": "TIMSoundElem", "video": "TIMVideoFileElem", "file": "TIMFileElem"}
+                label_by_kind = {"audio": "语音", "video": "视频", "file": "文件"}
+                default_ext = {"audio": ".m4a", "video": ".mp4", "file": ".bin"}[req_kind]
+                orig_name = "".join(
+                    ch for ch in str(chat_media_upload.filename or f"{req_kind}-{int(time.time())}{default_ext}").replace("\\", "/").rsplit("/", 1)[-1].strip()
+                    if ord(ch) >= 32
+                )[:200] or f"{req_kind}-{int(time.time())}{default_ext}"
+                safe_mime = raw_mime if "/" in raw_mime and not any(ord(c) < 33 for c in raw_mime) else "application/octet-stream"
+                try:
+                    req_duration = max(0.0, min(3600.0, float(data.get("duration") or 0.0)))
+                except (TypeError, ValueError):
+                    req_duration = 0.0
+                req_width = max(0, min(16384, _jd_number(data.get("width"), 0)))
+                req_height = max(0, min(16384, _jd_number(data.get("height"), 0)))
+                client_message_id = str(
+                    data.get("client_message_id")
+                    or data.get("client_message_key")
+                    or data.get("idempotency_key")
+                    or ""
+                ).strip()[:512]
+                if not client_message_id:
+                    entropy = f"{from_uid}\x00{to_uid}\x00{len(raw_bytes)}\x00{time.time_ns()}".encode("utf-8")
+                    client_message_id = f"legacy-web-{req_kind}-" + hashlib.sha256(entropy).hexdigest()[:40]
+                jd_chat = getattr(u.native, "jd_chat", None)
+                uploader = getattr(jd_chat, "upload_single_file", None)
+                media_sender = getattr(jd_chat, "send_media", None)
+                if jd_chat is None or not callable(uploader) or not callable(media_sender):
+                    return self.ok(
+                        {
+                            "ok": False,
+                            "code": "JD_MEDIA_CHANNEL_UNAVAILABLE",
+                            "error": f"{label_by_kind[req_kind]}消息通道暂时不可用，请稍后重试",
+                            "retryable": True,
+                        },
+                        503,
+                    )
+                budget_cfg = dict(getattr(self, "_request_budget_config", None) or {})
+                up_timeout = max(8.0, float(budget_cfg.get("provider_timeout_seconds") or 0) * 3.0, 20.0)
+                up_res = _jd_dependency_call(
+                    uploader,
+                    raw_bytes,
+                    filename=orig_name,
+                    content_type=safe_mime,
+                    directory=dir_by_kind[req_kind],
+                    provider="jd-chat",
+                    domain="im-write",
+                    breakers=getattr(self, "_request_dependency_breakers", None),
+                    timeout=up_timeout,
+                    request_id=str(getattr(self, "_request_id", "") or ""),
+                )
+                if not _jd_result_ok(up_res):
+                    err_info = str(getattr(up_res, "error_info", "") or f"{label_by_kind[req_kind]}上传失败，请稍后重试").strip()
+                    return self.ok({"ok": False, "error": err_info, "retryable": True}, 502)
+                vo_raw = _jd_result_data(up_res)
+                vo = dict(vo_raw.get("data")) if isinstance(vo_raw, Mapping) and isinstance(vo_raw.get("data"), Mapping) else (dict(vo_raw) if isinstance(vo_raw, Mapping) else {})
+                uploaded_url = _jd_safe_http_url(vo.get("url"))
+                if not uploaded_url:
+                    return self.ok({"ok": False, "error": f"{label_by_kind[req_kind]}上传地址无效"}, 502)
+                versions_map = vo.get("versions") if isinstance(vo.get("versions"), Mapping) else {}
+                thumb_url = _jd_safe_http_url(
+                    vo.get("thumbnail_url")
+                    or vo.get("thumbnailUrl")
+                    or (versions_map.get("thumbnail") if isinstance(versions_map, Mapping) else "")
+                )
+                final_size = int(_jd_number(vo.get("size"), 0) or len(raw_bytes))
+                try:
+                    final_duration = float(vo.get("duration") or req_duration or 0.0)
+                except (TypeError, ValueError):
+                    final_duration = req_duration
+                final_width = int(_jd_number(vo.get("width"), 0) or req_width)
+                final_height = int(_jd_number(vo.get("height"), 0) or req_height)
+                final_mime = str(vo.get("mimeType") or vo.get("mime_type") or safe_mime).strip()[:160] or safe_mime
+                final_name = str(vo.get("originalName") or vo.get("file_name") or orig_name).strip()[:200] or orig_name
+                attachment_id = str(uuid.uuid4())
+                media_payload: Dict[str, Any] = {
+                    "url": uploaded_url,
+                    "thumbnail": thumb_url,
+                    "thumbnail_url": thumb_url,
+                    "size": final_size,
+                    "duration": round(final_duration, 2) if final_duration > 0 else 0,
+                    "width": final_width,
+                    "height": final_height,
+                    "mime": final_mime,
+                    "content_type": final_mime,
+                    "name": final_name,
+                    "file_name": final_name,
+                    "jd_attachment_id": attachment_id,
+                }
+                jd_res = media_sender(
+                    from_uid,
+                    to_uid,
+                    media_type=jd_type_by_kind[req_kind],
+                    media_url=uploaded_url,
+                    thumbnail_url=thumb_url,
+                    mime_type=final_mime,
+                    file_name=final_name,
+                    size=final_size,
+                    duration=final_duration,
+                    width=final_width,
+                    height=final_height,
+                    versions=versions_map if isinstance(versions_map, Mapping) else None,
+                    attachment_id=attachment_id,
+                    client_message_id=client_message_id,
+                )
+                if _jd_result_ok(jd_res):
+                    msg_key = _jd_result_message_id(jd_res)
+                    conversation_peers = getattr(u, "conversation_message_peers", None)
+                    if conversation_peers is None:
+                        conversation_peers = set()
+                        setattr(u, "conversation_message_peers", conversation_peers)
+                    conversation_peers.add(to_uid)
+                    out_payload = _jd_result_to_dict(jd_res)
+                    out_payload.update(
+                        {
+                            "ok": True,
+                            "from": from_uid,
+                            "to": to_uid,
+                            "target_id": to_uid,
+                            "message": f"{label_by_kind[req_kind]}已发送",
+                            "kind": req_kind,
+                            "message_type": req_kind,
+                            "native_type": jd_type_by_kind[req_kind],
+                            "object_name": obj_by_kind[req_kind],
+                            "client_message_id": client_message_id,
+                            "canonical_message_id": msg_key,
+                            "message_id": msg_key,
+                            "msg_key": msg_key,
+                            "source": "jd_chat",
+                            "provider": "jd-chat",
+                            "timestamp": int(time.time() * 1000),
+                            "media": media_payload,
+                        }
+                    )
+                    return self.ok(out_payload, 200)
+                if _jd_delivery_uncertain(jd_res):
+                    canonical_id = _jd_result_message_id(jd_res)
+                    return self.ok(
+                        {
+                            "ok": True,
+                            "accepted": True,
+                            "delivery": "pending",
+                            "delivery_uncertain": True,
+                            "code": "JD_MESSAGE_DELIVERY_UNCERTAIN",
+                            "message": f"{label_by_kind[req_kind]}已提交，正在确认",
+                            "from": from_uid,
+                            "to": to_uid,
+                            "target_id": to_uid,
+                            "kind": req_kind,
+                            "native_type": jd_type_by_kind[req_kind],
+                            "object_name": obj_by_kind[req_kind],
+                            "source": "jd_chat",
+                            "provider": "jd-chat",
+                            "client_message_id": client_message_id,
+                            "canonical_message_id": canonical_id,
+                            "message_id": canonical_id,
+                            "msg_key": canonical_id,
+                            "media": media_payload,
+                        },
+                        202,
+                    )
+                return self.ok(
+                    {
+                        "ok": False,
+                        "error": str(getattr(jd_res, "error_info", "") or f"{label_by_kind[req_kind]}发送失败，请稍后重试"),
+                        "retryable": True,
+                    },
+                    502,
+                )
+
+            if path == "/api/im/sticker/send":
+                from_uid = str(app.session.uid or "").strip()
+                if not from_uid:
+                    return self.ok({"ok": False, "error": "当前会话无 uid"}, 400)
+                if not self._allow_sensitive_action(
+                    "im-sticker-send",
+                    str(from_uid or sid or "-"),
+                    limit=30,
+                    window_sec=60.0,
+                ):
+                    return
+                try:
+                    to_uid = F.validate_peer(
+                        data.get("to")
+                        or data.get("peer")
+                        or data.get("targetId")
+                        or data.get("target_id")
+                    )
+                except F.FlashPhotoError as exc:
+                    return self.ok({"ok": False, "error": exc.message}, exc.status)
+                capabilities = Handler.web_user_capabilities(self, u)
+                if not Handler.can_message_peer(self, u, to_uid):
+                    return Handler.deny_private_message(self, capabilities)
+                raw_url = str(data.get("url") or data.get("data") or "").strip()
+                if raw_url.startswith("/") and not raw_url.startswith("//") and not raw_url.startswith("/static/"):
+                    raw_url = "https://oss.banghua.xin" + raw_url
+                safe_sticker_url = _jd_safe_http_url(raw_url)
+                if safe_sticker_url:
+                    parsed_st = urlparse(safe_sticker_url)
+                    st_host = (parsed_st.hostname or "").lower()
+                    if not (st_host.endswith(".banghua.xin") or st_host == "banghua.xin" or st_host.endswith(".aliyuncs.com")):
+                        return self.ok({"ok": False, "error": "不支持的表情资源域名"}, 400)
+                sticker_name = _jd_message_text(data.get("name") or data.get("sticker_name") or "")[:80]
+                sticker_id = str(data.get("sticker_id") or data.get("id") or "").strip()[:80]
+                if not safe_sticker_url and not sticker_name:
+                    return self.ok({"ok": False, "error": "表情包数据不完整"}, 400)
+                client_message_id = str(data.get("client_message_id") or "").strip()[:512]
+                if not client_message_id:
+                    entropy = f"{from_uid}\x00{to_uid}\x00{safe_sticker_url}\x00{time.time_ns()}".encode("utf-8")
+                    client_message_id = "legacy-web-stk-" + hashlib.sha256(entropy).hexdigest()[:40]
+                jd_chat = getattr(u.native, "jd_chat", None)
+                sticker_sender = getattr(jd_chat, "send_sticker", None)
+                if jd_chat is None or not callable(sticker_sender):
+                    return self.ok({"ok": False, "error": "表情消息通道暂时不可用，请稍后重试", "retryable": True}, 503)
+                jd_res = sticker_sender(
+                    from_uid,
+                    to_uid,
+                    sticker_url=safe_sticker_url,
+                    sticker_name=sticker_name or "[表情]",
+                    sticker_id=sticker_id,
+                    client_message_id=client_message_id,
+                )
+                if _jd_result_ok(jd_res):
+                    msg_key = _jd_result_message_id(jd_res)
+                    conversation_peers = getattr(u, "conversation_message_peers", None)
+                    if conversation_peers is None:
+                        conversation_peers = set()
+                        setattr(u, "conversation_message_peers", conversation_peers)
+                    conversation_peers.add(to_uid)
+                    return self.ok(
+                        {
+                            "ok": True,
+                            "from": from_uid,
+                            "to": to_uid,
+                            "target_id": to_uid,
+                            "message": "表情已发送",
+                            "kind": "face",
+                            "native_type": "STICKER",
+                            "object_name": "TIMFaceElem",
+                            "client_message_id": client_message_id,
+                            "canonical_message_id": msg_key,
+                            "message_id": msg_key,
+                            "msg_key": msg_key,
+                            "source": "jd_chat",
+                            "provider": "jd-chat",
+                            "timestamp": int(time.time() * 1000),
+                            "media": {"url": safe_sticker_url, "thumbnail": safe_sticker_url, "data": safe_sticker_url},
+                        },
+                        200,
+                    )
+                if _jd_delivery_uncertain(jd_res):
+                    canonical_id = _jd_result_message_id(jd_res)
+                    return self.ok(
+                        {
+                            "ok": True,
+                            "accepted": True,
+                            "delivery": "pending",
+                            "delivery_uncertain": True,
+                            "from": from_uid,
+                            "to": to_uid,
+                            "target_id": to_uid,
+                            "kind": "face",
+                            "native_type": "STICKER",
+                            "object_name": "TIMFaceElem",
+                            "source": "jd_chat",
+                            "provider": "jd-chat",
+                            "client_message_id": client_message_id,
+                            "canonical_message_id": canonical_id,
+                            "message_id": canonical_id,
+                            "msg_key": canonical_id,
+                            "media": {"url": safe_sticker_url, "thumbnail": safe_sticker_url, "data": safe_sticker_url},
+                        },
+                        202,
+                    )
+                return self.ok(
+                    {
+                        "ok": False,
+                        "error": str(getattr(jd_res, "error_info", "") or "表情发送失败，请稍后重试"),
+                        "retryable": True,
                     },
                     502,
                 )

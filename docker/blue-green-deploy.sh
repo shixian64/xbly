@@ -87,7 +87,7 @@ update_env_kv "APP_IMAGE" "$NEW_IMAGE"
 "${COMPOSE[@]}" config --quiet
 
 echo "[2/7] Running forward-compatible database migrations"
-"${COMPOSE[@]}" up --no-deps --no-build --force-recreate --abort-on-container-exit --exit-code-from migrate migrate
+"${COMPOSE[@]}" up --no-deps --no-build --force-recreate --abort-on-container-exit --exit-code-from migrate migrate </dev/null
 
 echo "[3/7] Starting and warming green slot (app-green) while blue slot serves live traffic"
 "${COMPOSE[@]}" --profile blue-green up -d --no-deps --no-build app-green

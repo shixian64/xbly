@@ -282,6 +282,8 @@ class RequestBodyLimitMiddleware:
                 int(getattr(settings, "media_max_image_bytes", 20 * 1024 * 1024))
                 + 1024 * 1024,
             )
+        elif scope.get("path") == "/api/im/media/send":
+            limit = max(limit, 30 * 1024 * 1024 + 256 * 1024)
         raw_length = headers.get("content-length", "")
         if raw_length:
             try:
@@ -2013,6 +2015,8 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
         "/api/im/rest/send",
         "/api/im/flash/send",
         "/api/im/image/send",
+        "/api/im/media/send",
+        "/api/im/sticker/send",
     }
     if identity is not None and path in message_policy_paths:
         try:

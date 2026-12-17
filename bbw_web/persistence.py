@@ -3559,6 +3559,8 @@ return 1
             "/api/im/rest/send",
             "/api/im/flash/send",
             "/api/im/image/send",
+            "/api/im/media/send",
+            "/api/im/sticker/send",
         }:
             peer = _message_peer_uid(
                 request_data.get("to")

@@ -59,6 +59,8 @@ def _message_kind(value: Any) -> str:
         "merger": "relay",
         "merge": "relay",
         "emoji": "face",
+        "sticker": "face",
+        "picture": "image",
     }
     return aliases.get(raw, raw) or "text"
 
@@ -137,12 +139,16 @@ def normalize_message_quote(value: Any) -> dict[str, str]:
         "sender_uid": _bounded(
             payload.get("sender_uid")
             or payload.get("senderUid")
+            or payload.get("fromUserId")
+            or payload.get("from_user_id")
             or payload.get("from"),
             128,
         ),
         "sender_name": _bounded(
             payload.get("sender_name")
             or payload.get("senderName")
+            or payload.get("fromUserNickname")
+            or payload.get("from_user_nickname")
             or payload.get("messageSender")
             or payload.get("author"),
             120,

@@ -1327,3 +1327,285 @@ test("applyConversationReadOverride uses JD sequence first under slow and fast p
   assert.equal(reopened.unread_count, 1);
   assert.equal(state.readConversationSequences.has("99"), false);
 });
+
+test("sendTimMediaFile routes audio, video, and file through /api/im/media/send and sendChatSticker routes through /api/im/sticker/send in non-SDK mode", async () => {
+  const revokedUrls = [];
+  const archived = [];
+  const requests = [];
+  const localObjectUrls = new Set();
+  const state = {
+    authenticated: true,
+    sessionGeneration: 1,
+    messagePolicyReady: true,
+    messagePolicyGeneration: 7,
+    activePeer: "5279",
+    activePeerName: "测试好友",
+    imConnected: false,
+    imMode: "",
+    imLastError: "",
+    imLocalObjectUrls: localObjectUrls,
+    imMessages: [],
+  };
+  let ensureTimMediaCalled = 0;
+
+  class FakeApiRequestError extends Error {
+    constructor(msg, opts = {}) {
+      super(msg);
+      this.kind = opts.kind || "";
+    }
+  }
+
+  const ctx = {
+    S: state,
+    Blob,
+    File,
+    FormData,
+    ApiRequestError: FakeApiRequestError,
+    URL: {
+      createObjectURL: () => `blob:https://xbly.shixinn.com/local-${requests.length + 1}`,
+      revokeObjectURL: (u) => revokedUrls.push(u),
+    },
+    api: async (url, opts) => {
+      requests.push({ url, opts });
+      if (url === "/api/im/media/send") {
+        const kind = opts.body.get("kind");
+        const clientId = opts.body.get("client_message_id");
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            ok: true,
+            kind,
+            message_id: `jd-${kind}-uuid-1`,
+            msg_key: `jd-${kind}-uuid-1`,
+            canonical_message_id: `jd-${kind}-uuid-1`,
+            client_message_id: clientId,
+            source: "jd_chat",
+            provider: "jd-chat",
+            timestamp: 1797498000000,
+            media: {
+              url: `https://oss.banghua.xin/uploads/chat/${kind}/sample.${kind === "audio" ? "m4a" : kind === "video" ? "mp4" : "pdf"}`,
+              size: 4096,
+              duration: kind === "file" ? 0 : 8.5,
+              name: opts.body.get("file")?.name || "sample",
+            },
+          },
+        };
+      }
+      if (url === "/api/im/sticker/send") {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            ok: true,
+            kind: "face",
+            native_type: "STICKER",
+            message_id: "jd-stk-uuid-1",
+            msg_key: "jd-stk-uuid-1",
+            canonical_message_id: "jd-stk-uuid-1",
+            client_message_id: opts.body.client_message_id,
+            source: "jd_chat",
+            provider: "jd-chat",
+            timestamp: 1797498005000,
+            media: {
+              url: opts.body.url,
+              thumbnail: opts.body.url,
+              data: opts.body.data,
+            },
+          },
+        };
+      }
+      throw new Error(`unexpected url ${url}`);
+    },
+    ensureTimMediaReady: async () => {
+      ensureTimMediaCalled += 1;
+      throw new Error("TIM SDK should not be required in non-SDK mode");
+    },
+    resolveTimApi: () => null,
+    isSystemCustomerServicePeer: () => false,
+    ensurePrivateChatPermission: async () => true,
+    findChatMessage: (id, peer) => state.imMessages.find((m) => m.id === id && m.peer === peer) || null,
+    localMessageID: (kind) => `local-${kind}-${requests.length + 1}`,
+    nextLocalPeerSequenceFloor: () => 101,
+    messagePreview: (entry) => `[${entry.kind}]`,
+    appendLocalMessage: (entry) => {
+      state.imMessages.push(entry);
+      return entry;
+    },
+    updateLocalMessage: (id, patch) => {
+      const idx = state.imMessages.findIndex((m) => m.id === id || m.clientMessageId === id);
+      if (idx < 0) return null;
+      state.imMessages[idx] = typeof patch === "function" ? patch(state.imMessages[idx]) : { ...state.imMessages[idx], ...patch };
+      return state.imMessages[idx];
+    },
+    updateConversationActivity: () => {},
+    refreshMessageConversationRegion: () => {},
+    archiveMessageBestEffort: (entry, dir) => archived.push({ entry, dir }),
+    schedulePendingMessageReconciliation: () => {},
+    timMessageTimestamp: ({ timestamp }) => timestamp,
+    errorInfo: (resp, fallback) => ({ title: resp?.error || fallback, detail: "" }),
+    mediaUrl: (v) => (typeof v === "string" && /^(?:https?:|blob:)/i.test(v.trim()) ? v.trim() : ""),
+    isRemoteMessageMediaUrl: (v) => typeof v === "string" && /^https?:\/\//i.test(v),
+    parseJsonValue: (v) => v,
+    preferredAudioMessageUrl: (objs) => {
+      for (const o of objs) {
+        if (o && typeof o.url === "string" && o.url) return o.url;
+      }
+      return "";
+    },
+    firstMessageValue: (objs, keys, fb = "") => {
+      for (const o of objs) {
+        if (!o || typeof o !== "object") continue;
+        for (const k of keys) {
+          if (o[k] !== undefined && o[k] !== null && o[k] !== "") return o[k];
+        }
+      }
+      return fb;
+    },
+    numericMessageValue: (v, fb = 0) => (Number.isFinite(Number(v)) ? Number(v) : fb),
+    preferredMessageMediaUrl: (objs, pri, sec) => {
+      for (const keys of [pri, sec]) {
+        for (const o of objs) {
+          if (!o || typeof o !== "object") continue;
+          for (const k of keys) {
+            const u = typeof o[k] === "string" ? o[k].trim() : "";
+            if (/^https?:\/\//i.test(u)) return u;
+          }
+        }
+      }
+      return "";
+    },
+    toast: () => {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    [
+      "trackChatObjectUrl",
+      "createChatObjectUrl",
+      "revokeChatObjectUrl",
+      "mediaReferencesUrl",
+      "replaceUploadedLocalMediaUrl",
+      "mergeMediaResult",
+      "createLocalMedia",
+      "normalizeNativeMediaIdentity",
+      "normalizeImageMedia",
+      "normalizeEntryMedia",
+      "sendServerChatMediaFile",
+      "sendServerChatImageFile",
+      "sendTimMediaFile",
+      "sendChatSticker",
+    ]
+      .map((name) => fn(app, name))
+      .join("\n"),
+    ctx
+  );
+
+  const voiceFile = new File([new Uint8Array([0x00, 0x01, 0x02])], "voice.m4a", { type: "audio/mp4" });
+  const sentVoice = await ctx.sendTimMediaFile("audio", voiceFile, { peer: "5279", duration: 6.4 });
+  assert.equal(sentVoice.id, "jd-audio-uuid-1");
+  assert.equal(sentVoice.delivery, "sent");
+  assert.equal(requests[0].url, "/api/im/media/send");
+  assert.equal(requests[0].opts.body.get("kind"), "audio");
+  assert.equal(requests[0].opts.body.get("duration"), "6.4");
+
+  const videoFile = new File([new Uint8Array([0x00, 0x00, 0x00, 0x18])], "clip.mp4", { type: "video/mp4" });
+  const sentVideo = await ctx.sendTimMediaFile("video", videoFile, { peer: "5279", duration: 12, width: 720, height: 1280 });
+  assert.equal(sentVideo.id, "jd-video-uuid-1");
+  assert.equal(requests[1].opts.body.get("kind"), "video");
+  assert.equal(requests[1].opts.body.get("width"), "720");
+  assert.equal(requests[1].opts.body.get("height"), "1280");
+
+  const docFile = new File([new Uint8Array([0x25, 0x50, 0x44, 0x46])], "guide.pdf", { type: "application/pdf" });
+  const sentDoc = await ctx.sendTimMediaFile("file", docFile, { peer: "5279" });
+  assert.equal(sentDoc.id, "jd-file-uuid-1");
+  assert.equal(requests[2].opts.body.get("kind"), "file");
+
+  await ctx.sendChatSticker(3, "https://oss.banghua.xin/stickers/cat_wave.webp");
+  assert.equal(requests[3].url, "/api/im/sticker/send");
+  assert.equal(requests[3].opts.body.url, "https://oss.banghua.xin/stickers/cat_wave.webp");
+  assert.equal(state.imMessages[3].id, "jd-stk-uuid-1");
+  assert.equal(state.imMessages[3].delivery, "sent");
+  assert.equal(ensureTimMediaCalled, 0);
+  assert.equal(revokedUrls.length, 3);
+  assert.equal(archived.length, 4);
+});
+
+test("oldestPeerMessageSequence, stickerGroupsFromEnvelope, and normalizeMessageQuote support APK v162 fields", () => {
+  const state = {
+    imMessages: [
+      { id: "m-local", peer: "9", source: "local", sequence: 10 },
+      { id: "m-1", peer: "9", source: "jd_chat", sequence: "405" },
+      { id: "m-2", peer: "9", source: "jd_chat", sequence: 312 },
+      { id: "m-other", peer: "8", source: "jd_chat", sequence: 100 },
+    ],
+  };
+  const ctx = vm.createContext({
+    S: state,
+    String,
+    Number,
+    Math,
+    Array,
+    parseJsonValue: (v) => v,
+    itemsOf: (env) => (Array.isArray(env?.items) ? env.items : []),
+    decodeMessageData: (v) => String(v || ""),
+    mediaUrl: (v) => (typeof v === "string" && /^https?:\/\//i.test(v.trim()) ? v.trim() : ""),
+    numericMessageValue: (v, fb = 0) => (Number.isFinite(Number(v)) ? Number(v) : fb),
+    firstMessageValue: (objs, keys, fb = "") => {
+      for (const o of objs) {
+        if (!o || typeof o !== "object") continue;
+        for (const k of keys) {
+          if (o[k] !== undefined && o[k] !== null && o[k] !== "") return o[k];
+        }
+      }
+      return fb;
+    },
+  });
+  for (const name of [
+    "conversationSequenceValue",
+    "oldestPeerMessageSequence",
+    "nativeMessageQuoteInteger",
+    "nativeMessageQuoteKind",
+    "normalizeMessageQuote",
+    "stickerGroupsFromEnvelope",
+  ]) {
+    vm.runInContext(fn(app, name), ctx);
+  }
+
+  assert.equal(ctx.oldestPeerMessageSequence("9"), 312);
+  assert.equal(ctx.oldestPeerMessageSequence("999"), 0);
+
+  const quote = ctx.normalizeMessageQuote({
+    messageId: "550e8400-e29b-41d4-a716-446655440000",
+    fromUserId: 5279,
+    fromUserNickname: "小贝好友",
+    content: "引用的原消息",
+    type: "VOICE",
+  });
+  assert.equal(quote.message_id, "550e8400-e29b-41d4-a716-446655440000");
+  assert.equal(quote.sender_uid, "5279");
+  assert.equal(quote.sender_name, "小贝好友");
+  assert.equal(quote.text, "引用的原消息");
+
+  const parsedStickers = ctx.stickerGroupsFromEnvelope({
+    ok: true,
+    groups: [
+      {
+        group_id: 1,
+        group_name: "萌宠表情",
+        stickers: [
+          {
+            id: "11",
+            name: "挥手",
+            imageUrl: "https://oss.banghua.xin/stickers/wave.webp",
+            thumbnailUrl: "https://oss.banghua.xin/stickers/wave_thumb.webp",
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(parsedStickers.length, 1);
+  assert.equal(parsedStickers[0].name, "萌宠表情");
+  assert.equal(parsedStickers[0].stickers.length, 1);
+  assert.equal(parsedStickers[0].stickers[0].url, "https://oss.banghua.xin/stickers/wave_thumb.webp");
+  assert.equal(parsedStickers[0].stickers[0].data, "https://oss.banghua.xin/stickers/wave.webp");
+});

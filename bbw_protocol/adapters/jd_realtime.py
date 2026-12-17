@@ -213,6 +213,20 @@ class JdRealtimeReceiver:
                     loc_clean[nkey] = float(nval)
             if loc_clean:
                 item['location'] = loc_clean
+        raw_quote = value.get('quote')
+        if isinstance(raw_quote, dict):
+            q_clean: dict[str, object] = {}
+            for qk, qmax in (('messageId', 256), ('fromUserNickname', 120), ('content', 500), ('type', 32), ('thumbnailUrl', 2048)):
+                qv = raw_quote.get(qk)
+                if isinstance(qv, str) and 0 < len(qv) <= qmax and all(ord(c) >= 32 or c in '\n\t' for c in qv):
+                    if qk == 'thumbnailUrl' and not (qv.startswith('https://') or qv.startswith('http://')):
+                        continue
+                    q_clean[qk] = qv
+            qf = raw_quote.get('fromUserId')
+            if not isinstance(qf, bool) and isinstance(qf, int) and qf > 0:
+                q_clean['fromUserId'] = qf
+            if q_clean.get('messageId') or q_clean.get('content'):
+                item['quote'] = q_clean
         attachments = _sanitize_attachments(value.get('attachments'))
         if attachments:
             item['attachments'] = attachments

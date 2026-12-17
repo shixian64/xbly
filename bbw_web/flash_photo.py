@@ -85,11 +85,17 @@ _KNOWN_OSS_HOSTS = {
 }
 
 
+MAX_CHAT_MEDIA_BYTES = 30 * 1024 * 1024
+MAX_CHAT_MEDIA_MULTIPART_BYTES = MAX_CHAT_MEDIA_BYTES + 128 * 1024
+
+
 def parse_multipart(
     content_type: str,
     body: bytes,
     *,
     label: str = "闪图",
+    max_bytes: int = MAX_FLASH_MULTIPART_BYTES,
+    max_parts: int = 8,
 ) -> Tuple[Dict[str, str], UploadPart]:
     """Parse one bounded browser ``FormData`` payload without ``cgi``.
 
@@ -100,7 +106,7 @@ def parse_multipart(
     media_type = str(content_type or "").split(";", 1)[0].strip().lower()
     if media_type != "multipart/form-data":
         raise FlashPhotoError(f"{label}上传必须使用 multipart/form-data", status=415)
-    if len(body) > MAX_FLASH_MULTIPART_BYTES:
+    if len(body) > max_bytes:
         raise FlashPhotoError(f"{label}文件过大", status=413)
 
     match = _BOUNDARY_RE.search(str(content_type or ""))
@@ -124,7 +130,7 @@ def parse_multipart(
     part_count = 0
     for section in sections[1:-1]:
         part_count += 1
-        if part_count > 8:
+        if part_count > max_parts:
             raise FlashPhotoError("multipart 字段过多")
         if not section.startswith(b"\r\n") or not section.endswith(b"\r\n"):
             raise FlashPhotoError("multipart 分段格式无效")
