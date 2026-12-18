@@ -991,6 +991,37 @@ def _find_message_by_sequence(
     return max(rows, key=quality)
 
 
+def _report_conversation_preview_metadata(
+    report: Mapping[str, Any],
+    occurred_at: datetime,
+) -> dict[str, Any]:
+    revoked = _as_bool(report.get("revoked"))
+    mtype = _normal_message_type(report.get("message_type") or report.get("type"))
+    if revoked:
+        preview = "消息已撤回"
+    else:
+        preview = _bounded(report.get("text"), 500)
+        if not preview:
+            preview = {
+                "image": "图片",
+                "audio": "语音",
+                "video": "视频",
+                "file": "文件",
+                "location": "位置",
+                "face": "表情",
+            }.get(mtype, "")
+    if not preview:
+        return {}
+    seq = _tim_message_sequence(report)
+    return {
+        "last_message": preview,
+        "preview_timestamp": occurred_at.isoformat(),
+        "preview_sequence": seq,
+        "preview_authoritative": True,
+        "preview_timestamp_inferred": False,
+    }
+
+
 def _ingest_message(
     db: Any,
     *,
@@ -1021,6 +1052,7 @@ def _ingest_message(
             metadata={
                 "reported_conversation_id": _bounded(report.get("conversation_id"), 256),
                 "last_source": _bounded(report.get("source"), 64) or "browser",
+                **_report_conversation_preview_metadata(report, occurred_at),
             },
         )
     upstream_uid = _bounded(account.upstream_uid, 128)
@@ -2294,6 +2326,7 @@ def archive_message_batch_job(
                     ),
                     "last_source": _bounded(report.get("source"), 64)
                     or "browser",
+                    **_report_conversation_preview_metadata(report, occurred_at),
                 },
             )
             conversation_candidates.append(candidate)
@@ -2532,10 +2565,13 @@ def _ingest_history_response_in_session(
                 conversation_metadata.update(
                     last_message=preview,
                     preview_timestamp=_bounded(
-                        item.get("preview_timestamp"),
+                        item.get("preview_timestamp") or item.get("timestamp"),
                         80,
                     ),
-                    preview_sequence=_bounded(item.get("preview_sequence"), 80),
+                    preview_sequence=_bounded(
+                        item.get("preview_sequence") or item.get("activity_sequence"),
+                        80,
+                    ),
                     preview_authoritative=item.get("preview_authoritative") is True,
                     preview_timestamp_inferred=item.get("preview_timestamp_inferred") is True,
                 )
@@ -2603,6 +2639,7 @@ def _ingest_history_response_in_session(
                             report.get("conversation_id"), 256
                         ),
                         "last_source": _bounded(report.get("source"), 64) or "browser",
+                        **_report_conversation_preview_metadata(report, occurred_at),
                     },
                 )
             )

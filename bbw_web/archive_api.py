@@ -663,29 +663,87 @@ def archived_conversations(
             )
             user = metadata.get("user") if isinstance(metadata.get("user"), dict) else {}
             message = latest.get(conversation.id)
-            activity_at = conversation.last_message_at or (
-                message.occurred_at if message is not None else None
-            )
-            preview = _message_preview(message) or str(metadata.get("last_message") or "")[:500]
-            preview_at = (
-                message.occurred_at
-                if message is not None
-                else _metadata_time(metadata.get("preview_timestamp"))
-            )
+            msg_occurred_at = getattr(message, "occurred_at", None) if message is not None else None
+            if isinstance(msg_occurred_at, datetime) and msg_occurred_at.tzinfo is None:
+                msg_occurred_at = msg_occurred_at.replace(tzinfo=UTC)
+            conv_last_at = getattr(conversation, "last_message_at", None)
+            if isinstance(conv_last_at, datetime) and conv_last_at.tzinfo is None:
+                conv_last_at = conv_last_at.replace(tzinfo=UTC)
+            if conv_last_at is not None and msg_occurred_at is not None:
+                activity_at = max(conv_last_at, msg_occurred_at)
+            else:
+                activity_at = conv_last_at or msg_occurred_at
             message_metadata = (
                 dict(message.extra_data or {})
-                if message is not None and isinstance(message.extra_data, dict)
+                if message is not None and isinstance(getattr(message, "extra_data", None), dict)
                 else {}
             )
             local_preview_revoked = bool(
                 conversation_provider == "web-local"
                 and message is not None
                 and (
-                    str(message.status or "").strip().lower() == "revoked"
+                    str(getattr(message, "status", "") or "").strip().lower() == "revoked"
                     or str(message_metadata.get("revoked") or "").strip().lower()
                     in {"1", "true"}
                 )
             )
+            msg_preview = _message_preview(message)
+            meta_preview = str(metadata.get("last_message") or "")[:500]
+            meta_preview_at = _metadata_time(metadata.get("preview_timestamp")) or conv_last_at
+            if isinstance(meta_preview_at, datetime) and meta_preview_at.tzinfo is None:
+                meta_preview_at = meta_preview_at.replace(tzinfo=UTC)
+            msg_seq_val = legacy._conversation_sequence_value(
+                message_metadata.get("message_sequence")
+            )
+            meta_seq_val = legacy._conversation_sequence_value(
+                metadata.get("preview_sequence")
+            )
+            use_meta_preview = False
+            if message is None:
+                use_meta_preview = bool(meta_preview)
+            elif not local_preview_revoked and meta_preview:
+                if meta_seq_val > 0 and msg_seq_val > 0 and meta_seq_val != msg_seq_val:
+                    use_meta_preview = meta_seq_val > msg_seq_val
+                elif meta_preview_at is not None and msg_occurred_at is not None:
+                    use_meta_preview = meta_preview_at > msg_occurred_at + timedelta(seconds=1)
+                elif not msg_preview:
+                    use_meta_preview = True
+            if use_meta_preview:
+                preview = meta_preview
+                preview_at = meta_preview_at
+                resolved_sequence = str(
+                    metadata.get("preview_sequence")
+                    or message_metadata.get("message_sequence")
+                    or ""
+                )
+                resolved_preview_authoritative = metadata.get("preview_authoritative") is True
+                resolved_preview_inferred = metadata.get("preview_timestamp_inferred") is True
+                resolved_message_id = str(metadata.get("message_id") or "")
+            else:
+                preview = msg_preview or meta_preview
+                preview_at = msg_occurred_at or meta_preview_at
+                resolved_sequence = str(
+                    message_metadata.get("message_sequence")
+                    or metadata.get("preview_sequence")
+                    or ""
+                )
+                resolved_preview_authoritative = (
+                    message is not None or metadata.get("preview_authoritative") is True
+                )
+                resolved_preview_inferred = (
+                    False
+                    if message is not None
+                    else metadata.get("preview_timestamp_inferred") is True
+                )
+                resolved_message_id = (
+                    str(
+                        getattr(message, "upstream_message_id", None)
+                        or getattr(message, "id", None)
+                        or ""
+                    )
+                    if message is not None
+                    else str(metadata.get("message_id") or "")
+                )
             avatar = str(
                 local_profiles.get(str(conversation.peer_upstream_uid or "").strip(), {}).get("avatar")
                 or metadata.get("avatar")
@@ -737,35 +795,16 @@ def archived_conversations(
                     "profile_resolved": bool(
                         local_profile_name_resolved and local_profile_avatar
                     ),
-                    "message_id": (
-                        str(
-                            getattr(message, "upstream_message_id", None)
-                            or getattr(message, "id", None)
-                            or ""
-                        )
-                        if message is not None
-                        else str(metadata.get("message_id") or "")
-                    ),
+                    "message_id": resolved_message_id,
                     "last_message": preview,
                     "content": preview,
                     "timestamp": activity_at.isoformat() if activity_at is not None else "",
                     "preview_timestamp": preview_at.isoformat() if preview_at is not None else "",
-                    "activity_sequence": str(
-                        message_metadata.get("message_sequence")
-                        or metadata.get("preview_sequence")
-                        or ""
-                    ),
-                    "preview_sequence": str(
-                        message_metadata.get("message_sequence")
-                        or metadata.get("preview_sequence")
-                        or ""
-                    ),
+                    "activity_sequence": resolved_sequence,
+                    "preview_sequence": resolved_sequence,
                     "preview_source": "archive",
-                    "preview_authoritative": message is not None
-                    or metadata.get("preview_authoritative") is True,
-                    "preview_timestamp_inferred": metadata.get(
-                        "preview_timestamp_inferred"
-                    ) is True,
+                    "preview_authoritative": resolved_preview_authoritative,
+                    "preview_timestamp_inferred": resolved_preview_inferred,
                     "unread_count": (
                         0
                         if (

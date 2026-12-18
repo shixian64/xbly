@@ -13,6 +13,7 @@ import time
 import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any, Iterable, Mapping, Optional
 
 from redis import Redis
@@ -3642,39 +3643,103 @@ return 1
                     continue
                 metadata = dict(conversation.extra_data or {})
                 occurred_at = (
-                    message.occurred_at
+                    getattr(message, "occurred_at", None)
                     if message is not None
                     else None
                 )
+                if isinstance(occurred_at, datetime) and occurred_at.tzinfo is None:
+                    occurred_at = occurred_at.replace(tzinfo=UTC)
+                conv_last_at = getattr(conversation, "last_message_at", None)
+                if isinstance(conv_last_at, datetime) and conv_last_at.tzinfo is None:
+                    conv_last_at = conv_last_at.replace(tzinfo=UTC)
                 message_metadata = (
                     dict(message.extra_data or {})
-                    if message is not None and isinstance(message.extra_data, dict)
+                    if message is not None and isinstance(getattr(message, "extra_data", None), dict)
                     else {}
                 )
-                preview = _conversation_message_preview(message) or str(
-                    metadata.get("last_message") or ""
-                )[:500]
-                preview_authoritative = message is not None or metadata.get(
-                    "preview_authoritative"
-                ) is True
-                summaries[peer] = {
-                    "last_message": preview,
-                    "content": preview,
-                    "preview_timestamp": (
+                msg_preview = _conversation_message_preview(message)
+                meta_preview = str(metadata.get("last_message") or "")[:500]
+                raw_meta_ts = str(metadata.get("preview_timestamp") or "").strip()
+                meta_preview_at: datetime | None = None
+                if raw_meta_ts:
+                    try:
+                        num_ts = float(raw_meta_ts)
+                        if abs(num_ts) >= 10**12:
+                            num_ts /= 1000.0
+                        if num_ts > 0:
+                            meta_preview_at = datetime.fromtimestamp(num_ts, tz=UTC)
+                    except (TypeError, ValueError, OverflowError, OSError):
+                        try:
+                            parsed_meta = datetime.fromisoformat(raw_meta_ts.replace("Z", "+00:00"))
+                            meta_preview_at = (
+                                parsed_meta
+                                if parsed_meta.tzinfo is not None
+                                else parsed_meta.replace(tzinfo=UTC)
+                            )
+                        except (TypeError, ValueError, OverflowError):
+                            meta_preview_at = None
+                if meta_preview_at is None:
+                    meta_preview_at = conv_last_at
+                raw_m_seq = str(message_metadata.get("message_sequence") or "").strip()
+                msg_seq_val = int(raw_m_seq) if raw_m_seq.isdigit() and len(raw_m_seq) <= 20 else 0
+                raw_c_seq = str(metadata.get("preview_sequence") or "").strip()
+                meta_seq_val = int(raw_c_seq) if raw_c_seq.isdigit() and len(raw_c_seq) <= 20 else 0
+                use_meta_preview = False
+                if message is None:
+                    use_meta_preview = bool(meta_preview)
+                elif meta_preview:
+                    if meta_seq_val > 0 and msg_seq_val > 0 and meta_seq_val != msg_seq_val:
+                        use_meta_preview = meta_seq_val > msg_seq_val
+                    elif meta_preview_at is not None and occurred_at is not None:
+                        use_meta_preview = meta_preview_at > occurred_at + timedelta(seconds=1)
+                    elif not msg_preview:
+                        use_meta_preview = True
+                if use_meta_preview:
+                    preview = meta_preview
+                    preview_ts_str = (
+                        meta_preview_at.isoformat()
+                        if meta_preview_at is not None
+                        else raw_meta_ts
+                    )
+                    preview_seq_str = str(
+                        metadata.get("preview_sequence")
+                        or message_metadata.get("message_sequence")
+                        or ""
+                    )
+                    preview_authoritative = metadata.get("preview_authoritative") is True
+                    preview_inferred = metadata.get("preview_timestamp_inferred") is True
+                else:
+                    preview = msg_preview or meta_preview
+                    preview_ts_str = (
                         occurred_at.isoformat()
                         if occurred_at is not None
-                        else str(metadata.get("preview_timestamp") or "")
-                    ),
-                    "preview_sequence": str(
+                        else (
+                            meta_preview_at.isoformat()
+                            if meta_preview_at is not None
+                            else raw_meta_ts
+                        )
+                    )
+                    preview_seq_str = str(
                         message_metadata.get("message_sequence")
                         or metadata.get("preview_sequence")
                         or ""
-                    ),
+                    )
+                    preview_authoritative = message is not None or metadata.get(
+                        "preview_authoritative"
+                    ) is True
+                    preview_inferred = (
+                        False
+                        if message is not None
+                        else metadata.get("preview_timestamp_inferred") is True
+                    )
+                summaries[peer] = {
+                    "last_message": preview,
+                    "content": preview,
+                    "preview_timestamp": preview_ts_str,
+                    "preview_sequence": preview_seq_str,
                     "preview_source": "archive",
                     "preview_authoritative": preview_authoritative,
-                    "preview_timestamp_inferred": metadata.get(
-                        "preview_timestamp_inferred"
-                    ) is True,
+                    "preview_timestamp_inferred": preview_inferred,
                     "read_through_at": str(metadata.get("read_through_at") or ""),
                     "read_through_sequence": str(metadata.get("read_through_sequence") or ""),
                     "dismissed_through_at": str(metadata.get("dismissed_through_at") or ""),
@@ -4047,6 +4112,102 @@ return 1
                     query=query,
                     response_data=response_data,
                     digest=digest,
+                )
+        if (
+            method.upper() == "POST"
+            and path
+            in {
+                "/api/im/rest/send",
+                "/api/im/image/send",
+                "/api/im/media/send",
+                "/api/im/sticker/send",
+            }
+            and int(status) == 200
+            and response_data.get("ok") is True
+            and response_data.get("delivery_uncertain") is not True
+        ):
+            provider_tag = str(
+                response_data.get("provider") or response_data.get("source") or ""
+            ).strip().lower()
+            sent_msg_id = str(
+                response_data.get("message_id") or response_data.get("msg_key") or ""
+            ).strip()[:512]
+            sent_peer = str(
+                response_data.get("to")
+                or response_data.get("target_id")
+                or request_data.get("to")
+                or request_data.get("peer")
+                or request_data.get("uid")
+                or ""
+            ).strip()[:128]
+            if (
+                provider_tag in {"jd-chat", "jd_chat"}
+                and sent_msg_id
+                and not sent_msg_id.startswith(("local-", "pending-", "legacy-web-"))
+                and sent_peer
+                and str(identity.upstream_uid or "").strip()
+            ):
+                raw_sent_ts = response_data.get("timestamp")
+                sent_at_iso = utcnow().isoformat()
+                if raw_sent_ts is not None and str(raw_sent_ts).strip():
+                    try:
+                        ts_num = float(str(raw_sent_ts).strip())
+                        if abs(ts_num) >= 10**12:
+                            ts_num /= 1000.0
+                        if ts_num > 0:
+                            sent_at_iso = datetime.fromtimestamp(ts_num, tz=UTC).isoformat()
+                    except (TypeError, ValueError, OverflowError, OSError):
+                        pass
+                sent_kind = str(
+                    response_data.get("kind")
+                    or response_data.get("message_type")
+                    or "text"
+                ).strip()[:64]
+                sent_obj = str(
+                    response_data.get("object_name") or "TIMTextElem"
+                ).strip()[:128]
+                sent_text = (
+                    str(request_data.get("text") or request_data.get("message") or "")[:20000]
+                    if path == "/api/im/rest/send"
+                    else ""
+                )
+                raw_media = response_data.get("media")
+                raw_quote = request_data.get("quote")
+                client_msg_key = str(
+                    response_data.get("client_message_id")
+                    or request_data.get("client_message_id")
+                    or sent_msg_id
+                ).strip()[:512]
+                send_archive_payload: dict[str, Any] = {
+                    "schema_version": 1,
+                    "idempotency_key": f"jd-send:{identity.upstream_uid}:{sent_peer}:{sent_msg_id}"[:256],
+                    "client_message_key": client_msg_key,
+                    "client_message_id": client_msg_key[:160],
+                    "canonical_message_id": sent_msg_id[:128],
+                    "source": "rest",
+                    "direction": "outgoing",
+                    "upstream_message_id": sent_msg_id,
+                    "upstream_message_key": sent_msg_id,
+                    "message_key": sent_msg_id,
+                    "message_sequence": str(response_data.get("sequence") or "").strip()[:80],
+                    "message_random": "",
+                    "peer_uid": sent_peer,
+                    "conversation_id": f"C2C{sent_peer}",
+                    "message_type": sent_kind,
+                    "object_name": sent_obj,
+                    "text": sent_text,
+                    "sent_at": sent_at_iso,
+                    "observed_at": utcnow().isoformat(),
+                    "delivery": "sent",
+                    "revoked": False,
+                    "flash_id": "",
+                    "media": dict(raw_media) if isinstance(raw_media, Mapping) else None,
+                    "quote": dict(raw_quote) if isinstance(raw_quote, Mapping) else None,
+                }
+                self.enqueue_message_archive(
+                    identity=identity,
+                    payload=send_archive_payload,
+                    client_ip=client_ip,
                 )
         social_snapshot_paths = {
             "/api/social/follows",

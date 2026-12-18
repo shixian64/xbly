@@ -1738,5 +1738,168 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         self.assertEqual(payload["items"][0]["message_id"], "msg-21")
 
 
+    def test_archived_conversations_prefers_newer_conversation_metadata_over_stale_archived_message(self):
+        import uuid
+        from contextlib import contextmanager
+        from datetime import UTC, datetime
+        from bbw_web import archive_api, normalize
+
+        norm = normalize.normalize_conversation(
+            {
+                "peer_id": "77",
+                "content": "最新摘要内容",
+                "timestamp": "1800000900000",
+                "sequence": "36475077",
+            }
+        )
+        self.assertEqual(norm["preview_sequence"], "36475077")
+
+        owner_id = uuid.uuid4()
+        conv_newer_meta = SimpleNamespace(
+            id=uuid.uuid4(),
+            owner_user_id=owner_id,
+            provider="tim",
+            upstream_conversation_id="C2C77",
+            peer_upstream_uid="77",
+            kind="direct",
+            title="测试对象",
+            unread_count=0,
+            unread_observed_at=datetime(2026, 12, 18, 11, 10, tzinfo=UTC),
+            last_message_at=datetime(2026, 12, 18, 11, 10, tzinfo=UTC),
+            extra_data={
+                "last_message": "我在手机或列表刚发的最新消息",
+                "preview_timestamp": "2026-12-18T11:10:00+00:00",
+                "preview_sequence": "205",
+                "preview_authoritative": True,
+            },
+        )
+        stale_archived_msg = SimpleNamespace(
+            id=uuid.uuid4(),
+            upstream_message_id="msg-old-200",
+            occurred_at=datetime(2026, 12, 18, 10, 0, tzinfo=UTC),
+            body="一小时前对方的旧归档消息",
+            message_type="text",
+            status="read",
+            extra_data={"message_sequence": "200"},
+        )
+
+        @contextmanager
+        def fake_scope():
+            yield SimpleNamespace()
+
+        req = SimpleNamespace(
+            cookies={archive_api.legacy.COOKIE_NAME: "sid-preview"},
+            app=SimpleNamespace(
+                state=SimpleNamespace(
+                    persistence=SimpleNamespace(
+                        require_identity=lambda _s: SimpleNamespace(user_id=owner_id, upstream_uid="42"),
+                        rate_limit=lambda *_a, **_kw: True,
+                    )
+                )
+            ),
+        )
+        with patch.object(archive_api, "session_scope", fake_scope), patch.object(
+            archive_api,
+            "ConversationRepository",
+            return_value=SimpleNamespace(list_for_owner=lambda *_a, **_kw: [conv_newer_meta]),
+        ), patch.object(
+            archive_api,
+            "MessageRepository",
+            return_value=SimpleNamespace(
+                latest_for_conversations=lambda *_a, **_kw: {conv_newer_meta.id: stale_archived_msg}
+            ),
+        ), patch.object(archive_api, "_local_public_profile_map", return_value={}):
+            payload = archive_api.archived_conversations(req, limit=100)
+
+        self.assertEqual(len(payload["items"]), 1)
+        self.assertEqual(payload["items"][0]["last_message"], "我在手机或列表刚发的最新消息")
+        self.assertEqual(payload["items"][0]["preview_sequence"], "205")
+
+        from bbw_web import persistence as persistence_mod
+
+        with patch.object(persistence_mod, "session_scope", fake_scope), patch.object(
+            persistence_mod,
+            "ConversationRepository",
+            return_value=SimpleNamespace(
+                list_for_peers_with_latest=lambda *_a, **_kw: [(conv_newer_meta, stale_archived_msg)]
+            ),
+        ):
+            summary_map = persistence_mod.RuntimePersistence.conversation_summary_map(
+                SimpleNamespace(),
+                SimpleNamespace(user_id=owner_id),
+                ["77"],
+            )
+        self.assertEqual(summary_map["77"]["last_message"], "我在手机或列表刚发的最新消息")
+        self.assertEqual(summary_map["77"]["preview_sequence"], "205")
+
+    def test_capture_product_response_enqueues_confirmed_jd_send_for_immediate_server_archive(self):
+        import uuid
+        from bbw_web.persistence import RuntimePersistence
+
+        enqueued = []
+        dummy = SimpleNamespace(
+            enqueue_message_archive=lambda **kwargs: enqueued.append(kwargs) or True,
+            _claim_response_digest=lambda *_a, **_kw: False,
+            set_web_presence=lambda *_a, **_kw: None,
+        )
+        identity = SimpleNamespace(
+            user_id=uuid.uuid4(),
+            external_account_id=uuid.uuid4(),
+            upstream_uid="42",
+        )
+
+        # 1) Confirmed 200 JD send -> immediately enqueued for durable PostgreSQL archive
+        RuntimePersistence.capture_product_response(
+            dummy,
+            sid="sid-1",
+            identity=identity,
+            method="POST",
+            path="/api/im/rest/send",
+            query={},
+            request_data={"to": "99", "text": "无痕模式刚发出的消息", "client_message_id": "cmid-1"},
+            response_data={
+                "ok": True,
+                "provider": "jd-chat",
+                "source": "jd_chat",
+                "from": "42",
+                "to": "99",
+                "message_id": "8f4e2a10-1234-4567-89ab-cdef01234567",
+                "msg_key": "8f4e2a10-1234-4567-89ab-cdef01234567",
+                "sequence": "36475100",
+                "timestamp": 1800000900123,
+            },
+            status=200,
+            client_ip="127.0.0.1",
+        )
+        self.assertEqual(len(enqueued), 1)
+        archived_payload = enqueued[0]["payload"]
+        self.assertEqual(archived_payload["direction"], "outgoing")
+        self.assertEqual(archived_payload["peer_uid"], "99")
+        self.assertEqual(archived_payload["upstream_message_id"], "8f4e2a10-1234-4567-89ab-cdef01234567")
+        self.assertEqual(archived_payload["text"], "无痕模式刚发出的消息")
+        self.assertEqual(archived_payload["message_sequence"], "36475100")
+
+        # 2) Indeterminate 202 delivery_uncertain send -> NOT prematurely archived
+        RuntimePersistence.capture_product_response(
+            dummy,
+            sid="sid-1",
+            identity=identity,
+            method="POST",
+            path="/api/im/rest/send",
+            query={},
+            request_data={"to": "99", "text": "待确认消息"},
+            response_data={
+                "ok": True,
+                "delivery_uncertain": True,
+                "provider": "jd-chat",
+                "to": "99",
+                "message_id": "8f4e2a10-9999-4567-89ab-cdef01234567",
+            },
+            status=202,
+            client_ip="127.0.0.1",
+        )
+        self.assertEqual(len(enqueued), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

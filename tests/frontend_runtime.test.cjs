@@ -2225,3 +2225,225 @@ test("dismissed conversations: BroadcastChannel multi-tab sync removes dismissed
   assert.equal(tabB.state.dismissedConversationPeers.has("9"), true);
   assert.equal(tabB.state.dismissedConversationMeta.get("9").seq, 88);
 });
+
+
+test("refresh & incognito cold live replay: older buffered incoming frame does not overwrite newer outgoing conversation preview, while genuine newer message updates it", () => {
+  const h = dismissalRuntimeHarness();
+  vm.runInContext(
+    [
+      "function messagePreview(entry) { return String(entry?.preview || entry?.text || ''); }",
+      "function compareMessageOrder(a, b) { return (Number(a?.sequence || 0) - Number(b?.sequence || 0)) || (Number(a?.timestamp || 0) - Number(b?.timestamp || 0)); }",
+      fn(app, "updateConversationPreviewFromMessages"),
+    ].join("\n"),
+    h.context
+  );
+
+  // Simulate conversation summary right after browser refresh: latest message is user's own reply at t=900s (JD conversations omits sequence)
+  h.state.conversations = [
+    {
+      peer_id: "9",
+      source: "jd_chat",
+      provider: "jd-chat",
+      last_message: "我刚发的最新回复",
+      content: "我刚发的最新回复",
+      timestamp: 1800000900000,
+      preview_timestamp: 1800000900000,
+      activity_sequence: "",
+      preview_sequence: "",
+      unread_count: 0,
+      unread_authoritative: true,
+    },
+  ];
+  h.state.jdLiveCursor = "";
+
+  // Cold /api/im/live?cursor= replays peer's older incoming frame from t=850s (seq=36475056)
+  h.context.applyJdLiveMessages([
+    {
+      id: "msg-in-old",
+      message_id: "msg-in-old",
+      from: "9",
+      to: "42",
+      text: "对方50秒前发的老消息",
+      timestamp: 1800000850000,
+      sequence: 36475056,
+      status: "READ",
+    },
+  ]);
+
+  // Conversation preview and activity_sequence MUST NOT regress to the older incoming frame
+  assert.equal(h.state.conversations[0].last_message, "我刚发的最新回复");
+  assert.equal(h.state.conversations[0].activity_sequence, "");
+  assert.equal(h.state.imMessages.length, 1);
+  assert.equal(h.state.imMessages[0]._unloadedLiveBuffer, true);
+
+  // Genuine newer live message at t=950s (seq=36475090) DOES advance preview immediately
+  h.state.jdLiveCursor = "epochA:1";
+  h.context.applyJdLiveMessages([
+    {
+      id: "msg-in-new",
+      message_id: "msg-in-new",
+      from: "9",
+      to: "42",
+      text: "对方刚发来的真正新消息",
+      timestamp: 1800000950000,
+      sequence: 36475090,
+      status: "DELIVERED",
+    },
+  ]);
+  assert.equal(h.state.conversations[0].last_message, "对方刚发来的真正新消息");
+  assert.equal(h.state.conversations[0].activity_sequence, "36475090");
+  assert.equal(h.state.conversations[0].unread_count, 1);
+});
+
+test("clicking into conversation after cold live replay: holds partial peer-only buffer while loading and renders full two-sided archive immediately before slow upstream finishes", async () => {
+  const slowUpstream = deferred();
+  const fastArchive = deferred();
+  let renderedLogs = [];
+
+  const state = {
+    authenticated: true,
+    sessionGeneration: 1,
+    user: { uid: "42" },
+    activePeer: "9",
+    imMode: "rest",
+    conversationAuthorityProvider: "jd-chat",
+    jdLiveConnected: true,
+    conversations: [{ peer_id: "9", last_message: "我的回复", unread_count: 0 }],
+    imMessages: [
+      {
+        id: "m-peer-1",
+        peer: "9",
+        type: "other",
+        direction: "in",
+        text: "对方的缓冲消息",
+        timestamp: 1800000850000,
+        sequence: "100",
+        _unloadedLiveBuffer: true,
+      },
+    ],
+    imMessageLoadingPeers: new Set(),
+    imMessageLoadingPromises: new Map(),
+    imMessageLoadedPeers: new Set(),
+    imArchiveLoadedPeers: new Set(),
+    imArchiveLoadedAt: new Map(),
+    imMessageArchiveCursors: new Map(),
+    imMessageUnavailablePeers: new Set(),
+    imHistoryGapPeers: new Set(),
+    imPendingRevocations: new Map(),
+    readConversationSequences: new Map(),
+    conversationReadReportTimers: new Map(),
+  };
+
+  const context = {
+    S: state,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    Promise,
+    api: (url) => {
+      if (url.startsWith("/api/im/messages?")) return slowUpstream.promise;
+      if (url.startsWith("/api/archive/messages?")) return fastArchive.promise;
+      throw new Error(`Unexpected url: ${url}`);
+    },
+    itemsOf: (d) => (Array.isArray(d?.items) ? d.items : []),
+    conversationPeer: (item) => String(item?.peer_id || ""),
+    conversationUnreadCount: (item) => Number(item?.unread_count || 0),
+    timMessageEntry: (item, peer, me) => ({
+      id: String(item.id || ""),
+      peer,
+      type: String(item.from || "") === me ? "mine" : "other",
+      direction: String(item.from || "") === me ? "out" : "in",
+      text: String(item.text || ""),
+      preview: String(item.text || ""),
+      timestamp: Number(item.timestamp || 0),
+      sequence: String(item.sequence || ""),
+      source: String(item.source || "http"),
+    }),
+    peerChatMessageEntries: (peer) =>
+      state.imMessages
+        .filter((e) => e.peer === peer)
+        .sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0)),
+    chatMessageRenderLimit: () => 50,
+    chatHistoryStatusHtml: () => "",
+    chatMessageRowHtml: (e) => `<div data-type="${e.type}">${e.text}</div>`,
+    mergePendingMessageRevocations: (_peer, list) => list,
+    mergePeerMessages: (peer, incoming) => {
+      if (incoming.some((item) => item && !item._unloadedLiveBuffer)) {
+        state.imMessages.forEach((item) => {
+          if (item.peer === peer) delete item._unloadedLiveBuffer;
+        });
+      }
+      const byId = new Map();
+      state.imMessages.filter((m) => m.peer === peer).forEach((m) => byId.set(m.id, m));
+      incoming.forEach((m) => byId.set(m.id, { ...(byId.get(m.id) || {}), ...m }));
+      const others = state.imMessages.filter((m) => m.peer !== peer);
+      state.imMessages = [...others, ...byId.values()];
+      return true;
+    },
+    messageIdentityKey: (e) => e.id,
+    archiveRemoteUrl: () => "",
+    archiveMessageBestEffort: () => {},
+    refreshChatLog: () => {
+      renderedLogs.push(context.chatLogHtml());
+    },
+    refreshMessageConversationRegion: () => {},
+    updateImConnectionStatus: () => {},
+    scheduleSdkMessageReadReceipts: () => {},
+    scheduleChatAssistRefresh: () => {},
+    latestLoadedPeerMessageSequence: () => 101,
+    latestLoadedPeerMessageTimestamp: () => 1800000900000,
+    isVisibleActiveConversation: () => true,
+    activeConversation: () => state.conversations[0],
+    markConversationRead: () => {},
+    advanceConversationReadWatermark: () => {},
+  };
+
+  vm.createContext(context);
+  vm.runInContext([fn(app, "chatLogHtml"), fn(app, "loadConversationMessages")].join("\n"), context);
+
+  const loadTask = context.loadConversationMessages("9", { force: true });
+
+  // 1) Immediately on click (0ms): shows loading placeholder instead of partial peer-only bubble!
+  assert.equal(renderedLogs.length, 1);
+  assert.match(renderedLogs[0], /正在加载聊天记录/);
+  assert.doesNotMatch(renderedLogs[0], /对方的缓冲消息/);
+
+  // 2) At 25ms: fast local PostgreSQL archive resolves with BOTH peer's message AND user's own message while upstream is still pending!
+  fastArchive.resolve({
+    ok: true,
+    data: {
+      ok: true,
+      items: [
+        { id: "m-peer-1", from: "9", to: "42", text: "对方的缓冲消息", timestamp: 1800000850000, sequence: "100" },
+        { id: "m-mine-2", from: "42", to: "9", text: "我自己的回复消息", timestamp: 1800000900000, sequence: "101" },
+      ],
+    },
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Both peer's message AND user's own message render together BEFORE slowUpstream resolves!
+  assert.equal(renderedLogs.length, 2);
+  assert.match(renderedLogs[1], /对方的缓冲消息/);
+  assert.match(renderedLogs[1], /我自己的回复消息/);
+
+  // 3) At 1200ms: slow upstream resolves cleanly
+  slowUpstream.resolve({
+    ok: true,
+    data: {
+      ok: true,
+      items: [
+        { id: "m-peer-1", from: "9", to: "42", text: "对方的缓冲消息", timestamp: 1800000850000, sequence: "100" },
+        { id: "m-mine-2", from: "42", to: "9", text: "我自己的回复消息", timestamp: 1800000900000, sequence: "101" },
+      ],
+    },
+  });
+  assert.equal(await loadTask, true);
+  assert.equal(state.imMessageLoadedPeers.has("9"), true);
+});

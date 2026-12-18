@@ -1204,7 +1204,7 @@ def normalize_conversation(item: Any) -> Optional[Dict[str, Any]]:
             None,
         ),
         "preview_timestamp": explicit_preview_timestamp,
-        "preview_sequence": preview_sequence,
+        "preview_sequence": preview_sequence or (activity_sequence if content else ""),
         "preview_source": str(_first(d, ["previewSource", "preview_source"], "")),
         "preview_authoritative": _first(
             d,
