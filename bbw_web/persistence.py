@@ -3677,6 +3677,11 @@ return 1
                     ) is True,
                     "read_through_at": str(metadata.get("read_through_at") or ""),
                     "read_through_sequence": str(metadata.get("read_through_sequence") or ""),
+                    "dismissed_through_at": str(metadata.get("dismissed_through_at") or ""),
+                    "dismissed_through_sequence": str(
+                        metadata.get("dismissed_through_sequence") or ""
+                    ),
+                    "dismissed_message_id": str(metadata.get("dismissed_message_id") or ""),
                 }
             return summaries
 
@@ -3731,6 +3736,60 @@ return 1
             return {}
         with session_scope() as db:
             return ConversationRepository(db).read_sequence_watermarks_for_peers(
+                identity.user_id,
+                targets,
+            )
+
+    def mark_conversations_dismissed(
+        self,
+        identity: UserIdentity,
+        dismissals: Mapping[str, Mapping[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        if not isinstance(dismissals, Mapping) or not dismissals:
+            return {}
+        with session_scope() as db:
+            return ConversationRepository(db).mark_peers_dismissed(
+                identity.user_id,
+                dismissals,
+                observed_at=utcnow(),
+            )
+
+    def clear_conversations_dismissed(
+        self,
+        identity: UserIdentity,
+        peers: list[str],
+    ) -> int:
+        targets = list(
+            dict.fromkeys(
+                str(peer or "").strip()
+                for peer in peers
+                if str(peer or "").strip()
+            )
+        )[:100]
+        if not targets:
+            return 0
+        with session_scope() as db:
+            return ConversationRepository(db).clear_peers_dismissed(
+                identity.user_id,
+                targets,
+            )
+
+    def conversation_dismissed_watermarks(
+        self,
+        identity: UserIdentity,
+        peers: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        targets = list(
+            dict.fromkeys(
+                str(peer or "").strip()
+                for peer in peers
+                if str(peer or "").strip()
+            )
+        )[:500]
+        if not targets:
+            return {}
+        with session_scope() as db:
+            return ConversationRepository(db).dismissed_watermarks_for_peers(
                 identity.user_id,
                 targets,
             )

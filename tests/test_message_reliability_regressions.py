@@ -1437,5 +1437,306 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         self.assertEqual(ph.result[0], 200)
         self.assertEqual(ph.result[1]["im_authority_provider"], "jd-chat")
 
+    def test_dismissed_conversations_endpoint_and_list_filtering_resist_timestamp_jitter_and_resurface_on_new_sequence(self):
+        from bbw_web import bff_server, store
+
+        web_user = SimpleNamespace(
+            authentication_source="web-session",
+            native=SimpleNamespace(jd_chat=None),
+            app=SimpleNamespace(session=SimpleNamespace(uid="42")),
+            friend_message_peers={"99", "100"},
+            match_message_peers=set(),
+            conversation_message_peers={"99", "100"},
+            blocked_message_peers=set(),
+            blocked_by_message_peers=set(),
+            peer_request_gate=store.PeerRequestGate(),
+        )
+
+        class PostHarness:
+            path = "/api/im/conversations/dismiss"
+            headers = {"Content-Type": "application/json"}
+
+            def __init__(self, body_dict):
+                self._body = body_dict
+                self.result = None
+                self._held_peer_lock = None
+                self._held_user_lock = None
+
+            def _check_api_origin(self):
+                return True
+
+            def sid(self):
+                return "sid-dismiss"
+
+            def user(self, _sid):
+                return web_user
+
+            def body(self):
+                return dict(self._body)
+
+            def ok(self, payload, status=200, **_kwargs):
+                self.result = (status, payload)
+                return self.result
+
+        prev_store = bff_server.STORE
+        bff_server.STORE = SimpleNamespace()
+        try:
+            ph = PostHarness(
+                {
+                    "items": [
+                        {
+                            "peer": "99",
+                            "timestamp": 1800000000000,
+                            "sequence": 500,
+                            "message_id": "m-500",
+                        },
+                        {
+                            "peer": "100",
+                            "timestamp": 1800000100000,
+                            "sequence": 0,
+                            "message_id": "",
+                        },
+                    ]
+                }
+            )
+            bff_server.Handler.do_POST(ph)
+            if ph._held_peer_lock is not None:
+                ph._held_peer_lock.release()
+            self.assertEqual(ph.result[0], 200)
+            self.assertTrue(ph.result[1]["ok"])
+            self.assertEqual(web_user.jd_dismissed_peers["99"]["sequence"], 500)
+
+            candidates = [
+                {
+                    "peer_id": "99",
+                    "timestamp": 1800000000000 + 165000,
+                    "activity_sequence": "500",
+                    "message_id": "m-500",
+                },
+                {
+                    "peer_id": "100",
+                    "timestamp": 1800000100745,
+                    "activity_sequence": "",
+                    "message_id": "m-legacy",
+                },
+                {
+                    "peer_id": "101",
+                    "timestamp": 1800000050000,
+                    "activity_sequence": "10",
+                    "message_id": "m-10",
+                },
+            ]
+            visible, changed = bff_server._filter_dismissed_conversation_items(
+                candidates,
+                web_user.jd_dismissed_peers,
+            )
+            self.assertTrue(changed)
+            self.assertEqual([item["peer_id"] for item in visible], ["101"])
+
+            # Sequence 501 (newer message) resurfaces peer 99 even if peer clock is slow
+            newer_candidates = [
+                {
+                    "peer_id": "99",
+                    "timestamp": 1800000000000 - 45000,
+                    "activity_sequence": "501",
+                    "message_id": "m-501",
+                }
+            ]
+            visible_after_new, changed_after_new = bff_server._filter_dismissed_conversation_items(
+                newer_candidates,
+                web_user.jd_dismissed_peers,
+            )
+            self.assertFalse(changed_after_new)
+            self.assertEqual([item["peer_id"] for item in visible_after_new], ["99"])
+
+            # Explicit restore clears session dismissal state
+            restore_ph = PostHarness({"peer": "99", "restore": True})
+            bff_server.Handler.do_POST(restore_ph)
+            if restore_ph._held_peer_lock is not None:
+                restore_ph._held_peer_lock.release()
+            self.assertEqual(restore_ph.result[0], 200)
+            self.assertNotIn("99", web_user.jd_dismissed_peers)
+        finally:
+            bff_server.STORE = prev_store
+
+    def test_jd_live_archives_all_frames_but_suppresses_pre_dismissal_replay_frames(self):
+        import threading
+        from bbw_web import jd_live
+
+        archived_batches = []
+        raw_frames = [
+            {
+                "id": "m-500",
+                "fromUserId": "99",
+                "toUserId": "42",
+                "content": "删除前的旧缓冲消息",
+                "type": "TEXT",
+                "status": "DELIVERED",
+                "seq": 500,
+                "createdAt": 1800000000417,
+            },
+            {
+                "id": "m-501",
+                "fromUserId": "99",
+                "toUserId": "42",
+                "content": "删除后的全新消息",
+                "type": "TEXT",
+                "status": "DELIVERED",
+                "seq": 501,
+                "createdAt": 1800000010000,
+            },
+        ]
+
+        jd_client = SimpleNamespace(
+            poll_live=lambda cursor, limit=50: {
+                "items": list(raw_frames),
+                "cursor": "0123456789abcdef0123456789abcdef:2",
+                "connected": True,
+                "gap": False,
+                "has_more": False,
+            },
+            poll_live_controls=lambda cursor, limit=50: {"items": [], "cursor": ""},
+        )
+        web_user = SimpleNamespace(
+            lock=threading.RLock(),
+            app=SimpleNamespace(session=SimpleNamespace(uid="42")),
+            native=SimpleNamespace(jd_chat=jd_client),
+            jd_dismissed_peers={},
+        )
+        identity = SimpleNamespace(
+            user_id="user-uuid-42",
+            external_account_id="ext-42",
+            upstream_uid="42",
+        )
+
+        class FakePersistence:
+            def trusted_message_block_snapshot(self, _id):
+                return {"blacklist": [], "blacklisted_by": []}
+
+            def can_message_peer(self, _id, _peer):
+                return True
+
+            def archive_jd_live_messages(self, _id, envelopes):
+                archived_batches.append(envelopes)
+                return {"ok": True}
+
+            def conversation_dismissed_watermarks(self, _id, _peers):
+                return {
+                    "99": {
+                        "timestamp": "2027-01-15T08:00:00+00:00",
+                        "sequence": 500,
+                        "message_id": "m-500",
+                    }
+                }
+
+        status_code, payload = jd_live.live_messages(
+            user=web_user,
+            identity=identity,
+            persistence=FakePersistence(),
+            cursor="",
+        )
+        self.assertEqual(status_code, 200)
+        self.assertEqual(len(archived_batches), 1)
+        # Both frames were archived durably to PostgreSQL...
+        self.assertEqual(len(archived_batches[0][0]["response_data"]["items"]), 2)
+        # ...but only sequence 501 (> dismissed sequence 500) is replayed to the browser live feed
+        self.assertEqual([item["id"] for item in payload["items"]], ["m-501"])
+
+
+    def test_archived_conversations_filters_dismissed_peers_and_surfaces_newer_sequence(self):
+        import uuid
+        from contextlib import contextmanager
+        from datetime import UTC, datetime
+        from bbw_web import archive_api
+
+        owner_id = uuid.uuid4()
+        conv_hidden = SimpleNamespace(
+            id=uuid.uuid4(),
+            owner_user_id=owner_id,
+            provider="tim",
+            upstream_conversation_id="C2C88",
+            peer_upstream_uid="88",
+            kind="direct",
+            title="已删会话",
+            unread_count=0,
+            unread_observed_at=datetime(2026, 12, 18, 8, 0, tzinfo=UTC),
+            last_message_at=datetime(2026, 12, 18, 8, 0, tzinfo=UTC),
+            extra_data={
+                "dismissed_through_at": "2026-12-18T08:00:00+00:00",
+                "dismissed_through_sequence": "20",
+                "dismissed_message_id": "msg-20",
+            },
+        )
+        conv_resurfaced = SimpleNamespace(
+            id=uuid.uuid4(),
+            owner_user_id=owner_id,
+            provider="tim",
+            upstream_conversation_id="C2C89",
+            peer_upstream_uid="89",
+            kind="direct",
+            title="新消息会话",
+            unread_count=0,
+            unread_observed_at=datetime(2026, 12, 18, 8, 5, tzinfo=UTC),
+            last_message_at=datetime(2026, 12, 18, 8, 5, tzinfo=UTC),
+            extra_data={
+                "dismissed_through_at": "2026-12-18T08:00:00+00:00",
+                "dismissed_through_sequence": "20",
+                "dismissed_message_id": "msg-20",
+            },
+        )
+        msg_hidden = SimpleNamespace(
+            id=uuid.uuid4(),
+            upstream_message_id="msg-20",
+            occurred_at=datetime(2026, 12, 18, 8, 0, tzinfo=UTC),
+            body="旧消息",
+            message_type="text",
+            status="read",
+            extra_data={"message_sequence": "20"},
+        )
+        msg_resurfaced = SimpleNamespace(
+            id=uuid.uuid4(),
+            upstream_message_id="msg-21",
+            occurred_at=datetime(2026, 12, 18, 8, 5, tzinfo=UTC),
+            body="删除后的新消息",
+            message_type="text",
+            status="sent",
+            extra_data={"message_sequence": "21"},
+        )
+
+        @contextmanager
+        def fake_scope():
+            yield SimpleNamespace()
+
+        req = SimpleNamespace(
+            cookies={archive_api.legacy.COOKIE_NAME: "sid-arch"},
+            app=SimpleNamespace(
+                state=SimpleNamespace(
+                    persistence=SimpleNamespace(
+                        require_identity=lambda _s: SimpleNamespace(user_id=owner_id, upstream_uid="42"),
+                        rate_limit=lambda *_a, **_kw: True,
+                    )
+                )
+            ),
+        )
+        with patch.object(archive_api, "session_scope", fake_scope), patch.object(
+            archive_api,
+            "ConversationRepository",
+            return_value=SimpleNamespace(list_for_owner=lambda *_a, **_kw: [conv_hidden, conv_resurfaced]),
+        ), patch.object(
+            archive_api,
+            "MessageRepository",
+            return_value=SimpleNamespace(
+                latest_for_conversations=lambda *_a, **_kw: {
+                    conv_hidden.id: msg_hidden,
+                    conv_resurfaced.id: msg_resurfaced,
+                }
+            ),
+        ), patch.object(archive_api, "_local_public_profile_map", return_value={}):
+            payload = archive_api.archived_conversations(req, limit=100)
+        self.assertTrue(payload["ok"])
+        self.assertEqual([item["peer_id"] for item in payload["items"]], ["89"])
+        self.assertEqual(payload["items"][0]["message_id"], "msg-21")
+
+
 if __name__ == "__main__":
     unittest.main()

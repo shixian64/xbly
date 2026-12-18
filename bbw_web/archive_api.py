@@ -737,6 +737,15 @@ def archived_conversations(
                     "profile_resolved": bool(
                         local_profile_name_resolved and local_profile_avatar
                     ),
+                    "message_id": (
+                        str(
+                            getattr(message, "upstream_message_id", None)
+                            or getattr(message, "id", None)
+                            or ""
+                        )
+                        if message is not None
+                        else str(metadata.get("message_id") or "")
+                    ),
                     "last_message": preview,
                     "content": preview,
                     "timestamp": activity_at.isoformat() if activity_at is not None else "",
@@ -789,6 +798,11 @@ def archived_conversations(
                     ),
                     "_local_authority": conversation_provider == "web-local",
                     "_local_preview_revoked": local_preview_revoked,
+                    "_dismissed_watermark": {
+                        "timestamp": str(metadata.get("dismissed_through_at") or ""),
+                        "sequence": str(metadata.get("dismissed_through_sequence") or ""),
+                        "message_id": str(metadata.get("dismissed_message_id") or ""),
+                    },
                 }
             )
         merged_by_peer: dict[str, dict[str, Any]] = {}
@@ -811,7 +825,14 @@ def archived_conversations(
                 if previous.get("_local_authority") is True
                 else None
             )
-            merged = {**older, **newest}
+            merged = {
+                **older,
+                **newest,
+                "_dismissed_watermark": legacy._merge_dismissed_watermark_dicts(
+                    older.get("_dismissed_watermark"),
+                    newest.get("_dismissed_watermark"),
+                ),
+            }
             if local_authority is not None:
                 for key in (
                     "unread_count",
@@ -843,8 +864,16 @@ def archived_conversations(
                         merged[key] = local_authority.get(key)
                     merged["_local_preview_revoked"] = True
             merged_by_peer[peer] = merged
+        visible_candidates = [
+            item
+            for item in merged_by_peer.values()
+            if not legacy._is_conversation_item_dismissed(
+                item,
+                item.get("_dismissed_watermark"),
+            )
+        ]
         items = sorted(
-            merged_by_peer.values(),
+            visible_candidates,
             key=lambda item: float(item.get("_activity_sort") or 0),
             reverse=True,
         )[:bounded_limit]
@@ -852,6 +881,7 @@ def archived_conversations(
             item.pop("_activity_sort", None)
             item.pop("_local_authority", None)
             item.pop("_local_preview_revoked", None)
+            item.pop("_dismissed_watermark", None)
     return {"ok": True, "items": items, "list": items, "count": len(items)}
 
 

@@ -281,6 +281,7 @@ const S = {
   conversationPreviewLoadingPeers: new Set(),
   conversationPreviewHydrationPromise: null,
   dismissedConversationPeers: new Map(),
+  dismissedConversationMeta: new Map(),
   dismissedConversationAccount: "",
   conversationDeleteTimers: new Map(),
   conversationSwipeGesture: null,
@@ -3471,41 +3472,66 @@ function dismissedConversationStorageKey(account = messageSyncAccountId()) {
   return normalized ? `bbw:im:dismissed-conversations:${normalized}` : "";
 }
 
+function ensureDismissedConversationMetaMap() {
+  if (!(S.dismissedConversationMeta instanceof Map)) {
+    S.dismissedConversationMeta = new Map();
+  }
+  return S.dismissedConversationMeta;
+}
+
 function persistDismissedConversationPeers() {
-  const key = dismissedConversationStorageKey(S.dismissedConversationAccount);
+  const account = S.dismissedConversationAccount || messageSyncAccountId();
+  if (account && !S.dismissedConversationAccount) {
+    S.dismissedConversationAccount = account;
+  }
+  const key = dismissedConversationStorageKey(account);
   if (!key) return;
   try {
-    localStorage.setItem(
-      key,
-      JSON.stringify([...S.dismissedConversationPeers.entries()].slice(-CONVERSATION_DISMISS_LIMIT))
-    );
+    const metaMap = ensureDismissedConversationMetaMap();
+    const serialized = [...S.dismissedConversationPeers.entries()]
+      .slice(-CONVERSATION_DISMISS_LIMIT)
+      .map(([peer, ts]) => {
+        const meta = metaMap.get(peer);
+        const seq = Math.max(0, Math.trunc(Number(meta?.seq || 0) || 0));
+        const msgId = String(meta?.msgId || "").trim().slice(0, 256);
+        if (seq > 0 || msgId) return [peer, Number(ts || 0), seq, msgId];
+        return [peer, Number(ts || 0)];
+      });
+    localStorage.setItem(key, JSON.stringify(serialized));
   } catch {
     // Private browsing can disable localStorage; the in-memory dismissal still works.
   }
 }
 
-function syncDismissedConversationAccount() {
+function syncDismissedConversationAccount({ forceReload = false } = {}) {
   const account = messageSyncAccountId();
-  if (account === S.dismissedConversationAccount) return;
-  S.conversationDeleteTimers.forEach((timer) => clearTimeout(timer));
-  S.conversationDeleteTimers.clear();
-  S.conversationSwipeGesture = null;
-  clearConversationBatchDeleteConfirmation();
-  S.conversationBatchMode = false;
-  S.selectedConversationPeers.clear();
+  if (!forceReload && account === S.dismissedConversationAccount) return;
+  if (account !== S.dismissedConversationAccount) {
+    S.conversationDeleteTimers.forEach((timer) => clearTimeout(timer));
+    S.conversationDeleteTimers.clear();
+    S.conversationSwipeGesture = null;
+    clearConversationBatchDeleteConfirmation();
+    S.conversationBatchMode = false;
+    S.selectedConversationPeers.clear();
+  }
   S.dismissedConversationPeers.clear();
+  ensureDismissedConversationMetaMap().clear();
   S.dismissedConversationAccount = account;
   const key = dismissedConversationStorageKey(account);
   if (!key) return;
   try {
     const stored = JSON.parse(localStorage.getItem(key) || "[]");
     if (!Array.isArray(stored)) return;
+    const metaMap = ensureDismissedConversationMetaMap();
     stored.slice(-CONVERSATION_DISMISS_LIMIT).forEach((entry) => {
       if (!Array.isArray(entry) || entry.length < 2) return;
       const peer = String(entry[0] || "").trim();
       const hiddenThrough = Number(entry[1]);
+      const seq = Math.max(0, Math.trunc(Number(entry[2] || 0) || 0));
+      const msgId = String(entry[3] || "").trim().slice(0, 256);
       if (peer && Number.isFinite(hiddenThrough) && hiddenThrough >= 0) {
         S.dismissedConversationPeers.set(peer, hiddenThrough);
+        metaMap.set(peer, { ts: hiddenThrough, seq, msgId });
       }
     });
   } catch {
@@ -3513,24 +3539,254 @@ function syncDismissedConversationAccount() {
   }
 }
 
-function dismissConversationPeers(items) {
+function isConversationDismissedForActivity(
+  peer,
+  { timestamp = 0, sequence = 0, messageId = "" } = {}
+) {
+  const target = String(peer || "").trim();
+  if (!target || !S.dismissedConversationPeers?.has?.(target)) return false;
+  const hiddenThrough = Math.max(0, Number(S.dismissedConversationPeers.get(target) || 0));
+  const metaMap = ensureDismissedConversationMetaMap();
+  const meta = metaMap.get(target) || null;
+  const hiddenSeq = Math.max(0, Number(meta?.seq || 0) || 0);
+  const hiddenMsgId = String(meta?.msgId || "").trim();
+  const itemSeq =
+    typeof conversationSequenceValue === "function"
+      ? conversationSequenceValue(sequence)
+      : Math.max(0, Math.trunc(Number(sequence || 0) || 0));
+  const itemTs = Math.max(0, Number(timestamp || 0) || 0);
+  const itemMsgId = String(messageId || "").trim();
+
+  if (hiddenMsgId && itemMsgId && hiddenMsgId === itemMsgId) {
+    if (itemSeq > hiddenSeq || itemTs > hiddenThrough) {
+      const nextTs = Math.max(hiddenThrough, itemTs);
+      S.dismissedConversationPeers.set(target, nextTs);
+      metaMap.set(target, {
+        ts: nextTs,
+        seq: Math.max(hiddenSeq, itemSeq),
+        msgId: hiddenMsgId,
+      });
+    }
+    return true;
+  }
+  if (itemSeq > 0 && hiddenSeq > 0) {
+    return itemSeq <= hiddenSeq;
+  }
+  if (itemTs > 0 && hiddenThrough > 0) {
+    const effectiveHiddenThrough =
+      hiddenThrough % 1000 === 0 ? hiddenThrough + 999 : hiddenThrough;
+    if (itemTs <= effectiveHiddenThrough) {
+      if (hiddenSeq === 0 && itemSeq > 0) {
+        const nextTs = Math.max(hiddenThrough, itemTs);
+        S.dismissedConversationPeers.set(target, nextTs);
+        metaMap.set(target, {
+          ts: nextTs,
+          seq: itemSeq,
+          msgId: hiddenMsgId || itemMsgId.slice(0, 256),
+        });
+      }
+      return true;
+    }
+    return false;
+  }
+  if (itemTs <= 0 && itemSeq <= 0) {
+    return true;
+  }
+  return false;
+}
+
+function reportConversationsDismissedRemote(entries) {
+  if (!S.authenticated || typeof api !== "function" || !Array.isArray(entries) || !entries.length) {
+    return;
+  }
+  const generation = S.sessionGeneration;
+  const payloadItems = entries.slice(0, 100).map((entry) => ({
+    peer: String(entry.peer || "").trim(),
+    timestamp: Math.max(0, Number(entry.timestamp || 0) || 0),
+    sequence: Math.max(0, Math.trunc(Number(entry.sequence || 0) || 0)),
+    message_id: String(entry.messageId || "").trim().slice(0, 256),
+  })).filter((entry) => entry.peer);
+  if (!payloadItems.length) return;
+  void api("/api/im/conversations/dismiss", {
+    method: "POST",
+    body: JSON.stringify({ items: payloadItems }),
+    timeout: 7000,
+  })
+    .then(({ data }) => {
+      if (
+        (typeof isCurrentAuthenticatedSession === "function" &&
+          !isCurrentAuthenticatedSession(generation)) ||
+        !data ||
+        data.ok !== true ||
+        !data.dismissed ||
+        typeof data.dismissed !== "object"
+      ) {
+        return;
+      }
+      const metaMap = ensureDismissedConversationMetaMap();
+      let upgraded = false;
+      Object.entries(data.dismissed).forEach(([peerKey, wm]) => {
+        const p = String(peerKey || "").trim();
+        if (!p || !S.dismissedConversationPeers.has(p) || !wm || typeof wm !== "object") return;
+        const prevTs = Math.max(0, Number(S.dismissedConversationPeers.get(p) || 0));
+        const prevMeta = metaMap.get(p) || { ts: prevTs, seq: 0, msgId: "" };
+        const serverTs =
+          typeof conversationTimestamp === "function"
+            ? conversationTimestamp({ timestamp: wm.timestamp })
+            : 0;
+        const serverSeq =
+          typeof conversationSequenceValue === "function"
+            ? conversationSequenceValue(wm.sequence)
+            : Math.max(0, Math.trunc(Number(wm.sequence || 0) || 0));
+        const serverMid = String(wm.message_id || "").trim().slice(0, 256);
+        const nextTs = Math.max(prevTs, serverTs);
+        const nextSeq = Math.max(Number(prevMeta.seq || 0), serverSeq);
+        const nextMid = serverMid || String(prevMeta.msgId || "");
+        if (
+          nextTs !== prevTs ||
+          nextSeq !== Number(prevMeta.seq || 0) ||
+          nextMid !== String(prevMeta.msgId || "")
+        ) {
+          S.dismissedConversationPeers.set(p, nextTs);
+          metaMap.set(p, { ts: nextTs, seq: nextSeq, msgId: nextMid });
+          upgraded = true;
+        }
+      });
+      if (upgraded) persistDismissedConversationPeers();
+    })
+    .catch(() => {});
+}
+
+function reportConversationRestoredRemote(peer) {
+  const target = String(peer || "").trim();
+  if (!target || !S.authenticated || typeof api !== "function") return;
+  void api("/api/im/conversations/dismiss", {
+    method: "POST",
+    body: JSON.stringify({ peer: target, restore: true }),
+    timeout: 5000,
+  }).catch(() => {});
+}
+
+function applyDismissedConversationEntries(
+  entries,
+  { persist = true, broadcast = false, syncRemote = false } = {}
+) {
+  const metaMap = ensureDismissedConversationMetaMap();
+  const applied = [];
   let changed = false;
-  (Array.isArray(items) ? items : []).forEach((item) => {
-    const peer = conversationPeer(item);
+  (Array.isArray(entries) ? entries : []).forEach((raw) => {
+    const peer = String(raw?.peer || "").trim();
     if (!peer) return;
-    const latest = conversationTimestamp(item);
-    S.dismissedConversationPeers.set(peer, latest > 0 ? latest : Date.now());
-    changed = true;
+    const incomingTs = Math.max(0, Number(raw?.timestamp || 0) || 0);
+    const ts = incomingTs > 0 ? incomingTs : Date.now();
+    const seq =
+      typeof conversationSequenceValue === "function"
+        ? conversationSequenceValue(raw?.sequence)
+        : Math.max(0, Math.trunc(Number(raw?.sequence || 0) || 0));
+    const messageId = String(raw?.messageId || raw?.message_id || "").trim().slice(0, 256);
+    const prevTs = S.dismissedConversationPeers.has(peer)
+      ? Math.max(0, Number(S.dismissedConversationPeers.get(peer) || 0))
+      : -1;
+    const prevMeta = metaMap.get(peer) || { ts: 0, seq: 0, msgId: "" };
+    const nextTs = Math.max(prevTs > 0 ? prevTs : 0, ts);
+    const nextSeq = Math.max(Number(prevMeta.seq || 0), seq);
+    const nextMid =
+      seq >= Number(prevMeta.seq || 0) && messageId
+        ? messageId
+        : String(prevMeta.msgId || messageId || "");
+    if (
+      prevTs < 0 ||
+      nextTs !== prevTs ||
+      nextSeq !== Number(prevMeta.seq || 0) ||
+      nextMid !== String(prevMeta.msgId || "")
+    ) {
+      S.dismissedConversationPeers.set(peer, nextTs);
+      metaMap.set(peer, { ts: nextTs, seq: nextSeq, msgId: nextMid });
+      changed = true;
+    }
+    applied.push({ peer, timestamp: nextTs, sequence: nextSeq, messageId: nextMid });
   });
-  if (changed) persistDismissedConversationPeers();
+  if (changed && persist) persistDismissedConversationPeers();
+  if (changed && broadcast && typeof ensureMessageSyncChannel === "function") {
+    try {
+      ensureMessageSyncChannel()?.postMessage({
+        type: "dismiss-conversations",
+        account: messageSyncAccountId(),
+        entries: applied,
+      });
+    } catch {
+      // Local state is already persisted.
+    }
+  }
+  if (applied.length && syncRemote) {
+    reportConversationsDismissedRemote(applied);
+  }
   return changed;
 }
 
-function restoreDismissedConversationPeer(peer) {
+function dismissConversationPeers(items, { broadcast = true, syncRemote = true } = {}) {
+  const entries = [];
+  (Array.isArray(items) ? items : []).forEach((item) => {
+    const peer = conversationPeer(item);
+    if (!peer) return;
+    const latestTs = Math.max(
+      conversationTimestamp(item),
+      typeof conversationPreviewTimestamp === "function" ? conversationPreviewTimestamp(item) : 0,
+      typeof latestLoadedPeerMessageTimestamp === "function"
+        ? latestLoadedPeerMessageTimestamp(peer)
+        : 0
+    );
+    const latestSeq = Math.max(
+      typeof conversationActivitySequence === "function" ? conversationActivitySequence(item) : 0,
+      typeof conversationPreviewSequence === "function" ? conversationPreviewSequence(item) : 0,
+      typeof latestLoadedPeerMessageSequence === "function"
+        ? latestLoadedPeerMessageSequence(peer)
+        : 0
+    );
+    const messageId = String(
+      item?.message_id || item?.msg_uid || item?.msg_key || ""
+    )
+      .trim()
+      .slice(0, 256);
+    entries.push({
+      peer,
+      timestamp: latestTs > 0 ? latestTs : Date.now(),
+      sequence: latestSeq,
+      messageId,
+    });
+  });
+  return applyDismissedConversationEntries(entries, {
+    persist: true,
+    broadcast,
+    syncRemote,
+  });
+}
+
+function restoreDismissedConversationPeer(
+  peer,
+  { persist = true, broadcast = true, syncRemote = true, forceRemote = false } = {}
+) {
   const target = String(peer || "").trim();
-  if (!target || !S.dismissedConversationPeers.delete(target)) return false;
-  persistDismissedConversationPeers();
-  return true;
+  if (!target) return false;
+  const removedPeer = S.dismissedConversationPeers.delete(target);
+  const removedMeta = Boolean(S.dismissedConversationMeta?.delete?.(target));
+  const changed = removedPeer || removedMeta;
+  if (changed && persist) persistDismissedConversationPeers();
+  if (changed && broadcast && typeof ensureMessageSyncChannel === "function") {
+    try {
+      ensureMessageSyncChannel()?.postMessage({
+        type: "restore-conversation",
+        account: messageSyncAccountId(),
+        peer: target,
+      });
+    } catch {
+      // Best-effort cross-tab restore notification.
+    }
+  }
+  if ((changed || forceRemote) && syncRemote && typeof reportConversationRestoredRemote === "function") {
+    reportConversationRestoredRemote(target);
+  }
+  return changed;
 }
 
 const CONVERSATION_READ_LIMIT = 1000;
@@ -3883,6 +4139,33 @@ function ensureMessageSyncChannel() {
         persist: true,
         broadcast: false,
       });
+      return;
+    }
+    if (payload.type === "dismiss-conversations") {
+      const entries = Array.isArray(payload.entries) ? payload.entries : [];
+      if (!entries.length) return;
+      applyDismissedConversationEntries(entries, {
+        persist: true,
+        broadcast: false,
+        syncRemote: false,
+      });
+      const beforeCount = S.conversations.length;
+      S.conversations = filterDismissedConversations(S.conversations);
+      if (S.conversations.length !== beforeCount) {
+        recalculateUnreadTotal();
+        refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+      }
+      return;
+    }
+    if (payload.type === "restore-conversation") {
+      const restoredPeer = String(payload.peer || "").trim();
+      if (restoredPeer) {
+        restoreDismissedConversationPeer(restoredPeer, {
+          persist: true,
+          broadcast: false,
+          syncRemote: false,
+        });
+      }
       return;
     }
     if (
@@ -4401,6 +4684,32 @@ function applyJdLiveMessages(rows) {
       String(previous.peer || "") === peer && messagesReferToSameMessage(previous, entry)
     );
     const active = isVisibleActiveConversation(peer);
+    const preEntryTimestamp = Number(entry.timestamp || 0);
+    const preEntrySequence =
+      typeof conversationSequenceValue === "function"
+        ? conversationSequenceValue(entry.sequence)
+        : Number(entry.sequence || 0) || 0;
+    const preEntryMessageId = String(
+      entry.id || message?.message_id || message?.id || ""
+    ).trim();
+    const stillDismissedOnLive =
+      !active &&
+      (typeof isConversationDismissedForActivity === "function"
+        ? isConversationDismissedForActivity(peer, {
+            timestamp: preEntryTimestamp,
+            sequence: preEntrySequence,
+            messageId: preEntryMessageId,
+          })
+        : Boolean(
+            S.dismissedConversationPeers?.has?.(peer) &&
+              preEntryTimestamp <= Number(S.dismissedConversationPeers.get(peer) || 0)
+          ));
+    if (stillDismissedOnLive) {
+      if (S.imMessageLoadedPeers?.has?.(peer)) {
+        addImMessage(entry.text, entry.type, peer, entry);
+      }
+      return;
+    }
     const conversation = ensureConversationForPeer(peer);
     const priorTimestamp = conversation ? conversationTimestamp(conversation) : 0;
     const priorUnread = conversation ? conversationUnreadCount(conversation) : 0;
@@ -7239,9 +7548,25 @@ function filterDismissedConversations(items) {
   const visible = items.filter((item) => {
     const peer = conversationPeer(item);
     if (!peer || !S.dismissedConversationPeers.has(peer)) return true;
-    const hiddenThrough = Number(S.dismissedConversationPeers.get(peer) || 0);
-    if (conversationTimestamp(item) <= hiddenThrough) return false;
+    const itemTs = conversationTimestamp(item);
+    const itemSeq =
+      typeof conversationActivitySequence === "function"
+        ? conversationActivitySequence(item)
+        : 0;
+    const itemMsgId = String(
+      item?.message_id || item?.msg_uid || item?.msg_key || ""
+    ).trim();
+    const stillDismissed =
+      typeof isConversationDismissedForActivity === "function"
+        ? isConversationDismissedForActivity(peer, {
+            timestamp: itemTs,
+            sequence: itemSeq,
+            messageId: itemMsgId,
+          })
+        : itemTs <= Number(S.dismissedConversationPeers.get(peer) || 0);
+    if (stillDismissed) return false;
     S.dismissedConversationPeers.delete(peer);
+    S.dismissedConversationMeta?.delete?.(peer);
     storageChanged = true;
     return true;
   });
@@ -13466,9 +13791,13 @@ async function openPrivateConversation(
     finishVoiceRecording(null, true);
     closeFlashViewer();
   }
+  const existedInList = S.conversations.some((item) => conversationPeer(item) === target);
   S.activePeer = target;
   restoreChatComposerDraft(target);
   restoreChatMessageQuote(target);
+  if (!existedInList && typeof reportConversationRestoredRemote === "function") {
+    reportConversationRestoredRemote(target);
+  }
   const conversation = ensureConversationForPeer(target, {
     name,
     avatar,
@@ -22100,6 +22429,24 @@ function attachTimHandlers(chat, TIM, credential) {
       const current = S.conversations.find((item) => conversationPeer(item) === peer);
       const entry = timMessageEntry(message, peer, String(credential.userID));
       if (deferReplayedMessageRevocation(entry)) return;
+      const sdkEntrySeq =
+        typeof conversationSequenceValue === "function"
+          ? conversationSequenceValue(entry.sequence || timMessageSequence(entry))
+          : 0;
+      if (
+        !active &&
+        typeof isConversationDismissedForActivity === "function" &&
+        isConversationDismissedForActivity(peer, {
+          timestamp: messageTimestampMs(entry),
+          sequence: sdkEntrySeq,
+          messageId: String(entry.id || ""),
+        })
+      ) {
+        if (S.imMessageLoadedPeers?.has?.(peer)) {
+          addImMessage(entry.text, entry.type, peer, entry);
+        }
+        return;
+      }
       const preview = messagePreview(entry);
       const sender =
         entry.type !== "mine"
@@ -22161,7 +22508,9 @@ function attachTimHandlers(chat, TIM, credential) {
         invalidateChatAssistSuggestion(peer);
         scheduleChatAssistRefresh(peer, 250);
         if (entry.revoked) updateConversationPreviewFromMessages(peer);
-        else updateConversationActivity(peer, { lastMessage: messagePreview(entry) });
+        else if (S.conversations.some((item) => conversationPeer(item) === peer)) {
+          updateConversationActivity(peer, { lastMessage: messagePreview(entry) });
+        }
         if (peer === String(S.activePeer)) {
           const merged =
             findChatMessageByIdentity(
@@ -23828,9 +24177,13 @@ async function handleAction(action, button) {
     }
     dismissIncomingMessageNotice({ peer: uid });
     S.pendingChatScrollUnread.delete(uid);
+    const existedInList = S.conversations.some((item) => conversationPeer(item) === uid);
     S.activePeer = uid;
     restoreChatComposerDraft(uid);
     restoreChatMessageQuote(uid);
+    if (!existedInList && typeof reportConversationRestoredRemote === "function") {
+      reportConversationRestoredRemote(uid);
+    }
     const requestedName = String(button.dataset.name || "").trim();
     const conversation = ensureConversationForPeer(uid, {
       name: requestedName,
@@ -25720,6 +26073,26 @@ window.addEventListener("storage", (event) => {
         persistRemote: false,
         notify: false,
       }).catch(() => {});
+    }
+    return;
+  }
+  const dismissKey =
+    typeof dismissedConversationStorageKey === "function"
+      ? dismissedConversationStorageKey()
+      : "";
+  if (dismissKey && event.key === dismissKey) {
+    if (typeof syncDismissedConversationAccount === "function") {
+      syncDismissedConversationAccount({ forceReload: true });
+    }
+    if (Array.isArray(S.conversations) && typeof filterDismissedConversations === "function") {
+      const beforeCount = S.conversations.length;
+      S.conversations = filterDismissedConversations(S.conversations);
+      if (S.conversations.length !== beforeCount) {
+        if (typeof recalculateUnreadTotal === "function") recalculateUnreadTotal();
+        if (typeof refreshMessageConversationRegion === "function") {
+          refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+        }
+      }
     }
     return;
   }

@@ -64,7 +64,7 @@ PRESENCE_LOCK_FREE_PATHS = frozenset(
         "/api/match/voice/finish",
     }
 )
-PEER_SCOPED_MUTATION_PATHS = frozenset({"/api/im/read"})
+PEER_SCOPED_MUTATION_PATHS = frozenset({"/api/im/read", "/api/im/conversations/dismiss"})
 
 
 def _is_tim_rest_suspended() -> bool:
@@ -2687,6 +2687,118 @@ def _apply_conversation_read_watermarks(
                 item["unread_count"] = 0
                 changed = True
     return changed
+
+
+def _clear_session_dismissed_peer(user: Any, peer: Any) -> bool:
+    target = str(peer or "").strip()
+    if user is None or not target:
+        return False
+    lock = getattr(user, "lock", None)
+    if lock is not None:
+        with lock:
+            store = getattr(user, "jd_dismissed_peers", None)
+            if isinstance(store, dict) and target in store:
+                store.pop(target, None)
+                return True
+            return False
+    store = getattr(user, "jd_dismissed_peers", None)
+    if isinstance(store, dict) and target in store:
+        store.pop(target, None)
+        return True
+    return False
+
+
+def _merge_dismissed_watermark_dicts(
+    left: Optional[Mapping[str, Any]],
+    right: Optional[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    l_map = left if isinstance(left, Mapping) else {}
+    r_map = right if isinstance(right, Mapping) else {}
+    l_seq = _conversation_sequence_value(
+        l_map.get("sequence") or l_map.get("dismissed_through_sequence")
+    )
+    r_seq = _conversation_sequence_value(
+        r_map.get("sequence") or r_map.get("dismissed_through_sequence")
+    )
+    l_ts_raw = l_map.get("timestamp") or l_map.get("dismissed_through_at")
+    r_ts_raw = r_map.get("timestamp") or r_map.get("dismissed_through_at")
+    l_ts = _conversation_summary_time(l_ts_raw)
+    r_ts = _conversation_summary_time(r_ts_raw)
+    l_mid = str(l_map.get("message_id") or l_map.get("dismissed_message_id") or "").strip()[:256]
+    r_mid = str(r_map.get("message_id") or r_map.get("dismissed_message_id") or "").strip()[:256]
+    best_ts_raw = r_ts_raw if r_ts >= l_ts and r_ts > 0 else (l_ts_raw if l_ts > 0 else "")
+    best_mid = r_mid if (r_seq >= l_seq and r_mid) else (l_mid or r_mid)
+    return {
+        "timestamp": best_ts_raw if best_ts_raw is not None else "",
+        "sequence": max(l_seq, r_seq),
+        "message_id": best_mid,
+    }
+
+
+def _is_conversation_item_dismissed(
+    item: Mapping[str, Any],
+    watermark: Optional[Mapping[str, Any]],
+) -> bool:
+    if not isinstance(item, Mapping) or not isinstance(watermark, Mapping):
+        return False
+    d_seq = _conversation_sequence_value(
+        watermark.get("sequence") or watermark.get("dismissed_through_sequence")
+    )
+    d_time = _conversation_summary_time(
+        watermark.get("timestamp") or watermark.get("dismissed_through_at")
+    )
+    d_mid = str(
+        watermark.get("message_id") or watermark.get("dismissed_message_id") or ""
+    ).strip()
+    if d_seq <= 0 and d_time <= 0 and not d_mid:
+        return False
+    i_mid = str(
+        item.get("message_id")
+        or item.get("msg_uid")
+        or item.get("msg_key")
+        or ""
+    ).strip()
+    if d_mid and i_mid and d_mid == i_mid:
+        return True
+    i_seq = _conversation_sequence_value(
+        item.get("activity_sequence")
+        or item.get("preview_sequence")
+        or item.get("MsgSeq")
+    )
+    if i_seq > 0 and d_seq > 0:
+        return i_seq <= d_seq
+    i_time = _conversation_summary_time(
+        item.get("timestamp") or item.get("preview_timestamp")
+    )
+    if i_time > 0 and d_time > 0:
+        if abs(d_time - round(d_time)) < 1e-6:
+            limit_time = math.floor(d_time) + 0.999999
+        else:
+            limit_time = d_time + 0.001
+        return i_time <= limit_time
+    if i_time <= 0 and i_seq <= 0:
+        return True
+    return False
+
+
+def _filter_dismissed_conversation_items(
+    items: List[Dict[str, Any]],
+    dismissed_watermarks: Optional[Mapping[str, Any]],
+) -> Tuple[List[Dict[str, Any]], bool]:
+    if not isinstance(dismissed_watermarks, Mapping) or not dismissed_watermarks:
+        return items, False
+    filtered: List[Dict[str, Any]] = []
+    changed = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        peer = str(item.get("peer_id") or item.get("conversation_user") or "").strip()
+        wm = dismissed_watermarks.get(peer) if peer else None
+        if peer and isinstance(wm, Mapping) and _is_conversation_item_dismissed(item, wm):
+            changed = True
+            continue
+        filtered.append(item)
+    return filtered, changed
 
 
 def _tim_epoch_sort_value(value: Any) -> float:
@@ -5794,6 +5906,34 @@ class Handler(BaseHTTPRequestHandler):
                 for peer in _message_peer_ids(payload)
                 if peer != str(app.session.uid or "")
             )
+            user_lock = getattr(u, "lock", None)
+            if user_lock is not None:
+                with user_lock:
+                    raw_session_dismissed = getattr(u, "jd_dismissed_peers", None)
+                    session_dismissed = (
+                        dict(raw_session_dismissed)
+                        if isinstance(raw_session_dismissed, Mapping)
+                        else {}
+                    )
+            else:
+                raw_session_dismissed = getattr(u, "jd_dismissed_peers", None)
+                session_dismissed = (
+                    dict(raw_session_dismissed)
+                    if isinstance(raw_session_dismissed, Mapping)
+                    else {}
+                )
+            if session_dismissed and isinstance(payload.get("items"), list):
+                visible_items, dismiss_filtered = _filter_dismissed_conversation_items(
+                    payload["items"],
+                    session_dismissed,
+                )
+                if dismiss_filtered:
+                    payload.update(
+                        items=visible_items,
+                        list=visible_items,
+                        count=len(visible_items),
+                        snapshot_complete=False,
+                    )
             return self.ok(payload)
         if path == "/api/im/messages":
             peer = q("peer") or q("uid") or q("yourid")
@@ -6810,6 +6950,158 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 )
 
+            if path == "/api/im/conversations/dismiss":
+                account_uid = str(app.session.uid or "").strip()
+                if not account_uid:
+                    return self.ok({"ok": False, "error": "当前会话无 uid"}, 400)
+                restore_mode = bool(data.get("restore"))
+                supplied_entries: Dict[str, Dict[str, Any]] = {}
+                raw_items = data.get("items")
+                if isinstance(raw_items, list):
+                    for entry in raw_items[:100]:
+                        if not isinstance(entry, Mapping):
+                            continue
+                        p_uid = str(
+                            entry.get("peer")
+                            or entry.get("peer_id")
+                            or entry.get("uid")
+                            or ""
+                        ).strip()
+                        if (
+                            not p_uid
+                            or len(p_uid) > 128
+                            or p_uid == account_uid
+                            or any(ord(ch) < 33 for ch in p_uid)
+                        ):
+                            continue
+                        supplied_entries[p_uid] = {
+                            "timestamp": entry.get("timestamp"),
+                            "sequence": _conversation_sequence_value(entry.get("sequence")),
+                            "message_id": str(entry.get("message_id") or "").strip()[:256],
+                        }
+                raw_peers = data.get("peers")
+                if isinstance(raw_peers, list):
+                    for raw_peer in raw_peers[:100]:
+                        p_uid = str(raw_peer or "").strip()
+                        if (
+                            not p_uid
+                            or len(p_uid) > 128
+                            or p_uid == account_uid
+                            or any(ord(ch) < 33 for ch in p_uid)
+                        ):
+                            continue
+                        supplied_entries.setdefault(
+                            p_uid,
+                            {
+                                "timestamp": data.get("timestamp"),
+                                "sequence": _conversation_sequence_value(data.get("sequence")),
+                                "message_id": str(data.get("message_id") or "").strip()[:256],
+                            },
+                        )
+                single_peer = str(
+                    data.get("peer") or data.get("uid") or data.get("to") or ""
+                ).strip()
+                if (
+                    single_peer
+                    and len(single_peer) <= 128
+                    and single_peer != account_uid
+                    and not any(ord(ch) < 33 for ch in single_peer)
+                ):
+                    supplied_entries.setdefault(
+                        single_peer,
+                        {
+                            "timestamp": data.get("timestamp"),
+                            "sequence": _conversation_sequence_value(data.get("sequence")),
+                            "message_id": str(data.get("message_id") or "").strip()[:256],
+                        },
+                    )
+                peer_uids = list(supplied_entries.keys())[:100]
+                if not peer_uids:
+                    return self.ok({"ok": False, "error": "缺少聊天对象 UID"}, 400)
+                Handler.acquire_peer_request_gate(self, u, peer_uids)
+                user_lock = getattr(u, "lock", None)
+                if restore_mode:
+                    if user_lock is not None:
+                        with user_lock:
+                            dismiss_store = getattr(u, "jd_dismissed_peers", None)
+                            if isinstance(dismiss_store, dict):
+                                for p_uid in peer_uids:
+                                    dismiss_store.pop(p_uid, None)
+                    else:
+                        dismiss_store = getattr(u, "jd_dismissed_peers", None)
+                        if isinstance(dismiss_store, dict):
+                            for p_uid in peer_uids:
+                                dismiss_store.pop(p_uid, None)
+                    return self.ok(
+                        {
+                            "ok": True,
+                            "action": "restore",
+                            "restored_peers": peer_uids,
+                            "count": len(peer_uids),
+                        }
+                    )
+
+                now_epoch = time.time()
+                resolved_out: Dict[str, Dict[str, Any]] = {}
+
+                def _apply_session_dismiss() -> None:
+                    dismiss_store = getattr(u, "jd_dismissed_peers", None)
+                    if not isinstance(dismiss_store, dict):
+                        dismiss_store = {}
+                        setattr(u, "jd_dismissed_peers", dismiss_store)
+                    seq_store = getattr(u, "jd_read_sequences", None)
+                    if not isinstance(seq_store, dict):
+                        seq_store = {}
+                        setattr(u, "jd_read_sequences", seq_store)
+                    latest_seq_cache = getattr(u, "jd_latest_peer_sequences", None)
+                    latest_map = (
+                        latest_seq_cache if isinstance(latest_seq_cache, Mapping) else {}
+                    )
+                    for p_uid in peer_uids:
+                        raw_entry = supplied_entries[p_uid]
+                        parsed_ts = _conversation_summary_time(raw_entry.get("timestamp"))
+                        has_ts = parsed_ts > 0
+                        eff_ts = parsed_ts if has_ts else now_epoch
+                        eff_seq = _conversation_sequence_value(raw_entry.get("sequence"))
+                        if eff_seq <= 0 and not has_ts:
+                            eff_seq = _conversation_sequence_value(latest_map.get(p_uid))
+                        candidate_wm = {
+                            "timestamp": eff_ts,
+                            "sequence": eff_seq,
+                            "message_id": str(raw_entry.get("message_id") or "").strip()[:256],
+                        }
+                        merged_wm = _merge_dismissed_watermark_dicts(
+                            dismiss_store.get(p_uid),
+                            candidate_wm,
+                        )
+                        merged_ts = _conversation_summary_time(merged_wm.get("timestamp")) or eff_ts
+                        merged_seq = _conversation_sequence_value(merged_wm.get("sequence"))
+                        merged_mid = str(merged_wm.get("message_id") or "").strip()[:256]
+                        stored_wm = {
+                            "timestamp": merged_ts,
+                            "sequence": merged_seq,
+                            "message_id": merged_mid,
+                        }
+                        dismiss_store[p_uid] = stored_wm
+                        if merged_seq > 0:
+                            seq_store[p_uid] = max(int(seq_store.get(p_uid) or 0), merged_seq)
+                        resolved_out[p_uid] = dict(stored_wm)
+
+                if user_lock is not None:
+                    with user_lock:
+                        _apply_session_dismiss()
+                else:
+                    _apply_session_dismiss()
+                return self.ok(
+                    {
+                        "ok": True,
+                        "action": "dismiss",
+                        "dismissed_peers": peer_uids,
+                        "count": len(peer_uids),
+                        "dismissed": resolved_out,
+                    }
+                )
+
             if path == "/api/im/rest/send":
                 message_type = str(
                     data.get("message_type") or data.get("type") or "text"
@@ -6834,6 +7126,7 @@ class Handler(BaseHTTPRequestHandler):
                 capabilities = Handler.web_user_capabilities(self, u)
                 if not Handler.can_message_peer(self, u, to_uid):
                     return Handler.deny_private_message(self, capabilities)
+                _clear_session_dismissed_peer(u, to_uid)
                 quote = normalize_message_quote(data.get("quote"))
                 client_message_id = str(
                     data.get("client_message_id")
@@ -7335,6 +7628,7 @@ class Handler(BaseHTTPRequestHandler):
                     capabilities = Handler.web_user_capabilities(self, u)
                     if not Handler.can_message_peer(self, u, target_id):
                         return Handler.deny_private_message(self, capabilities)
+                    _clear_session_dismissed_peer(u, target_id)
                     uploaded = F.upload_image(app.im, flash_upload.data)
                     try:
                         result = app.im.flash_photo_send(
@@ -7394,6 +7688,7 @@ class Handler(BaseHTTPRequestHandler):
                     capabilities = Handler.web_user_capabilities(self, u)
                     if not Handler.can_message_peer(self, u, to_uid):
                         return Handler.deny_private_message(self, capabilities)
+                    _clear_session_dismissed_peer(u, to_uid)
                     if str(getattr(u, "authentication_source", "") or "") == "local":
                         return self.ok(
                             {
@@ -7750,6 +8045,7 @@ class Handler(BaseHTTPRequestHandler):
                 capabilities = Handler.web_user_capabilities(self, u)
                 if not Handler.can_message_peer(self, u, to_uid):
                     return Handler.deny_private_message(self, capabilities)
+                _clear_session_dismissed_peer(u, to_uid)
                 if str(getattr(u, "authentication_source", "") or "") == "local":
                     return self.ok(
                         {
@@ -7971,6 +8267,7 @@ class Handler(BaseHTTPRequestHandler):
                 capabilities = Handler.web_user_capabilities(self, u)
                 if not Handler.can_message_peer(self, u, to_uid):
                     return Handler.deny_private_message(self, capabilities)
+                _clear_session_dismissed_peer(u, to_uid)
                 raw_url = str(data.get("url") or data.get("data") or "").strip()
                 if raw_url.startswith("/") and not raw_url.startswith("//") and not raw_url.startswith("/static/"):
                     raw_url = "https://oss.banghua.xin" + raw_url

@@ -1943,3 +1943,285 @@ test("JD live: upstream status=READ frames and receiver epoch rotations do not i
   assert.equal(notices.length, 1);
   assert.equal(notices[0].messageId, "m-4");
 });
+
+
+function dismissalRuntimeHarness({ storage = new Map(), apiCalls = [], channelHub = null } = {}) {
+  const localStorageMock = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      if (channelHub) channelHub.add(this);
+    }
+    postMessage(data) {
+      if (!channelHub) return;
+      for (const peerChannel of channelHub) {
+        if (peerChannel !== this && peerChannel.name === this.name && typeof peerChannel.onmessage === "function") {
+          peerChannel.onmessage({ data: JSON.parse(JSON.stringify(data)) });
+        }
+      }
+    }
+    close() {
+      if (channelHub) channelHub.delete(this);
+    }
+  }
+  const state = {
+    authenticated: true,
+    sessionGeneration: 1,
+    user: { uid: "42" },
+    route: "msg",
+    activePeer: "",
+    showAllConversations: false,
+    jdLiveCursor: "",
+    jdLiveEpochRotated: false,
+    conversations: [],
+    imMessages: [],
+    imMessageLoadedPeers: new Set(),
+    dismissedConversationPeers: new Map(),
+    dismissedConversationMeta: new Map(),
+    dismissedConversationAccount: "",
+    conversationDeleteTimers: new Map(),
+    conversationSwipeGesture: null,
+    conversationBatchMode: false,
+    selectedConversationPeers: new Set(),
+    readConversationPeers: new Map(),
+    readConversationSequences: new Map(),
+    messageSyncChannel: null,
+    messageLastSummarySyncAt: 0,
+  };
+  const context = {
+    S: state,
+    CONVERSATION_DISMISS_LIMIT: 500,
+    localStorage: localStorageMock,
+    BroadcastChannel: FakeBroadcastChannel,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    JSON,
+    Promise,
+    clearTimeout,
+    setTimeout,
+    api: async (url, opts = {}) => {
+      const body = opts.body ? JSON.parse(opts.body) : null;
+      apiCalls.push({ url, method: opts.method || "GET", body });
+      return { ok: true, data: { ok: true } };
+    },
+    isCurrentAuthenticatedSession: (gen) => state.authenticated && state.sessionGeneration === gen,
+    messageSyncAccountId: () => String(state.user?.uid || ""),
+    clearConversationBatchDeleteConfirmation: () => {},
+    conversationPeer: (item) => String(item?.peer_id || item?.conversation_user || "").trim(),
+    conversationTimestamp: (item) => {
+      const raw = item?.timestamp ?? 0;
+      const num = Number(raw);
+      if (Number.isFinite(num) && num > 0) return num >= 1e12 ? num : num * 1000;
+      const parsed = Date.parse(String(raw || ""));
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    },
+    conversationPreviewTimestamp: (item) => Number(item?.preview_timestamp || 0) || 0,
+    latestLoadedPeerMessageTimestamp: () => 0,
+    latestLoadedPeerMessageSequence: () => 0,
+    conversationUnreadCount: (item) => Number(item?.unread_count ?? item?.unread ?? 0) || 0,
+    conversationNameIsPlaceholder: (val, peer) => !val || val === `用户 ${peer}`,
+    conversationDisplayName: (item) => String(item?.nickname || ""),
+    validAvatarValue: (val) => String(val || ""),
+    conversationAvatar: (item) => String(item?.avatar || ""),
+    conversationAvatarFallback: (item) => String(item?.avatar_fallback || ""),
+    recalculateUnreadTotal: () => {},
+    refreshMessageConversationRegion: () => {},
+    canStartPrivateChat: () => true,
+    timMessageEntry: (raw, peer, me) => ({
+      ...raw,
+      peer,
+      id: String(raw.message_id || raw.id || ""),
+      text: String(raw.text || ""),
+      preview: String(raw.text || ""),
+      type: String(raw.from || "") === me ? "mine" : "other",
+      timestamp: Number(raw.timestamp || 0),
+      sequence: raw.sequence,
+    }),
+    messagesReferToSameMessage: (a, b) => Boolean(a.id && a.id === b.id),
+    isVisibleActiveConversation: (peer) => peer === state.activePeer,
+    addImMessage: (_t, _ty, peer, entry) => {
+      state.imMessages.push({ ...entry, peer });
+    },
+    updateConversationPreviewFromMessages: (peer) => {
+      const conv = state.conversations.find((c) => String(c.peer_id || "") === peer);
+      const latest = state.imMessages.filter((m) => m.peer === peer).at(-1);
+      if (conv && latest) conv.last_message = latest.text;
+    },
+    invalidateChatAssistSuggestion: () => {},
+    scheduleChatAssistRefresh: () => {},
+    rememberIncomingMessageNotified: () => {},
+    advanceConversationReadWatermark: () => {},
+    forgetConversationReadThrough: () => {},
+    notifyIncomingMessage: () => true,
+    applyConversationSummaries: () => {},
+  };
+  vm.createContext(context);
+  const fnNames = [
+    "dismissedConversationStorageKey",
+    "ensureDismissedConversationMetaMap",
+    "persistDismissedConversationPeers",
+    "syncDismissedConversationAccount",
+    "conversationSequenceValue",
+    "conversationActivitySequence",
+    "conversationPreviewSequence",
+    "isConversationDismissedForActivity",
+    "reportConversationsDismissedRemote",
+    "reportConversationRestoredRemote",
+    "applyDismissedConversationEntries",
+    "dismissConversationPeers",
+    "restoreDismissedConversationPeer",
+    "filterDismissedConversations",
+    "ensureConversationForPeer",
+    "conversationUnreadAuthoritative",
+    "isJdConversationRevisionItem",
+    "applyJdLiveMessages",
+    "ensureMessageSyncChannel",
+  ];
+  vm.runInContext(fnNames.map((name) => fn(app, name)).join("\n"), context);
+  context.syncDismissedConversationAccount();
+  return { context, state, storage, apiCalls };
+}
+
+test("dismissed conversations: JD live replay, millisecond precision mismatch, and peer clock skew do not resurrect deleted items while newer sequence resurfaces", async () => {
+  const sharedStorage = new Map();
+  const apiCalls = [];
+  const h1 = dismissalRuntimeHarness({ storage: sharedStorage, apiCalls });
+
+  // Dismiss peer 9 from an archive summary with second-truncated timestamp & sequence 42
+  h1.context.dismissConversationPeers([
+    {
+      peer_id: "9",
+      timestamp: 1800000500000,
+      activity_sequence: "42",
+      preview_sequence: "42",
+      message_id: "msg-42",
+    },
+  ]);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, "/api/im/conversations/dismiss");
+  assert.deepEqual(apiCalls[0].body, {
+    items: [{ peer: "9", timestamp: 1800000500000, sequence: 42, message_id: "msg-42" }],
+  });
+
+  // Reload into a fresh browser context reading persisted localStorage
+  const h2 = dismissalRuntimeHarness({ storage: sharedStorage, apiCalls });
+  assert.equal(h2.state.dismissedConversationPeers.has("9"), true);
+  assert.equal(h2.state.dismissedConversationMeta.get("9").seq, 42);
+
+  // 1) Slow JD /api/im/conversations returns +417ms precision AND +165s fast peer clock skew for SAME sequence 42
+  const filteredSameSeq = h2.context.filterDismissedConversations([
+    {
+      peer_id: "9",
+      source: "jd_chat",
+      provider: "jd-chat",
+      timestamp: 1800000665417,
+      activity_sequence: "42",
+      message_id: "msg-42",
+    },
+  ]);
+  assert.equal(filteredSameSeq.length, 0);
+  assert.equal(h2.state.dismissedConversationPeers.has("9"), true);
+
+  // 2) /api/im/live cold buffered replay on reload (cursor === "") replays sequence 42
+  h2.context.applyJdLiveMessages([
+    {
+      id: "msg-42",
+      message_id: "msg-42",
+      from: "9",
+      to: "42",
+      text: "历史缓冲重放消息",
+      timestamp: 1800000665417,
+      sequence: 42,
+      status: "DELIVERED",
+    },
+  ]);
+  assert.equal(h2.state.conversations.length, 0);
+  assert.equal(h2.state.dismissedConversationPeers.has("9"), true);
+
+  // 3) Archive stub dismissed without sequence (second-truncated .000) stays dismissed when JD arrives at +723ms
+  h2.context.dismissConversationPeers([
+    {
+      peer_id: "10",
+      timestamp: 1800000800000,
+      activity_sequence: "",
+      message_id: "",
+    },
+  ]);
+  const filteredSubsecond = h2.context.filterDismissedConversations([
+    {
+      peer_id: "10",
+      source: "jd_chat",
+      provider: "jd-chat",
+      timestamp: 1800000800723,
+      activity_sequence: "15",
+      message_id: "msg-15",
+    },
+  ]);
+  assert.equal(filteredSubsecond.length, 0);
+  assert.equal(h2.state.dismissedConversationMeta.get("10").seq, 15);
+
+  // 4) Genuinely newer live message (sequence 43) resurrects peer 9 cleanly
+  h2.state.jdLiveCursor = "epochA:1";
+  h2.context.applyJdLiveMessages([
+    {
+      id: "msg-43",
+      message_id: "msg-43",
+      from: "9",
+      to: "42",
+      text: "删除后真正发来的新消息",
+      timestamp: 1800000900000,
+      sequence: 43,
+      status: "DELIVERED",
+    },
+  ]);
+  assert.equal(h2.state.conversations.length, 1);
+  assert.equal(h2.state.conversations[0].peer_id, "9");
+  assert.equal(h2.state.conversations[0].unread_count, 1);
+  assert.equal(h2.state.dismissedConversationPeers.has("9"), false);
+});
+
+test("dismissed conversations: BroadcastChannel multi-tab sync removes dismissed peer across open tabs immediately", () => {
+  const sharedStorage = new Map();
+  const channelHub = new Set();
+  const tabA = dismissalRuntimeHarness({ storage: sharedStorage, channelHub });
+  const tabB = dismissalRuntimeHarness({ storage: sharedStorage, channelHub });
+  tabA.context.ensureMessageSyncChannel();
+  tabB.context.ensureMessageSyncChannel();
+
+  const conv9 = {
+    peer_id: "9",
+    timestamp: 1800000500417,
+    activity_sequence: "88",
+    message_id: "m-88",
+    unread_count: 0,
+  };
+  const conv11 = {
+    peer_id: "11",
+    timestamp: 1800000400000,
+    activity_sequence: "12",
+    message_id: "m-12",
+    unread_count: 0,
+  };
+  tabA.state.conversations = [{ ...conv9 }, { ...conv11 }];
+  tabB.state.conversations = [{ ...conv9 }, { ...conv11 }];
+
+  tabA.context.dismissConversationPeers([conv9]);
+  assert.deepEqual(
+    tabB.state.conversations.map((item) => item.peer_id),
+    ["11"]
+  );
+  assert.equal(tabB.state.dismissedConversationPeers.has("9"), true);
+  assert.equal(tabB.state.dismissedConversationMeta.get("9").seq, 88);
+});

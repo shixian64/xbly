@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any, Generic, TypeVar
 
 from sqlalchemy import and_, case, delete, func, or_, select, update
@@ -737,6 +738,281 @@ class ConversationRepository(Repository[Conversation]):
             if seq_val > 0:
                 seq_watermarks[peer] = max(seq_watermarks.get(peer, 0), seq_val)
         return seq_watermarks
+
+    @staticmethod
+    def _parse_dismissal_datetime(
+        value: Any,
+        fallback: datetime | None = None,
+    ) -> datetime | None:
+        if isinstance(value, datetime):
+            return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        raw = str(value or "").strip()
+        if not raw:
+            return fallback
+        try:
+            numeric = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+            except (TypeError, ValueError, OverflowError):
+                return fallback
+        if numeric <= 0:
+            return fallback
+        if abs(numeric) >= 10**15:
+            numeric /= 1_000_000
+        elif abs(numeric) >= 10**12:
+            numeric /= 1_000
+        try:
+            return datetime.fromtimestamp(numeric, tz=UTC)
+        except (OSError, OverflowError, ValueError):
+            return fallback
+
+    def mark_peers_dismissed(
+        self,
+        owner_user_id: uuid.UUID,
+        dismissals: Mapping[str, Mapping[str, Any]],
+        *,
+        observed_at: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        if not isinstance(dismissals, Mapping) or not dismissals:
+            return {}
+        normalized_inputs: dict[str, Mapping[str, Any]] = {}
+        for raw_peer, raw_info in dismissals.items():
+            peer = str(raw_peer or "").strip()[:128]
+            if not peer or any(ord(ch) < 33 for ch in peer):
+                continue
+            normalized_inputs[peer] = raw_info if isinstance(raw_info, Mapping) else {}
+            if len(normalized_inputs) >= 100:
+                break
+        if not normalized_inputs:
+            return {}
+        bounded_peers = list(normalized_inputs.keys())
+        now_ts = observed_at or utcnow()
+        if now_ts.tzinfo is None:
+            now_ts = now_ts.replace(tzinfo=UTC)
+
+        existing_by_peer: dict[str, list[Conversation]] = {}
+        if hasattr(self.db, "scalars"):
+            try:
+                existing_rows = list(
+                    self.db.scalars(
+                        select(Conversation).where(
+                            Conversation.owner_user_id == owner_user_id,
+                            Conversation.kind == "direct",
+                            Conversation.peer_upstream_uid.in_(bounded_peers),
+                        )
+                    )
+                )
+                for row in existing_rows:
+                    peer_val = str(row.peer_upstream_uid or "").strip()
+                    if peer_val:
+                        existing_by_peer.setdefault(peer_val, []).append(row)
+            except Exception:
+                existing_by_peer = {}
+
+        resolved: dict[str, dict[str, Any]] = {}
+        for peer in bounded_peers:
+            info = normalized_inputs[peer]
+            supplied_seq = self._positive_sequence_int(info.get("sequence"))
+            supplied_mid = str(info.get("message_id") or "").strip()[:256]
+            raw_ts = info.get("timestamp")
+            parsed_supplied_ts = self._parse_dismissal_datetime(raw_ts, None)
+            has_supplied_ts = parsed_supplied_ts is not None
+            eff_ts = parsed_supplied_ts or now_ts
+            eff_seq = supplied_seq
+            eff_mid = supplied_mid
+
+            for row in existing_by_peer.get(peer, ()):
+                meta = row.extra_data if isinstance(row.extra_data, dict) else {}
+                prev_dismiss_seq = self._positive_sequence_int(
+                    meta.get("dismissed_through_sequence")
+                )
+                prev_dismiss_ts = self._parse_dismissal_datetime(
+                    meta.get("dismissed_through_at"), None
+                )
+                row_preview_seq = self._positive_sequence_int(meta.get("preview_sequence"))
+                row_last_at = row.last_message_at
+                if row_last_at is not None and row_last_at.tzinfo is None:
+                    row_last_at = row_last_at.replace(tzinfo=UTC)
+
+                if prev_dismiss_seq > eff_seq:
+                    eff_seq = prev_dismiss_seq
+                    if not eff_mid:
+                        eff_mid = str(meta.get("dismissed_message_id") or "").strip()[:256]
+                if (
+                    supplied_seq == 0
+                    and row_preview_seq > 0
+                    and (
+                        not has_supplied_ts
+                        or row_last_at is None
+                        or row_last_at <= eff_ts + timedelta(seconds=1)
+                    )
+                ):
+                    eff_seq = max(eff_seq, row_preview_seq)
+                if prev_dismiss_ts is not None and prev_dismiss_ts > eff_ts:
+                    eff_ts = prev_dismiss_ts
+                if not has_supplied_ts and row_last_at is not None and row_last_at > eff_ts:
+                    eff_ts = row_last_at
+                elif (
+                    has_supplied_ts
+                    and supplied_seq > 0
+                    and row_preview_seq == supplied_seq
+                    and row_last_at is not None
+                    and row_last_at > eff_ts
+                ):
+                    eff_ts = row_last_at
+
+            resolved[peer] = {
+                "timestamp": eff_ts.isoformat(),
+                "sequence": eff_seq,
+                "message_id": eff_mid,
+            }
+
+        for peer, wm in resolved.items():
+            patch_obj = func.jsonb_build_object(
+                "dismissed_through_at",
+                wm["timestamp"],
+                "dismissed_through_sequence",
+                str(wm["sequence"]) if wm["sequence"] > 0 else "",
+                "dismissed_message_id",
+                wm["message_id"],
+            )
+            self.db.execute(
+                update(Conversation)
+                .where(
+                    Conversation.owner_user_id == owner_user_id,
+                    Conversation.kind == "direct",
+                    Conversation.peer_upstream_uid == peer,
+                )
+                .values(
+                    unread_count=0,
+                    unread_observed_at=now_ts,
+                    extra_data=Conversation.extra_data.op("||")(patch_obj),
+                    updated_at=func.now(),
+                )
+            )
+
+        missing_peers = [peer for peer in bounded_peers if peer not in existing_by_peer]
+        if missing_peers and hasattr(self.db, "scalars"):
+            try:
+                self.upsert_many(
+                    [
+                        {
+                            "owner_user_id": owner_user_id,
+                            "provider": "tim",
+                            "upstream_conversation_id": f"C2C{peer}",
+                            "peer_upstream_uid": peer,
+                            "kind": "direct",
+                            "title": None,
+                            "unread_count": 0,
+                            "unread_observed_at": now_ts,
+                            "last_message_at": None,
+                            "extra_data": {
+                                "dismissed_through_at": resolved[peer]["timestamp"],
+                                "dismissed_through_sequence": (
+                                    str(resolved[peer]["sequence"])
+                                    if resolved[peer]["sequence"] > 0
+                                    else ""
+                                ),
+                                "dismissed_message_id": resolved[peer]["message_id"],
+                            },
+                        }
+                        for peer in missing_peers
+                    ]
+                )
+            except Exception:
+                pass
+        return resolved
+
+    def clear_peers_dismissed(
+        self,
+        owner_user_id: uuid.UUID,
+        peer_upstream_uids: list[str],
+    ) -> int:
+        peers = list(
+            dict.fromkeys(
+                str(peer or "").strip()[:128]
+                for peer in peer_upstream_uids
+                if str(peer or "").strip()
+            )
+        )[:100]
+        if not peers:
+            return 0
+        result = self.db.execute(
+            update(Conversation)
+            .where(
+                Conversation.owner_user_id == owner_user_id,
+                Conversation.kind == "direct",
+                Conversation.peer_upstream_uid.in_(peers),
+            )
+            .values(
+                extra_data=Conversation.extra_data.op("||")(
+                    func.jsonb_build_object(
+                        "dismissed_through_at",
+                        "",
+                        "dismissed_through_sequence",
+                        "",
+                        "dismissed_message_id",
+                        "",
+                    )
+                ),
+                updated_at=func.now(),
+            )
+        )
+        return int(result.rowcount or 0)
+
+    def dismissed_watermarks_for_peers(
+        self,
+        owner_user_id: uuid.UUID,
+        peer_upstream_uids: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        peers = list(
+            dict.fromkeys(
+                str(peer or "").strip()[:128]
+                for peer in peer_upstream_uids
+                if str(peer or "").strip()
+            )
+        )[:500]
+        if not peers:
+            return {}
+        rows = self.db.scalars(
+            select(Conversation).where(
+                Conversation.owner_user_id == owner_user_id,
+                Conversation.kind == "direct",
+                Conversation.peer_upstream_uid.in_(peers),
+            )
+        )
+        watermarks: dict[str, dict[str, Any]] = {}
+        best_epochs: dict[str, float] = {}
+        for row in rows:
+            peer = str(row.peer_upstream_uid or "").strip()
+            if not peer:
+                continue
+            metadata = row.extra_data if isinstance(row.extra_data, dict) else {}
+            raw_ts = str(metadata.get("dismissed_through_at") or "").strip()
+            parsed_dt = self._parse_dismissal_datetime(raw_ts, None)
+            seq_val = self._positive_sequence_int(metadata.get("dismissed_through_sequence"))
+            msg_id = str(metadata.get("dismissed_message_id") or "").strip()[:256]
+            if parsed_dt is None and seq_val <= 0 and not msg_id:
+                continue
+            current = watermarks.get(peer)
+            if current is None:
+                watermarks[peer] = {
+                    "timestamp": parsed_dt.isoformat() if parsed_dt is not None else "",
+                    "sequence": seq_val,
+                    "message_id": msg_id,
+                }
+                best_epochs[peer] = parsed_dt.timestamp() if parsed_dt is not None else 0.0
+                continue
+            if seq_val >= int(current.get("sequence") or 0):
+                if msg_id:
+                    current["message_id"] = msg_id
+                current["sequence"] = max(int(current.get("sequence") or 0), seq_val)
+            if parsed_dt is not None and parsed_dt.timestamp() >= best_epochs.get(peer, 0.0):
+                best_epochs[peer] = parsed_dt.timestamp()
+                current["timestamp"] = parsed_dt.isoformat()
+        return watermarks
 
 
 class MessageRepository(Repository[Message]):

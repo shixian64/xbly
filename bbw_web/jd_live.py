@@ -83,6 +83,46 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
                 result = persistence.archive_jd_live_messages(identity, envelopes)
                 if result.get('ok') is not True:
                     raise RuntimeError('JD live archive did not commit')
+                try:
+                    live_peers = list(groups.keys())
+                    merged_dismissed = {}
+                    if hasattr(type(persistence), 'conversation_dismissed_watermarks'):
+                        db_dismissed = persistence.conversation_dismissed_watermarks(
+                            identity,
+                            live_peers,
+                        )
+                        if isinstance(db_dismissed, dict):
+                            for d_peer, d_wm in db_dismissed.items():
+                                if isinstance(d_wm, dict):
+                                    merged_dismissed[str(d_peer)] = dict(d_wm)
+                    mem_dismissed = getattr(user, 'jd_dismissed_peers', None)
+                    if isinstance(mem_dismissed, dict):
+                        for d_peer, d_wm in mem_dismissed.items():
+                            if isinstance(d_wm, dict):
+                                merged_dismissed[str(d_peer)] = legacy._merge_dismissed_watermark_dicts(
+                                    merged_dismissed.get(str(d_peer)),
+                                    d_wm,
+                                )
+                    if merged_dismissed:
+                        visible_live_items = []
+                        for item in items:
+                            i_sender = str(item.get('from') or '')
+                            i_recipient = str(item.get('to') or '')
+                            i_peer = i_recipient if i_sender == account else i_sender
+                            wm = merged_dismissed.get(i_peer)
+                            if wm and legacy._is_conversation_item_dismissed(
+                                {
+                                    'message_id': item.get('id') or item.get('message_id') or '',
+                                    'activity_sequence': item.get('sequence') or item.get('msg_sequence') or '',
+                                    'timestamp': item.get('time') or item.get('timestamp') or '',
+                                },
+                                wm,
+                            ):
+                                continue
+                            visible_live_items.append(item)
+                        items = visible_live_items
+                except Exception:
+                    LOGGER.warning('jd live dismiss filter skipped', exc_info=True)
             read_receipt_peers = []
             revoked_messages = []
             next_control_cursor = ''

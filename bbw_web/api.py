@@ -1980,6 +1980,118 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 LOGGER.warning("conversation read watermark persistence skipped", exc_info=True)
 
     if (
+        identity is not None
+        and request.method == "POST"
+        and path == "/api/im/conversations/dismiss"
+        and status < 400
+        and response_data.get("ok") is True
+    ):
+        dismiss_action = str(response_data.get("action") or "dismiss").strip().lower()
+        if dismiss_action == "restore":
+            raw_restored = response_data.get("restored_peers") or []
+            restored_peers = (
+                [
+                    str(peer or "").strip()
+                    for peer in raw_restored[:100]
+                    if str(peer or "").strip()
+                ]
+                if isinstance(raw_restored, list)
+                else []
+            )
+            if restored_peers and hasattr(type(persistence), "clear_conversations_dismissed"):
+                try:
+                    persistence.clear_conversations_dismissed(identity, restored_peers)
+                except Exception:
+                    LOGGER.warning("conversation dismiss clear skipped", exc_info=True)
+        else:
+            raw_dismissed_map = response_data.get("dismissed")
+            dismissals_payload: dict[str, dict[str, Any]] = {}
+            if isinstance(raw_dismissed_map, Mapping):
+                for raw_peer, raw_info in list(raw_dismissed_map.items())[:100]:
+                    p_str = str(raw_peer or "").strip()
+                    if p_str and isinstance(raw_info, Mapping):
+                        dismissals_payload[p_str] = dict(raw_info)
+            if dismissals_payload and hasattr(type(persistence), "mark_conversations_dismissed"):
+                try:
+                    persisted_dismissals = persistence.mark_conversations_dismissed(
+                        identity,
+                        dismissals_payload,
+                    )
+                    if isinstance(persisted_dismissals, Mapping) and persisted_dismissals:
+                        web_user_for_dismiss = (
+                            legacy.STORE.get(sid)
+                            if sid and legacy.STORE is not None
+                            else None
+                        )
+                        if web_user_for_dismiss is not None:
+                            u_lock = getattr(web_user_for_dismiss, "lock", None)
+                            if u_lock is not None:
+                                with u_lock:
+                                    d_store = getattr(
+                                        web_user_for_dismiss, "jd_dismissed_peers", None
+                                    )
+                                    if not isinstance(d_store, dict):
+                                        d_store = {}
+                                        setattr(
+                                            web_user_for_dismiss,
+                                            "jd_dismissed_peers",
+                                            d_store,
+                                        )
+                                    for p_key, p_wm in persisted_dismissals.items():
+                                        d_store[p_key] = legacy._merge_dismissed_watermark_dicts(
+                                            d_store.get(p_key),
+                                            p_wm,
+                                        )
+                        response_data["dismissed"] = {
+                            **dict(raw_dismissed_map if isinstance(raw_dismissed_map, Mapping) else {}),
+                            **dict(persisted_dismissals),
+                        }
+                        response_headers, response_body = _replace_captured_json(
+                            response_headers,
+                            response_data,
+                        )
+                except Exception:
+                    LOGGER.warning("conversation dismiss watermark persistence skipped", exc_info=True)
+
+    if (
+        identity is not None
+        and request.method == "POST"
+        and path
+        in {
+            "/api/im/rest/send",
+            "/api/im/flash/send",
+            "/api/im/image/send",
+            "/api/im/media/send",
+            "/api/im/sticker/send",
+        }
+        and status < 400
+        and response_data.get("ok") is True
+    ):
+        sent_peer = str(
+            (request_json.get("to") if isinstance(request_json, Mapping) else "")
+            or (request_json.get("peer") if isinstance(request_json, Mapping) else "")
+            or (request_json.get("uid") if isinstance(request_json, Mapping) else "")
+            or (request_json.get("targetId") if isinstance(request_json, Mapping) else "")
+            or (request_json.get("target_id") if isinstance(request_json, Mapping) else "")
+            or response_data.get("target_id")
+            or response_data.get("to")
+            or ""
+        ).strip()
+        if sent_peer:
+            web_user_for_send = (
+                legacy.STORE.get(sid) if sid and legacy.STORE is not None else None
+            )
+            if web_user_for_send is not None:
+                legacy._clear_session_dismissed_peer(web_user_for_send, sent_peer)
+            if hasattr(type(persistence), "clear_conversations_dismissed"):
+                try:
+                    persistence.clear_conversations_dismissed(identity, [sent_peer])
+                except Exception:
+                    LOGGER.warning("conversation dismiss clear on send skipped", exc_info=True)
+
+    policy_response_data = response_data
+
+    if (
         request.method == "GET"
         and path == "/api/im/conversations"
         and status < 400
@@ -2025,6 +2137,74 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 activity_since,
             )
             conversations_mutated = True
+        policy_response_data = dict(response_data)
+        if isinstance(response_data.get("items"), list):
+            try:
+                peers_for_dismiss = [
+                    str(item.get("peer_id") or item.get("conversation_user") or "").strip()
+                    for item in response_data["items"]
+                    if isinstance(item, Mapping)
+                ]
+                merged_dismissed: dict[str, dict[str, Any]] = {}
+                if (
+                    identity is not None
+                    and peers_for_dismiss
+                    and hasattr(type(persistence), "conversation_dismissed_watermarks")
+                ):
+                    db_dismissed = persistence.conversation_dismissed_watermarks(
+                        identity,
+                        peers_for_dismiss,
+                    )
+                    if isinstance(db_dismissed, Mapping):
+                        for d_peer, d_wm in db_dismissed.items():
+                            if isinstance(d_wm, Mapping):
+                                merged_dismissed[str(d_peer)] = dict(d_wm)
+                web_user_for_conv = (
+                    legacy.STORE.get(sid) if sid and legacy.STORE is not None else None
+                )
+                if web_user_for_conv is not None:
+                    u_lock = getattr(web_user_for_conv, "lock", None)
+                    if u_lock is not None:
+                        with u_lock:
+                            raw_mem_dismissed = getattr(
+                                web_user_for_conv, "jd_dismissed_peers", None
+                            )
+                            mem_dismissed = (
+                                dict(raw_mem_dismissed)
+                                if isinstance(raw_mem_dismissed, Mapping)
+                                else {}
+                            )
+                    else:
+                        raw_mem_dismissed = getattr(
+                            web_user_for_conv, "jd_dismissed_peers", None
+                        )
+                        mem_dismissed = (
+                            dict(raw_mem_dismissed)
+                            if isinstance(raw_mem_dismissed, Mapping)
+                            else {}
+                        )
+                    for d_peer, d_wm in mem_dismissed.items():
+                        if isinstance(d_wm, Mapping):
+                            merged_dismissed[str(d_peer)] = legacy._merge_dismissed_watermark_dicts(
+                                merged_dismissed.get(str(d_peer)),
+                                d_wm,
+                            )
+                if merged_dismissed:
+                    filtered_items, dismiss_changed = legacy._filter_dismissed_conversation_items(
+                        response_data["items"],
+                        merged_dismissed,
+                    )
+                    if dismiss_changed:
+                        response_data = {
+                            **response_data,
+                            "items": filtered_items,
+                            "list": filtered_items,
+                            "count": len(filtered_items),
+                            "snapshot_complete": False,
+                        }
+                        conversations_mutated = True
+            except Exception:
+                LOGGER.warning("conversation dismiss watermark lookup skipped", exc_info=True)
         if conversations_mutated:
             response_headers, response_body = _replace_captured_json(
                 response_headers,
@@ -2055,7 +2235,11 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 method=request.method,
                 path=path,
                 request_data=request_json,
-                response_data=response_data,
+                response_data=(
+                    policy_response_data
+                    if path == "/api/im/conversations"
+                    else response_data
+                ),
                 status=status,
             )
         except Exception:
