@@ -741,6 +741,11 @@ def archived_conversations(
                     "content": preview,
                     "timestamp": activity_at.isoformat() if activity_at is not None else "",
                     "preview_timestamp": preview_at.isoformat() if preview_at is not None else "",
+                    "activity_sequence": str(
+                        message_metadata.get("message_sequence")
+                        or metadata.get("preview_sequence")
+                        or ""
+                    ),
                     "preview_sequence": str(
                         message_metadata.get("message_sequence")
                         or metadata.get("preview_sequence")
@@ -755,9 +760,12 @@ def archived_conversations(
                     "unread_count": (
                         0
                         if (
-                            (read_through_dt := _metadata_time(metadata.get("read_through_at")))
-                            is not None
-                            and (activity_at is None or activity_at <= read_through_dt)
+                            conversation_provider != "web-local"
+                            or (
+                                (read_through_dt := _metadata_time(metadata.get("read_through_at")))
+                                is not None
+                                and (activity_at is None or activity_at <= read_through_dt)
+                            )
                         )
                         else max(0, int(conversation.unread_count or 0))
                     ),
@@ -766,6 +774,9 @@ def archived_conversations(
                         if (read_through_dt := _metadata_time(metadata.get("read_through_at")))
                         is not None
                         else str(metadata.get("read_through_at") or "")
+                    ),
+                    "read_through_sequence": str(
+                        metadata.get("read_through_sequence") or ""
                     ),
                     "unread_observed_at": (
                         conversation.unread_observed_at.isoformat()

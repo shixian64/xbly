@@ -533,6 +533,17 @@ class ConversationRepository(Repository[Conversation]):
             return []
         return list(self.db.scalars(self._upsert_statement(values)))
 
+    @staticmethod
+    def _positive_sequence_int(value: Any) -> int:
+        raw = str(value or "").strip()
+        if not raw or not raw.isdigit() or len(raw) > 20:
+            return 0
+        try:
+            parsed = int(raw)
+        except (TypeError, ValueError):
+            return 0
+        return parsed if parsed > 0 else 0
+
     def mark_peers_read(
         self,
         owner_user_id: uuid.UUID,
@@ -540,6 +551,7 @@ class ConversationRepository(Repository[Conversation]):
         *,
         observed_at: datetime | None = None,
         read_through_at: datetime | None = None,
+        read_sequences: Mapping[str, Any] | None = None,
     ) -> int:
         peers = list(dict.fromkeys(str(peer or "").strip() for peer in peer_upstream_uids if str(peer or "").strip()))
         if not peers:
@@ -547,6 +559,13 @@ class ConversationRepository(Repository[Conversation]):
         bounded_peers = peers[:100]
         now_ts = observed_at or utcnow()
         watermark_ts = read_through_at or now_ts
+        seq_by_peer: dict[str, int] = {}
+        if isinstance(read_sequences, Mapping):
+            for raw_peer, raw_seq in read_sequences.items():
+                p_key = str(raw_peer or "").strip()
+                seq_val = self._positive_sequence_int(raw_seq)
+                if p_key and seq_val > 0:
+                    seq_by_peer[p_key] = max(seq_by_peer.get(p_key, 0), seq_val)
         existing_peers: set[str] = set()
         if hasattr(self.db, "scalars"):
             try:
@@ -563,6 +582,13 @@ class ConversationRepository(Repository[Conversation]):
                     peer_val = str(row.peer_upstream_uid or "").strip()
                     if peer_val:
                         existing_peers.add(peer_val)
+                        meta = row.extra_data if isinstance(row.extra_data, dict) else {}
+                        row_seq = max(
+                            self._positive_sequence_int(meta.get("read_through_sequence")),
+                            self._positive_sequence_int(meta.get("preview_sequence")),
+                        )
+                        if row_seq > 0:
+                            seq_by_peer[peer_val] = max(seq_by_peer.get(peer_val, 0), row_seq)
                     if row.last_message_at is not None and row.last_message_at > watermark_ts:
                         watermark_ts = row.last_message_at
             except Exception:
@@ -585,6 +611,25 @@ class ConversationRepository(Repository[Conversation]):
             )
         )
         updated_count = int(result.rowcount or 0)
+        for peer_val, seq_val in seq_by_peer.items():
+            if seq_val <= 0 or peer_val not in existing_peers:
+                continue
+            try:
+                self.db.execute(
+                    update(Conversation)
+                    .where(
+                        Conversation.owner_user_id == owner_user_id,
+                        Conversation.kind == "direct",
+                        Conversation.peer_upstream_uid == peer_val,
+                    )
+                    .values(
+                        extra_data=Conversation.extra_data.op("||")(
+                            func.jsonb_build_object("read_through_sequence", str(seq_val))
+                        ),
+                    )
+                )
+            except Exception:
+                pass
         missing_peers = [peer for peer in bounded_peers if peer not in existing_peers]
         if missing_peers and hasattr(self.db, "scalars"):
             try:
@@ -600,7 +645,14 @@ class ConversationRepository(Repository[Conversation]):
                             "unread_count": 0,
                             "unread_observed_at": now_ts,
                             "last_message_at": None,
-                            "extra_data": {"read_through_at": watermark_iso},
+                            "extra_data": (
+                                {
+                                    "read_through_at": watermark_iso,
+                                    "read_through_sequence": str(seq_by_peer[peer]),
+                                }
+                                if seq_by_peer.get(peer, 0) > 0
+                                else {"read_through_at": watermark_iso}
+                            ),
                         }
                         for peer in missing_peers
                     ]
@@ -659,6 +711,32 @@ class ConversationRepository(Repository[Conversation]):
             if prev is None or parsed_ts >= prev[0]:
                 watermarks[peer] = (parsed_ts, raw)
         return {peer: value for peer, (_, value) in watermarks.items()}
+
+    def read_sequence_watermarks_for_peers(
+        self,
+        owner_user_id: uuid.UUID,
+        peer_upstream_uids: list[str],
+    ) -> dict[str, int]:
+        peers = list(dict.fromkeys(str(peer or "").strip() for peer in peer_upstream_uids if str(peer or "").strip()))
+        if not peers:
+            return {}
+        rows = self.db.scalars(
+            select(Conversation).where(
+                Conversation.owner_user_id == owner_user_id,
+                Conversation.kind == "direct",
+                Conversation.peer_upstream_uid.in_(peers[:500]),
+            )
+        )
+        seq_watermarks: dict[str, int] = {}
+        for row in rows:
+            peer = str(row.peer_upstream_uid or "").strip()
+            if not peer:
+                continue
+            metadata = row.extra_data if isinstance(row.extra_data, dict) else {}
+            seq_val = self._positive_sequence_int(metadata.get("read_through_sequence"))
+            if seq_val > 0:
+                seq_watermarks[peer] = max(seq_watermarks.get(peer, 0), seq_val)
+        return seq_watermarks
 
 
 class MessageRepository(Repository[Message]):

@@ -1350,5 +1350,92 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         self.assertEqual(body["groups"][0]["group_name"], "小贝日常")
         self.assertEqual([s["name"] for s in body["groups"][0]["stickers"]], ["早安", "晚安"])
 
+    def test_sequence_read_watermark_suppresses_inflight_jd_unread_without_hiding_newer_slow_clock_messages(self):
+        from bbw_web import bff_server
+
+        stale_fast_clock_item = {
+            "peer_id": "99",
+            "conversation_user": "99",
+            "source": "jd_chat",
+            "provider": "jd-chat",
+            "timestamp": 1800000000000 + 37000,
+            "activity_sequence": "305",
+            "preview_sequence": "305",
+            "unread_count": 3,
+            "unread_authoritative": True,
+        }
+        newer_slow_clock_item = {
+            "peer_id": "100",
+            "conversation_user": "100",
+            "source": "jd_chat",
+            "provider": "jd-chat",
+            "timestamp": 1800000000000 - 165000,
+            "activity_sequence": "306",
+            "preview_sequence": "306",
+            "unread_count": 1,
+            "unread_authoritative": True,
+        }
+        items = [stale_fast_clock_item, newer_slow_clock_item]
+        changed = bff_server._apply_conversation_read_watermarks(
+            items,
+            {"99": "2026-12-18T00:00:00+00:00", "100": "2026-12-18T00:00:00+00:00"},
+            sequence_watermarks={"99": 305, "100": 305},
+        )
+        self.assertTrue(changed)
+        self.assertEqual(items[0]["unread_count"], 0)
+        self.assertEqual(items[0]["read_through_sequence"], "305")
+        self.assertEqual(items[1]["unread_count"], 1)
+        self.assertEqual(items[1]["read_through_sequence"], "305")
+
+    def test_message_policy_exposes_jd_chat_authority_provider(self):
+        from bbw_web import bff_server
+
+        jd_client = SimpleNamespace(conversations=lambda **_kw: None)
+        web_user = SimpleNamespace(
+            authentication_source="web-session",
+            native=SimpleNamespace(jd_chat=jd_client),
+            app=SimpleNamespace(session=SimpleNamespace(uid="42")),
+            match_pool_online_list_enabled=True,
+            nearby_custom_city_enabled=False,
+            blocked_message_peers=set(),
+            blocked_by_message_peers=set(),
+            match_message_peers=set(),
+            friend_message_peers={"99"},
+            conversation_message_peers=set(),
+        )
+
+        class PolicyHarness:
+            path = "/api/im/message-policy"
+
+            def __init__(self):
+                self.result = None
+
+            def _check_api_origin(self):
+                return True
+
+            def sid(self):
+                return "sid"
+
+            def user(self, _sid):
+                return web_user
+
+            def ok(self, payload, status=200, **_kwargs):
+                self.result = (status, payload)
+                return self.result
+
+        prev_store = bff_server.STORE
+        bff_server.STORE = SimpleNamespace()
+        try:
+            with patch.object(bff_server.Handler, "ensure_message_blocks_loaded", return_value=True), patch.object(
+                bff_server.Handler, "message_block_snapshots_fresh", return_value=True
+            ):
+                ph = PolicyHarness()
+                bff_server.Handler.do_GET(ph)
+        finally:
+            bff_server.STORE = prev_store
+
+        self.assertEqual(ph.result[0], 200)
+        self.assertEqual(ph.result[1]["im_authority_provider"], "jd-chat")
+
 if __name__ == "__main__":
     unittest.main()

@@ -1953,8 +1953,29 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
             else []
         )
         if confirmed_peers:
+            req_read_sequences: dict[str, Any] = {}
+            if isinstance(request_json, Mapping):
+                raw_seq_map = request_json.get("read_sequences")
+                if isinstance(raw_seq_map, Mapping):
+                    for k_peer, v_seq in list(raw_seq_map.items())[:100]:
+                        p_str = str(k_peer or "").strip()
+                        if p_str:
+                            req_read_sequences[p_str] = v_seq
+                single_peer = str(
+                    request_json.get("peer") or request_json.get("uid") or request_json.get("to") or ""
+                ).strip()
+                single_seq = request_json.get("read_sequence")
+                if single_peer and single_seq is not None:
+                    req_read_sequences[single_peer] = single_seq
             try:
-                persistence.mark_conversations_read(identity, confirmed_peers)
+                try:
+                    persistence.mark_conversations_read(
+                        identity,
+                        confirmed_peers,
+                        read_sequences=req_read_sequences or None,
+                    )
+                except TypeError:
+                    persistence.mark_conversations_read(identity, confirmed_peers)
             except Exception:
                 LOGGER.warning("conversation read watermark persistence skipped", exc_info=True)
 
@@ -1980,9 +2001,18 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                     identity,
                     peers_for_watermark,
                 )
-                if watermarks and legacy._apply_conversation_read_watermarks(
+                seq_watermarks = (
+                    persistence.conversation_read_sequence_watermarks(
+                        identity,
+                        peers_for_watermark,
+                    )
+                    if hasattr(type(persistence), "conversation_read_sequence_watermarks")
+                    else {}
+                )
+                if (watermarks or seq_watermarks) and legacy._apply_conversation_read_watermarks(
                     response_data["items"],
-                    watermarks,
+                    watermarks or {},
+                    sequence_watermarks=seq_watermarks or None,
                 ):
                     response_data["list"] = response_data["items"]
                     conversations_mutated = True

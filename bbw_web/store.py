@@ -329,12 +329,30 @@ class WebUser:
         label = str(self.label or "")
         if label == raw_phone or (label.isdigit() and len(label) >= 7):
             label = f"{label[:3]}****{label[-4:]}"
+        local_session = str(
+            getattr(self, "authentication_source", "") or ""
+        ) == "local"
+        jd_chat = getattr(getattr(self, "native", None), "jd_chat", None)
+        im_authority_provider = (
+            "jd-chat"
+            if (
+                not local_session
+                and jd_chat is not None
+                and callable(getattr(jd_chat, "conversations", None))
+            )
+            else ""
+        )
         return {
             "label": label,
             "created_at": self.created_at,
             "last_seen": self.last_seen,
             "heartbeat": self.heartbeat.status() if self.heartbeat else {"running": False},
             "capabilities": self.capabilities(),
+            **(
+                {"im_authority_provider": im_authority_provider}
+                if im_authority_provider
+                else {}
+            ),
             "user": {
                 "logged_in": bool(who.get("logged_in")),
                 "uid": str(who.get("uid") or ""),

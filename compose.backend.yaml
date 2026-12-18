@@ -17,8 +17,7 @@ services:
       TZ: ${TZ:-Asia/Shanghai}
       XDG_DATA_HOME: /tmp/caddy-data
       XDG_CONFIG_HOME: /tmp/caddy-config
-      BACKEND_ACTIVE_UPSTREAM: ${BACKEND_ACTIVE_UPSTREAM:-app:8000}
-      BACKEND_STANDBY_UPSTREAM: ${BACKEND_STANDBY_UPSTREAM:-app-green:8000}
+      BACKEND_UPSTREAMS: ${BACKEND_UPSTREAMS:-app:8000}
     volumes:
       - ./docker/Caddyfile.backend:/etc/caddy/Caddyfile:ro
     tmpfs:

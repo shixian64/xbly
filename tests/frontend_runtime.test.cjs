@@ -1609,3 +1609,337 @@ test("oldestPeerMessageSequence, stickerGroupsFromEnvelope, and normalizeMessage
   assert.equal(parsedStickers[0].stickers[0].url, "https://oss.banghua.xin/stickers/wave_thumb.webp");
   assert.equal(parsedStickers[0].stickers[0].data, "https://oss.banghua.xin/stickers/wave.webp");
 });
+
+
+test("setConversationAuthorityProvider strips stale TIM unread red dots and blocks subsequent TIM unread resurrection", () => {
+  let cleanups = 0;
+  let recalcs = 0;
+  let refreshes = 0;
+  const state = {
+    authenticated: true,
+    sessionGeneration: 1,
+    conversationAuthorityProvider: "",
+    imMode: "sdk",
+    imConnected: true,
+    chat: { logout: () => {} },
+    readConversationPeers: new Map(),
+    readConversationSequences: new Map(),
+    conversations: [
+      {
+        peer_id: "1001",
+        source: "tim",
+        provider: "tim",
+        unread_count: 5,
+        unread: 5,
+        unread_observed_at: 1800000000000,
+        unread_authoritative: true,
+      },
+      {
+        peer_id: "1002",
+        source: "jd_chat",
+        provider: "jd-chat",
+        activity_sequence: "410",
+        unread_count: 2,
+        unread: 2,
+        unread_observed_at: 1800000001000,
+        unread_authoritative: true,
+      },
+    ],
+  };
+  const ctx = vm.createContext({
+    S: state,
+    String,
+    Number,
+    Boolean,
+    Math,
+    Array,
+    Promise,
+    isCurrentAuthenticatedSession: (gen) => state.authenticated && gen === state.sessionGeneration,
+    cleanupIM: async () => {
+      cleanups += 1;
+      state.chat = null;
+      state.imMode = "";
+      state.imConnected = false;
+    },
+    recalculateUnreadTotal: () => { recalcs += 1; },
+    refreshMessageConversationRegion: () => { refreshes += 1; },
+    updateImConnectionStatus: () => {},
+    conversationUnreadCount: (item) => Math.max(0, Number(item?.unread_count ?? item?.unread ?? 0) || 0),
+  });
+  for (const name of [
+    "conversationSequenceValue",
+    "conversationActivitySequence",
+    "isJdConversationRevisionItem",
+    "conversationUnreadAuthoritative",
+    "setConversationAuthorityProvider",
+  ]) {
+    vm.runInContext(fn(app, name), ctx);
+  }
+
+  assert.equal(ctx.setConversationAuthorityProvider("jd-chat"), true);
+  assert.equal(state.conversationAuthorityProvider, "jd-chat");
+  assert.equal(state.conversations[0].unread_count, 0);
+  assert.equal(state.conversations[0].unread_authoritative, false);
+  assert.equal(state.conversations[1].unread_count, 2);
+  assert.equal(state.conversations[1].unread_authoritative, true);
+  assert.equal(ctx.conversationUnreadAuthoritative({ source: "tim", unread_authoritative: true }), false);
+  assert.equal(ctx.conversationUnreadAuthoritative({ source: "jd_chat", unread_authoritative: true }), true);
+  assert.equal(cleanups, 1);
+  assert.equal(recalcs, 1);
+  assert.equal(refreshes, 1);
+});
+
+test("notifyIncomingMessage deduplicates by messageId, sequence, and read watermark and persists across reload", () => {
+  const storage = new Map();
+  const localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+  const noticeEl = {
+    innerHTML: "",
+    classes: new Set(["hide"]),
+    classList: {
+      add: (c) => noticeEl.classes.add(c),
+      remove: (c) => noticeEl.classes.delete(c),
+    },
+    replaceChildren: () => { noticeEl.innerHTML = ""; },
+  };
+  const makeState = () => ({
+    authenticated: true,
+    user: { uid: "42" },
+    route: "nearby",
+    activePeer: "",
+    incomingNoticePeer: "",
+    incomingNoticeTimer: null,
+    incomingNotifiedAccount: "",
+    incomingNotifiedWatermarks: new Map(),
+    incomingNotifiedSequences: new Map(),
+    incomingNotifiedMessageIds: new Set(),
+    readConversationPeers: new Map(),
+    readConversationSequences: new Map(),
+    readConversationAccount: "42",
+    conversations: [{ peer_id: "88", nickname: "测试好友" }],
+  });
+
+  const state = makeState();
+  const makeCtx = (s) => {
+    const ctx = vm.createContext({
+      S: s,
+      localStorage,
+      JSON,
+      String,
+      Number,
+      Boolean,
+      Math,
+      Array,
+      Set,
+      Map,
+      Date,
+      INCOMING_NOTIFIED_PEER_LIMIT: 500,
+      INCOMING_NOTIFIED_MESSAGE_ID_LIMIT: 300,
+      CONVERSATION_READ_LIMIT: 1000,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      $: (id) => (id === "message-notice" ? noticeEl : null),
+      esc: (v) => String(v || ""),
+      localizedUiText: (v) => String(v || ""),
+      messageSyncAccountId: () => String(s.user?.uid || ""),
+      isVisibleActiveConversation: (peer) => s.route === "msg" && s.activePeer === String(peer || ""),
+      conversationPeer: (item) => String(item?.peer_id || ""),
+      applyCachedConversationProfile: (item) => item,
+      conversationDisplayName: (item) => String(item?.nickname || "对方"),
+      conversationNameIsPlaceholder: (name, peer) => !name || name === peer,
+    });
+    for (const name of [
+      "conversationSequenceValue",
+      "readConversationStorageKey",
+      "persistReadConversationPeers",
+      "incomingNotifiedStorageKey",
+      "persistIncomingNotifiedState",
+      "syncIncomingNotifiedAccount",
+      "rememberIncomingMessageNotified",
+      "advanceConversationReadWatermark",
+      "dismissIncomingMessageNotice",
+      "notifyIncomingMessage",
+    ]) {
+      vm.runInContext(fn(app, name), ctx);
+    }
+    return ctx;
+  };
+
+  const ctx = makeCtx(state);
+  ctx.syncIncomingNotifiedAccount();
+
+  // First genuine notification at sequence 501 displays banner
+  assert.equal(
+    ctx.notifyIncomingMessage({
+      peer: "88",
+      name: "测试好友",
+      preview: "第一条新消息",
+      timestamp: 1800000100000,
+      sequence: 501,
+      messageId: "msg-501",
+    }),
+    true
+  );
+  assert.equal(noticeEl.classes.has("hide"), false);
+
+  // Duplicate by messageId or equal/older sequence is suppressed
+  assert.equal(
+    ctx.notifyIncomingMessage({
+      peer: "88",
+      name: "测试好友",
+      preview: "第一条新消息",
+      timestamp: 1800000100000,
+      sequence: 501,
+      messageId: "msg-501",
+    }),
+    false
+  );
+  assert.equal(
+    ctx.notifyIncomingMessage({
+      peer: "88",
+      name: "测试好友",
+      preview: "旧消息重放",
+      timestamp: 1800000150000,
+      sequence: 500,
+      messageId: "msg-500",
+    }),
+    false
+  );
+
+  // Message viewed while chat is active advances notified watermark so leaving chat never re-pops it
+  state.route = "msg";
+  state.activePeer = "88";
+  assert.equal(
+    ctx.notifyIncomingMessage({
+      peer: "88",
+      name: "测试好友",
+      preview: "聊天窗口内已看消息",
+      timestamp: 1800000200000,
+      sequence: 502,
+      messageId: "msg-502",
+    }),
+    false
+  );
+  ctx.advanceConversationReadWatermark("88", { timestamp: 1800000200000, sequence: 502 });
+  state.route = "nearby";
+  state.activePeer = "";
+  assert.equal(
+    ctx.notifyIncomingMessage({
+      peer: "88",
+      name: "测试好友",
+      preview: "聊天窗口内已看消息",
+      timestamp: 1800000200000,
+      sequence: 502,
+      messageId: "msg-502-summary",
+    }),
+    false
+  );
+
+  // Reloading browser restores persisted notified & read watermarks and blocks stale re-notification
+  const reloadedState = makeState();
+  reloadedState.readConversationAccount = "";
+  const reloadedCtx = makeCtx(reloadedState);
+  vm.runInContext(fn(app, "syncReadConversationAccount"), reloadedCtx);
+  reloadedCtx.syncReadConversationAccount();
+  reloadedCtx.syncIncomingNotifiedAccount();
+  assert.equal(
+    reloadedCtx.notifyIncomingMessage({
+      peer: "88",
+      name: "测试好友",
+      preview: "刷新后重放已看消息",
+      timestamp: 1800000200000,
+      sequence: 502,
+      messageId: "msg-502",
+    }),
+    false
+  );
+  // Genuinely newer message at sequence 503 still notifies
+  assert.equal(
+    reloadedCtx.notifyIncomingMessage({
+      peer: "88",
+      name: "测试好友",
+      preview: "真正的后续新消息",
+      timestamp: 1800000210000,
+      sequence: 503,
+      messageId: "msg-503",
+    }),
+    true
+  );
+});
+
+test("JD live: upstream status=READ frames and receiver epoch rotations do not increment unread or re-pop banner", async () => {
+  const notices = [];
+  let pollSeq = 0;
+  const responses = [
+    {
+      ok: true,
+      data: {
+        ok: true,
+        provider: "jd-chat",
+        connected: true,
+        cursor: "epochA:1",
+        items: [liveMessage({ id: "m-1", message_id: "m-1", sequence: 700, status: "READ", text: "手机已读" })],
+      },
+    },
+    {
+      ok: true,
+      data: {
+        ok: true,
+        provider: "jd-chat",
+        connected: true,
+        cursor: "epochA:2",
+        items: [liveMessage({ id: "m-2", message_id: "m-2", sequence: 701, status: "READ", text: "手机刚看过的消息" })],
+      },
+    },
+    {
+      ok: true,
+      data: {
+        ok: true,
+        provider: "jd-chat",
+        connected: true,
+        cursor: "epochB:1",
+        items: [liveMessage({ id: "m-3", message_id: "m-3", sequence: 702, status: "DELIVERED", text: "重连换代缓冲帧" })],
+      },
+    },
+    {
+      ok: true,
+      data: {
+        ok: true,
+        provider: "jd-chat",
+        connected: true,
+        cursor: "epochB:2",
+        items: [liveMessage({ id: "m-4", message_id: "m-4", sequence: 703, status: "DELIVERED", text: "换代后实时新消息" })],
+      },
+    },
+  ];
+  const h = jdLiveContext(async () => responses[pollSeq++]);
+  h.context.notifyIncomingMessage = (payload) => {
+    notices.push(payload);
+    return true;
+  };
+  h.state.activePeer = "";
+
+  // Poll 1: initial cursor + status=READ -> unread stays 0, no banner
+  await h.context.pollJdLiveMessages({ force: true });
+  assert.equal(h.state.conversations[0].unread_count, 0);
+  assert.equal(notices.length, 0);
+
+  // Poll 2: established cursor + status=READ -> unread stays 0, no banner
+  await h.context.pollJdLiveMessages({ force: true });
+  assert.equal(h.state.conversations[0].unread_count, 0);
+  assert.equal(notices.length, 0);
+
+  // Poll 3: server receiver rotated epochA -> epochB -> updates unread count without popping stale replay banner
+  await h.context.pollJdLiveMessages({ force: true });
+  assert.equal(h.state.conversations[0].unread_count, 1);
+  assert.equal(notices.length, 0);
+
+  // Poll 4: steady-state live message on epochB -> increments unread and pops banner once
+  await h.context.pollJdLiveMessages({ force: true });
+  assert.equal(h.state.conversations[0].unread_count, 2);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].messageId, "m-4");
+});

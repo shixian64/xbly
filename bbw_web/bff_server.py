@@ -2570,6 +2570,20 @@ def _attach_cached_conversation_summaries(
                 item["preview_timestamp_inferred"] = (
                     cached.get("preview_timestamp_inferred") is True
                 )
+            cached_read_seq = _conversation_sequence_value(
+                cached.get("read_through_sequence")
+            )
+            if cached_read_seq > 0:
+                existing_read_seq = _conversation_sequence_value(
+                    item.get("read_through_sequence")
+                )
+                effective_read_seq = max(existing_read_seq, cached_read_seq)
+                item["read_through_sequence"] = str(effective_read_seq)
+                item_seq = _conversation_sequence_value(
+                    item.get("activity_sequence") or item.get("MsgSeq")
+                )
+                if is_jd_item and item_seq > 0 and item_seq <= effective_read_seq:
+                    item["unread_count"] = 0
             cached_read_through = str(cached.get("read_through_at") or "").strip()
             if cached_read_through:
                 item["read_through_at"] = cached_read_through
@@ -2611,16 +2625,53 @@ def _attach_cached_conversation_summaries(
             )
 
 
+def _user_im_authority_provider(user: Any) -> str:
+    if user is None:
+        return ""
+    if str(getattr(user, "authentication_source", "") or "").strip().lower() == "local":
+        return ""
+    jd_chat = getattr(getattr(user, "native", None), "jd_chat", None)
+    if jd_chat is not None and callable(getattr(jd_chat, "conversations", None)):
+        return "jd-chat"
+    return ""
+
+
 def _apply_conversation_read_watermarks(
     items: List[Dict[str, Any]],
     watermarks: Mapping[str, Any],
+    sequence_watermarks: Optional[Mapping[str, Any]] = None,
 ) -> bool:
     changed = False
+    seq_map = sequence_watermarks if isinstance(sequence_watermarks, Mapping) else {}
     for item in items:
         if not isinstance(item, dict):
             continue
         peer = str(item.get("peer_id") or item.get("conversation_user") or "").strip()
-        raw_watermark = str(watermarks.get(peer) or "").strip() if peer else ""
+        if not peer:
+            continue
+        is_jd_item = (
+            str(item.get("source") or "").strip().lower() == "jd_chat"
+            or str(item.get("provider") or "").strip().lower() == "jd-chat"
+        )
+        raw_seq_watermark = seq_map.get(peer)
+        seq_watermark = _conversation_sequence_value(raw_seq_watermark)
+        if seq_watermark > 0:
+            existing_read_seq = _conversation_sequence_value(
+                item.get("read_through_sequence")
+            )
+            effective_seq = max(existing_read_seq, seq_watermark)
+            effective_seq_str = str(effective_seq)
+            if item.get("read_through_sequence") != effective_seq_str:
+                item["read_through_sequence"] = effective_seq_str
+                changed = True
+            item_seq = _conversation_sequence_value(
+                item.get("activity_sequence") or item.get("MsgSeq")
+            )
+            if is_jd_item and item_seq > 0 and item_seq <= effective_seq:
+                if int(item.get("unread_count") or 0) != 0:
+                    item["unread_count"] = 0
+                    changed = True
+        raw_watermark = str(watermarks.get(peer) or "").strip() if isinstance(watermarks, Mapping) else ""
         if not raw_watermark:
             continue
         watermark_time = _conversation_summary_time(raw_watermark)
@@ -2630,10 +2681,7 @@ def _apply_conversation_read_watermarks(
         if item.get("read_through_at") != raw_watermark:
             item["read_through_at"] = raw_watermark
             changed = True
-        is_jd_authoritative = (
-            str(item.get("source") or "").strip().lower() == "jd_chat"
-            or str(item.get("provider") or "").strip().lower() == "jd-chat"
-        ) and item.get("unread_authoritative") is True
+        is_jd_authoritative = is_jd_item and item.get("unread_authoritative") is True
         if not is_jd_authoritative and (not activity_time or activity_time <= watermark_time):
             if int(item.get("unread_count") or 0) != 0:
                 item["unread_count"] = 0
@@ -5062,10 +5110,16 @@ class Handler(BaseHTTPRequestHandler):
             allowed_peers.update(match_peers)
             match_peers.difference_update(blocked_peers)
             allowed_peers.difference_update(blocked_peers)
+            im_authority = _user_im_authority_provider(u)
             return self.ok(
                 {
                     "ok": True,
                     "capabilities": Handler.web_user_capabilities(self, u),
+                    **(
+                        {"im_authority_provider": im_authority}
+                        if im_authority
+                        else {}
+                    ),
                     "match_peers": sorted(match_peers)[:5000],
                     "allowed_peers": sorted(allowed_peers)[:5000],
                     "blocked_peers": sorted(blocked_peers)[:5000],
@@ -5702,6 +5756,35 @@ class Handler(BaseHTTPRequestHandler):
                     count=len(filtered_items),
                     snapshot_complete=False,
                 )
+            session_read_seqs = getattr(u, "jd_read_sequences", None)
+            if isinstance(session_read_seqs, Mapping) and session_read_seqs and isinstance(payload.get("items"), list):
+                _apply_conversation_read_watermarks(
+                    payload["items"],
+                    {},
+                    sequence_watermarks=dict(session_read_seqs),
+                )
+                payload["list"] = payload["items"]
+            if isinstance(payload.get("items"), list):
+                latest_seq_cache = getattr(u, "jd_latest_peer_sequences", None)
+                if not isinstance(latest_seq_cache, dict):
+                    latest_seq_cache = {}
+                    setattr(u, "jd_latest_peer_sequences", latest_seq_cache)
+                for conv_item in payload["items"]:
+                    if not isinstance(conv_item, Mapping):
+                        continue
+                    c_peer = str(conv_item.get("peer_id") or conv_item.get("conversation_user") or "").strip()
+                    c_seq = _conversation_sequence_value(conv_item.get("activity_sequence"))
+                    if c_peer and c_seq > 0:
+                        latest_seq_cache[c_peer] = max(int(latest_seq_cache.get(c_peer) or 0), c_seq)
+                        if int(conv_item.get("unread_count") or 0) == 0 and (
+                            str(conv_item.get("source") or "").strip().lower() == "jd_chat"
+                            or str(conv_item.get("provider") or "").strip().lower() == "jd-chat"
+                        ):
+                            seq_store = getattr(u, "jd_read_sequences", None)
+                            if not isinstance(seq_store, dict):
+                                seq_store = {}
+                                setattr(u, "jd_read_sequences", seq_store)
+                            seq_store[c_peer] = max(int(seq_store.get(c_peer) or 0), c_seq)
             conversation_peers = getattr(u, "conversation_message_peers", None)
             if conversation_peers is None:
                 conversation_peers = set()
@@ -6399,6 +6482,40 @@ class Handler(BaseHTTPRequestHandler):
                 # JD owns the unread counters returned by the current
                 # conversation endpoint.  TIM read reports are compatibility
                 # work and cannot clear JD's authoritative badge.
+                supplied_read_sequences: Dict[str, int] = {}
+                raw_read_sequences = data.get("read_sequences")
+                if isinstance(raw_read_sequences, Mapping):
+                    for k_peer, v_seq in list(raw_read_sequences.items())[:100]:
+                        p_key = str(k_peer or "").strip()
+                        s_val = _conversation_sequence_value(v_seq)
+                        if p_key and s_val > 0:
+                            supplied_read_sequences[p_key] = max(
+                                supplied_read_sequences.get(p_key, 0), s_val
+                            )
+                if len(peer_uids) == 1:
+                    single_seq_val = _conversation_sequence_value(data.get("read_sequence"))
+                    if single_seq_val > 0:
+                        supplied_read_sequences[peer_uids[0]] = max(
+                            supplied_read_sequences.get(peer_uids[0], 0), single_seq_val
+                        )
+                latest_seq_cache = getattr(u, "jd_latest_peer_sequences", None)
+                if isinstance(latest_seq_cache, Mapping):
+                    for p_uid in peer_uids:
+                        cached_seq = _conversation_sequence_value(latest_seq_cache.get(p_uid))
+                        if cached_seq > 0:
+                            supplied_read_sequences[p_uid] = max(
+                                supplied_read_sequences.get(p_uid, 0), cached_seq
+                            )
+                session_read_seqs = getattr(u, "jd_read_sequences", None)
+                if not isinstance(session_read_seqs, dict):
+                    session_read_seqs = {}
+                    setattr(u, "jd_read_sequences", session_read_seqs)
+                prior_session_read_seqs: Dict[str, Optional[int]] = {}
+                for p_uid, s_val in supplied_read_sequences.items():
+                    if p_uid in peer_uids and s_val > int(session_read_seqs.get(p_uid) or 0):
+                        prior_session_read_seqs[p_uid] = session_read_seqs.get(p_uid)
+                        session_read_seqs[p_uid] = s_val
+
                 jd_read_peers: List[str] = []
                 jd_receipt_peers: List[str] = []
                 jd_chat = getattr(u.native, "jd_chat", None)
@@ -6451,6 +6568,13 @@ class Handler(BaseHTTPRequestHandler):
                             jd_results = list(executor.map(mark_jd_peer, remote_read_peers))
                     jd_read_peers = [peer_uid for peer_uid, ok in jd_results if ok]
                     jd_failed_peers = [peer_uid for peer_uid, ok in jd_results if not ok]
+                    for failed_uid in jd_failed_peers:
+                        if failed_uid in prior_session_read_seqs:
+                            prev_seq_val = prior_session_read_seqs[failed_uid]
+                            if prev_seq_val is None:
+                                session_read_seqs.pop(failed_uid, None)
+                            else:
+                                session_read_seqs[failed_uid] = prev_seq_val
                     if jd_failed_peers:
                         return self.ok(
                             {
@@ -6891,6 +7015,24 @@ class Handler(BaseHTTPRequestHandler):
                         # Writing an additional legacy ``insertTencentHistory``
                         # row here creates a second projection which is then
                         # rendered as a duplicate on the next history load.
+                        sent_seq = _conversation_sequence_value(
+                            (
+                                body.get("sequence")
+                                or (
+                                    message_body.get("sequence")
+                                    if isinstance(message_body, Mapping)
+                                    else ""
+                                )
+                            )
+                            if isinstance(body, dict)
+                            else ""
+                        )
+                        if sent_seq > 0:
+                            seq_store = getattr(u, "jd_read_sequences", None)
+                            if not isinstance(seq_store, dict):
+                                seq_store = {}
+                                setattr(u, "jd_read_sequences", seq_store)
+                            seq_store[to_uid] = max(int(seq_store.get(to_uid) or 0), sent_seq)
                         payload.update(
                             {
                                 "from": from_uid,
@@ -6900,6 +7042,11 @@ class Handler(BaseHTTPRequestHandler):
                                 "canonical_message_id": msg_key,
                                 "source": "jd_chat",
                                 "provider": "jd-chat",
+                                **(
+                                    {"sequence": str(sent_seq)}
+                                    if sent_seq > 0
+                                    else {}
+                                ),
                                 "timestamp": (
                                     body.get("timestamp")
                                     or (

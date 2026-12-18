@@ -70,14 +70,16 @@ drain_slot() {
 
 reload_gateway() {
     local active="$1"
-    local standby="$2"
+    local standby="${2:-}"
+    local upstreams="$active"
+    if [[ -n "$standby" ]]; then
+        upstreams="$active $standby"
+    fi
     "${COMPOSE[@]}" exec -T \
-        -e "BACKEND_ACTIVE_UPSTREAM=$active" \
-        -e "BACKEND_STANDBY_UPSTREAM=$standby" \
+        -e "BACKEND_UPSTREAMS=$upstreams" \
         backend-gateway caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
     "${COMPOSE[@]}" exec -T \
-        -e "BACKEND_ACTIVE_UPSTREAM=$active" \
-        -e "BACKEND_STANDBY_UPSTREAM=$standby" \
+        -e "BACKEND_UPSTREAMS=$upstreams" \
         backend-gateway caddy reload --address unix//tmp/caddy-admin.sock --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
 }
 
@@ -117,7 +119,7 @@ echo "[5/7] Waiting for upgraded blue slot (app) to pass readiness check"
 wait_slot_ready app 60
 
 echo "[6/7] Zero-drop hot reload: switching backend-gateway active upstream back to app:8000 and draining app-green"
-reload_gateway "app:8000" "app-green:8000"
+reload_gateway "app:8000" ""
 drain_slot app-green
 sleep 2
 "${COMPOSE[@]}" --profile blue-green stop -t 30 app-green

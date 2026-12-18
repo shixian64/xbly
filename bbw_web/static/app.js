@@ -301,8 +301,10 @@ const S = {
   pendingChatScrollUnread: new Map(),
   incomingNoticePeer: "",
   incomingNoticeTimer: null,
+  incomingNotifiedAccount: "",
   incomingNotifiedWatermarks: new Map(),
   incomingNotifiedSequences: new Map(),
+  incomingNotifiedMessageIds: new Set(),
   networkWasOffline: false,
   profileSeq: 0,
   profileController: null,
@@ -324,6 +326,7 @@ const S = {
   jdLiveNextPollAt: 0,
   jdLiveConnected: false,
   jdLiveGap: false,
+  jdLiveEpochRotated: false,
   jdLiveGeneration: 0,
   jdLivePolicyRefreshAt: 0,
   imConnected: false,
@@ -1267,18 +1270,62 @@ function dismissIncomingMessageNotice({ peer = "" } = {}) {
   return true;
 }
 
-function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0, sequence = 0 } = {}) {
+function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0, sequence = 0, messageId = "" } = {}) {
   const target = String(peer || "").trim();
-  if (!S.authenticated || !target || isVisibleActiveConversation(target)) return false;
+  if (!S.authenticated || !target) return false;
+  const rawTs = Number(timestamp || 0);
+  const validTs = Number.isFinite(rawTs) && rawTs > 0 ? rawTs : 0;
+  const rawSeq =
+    typeof conversationSequenceValue === "function"
+      ? conversationSequenceValue(sequence)
+      : Number(sequence || 0);
+  const validSeq = Number.isFinite(rawSeq) && rawSeq > 0 ? rawSeq : 0;
+  const cleanMsgId = String(messageId || "").trim();
+  if (isVisibleActiveConversation(target)) {
+    if (typeof rememberIncomingMessageNotified === "function") {
+      rememberIncomingMessageNotified(target, {
+        timestamp: validTs,
+        sequence: validSeq,
+        messageId: cleanMsgId,
+        broadcast: true,
+      });
+    }
+    return false;
+  }
   const notice = $("message-notice");
   if (!notice) return false;
-  const prevWatermark = Number(S.incomingNotifiedWatermarks?.get?.(target) || 0);
-  const nextWatermark = Math.max(prevWatermark, Number(timestamp || 0) || Date.now());
-  S.incomingNotifiedWatermarks?.set?.(target, nextWatermark);
-  const seqNum = Number(sequence || 0);
-  if (Number.isFinite(seqNum) && seqNum > 0) {
-    const prevSeq = Number(S.incomingNotifiedSequences?.get?.(target) || 0);
-    S.incomingNotifiedSequences?.set?.(target, Math.max(prevSeq, seqNum));
+  if (cleanMsgId && S.incomingNotifiedMessageIds?.has?.(cleanMsgId)) {
+    return false;
+  }
+  const prevNotifiedSeq = Number(S.incomingNotifiedSequences?.get?.(target) || 0);
+  const prevReadSeq = Number(S.readConversationSequences?.get?.(target) || 0);
+  const maxKnownSeq = Math.max(prevNotifiedSeq, prevReadSeq);
+  if (validSeq > 0 && maxKnownSeq > 0 && validSeq <= maxKnownSeq) {
+    return false;
+  }
+  const prevNotifiedTs = Number(S.incomingNotifiedWatermarks?.get?.(target) || 0);
+  const prevReadTs = Number(S.readConversationPeers?.get?.(target) || 0);
+  if (validSeq <= 0 && validTs > 0) {
+    if (prevReadTs > 0 && validTs <= prevReadTs) return false;
+    if (prevNotifiedTs > 0 && (cleanMsgId ? validTs < prevNotifiedTs : validTs <= prevNotifiedTs)) {
+      return false;
+    }
+  }
+  if (typeof rememberIncomingMessageNotified === "function") {
+    rememberIncomingMessageNotified(target, {
+      timestamp: validTs || (validSeq > 0 ? 0 : Date.now()),
+      sequence: validSeq,
+      messageId: cleanMsgId,
+      broadcast: true,
+    });
+  } else {
+    if (validTs > 0 || validSeq <= 0) {
+      S.incomingNotifiedWatermarks?.set?.(target, Math.max(prevNotifiedTs, validTs || Date.now()));
+    }
+    if (validSeq > 0) {
+      S.incomingNotifiedSequences?.set?.(target, Math.max(prevNotifiedSeq, validSeq));
+    }
+    if (cleanMsgId) S.incomingNotifiedMessageIds?.add?.(cleanMsgId);
   }
   const conversation = S.conversations.find((item) => conversationPeer(item) === target) || {};
   const cachedDisplay = conversationDisplayName(applyCachedConversationProfile(conversation));
@@ -2340,6 +2387,9 @@ function showLogin(show, clearSecrets = false) {
 function applyDependencyMode(data) {
   S.authenticationSource = String(data?.auth_source || "").trim().toLowerCase();
   S.dependencyMode = "provider";
+  if (data?.im_authority_provider && typeof setConversationAuthorityProvider === "function") {
+    setConversationAuthorityProvider(data.im_authority_provider);
+  }
   return false;
 }
 
@@ -2348,6 +2398,7 @@ function applyUser(user) {
   syncConversationPreferenceAccount();
   syncDismissedConversationAccount();
   syncReadConversationAccount();
+  if (typeof syncIncomingNotifiedAccount === "function") syncIncomingNotifiedAccount();
   syncConversationProfileAccount();
   const avatar = $("side-avatar");
   if (!user) {
@@ -3240,6 +3291,9 @@ function refreshMessagePolicy() {
         if (!S.messagePolicyReady) setMessagePolicyReady(false);
         return {};
       }
+      if (data?.im_authority_provider && typeof setConversationAuthorityProvider === "function") {
+        setConversationAuthorityProvider(data.im_authority_provider);
+      }
       const messageCapabilitiesChanged = applyCapabilities(data.capabilities, {
         deferMessageReconnect: true,
       });
@@ -3596,16 +3650,243 @@ function latestLoadedPeerMessageTimestamp(peer) {
   return latest;
 }
 
+const INCOMING_NOTIFIED_PEER_LIMIT = 500;
+const INCOMING_NOTIFIED_MESSAGE_ID_LIMIT = 300;
+
+function incomingNotifiedStorageKey(account = messageSyncAccountId()) {
+  const normalized = String(account || "").trim();
+  return normalized ? `bbw:im:notified-watermarks:${normalized}` : "";
+}
+
+function persistIncomingNotifiedState() {
+  if (typeof localStorage === "undefined") return;
+  const account = S.incomingNotifiedAccount || messageSyncAccountId();
+  const key = incomingNotifiedStorageKey(account);
+  if (!key) return;
+  if (!S.incomingNotifiedAccount) S.incomingNotifiedAccount = account;
+  try {
+    const watermarks = [...(S.incomingNotifiedWatermarks?.entries?.() || [])].slice(
+      -INCOMING_NOTIFIED_PEER_LIMIT
+    );
+    const sequences = [...(S.incomingNotifiedSequences?.entries?.() || [])].slice(
+      -INCOMING_NOTIFIED_PEER_LIMIT
+    );
+    const messageIds = [...(S.incomingNotifiedMessageIds || [])].slice(
+      -INCOMING_NOTIFIED_MESSAGE_ID_LIMIT
+    );
+    localStorage.setItem(key, JSON.stringify({ v: 1, watermarks, sequences, messageIds }));
+  } catch {
+    // Private browsing may block localStorage; in-memory deduplication still operates.
+  }
+}
+
+function syncIncomingNotifiedAccount() {
+  const account = messageSyncAccountId();
+  if (account === S.incomingNotifiedAccount) return;
+  S.incomingNotifiedWatermarks?.clear?.();
+  S.incomingNotifiedSequences?.clear?.();
+  S.incomingNotifiedMessageIds?.clear?.();
+  S.incomingNotifiedAccount = account;
+  if (typeof localStorage === "undefined") return;
+  const key = incomingNotifiedStorageKey(account);
+  if (!key) return;
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) || "null");
+    if (!parsed || typeof parsed !== "object") return;
+    if (Array.isArray(parsed.watermarks)) {
+      const wmMap = S.incomingNotifiedWatermarks || (S.incomingNotifiedWatermarks = new Map());
+      parsed.watermarks.slice(-INCOMING_NOTIFIED_PEER_LIMIT).forEach((entry) => {
+        if (!Array.isArray(entry) || entry.length < 2) return;
+        const peer = String(entry[0] || "").trim();
+        const ts = Number(entry[1]);
+        if (peer && Number.isFinite(ts) && ts > 0) wmMap.set(peer, ts);
+      });
+    }
+    if (Array.isArray(parsed.sequences)) {
+      const seqMap = S.incomingNotifiedSequences || (S.incomingNotifiedSequences = new Map());
+      parsed.sequences.slice(-INCOMING_NOTIFIED_PEER_LIMIT).forEach((entry) => {
+        if (!Array.isArray(entry) || entry.length < 2) return;
+        const peer = String(entry[0] || "").trim();
+        const seq = Number(entry[1]);
+        if (peer && Number.isFinite(seq) && seq > 0) seqMap.set(peer, seq);
+      });
+    }
+    if (Array.isArray(parsed.messageIds)) {
+      const idSet = S.incomingNotifiedMessageIds || (S.incomingNotifiedMessageIds = new Set());
+      parsed.messageIds.slice(-INCOMING_NOTIFIED_MESSAGE_ID_LIMIT).forEach((rawId) => {
+        const cleanId = String(rawId || "").trim();
+        if (cleanId) idSet.add(cleanId);
+      });
+    }
+  } catch {
+    // Ignore corrupted storage entries.
+  }
+}
+
+function rememberIncomingMessageNotified(
+  peer,
+  { timestamp = 0, sequence = 0, messageId = "", persist = true, broadcast = false } = {}
+) {
+  const target = String(peer || "").trim();
+  let changed = false;
+  if (target) {
+    const ts = Number(timestamp || 0);
+    if (Number.isFinite(ts) && ts > 0) {
+      const wmMap = S.incomingNotifiedWatermarks || (S.incomingNotifiedWatermarks = new Map());
+      const prevTs = Number(wmMap.get(target) || 0);
+      if (ts > prevTs) {
+        wmMap.set(target, ts);
+        changed = true;
+      }
+    }
+    const seq =
+      typeof conversationSequenceValue === "function"
+        ? conversationSequenceValue(sequence)
+        : Number(sequence || 0);
+    if (Number.isFinite(seq) && seq > 0) {
+      const seqMap = S.incomingNotifiedSequences || (S.incomingNotifiedSequences = new Map());
+      const prevSeq = Number(seqMap.get(target) || 0);
+      if (seq > prevSeq) {
+        seqMap.set(target, seq);
+        changed = true;
+      }
+    }
+  }
+  const cleanId = String(messageId || "").trim();
+  if (cleanId) {
+    const idSet = S.incomingNotifiedMessageIds || (S.incomingNotifiedMessageIds = new Set());
+    if (!idSet.has(cleanId)) {
+      idSet.add(cleanId);
+      while (idSet.size > INCOMING_NOTIFIED_MESSAGE_ID_LIMIT) {
+        const oldest = idSet.values().next().value;
+        if (oldest === undefined) break;
+        idSet.delete(oldest);
+      }
+      changed = true;
+    }
+  }
+  if (changed && persist) {
+    persistIncomingNotifiedState();
+  }
+  if (changed && broadcast && typeof ensureMessageSyncChannel === "function") {
+    try {
+      ensureMessageSyncChannel()?.postMessage({
+        type: "notified-watermark",
+        account: messageSyncAccountId(),
+        peer: target,
+        timestamp: Number(timestamp || 0) || 0,
+        sequence: Number(sequence || 0) || 0,
+        messageId: cleanId,
+      });
+    } catch {
+      // Cross-tab broadcast is best-effort.
+    }
+  }
+  return changed;
+}
+
+function advanceConversationReadWatermark(
+  peer,
+  { timestamp = 0, sequence = 0, persist = true, broadcast = false } = {}
+) {
+  const target = String(peer || "").trim();
+  if (!target) return false;
+  let readChanged = false;
+  const ts = Math.max(0, Number(timestamp) || 0);
+  const seq =
+    typeof conversationSequenceValue === "function"
+      ? conversationSequenceValue(sequence)
+      : Math.max(0, Number(sequence) || 0);
+  if (seq > 0) {
+    const seqMap = S.readConversationSequences || (S.readConversationSequences = new Map());
+    const prevSeq = Number(seqMap.get(target) || 0);
+    if (seq > prevSeq) {
+      seqMap.set(target, seq);
+      readChanged = true;
+    }
+  }
+  if (ts > 0) {
+    const prevTs = Number(S.readConversationPeers.get(target) || 0);
+    if (ts > prevTs || !S.readConversationPeers.has(target)) {
+      S.readConversationPeers.set(target, Math.max(prevTs, ts));
+      readChanged = true;
+    }
+  }
+  if (readChanged && persist) {
+    persistReadConversationPeers();
+  }
+  rememberIncomingMessageNotified(target, {
+    timestamp: ts,
+    sequence: seq,
+    persist,
+    broadcast: false,
+  });
+  if (typeof dismissIncomingMessageNotice === "function") {
+    dismissIncomingMessageNotice({ peer: target });
+  }
+  if (readChanged && broadcast && typeof ensureMessageSyncChannel === "function") {
+    try {
+      ensureMessageSyncChannel()?.postMessage({
+        type: "read-watermark",
+        account: messageSyncAccountId(),
+        peer: target,
+        timestamp: Number(S.readConversationPeers.get(target) || 0),
+        sequence: Number(S.readConversationSequences?.get?.(target) || 0),
+      });
+    } catch {
+      // Cross-tab broadcast is best-effort.
+    }
+  }
+  return readChanged;
+}
+
 function ensureMessageSyncChannel() {
   if (S.messageSyncChannel || typeof BroadcastChannel === "undefined") return S.messageSyncChannel;
   const channel = new BroadcastChannel("bbw-message-summary");
   channel.onmessage = (event) => {
     const payload = event?.data;
+    if (!S.authenticated || !payload || String(payload.account || "") !== messageSyncAccountId()) {
+      return;
+    }
+    if (payload.type === "read-watermark") {
+      const peer = String(payload.peer || "").trim();
+      if (!peer) return;
+      advanceConversationReadWatermark(peer, {
+        timestamp: payload.timestamp,
+        sequence: payload.sequence,
+        persist: true,
+        broadcast: false,
+      });
+      let cleared = false;
+      S.conversations = S.conversations.map((item) => {
+        if (conversationPeer(item) !== peer || conversationUnreadCount(item) <= 0) return item;
+        cleared = true;
+        return {
+          ...item,
+          unread_count: 0,
+          unread: 0,
+          unread_observed_at: Date.now(),
+          unread_authoritative: true,
+        };
+      });
+      if (cleared) {
+        recalculateUnreadTotal();
+        refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+      }
+      return;
+    }
+    if (payload.type === "notified-watermark") {
+      rememberIncomingMessageNotified(payload.peer, {
+        timestamp: payload.timestamp,
+        sequence: payload.sequence,
+        messageId: payload.messageId,
+        persist: true,
+        broadcast: false,
+      });
+      return;
+    }
     if (
-      !S.authenticated ||
-      !payload ||
       payload.type !== "conversations" ||
-      String(payload.account || "") !== messageSyncAccountId() ||
       Boolean(payload.showAll) !== S.showAllConversations ||
       !Array.isArray(payload.items)
     ) {
@@ -3619,6 +3900,60 @@ function ensureMessageSyncChannel() {
   };
   S.messageSyncChannel = channel;
   return channel;
+}
+
+function setConversationAuthorityProvider(provider) {
+  const normalized = String(provider || "").trim().toLowerCase();
+  if (normalized !== "jd-chat" && normalized !== "jd_chat") return false;
+  const changedAuthority = S.conversationAuthorityProvider !== "jd-chat";
+  S.conversationAuthorityProvider = "jd-chat";
+  let sanitized = false;
+  if (Array.isArray(S.conversations) && S.conversations.length) {
+    S.conversations = S.conversations.map((item) => {
+      if (!item || typeof item !== "object") return item;
+      const isJd =
+        typeof isJdConversationRevisionItem === "function" && isJdConversationRevisionItem(item);
+      if (isJd) return item;
+      const src = String(item.source || "").toLowerCase();
+      const prv = String(item.provider || "").toLowerCase();
+      if (
+        (src === "tim" || src === "tim_rest" || prv === "tim" || prv === "tim_rest") &&
+        (conversationUnreadCount(item) > 0 || item.unread_authoritative === true)
+      ) {
+        sanitized = true;
+        return {
+          ...item,
+          unread_count: 0,
+          unread: 0,
+          unread_observed_at: 0,
+          unread_authoritative: false,
+        };
+      }
+      return item;
+    });
+  }
+  if (sanitized) {
+    if (typeof recalculateUnreadTotal === "function") recalculateUnreadTotal();
+    if (typeof refreshMessageConversationRegion === "function") {
+      refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+    }
+  }
+  if ((S.chat || S.imMode === "sdk") && typeof cleanupIM === "function") {
+    const gen = S.sessionGeneration;
+    void Promise.resolve(cleanupIM()).then(() => {
+      if (
+        isCurrentAuthenticatedSession(gen) &&
+        S.conversationAuthorityProvider === "jd-chat" &&
+        !S.imConnected
+      ) {
+        S.imConnected = true;
+        S.imMode = "rest";
+        S.imLastError = "";
+        if (typeof updateImConnectionStatus === "function") updateImConnectionStatus();
+      }
+    });
+  }
+  return changedAuthority || sanitized;
 }
 
 function closeMessageSyncChannel() {
@@ -3825,7 +4160,24 @@ function loadArchivedConversationSummary({ force = false } = {}) {
       if (showAllAtRequest !== S.showAllConversations) return S.conversations;
       const { data } = requireApiSuccess(result, "归档列表暂时不可用");
       S.conversationArchiveLoadedAt = Date.now();
-      return applyConversationSummaries(itemsOf(data), { authority: "archive" });
+      const archiveItems = itemsOf(data);
+      if (S.conversationLastRefreshAt <= 0 && typeof rememberIncomingMessageNotified === "function") {
+        archiveItems.forEach((item) => {
+          const peer = conversationPeer(item);
+          if (!peer) return;
+          const seq = typeof conversationActivitySequence === "function" ? conversationActivitySequence(item) : 0;
+          const ts = conversationTimestamp(item);
+          if (seq > 0 || ts > 0) {
+            rememberIncomingMessageNotified(peer, {
+              timestamp: ts,
+              sequence: seq,
+              persist: false,
+              broadcast: false,
+            });
+          }
+        });
+      }
+      return applyConversationSummaries(archiveItems, { authority: "archive" });
     })
     .catch(() => S.conversations)
     .finally(() => {
@@ -3860,7 +4212,11 @@ function refreshConversationSummary({ force = false } = {}) {
           return tag.includes("jd-chat") || tag.includes("jd_chat");
         })
       ) {
-        S.conversationAuthorityProvider = "jd-chat";
+        if (typeof setConversationAuthorityProvider === "function") {
+          setConversationAuthorityProvider("jd-chat");
+        } else {
+          S.conversationAuthorityProvider = "jd-chat";
+        }
       }
       const hadPriorRefresh = S.conversationLastRefreshAt > 0;
       const prevUnreadByPeer = new Map();
@@ -3883,17 +4239,31 @@ function refreshConversationSummary({ force = false } = {}) {
         observedAt: Date.now(),
         broadcast: true,
       });
+      const meUid = String(S.user?.uid || S.user?.id || "").trim();
       if (!hadPriorRefresh) {
         merged.forEach((item) => {
           const peer = conversationPeer(item);
-          if (peer && conversationUnreadCount(item) > 0) {
-            S.incomingNotifiedWatermarks?.set?.(peer, Math.max(
-              Number(S.incomingNotifiedWatermarks?.get?.(peer) || 0),
-              conversationTimestamp(item) || Date.now()
-            ));
-            const initSeq = typeof conversationActivitySequence === "function"
-              ? conversationActivitySequence(item)
-              : 0;
+          if (!peer) return;
+          const initTs = conversationTimestamp(item);
+          const initSeq = typeof conversationActivitySequence === "function"
+            ? conversationActivitySequence(item)
+            : 0;
+          const initMsgId = String(item?.message_id || item?.msg_uid || item?.msg_key || "").trim();
+          if (typeof rememberIncomingMessageNotified === "function") {
+            rememberIncomingMessageNotified(peer, {
+              timestamp: initTs || (conversationUnreadCount(item) > 0 && initSeq <= 0 ? Date.now() : 0),
+              sequence: initSeq,
+              messageId: initMsgId,
+              persist: false,
+              broadcast: false,
+            });
+          } else if (conversationUnreadCount(item) > 0 || initSeq > 0 || initTs > 0) {
+            if (initTs > 0 || conversationUnreadCount(item) > 0) {
+              S.incomingNotifiedWatermarks?.set?.(peer, Math.max(
+                Number(S.incomingNotifiedWatermarks?.get?.(peer) || 0),
+                initTs || Date.now()
+              ));
+            }
             if (initSeq > 0) {
               S.incomingNotifiedSequences?.set?.(
                 peer,
@@ -3902,6 +4272,9 @@ function refreshConversationSummary({ force = false } = {}) {
             }
           }
         });
+        if (typeof persistIncomingNotifiedState === "function") {
+          persistIncomingNotifiedState();
+        }
       } else {
         let newestCandidate = null;
         merged.forEach((item) => {
@@ -3911,19 +4284,38 @@ function refreshConversationSummary({ force = false } = {}) {
           const seq = typeof conversationActivitySequence === "function"
             ? conversationActivitySequence(item)
             : 0;
+          const itemMsgId = String(item?.message_id || item?.msg_uid || item?.msg_key || "").trim();
+          const fromSelf = Boolean(meUid && String(item?.from_user_id || "").trim() === meUid);
+          if (fromSelf) {
+            if (typeof rememberIncomingMessageNotified === "function") {
+              rememberIncomingMessageNotified(peer, {
+                timestamp: ts,
+                sequence: seq,
+                messageId: itemMsgId,
+                persist: false,
+                broadcast: false,
+              });
+            }
+            return;
+          }
           const prevUnread = Number(prevUnreadByPeer.get(peer) || 0);
           const prevWatermark = Math.max(
             Number(prevTimestampByPeer.get(peer) || 0),
-            Number(S.incomingNotifiedWatermarks?.get?.(peer) || 0)
+            Number(S.incomingNotifiedWatermarks?.get?.(peer) || 0),
+            Number(S.readConversationPeers?.get?.(peer) || 0)
           );
           const prevSeqWatermark = Math.max(
             Number(prevSequenceByPeer.get(peer) || 0),
-            Number(S.incomingNotifiedSequences?.get?.(peer) || 0)
+            Number(S.incomingNotifiedSequences?.get?.(peer) || 0),
+            Number(S.readConversationSequences?.get?.(peer) || 0)
           );
           const newerBySeq = seq > 0 && seq > prevSeqWatermark;
+          const staleBySeq = seq > 0 && prevSeqWatermark > 0 && seq <= prevSeqWatermark;
           if (
             !peer ||
             unread <= prevUnread ||
+            staleBySeq ||
+            (itemMsgId && S.incomingNotifiedMessageIds?.has?.(itemMsgId)) ||
             isVisibleActiveConversation(peer) ||
             (!newerBySeq && prevWatermark > 0 && ts > 0 && ts <= prevWatermark) ||
             (!newerBySeq && prevWatermark > 0 && ts <= 0)
@@ -3941,6 +4333,7 @@ function refreshConversationSummary({ force = false } = {}) {
               preview: conversationPreview(display),
               ts,
               seq,
+              messageId: itemMsgId,
             };
           }
         });
@@ -3951,6 +4344,7 @@ function refreshConversationSummary({ force = false } = {}) {
             preview: newestCandidate.preview,
             timestamp: newestCandidate.ts,
             sequence: newestCandidate.seq,
+            messageId: newestCandidate.messageId,
           });
         }
       }
@@ -3984,15 +4378,15 @@ function resetJdLiveMessages() {
   S.jdLiveNextPollAt = 0;
   S.jdLiveConnected = false;
   S.jdLiveGap = false;
+  S.jdLiveEpochRotated = false;
   S.jdLivePolicyRefreshAt = 0;
   S.imHistoryGapPeers?.clear?.();
-  S.incomingNotifiedWatermarks?.clear?.();
-  S.incomingNotifiedSequences?.clear?.();
 }
 
 function applyJdLiveMessages(rows) {
   const me = String(S.user?.uid || S.user?.id || "");
   const hadLiveCursor = Boolean(S.jdLiveCursor);
+  const suppressReplayBanner = !hadLiveCursor || S.jdLiveEpochRotated === true;
   const changedPeers = new Set();
   const activeReadPeers = new Set();
   let latestIncomingNotice = null;
@@ -4029,11 +4423,21 @@ function applyJdLiveMessages(rows) {
       const priorSequence =
         typeof conversationActivitySequence === "function"
           ? conversationActivitySequence(conversation)
-          : 0;
+          : Number(conversation.activity_sequence || 0) || 0;
       const entrySequence =
         typeof conversationSequenceValue === "function"
           ? conversationSequenceValue(entry.sequence)
           : Number(entry.sequence || 0) || 0;
+      const entryMessageId = String(entry.id || message?.message_id || message?.id || "").trim();
+      const rawStatus = String(message?.status || entry?.status || "").trim().toUpperCase();
+      const alreadyReadUpstream = rawStatus === "READ";
+      const localReadSeq = Number(S.readConversationSequences?.get?.(peer) || 0);
+      const effectiveKnownSeq = Math.max(
+        localReadSeq,
+        priorAuthoritativeZero ? priorSequence : 0
+      );
+      const alreadyReadBySeq =
+        entrySequence > 0 && effectiveKnownSeq > 0 && entrySequence <= effectiveKnownSeq;
       conversation.source = "jd_chat";
       conversation.provider = "jd-chat";
       conversation.jd_unread_authoritative = true;
@@ -4041,15 +4445,52 @@ function applyJdLiveMessages(rows) {
       if (entrySequence >= priorSequence && entrySequence > 0) {
         conversation.activity_sequence = String(entrySequence);
       }
-      const newerByJdSequence = priorSequence > 0 && entrySequence > priorSequence;
-      if (!duplicate && entry.type !== "mine") {
+      const newerByJdSequence =
+        entrySequence > 0 &&
+        Math.max(priorSequence, localReadSeq) > 0 &&
+        entrySequence > Math.max(priorSequence, localReadSeq);
+      const staleByJdSequence =
+        entrySequence > 0 &&
+        Math.max(priorSequence, localReadSeq) > 0 &&
+        entrySequence <= Math.max(priorSequence, localReadSeq);
+      if (entry.type === "mine" || alreadyReadUpstream) {
+        if (typeof rememberIncomingMessageNotified === "function") {
+          rememberIncomingMessageNotified(peer, {
+            timestamp: entryTimestamp,
+            sequence: entrySequence,
+            messageId: entryMessageId,
+            persist: true,
+            broadcast: false,
+          });
+        }
+        if (alreadyReadUpstream && !duplicate && priorUnread === 0 && typeof advanceConversationReadWatermark === "function") {
+          advanceConversationReadWatermark(peer, {
+            timestamp: entryTimestamp,
+            sequence: entrySequence,
+            persist: true,
+            broadcast: false,
+          });
+        }
+      } else if (!duplicate) {
         if (active) {
           conversation.unread_count = 0;
           conversation.unread = 0;
           conversation.unread_observed_at = Date.now();
           conversation.unread_authoritative = true;
           activeReadPeers.add(peer);
-        } else if (entryTimestamp > readThrough || newerByJdSequence) {
+          if (typeof rememberIncomingMessageNotified === "function") {
+            rememberIncomingMessageNotified(peer, {
+              timestamp: entryTimestamp,
+              sequence: entrySequence,
+              messageId: entryMessageId,
+              persist: true,
+              broadcast: false,
+            });
+          }
+        } else if (
+          !alreadyReadBySeq &&
+          ((!staleByJdSequence && entryTimestamp > readThrough) || newerByJdSequence)
+        ) {
           if (typeof forgetConversationReadThrough === "function") {
             forgetConversationReadThrough(peer);
           } else {
@@ -4057,18 +4498,28 @@ function applyJdLiveMessages(rows) {
             S.readConversationSequences?.delete?.(peer);
           }
           conversation.read_through_at = "";
+          conversation.read_through_sequence = "";
           conversation.unread_count = priorUnread + 1;
           conversation.unread = conversation.unread_count;
           conversation.unread_observed_at = Date.now();
           conversation.unread_authoritative = true;
-          if (hadLiveCursor) {
+          if (!suppressReplayBanner) {
             latestIncomingNotice = {
               peer,
               name: String(conversation.nickname || ""),
               preview: String(entry.preview || entry.text || "发来一条新消息"),
               timestamp: entryTimestamp,
               sequence: entrySequence,
+              messageId: entryMessageId,
             };
+          } else if (typeof rememberIncomingMessageNotified === "function") {
+            rememberIncomingMessageNotified(peer, {
+              timestamp: entryTimestamp,
+              sequence: entrySequence,
+              messageId: entryMessageId,
+              persist: true,
+              broadcast: false,
+            });
           }
         }
       }
@@ -4200,10 +4651,26 @@ function pollJdLiveMessages({ force = false, allowHidden = false } = {}) {
         updateImConnectionStatus();
         return false;
       }
+      if (String(data?.provider || "").toLowerCase() === "jd-chat") {
+        if (typeof setConversationAuthorityProvider === "function") {
+          setConversationAuthorityProvider("jd-chat");
+        } else {
+          S.conversationAuthorityProvider = "jd-chat";
+        }
+      }
       const previousCursor = String(S.jdLiveCursor || "");
       const previousEpoch = previousCursor.split(":", 1)[0];
+      const incomingCursor = String(data.cursor || S.jdLiveCursor || "");
+      const incomingEpoch = incomingCursor.split(":", 1)[0];
       const wasConnected = S.jdLiveConnected === true;
-      applyJdLiveMessages(data.items);
+      S.jdLiveEpochRotated = Boolean(
+        previousCursor && previousEpoch && incomingEpoch && previousEpoch !== incomingEpoch
+      );
+      try {
+        applyJdLiveMessages(data.items);
+      } finally {
+        S.jdLiveEpochRotated = false;
+      }
       if (typeof applyJdLiveControls === "function") {
         applyJdLiveControls(data);
       } else if (data && (Array.isArray(data.read_receipt_peers) || Array.isArray(data.revoked_messages))) {
@@ -6611,7 +7078,13 @@ function conversationSequenceValue(value) {
 
 function conversationActivitySequence(item) {
   return conversationSequenceValue(
-    item?.activity_sequence ?? item?.activitySequence ?? item?.msg_sequence ?? item?.msgSeq ?? item?.MsgSeq
+    item?.activity_sequence ??
+      item?.activitySequence ??
+      item?.msg_sequence ??
+      item?.msgSeq ??
+      item?.MsgSeq ??
+      item?.preview_sequence ??
+      item?.previewSequence
   );
 }
 
@@ -6710,6 +7183,16 @@ function conversationUnreadObservedAt(item) {
 }
 
 function conversationUnreadAuthoritative(item) {
+  if (S.conversationAuthorityProvider === "jd-chat") {
+    const src = String(item?.source || "").toLowerCase();
+    const prv = String(item?.provider || "").toLowerCase();
+    if (
+      (src === "tim" || src === "tim_rest" || prv === "tim" || prv === "tim_rest") &&
+      item?.jd_unread_authoritative !== true
+    ) {
+      return false;
+    }
+  }
   if (item?.unread_authoritative === true) return true;
   if (item?.unread_authoritative === false) return false;
   return ["tim", "tim_rest", "live", "jd_chat", "jd-chat", "local"].includes(
@@ -6773,8 +7256,43 @@ function applyConversationReadOverride(peer, item) {
     isJdItem && typeof conversationActivitySequence === "function"
       ? conversationActivitySequence(item)
       : 0;
-  const localReadSeq = Number(S.readConversationSequences?.get?.(peer) || 0);
+  const serverReadSeq =
+    isJdItem && typeof conversationSequenceValue === "function"
+      ? conversationSequenceValue(item?.read_through_sequence ?? item?.readThroughSequence)
+      : Number(item?.read_through_sequence || item?.readThroughSequence || 0) || 0;
+  if (serverReadSeq > 0) {
+    const seqMap = S.readConversationSequences || (S.readConversationSequences = new Map());
+    if (serverReadSeq > Number(seqMap.get(peer) || 0)) {
+      seqMap.set(peer, serverReadSeq);
+      if (typeof persistReadConversationPeers === "function") persistReadConversationPeers();
+    }
+  }
+  const localReadSeq = Math.max(
+    Number(S.readConversationSequences?.get?.(peer) || 0),
+    serverReadSeq
+  );
   if (isJdItem && itemSeq > 0) {
+    const itemUnread =
+      typeof conversationUnreadCount === "function"
+        ? conversationUnreadCount(item)
+        : Math.max(0, Number(item?.unread_count ?? item?.unread ?? 0) || 0);
+    if (item?.unread_authoritative === true && itemUnread === 0) {
+      if (itemSeq > localReadSeq) {
+        const seqMap = S.readConversationSequences || (S.readConversationSequences = new Map());
+        seqMap.set(peer, itemSeq);
+        if (typeof persistReadConversationPeers === "function") persistReadConversationPeers();
+      }
+      if (typeof rememberIncomingMessageNotified === "function") {
+        rememberIncomingMessageNotified(peer, {
+          timestamp: typeof conversationTimestamp === "function" ? conversationTimestamp(item) : 0,
+          sequence: itemSeq,
+          messageId: String(item?.message_id || item?.msg_uid || item?.msg_key || ""),
+          persist: false,
+          broadcast: false,
+        });
+      }
+      return { ...item, unread_count: 0, unread: 0 };
+    }
     if (localReadSeq > 0) {
       if (itemSeq > localReadSeq) {
         S.readConversationPeers.delete(peer);
@@ -6782,7 +7300,9 @@ function applyConversationReadOverride(peer, item) {
         if (typeof persistReadConversationPeers === "function") {
           persistReadConversationPeers();
         }
-        return item.read_through_at ? { ...item, read_through_at: "" } : item;
+        return item.read_through_at || item.read_through_sequence
+          ? { ...item, read_through_at: "", read_through_sequence: "" }
+          : item;
       }
       return { ...item, unread_count: 0, unread: 0 };
     }
@@ -7090,6 +7610,7 @@ function conversationProfileSdkAvailable() {
 
 async function waitForConversationProfileSdk() {
   if (conversationProfileSdkAvailable()) return true;
+  if (S.conversationAuthorityProvider === "jd-chat") return false;
   if (!(S.directImCredentialsEnabled && S.proactivePrivateMessageEnabled)) return false;
   const deadline = Date.now() + CONVERSATION_PROFILE_SDK_WAIT_MS;
   while (Date.now() < deadline) {
@@ -11819,9 +12340,35 @@ async function loadConversationMessages(peer, { force = false } = {}) {
         if (changed) refreshChatLog();
         scheduleSdkMessageReadReceipts(target);
         scheduleChatAssistRefresh(target, 250);
+        const loadedSeq =
+          typeof latestLoadedPeerMessageSequence === "function"
+            ? latestLoadedPeerMessageSequence(target)
+            : 0;
+        const loadedTs =
+          typeof latestLoadedPeerMessageTimestamp === "function"
+            ? latestLoadedPeerMessageTimestamp(target)
+            : 0;
+        const knownReadSeq = Number(S.readConversationSequences?.get?.(target) || 0);
+        const pendingReadReport = Boolean(S.conversationReadReportTimers?.has?.(target));
         if (liveLoaded && isVisibleActiveConversation(target) &&
-            conversationUnreadCount(activeConversation()) > 0) {
+            (conversationUnreadCount(activeConversation()) > 0 || (pendingReadReport && loadedSeq > knownReadSeq))) {
           markConversationRead(target);
+        } else if (liveLoaded && isVisibleActiveConversation(target)) {
+          if (typeof advanceConversationReadWatermark === "function") {
+            advanceConversationReadWatermark(target, {
+              timestamp: loadedTs,
+              sequence: loadedSeq,
+              persist: true,
+              broadcast: false,
+            });
+          } else if (typeof rememberIncomingMessageNotified === "function") {
+            rememberIncomingMessageNotified(target, {
+              timestamp: loadedTs,
+              sequence: loadedSeq,
+              persist: true,
+              broadcast: false,
+            });
+          }
         } else if (!liveLoaded && !wasLoaded) {
           toast(S.jdLiveConnected
             ? "历史消息暂不可用，实时新消息仍可接收"
@@ -14393,12 +14940,19 @@ function scheduleSdkMessageReadReceipts(peer, delay = 80) {
 function reportConversationRead(peer) {
   const target = String(peer || "").trim();
   if (!target) return Promise.resolve(false);
+  const current = S.conversations.find((item) => conversationPeer(item) === target);
+  const readSequence = Math.max(
+    Number(S.readConversationSequences?.get?.(target) || 0),
+    typeof conversationActivitySequence === "function" ? conversationActivitySequence(current) : 0,
+    typeof latestLoadedPeerMessageSequence === "function" ? latestLoadedPeerMessageSequence(target) : 0
+  );
   return runCrossTabOperation(
     `im-read-${archiveHash(target)}`,
     () => api("/api/im/read", {
       method: "POST",
       body: JSON.stringify({
         peer: target,
+        ...(readSequence > 0 ? { read_sequence: readSequence } : {}),
         receipt_messages: conversationReadReceiptReports(target),
       }),
       timeout: 7000,
@@ -14416,14 +14970,32 @@ async function reportConversationsRead(peers) {
     ),
   ];
   if (!targets.length) return true;
+  const seqByPeer = {};
+  S.conversations.forEach((item) => {
+    const p = conversationPeer(item);
+    if (!p) return;
+    const seq = Math.max(
+      Number(S.readConversationSequences?.get?.(p) || 0),
+      typeof conversationActivitySequence === "function" ? conversationActivitySequence(item) : 0
+    );
+    if (seq > 0) seqByPeer[p] = seq;
+  });
   for (let offset = 0; offset < targets.length; offset += 100) {
     const batch = targets.slice(offset, offset + 100);
+    const batchSeqs = {};
+    batch.forEach((p) => {
+      if (seqByPeer[p] > 0) batchSeqs[p] = seqByPeer[p];
+    });
     const handled = await runCrossTabOperation(
       `im-read-batch-${archiveHash(batch.join("\u001f"))}`,
       async () => {
         const result = await api("/api/im/read", {
           method: "POST",
-          body: JSON.stringify({ peers: batch, all: true }),
+          body: JSON.stringify({
+            peers: batch,
+            all: true,
+            ...(Object.keys(batchSeqs).length ? { read_sequences: batchSeqs } : {}),
+          }),
           timeout: 7000,
         });
         const { data } = requireApiSuccess(result, "消息已读状态暂时无法保存");
@@ -14462,7 +15034,9 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
     const reported = await reportConversationRead(target).catch(() => false);
     if (
       !isCurrentAuthenticatedSession(generation) ||
-      reported === true || S.conversationReadReportVersions.get(target) !== version
+      reported === true ||
+      reported === null ||
+      S.conversationReadReportVersions.get(target) !== version
     ) return;
     // Do not leave an optimistic zero badge in place after a failed or
     // non-durable report. A later explicit open can retry the read operation.
@@ -14501,23 +15075,32 @@ function markConversationRead(peer) {
     typeof conversationActivitySequence === "function" ? conversationActivitySequence(current) : 0,
     typeof latestLoadedPeerMessageSequence === "function" ? latestLoadedPeerMessageSequence(target) : 0
   );
-  let seqUpdated = false;
-  if (readSequence > 0) {
-    const seqMap = S.readConversationSequences || (S.readConversationSequences = new Map());
-    const prevSeq = Number(seqMap.get(target) || 0);
-    if (readSequence > prevSeq) {
-      seqMap.set(target, readSequence);
-      seqUpdated = true;
-    }
-  }
-  if (typeof rememberConversationReadThrough === "function") {
-    const prevTs = Number(S.readConversationPeers.get(target) || 0);
-    rememberConversationReadThrough(target, readWatermark);
-    if (seqUpdated && readWatermark <= prevTs && typeof persistReadConversationPeers === "function") {
-      persistReadConversationPeers();
-    }
+  if (typeof advanceConversationReadWatermark === "function") {
+    advanceConversationReadWatermark(target, {
+      timestamp: readWatermark,
+      sequence: readSequence,
+      persist: true,
+      broadcast: true,
+    });
   } else {
-    S.readConversationPeers.set(target, readWatermark);
+    let seqUpdated = false;
+    if (readSequence > 0) {
+      const seqMap = S.readConversationSequences || (S.readConversationSequences = new Map());
+      const prevSeq = Number(seqMap.get(target) || 0);
+      if (readSequence > prevSeq) {
+        seqMap.set(target, readSequence);
+        seqUpdated = true;
+      }
+    }
+    if (typeof rememberConversationReadThrough === "function") {
+      const prevTs = Number(S.readConversationPeers.get(target) || 0);
+      rememberConversationReadThrough(target, readWatermark);
+      if (seqUpdated && readWatermark <= prevTs && typeof persistReadConversationPeers === "function") {
+        persistReadConversationPeers();
+      }
+    } else {
+      S.readConversationPeers.set(target, readWatermark);
+    }
   }
   S.conversations = S.conversations.map((item) =>
     conversationPeer(item) === target
@@ -14531,14 +15114,19 @@ function markConversationRead(peer) {
       : item
   );
   recalculateUnreadTotal();
-  if (S.imMode === "sdk" && S.chat && typeof S.chat.setMessageRead === "function") {
+  if (
+    S.conversationAuthorityProvider !== "jd-chat" &&
+    S.imMode === "sdk" &&
+    S.chat &&
+    typeof S.chat.setMessageRead === "function"
+  ) {
     const conversationID = current?.conversation_id || `C2C${target}`;
     // TIM's SDK receipt is a compatibility side effect, not proof that JD's
     // authoritative unread counter was cleared.
     void Promise.resolve().then(() => S.chat.setMessageRead({ conversationID })).catch(() => {});
   }
   scheduleSdkMessageReadReceipts(target);
-  scheduleConversationReadReport(target, 400, fallbackUnread);
+  scheduleConversationReadReport(target, 120, fallbackUnread);
   return true;
 }
 
@@ -14905,7 +15493,10 @@ async function revokeChatMessage(id) {
   const errors = [];
   for (const mode of attempts) {
     if (mode === "sdk") {
-      if (!(entry.rawMessage && S.imMode === "sdk" && S.chat && typeof S.chat.revokeMessage === "function")) {
+      if (
+        S.conversationAuthorityProvider === "jd-chat" ||
+        !(entry.rawMessage && S.imMode === "sdk" && S.chat && typeof S.chat.revokeMessage === "function")
+      ) {
         continue;
       }
       try {
@@ -15045,7 +15636,13 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
   try {
     let sentEntry;
     let pendingConfirmation = false;
-    if (S.imConnected && S.imMode === "sdk" && S.chat && resolveTimApi()) {
+    if (
+      S.conversationAuthorityProvider !== "jd-chat" &&
+      S.imConnected &&
+      S.imMode === "sdk" &&
+      S.chat &&
+      resolveTimApi()
+    ) {
       if (!S.messagePolicyReady || S.messagePolicyGeneration !== policyGeneration) {
         throw new Error("私聊安全策略已更新，请重试");
       }
@@ -15065,7 +15662,7 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
       sentEntry.type = "mine";
       sentEntry.peerRead = timPeerReadState(sentMessage) ?? false;
       sentEntry.delivery = "sent";
-    } else if (S.imMode === "rest" || !S.imConnected) {
+    } else if (S.conversationAuthorityProvider === "jd-chat" || S.imMode === "rest" || !S.imConnected) {
       const wasDisconnected = !S.imConnected;
       restSendAttempted = true;
       const { data, ok } = await api("/api/im/rest/send", {
@@ -15096,6 +15693,7 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
         id: String(response.message_id || response.msg_uid || pendingID),
         clientMessageId: String(response.client_message_id || pendingID),
         msgKey: String(response.msg_key || response.message_id || response.msg_uid || ""),
+        ...(response.sequence ? { sequence: String(response.sequence) } : {}),
         text: content,
         type: "mine",
         direction: "out",
@@ -15656,7 +16254,10 @@ async function sendTimMediaFile(kind, file, meta = {}) {
   });
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   try {
-    if (!(S.imConnected && S.imMode === "sdk" && S.chat && resolveTimApi())) {
+    if (
+      S.conversationAuthorityProvider === "jd-chat" ||
+      !(S.imConnected && S.imMode === "sdk" && S.chat && resolveTimApi())
+    ) {
       if (kind === "image") {
         return await sendServerChatImageFile({
           peer,
@@ -16067,7 +16668,13 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
   if (previous) updateLocalMessage(pendingID, pending);
   else appendLocalMessage(pending);
   try {
-    if (!S.imConnected || S.imMode !== "sdk" || !S.chat || !resolveTimApi()) {
+    if (
+      S.conversationAuthorityProvider === "jd-chat" ||
+      !S.imConnected ||
+      S.imMode !== "sdk" ||
+      !S.chat ||
+      !resolveTimApi()
+    ) {
       if (!S.messagePolicyReady || S.messagePolicyGeneration !== policyGeneration) {
         throw new Error("私聊安全策略已更新，请重试");
       }
@@ -21523,10 +22130,18 @@ function attachTimHandlers(chat, TIM, credential) {
             S.readConversationPeers.delete(peer);
           }
         }
-        const displayName = conversationDisplayName(applyCachedConversationProfile(conversation));
-        const notificationName = sender.name || (conversationNameIsPlaceholder(displayName, peer) ? "对方" : displayName);
-        if (!notifyIncomingMessage({ peer, name: notificationName, preview, timestamp: messageTimestampMs(entry) })) {
-          toast(`收到 ${notificationName} 的新消息`);
+        if (S.conversationAuthorityProvider !== "jd-chat") {
+          const displayName = conversationDisplayName(applyCachedConversationProfile(conversation));
+          const notificationName = sender.name || (conversationNameIsPlaceholder(displayName, peer) ? "对方" : displayName);
+          if (!notifyIncomingMessage({
+            peer,
+            name: notificationName,
+            preview,
+            timestamp: messageTimestampMs(entry),
+            messageId: String(entry.id || ""),
+          })) {
+            toast(`收到 ${notificationName} 的新消息`);
+          }
         }
       }
       refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
@@ -21926,6 +22541,27 @@ async function ensureTimConnected({ force = false, background = false } = {}) {
           return false;
         }
       }
+      if (S.conversationAuthorityProvider === "jd-chat") {
+        try {
+          setImConnectingUi(true, "正在连接消息服务…");
+          const { data: health } = await api("/api/im/rest/health", { timeout: 12000 });
+          if (!policyIsCurrent()) return false;
+          if (health && (health.ok === true || Number(health.error_code) === 0)) {
+            S.imConnected = true;
+            S.imMode = "rest";
+            S.imLastError = "";
+            S.messageLastPeerSyncAt = 0;
+            updateImConnectionStatus();
+            return true;
+          }
+          S.imLastError = "消息服务暂时不可用；历史会话仍可查看。";
+          return false;
+        } catch (error) {
+          if (error instanceof AuthExpiredError) throw error;
+          S.imLastError = error?.message || "消息服务连接失败";
+          return false;
+        }
+      }
       try {
         await withTimeout(ensureTimSdkLoaded(), 10000, "加载实时消息组件");
       } catch (sdkErr) {
@@ -22295,8 +22931,13 @@ async function logout({ notifyServer = true } = {}) {
     S.conversationPreviewLoadingPeers.clear();
     S.conversationPreviewHydrationPromise = null;
     S.readConversationAccount = "";
+    S.incomingNotifiedAccount = "";
     S.conversationAuthorityProvider = "";
     S.readConversationPeers.clear();
+    S.readConversationSequences?.clear?.();
+    S.incomingNotifiedWatermarks?.clear?.();
+    S.incomingNotifiedSequences?.clear?.();
+    S.incomingNotifiedMessageIds?.clear?.();
     S.conversationReadReportTimers.forEach((timer) => clearTimeout(timer));
     S.conversationReadReportTimers.clear();
     S.conversationReadReportVersions.clear();
@@ -23361,7 +24002,11 @@ async function handleAction(action, button) {
     return switchSocialTab(normalizeSocialTab(button.dataset.tab));
   }
   if (action === "mark-all-read") {
-    const sdkCanSyncRead = S.imMode === "sdk" && S.chat && typeof S.chat.setMessageRead === "function";
+    const sdkCanSyncRead =
+      S.conversationAuthorityProvider !== "jd-chat" &&
+      S.imMode === "sdk" &&
+      S.chat &&
+      typeof S.chat.setMessageRead === "function";
     const unreadPeers = S.conversations
       .filter((item) => conversationUnreadCount(item) > 0)
       .map(conversationPeer)
@@ -23383,6 +24028,26 @@ async function handleAction(action, button) {
       return;
     }
     const readObservedAt = Date.now();
+    S.conversations.forEach((item) => {
+      const peer = conversationPeer(item);
+      if (!peer) return;
+      const itemTs = conversationTimestamp(item) || readObservedAt;
+      const itemSeq =
+        typeof conversationActivitySequence === "function" ? conversationActivitySequence(item) : 0;
+      if (typeof advanceConversationReadWatermark === "function") {
+        advanceConversationReadWatermark(peer, {
+          timestamp: itemTs,
+          sequence: itemSeq,
+          persist: false,
+          broadcast: true,
+        });
+      } else {
+        rememberConversationReadThrough(peer, itemTs);
+      }
+    });
+    if (typeof persistReadConversationPeers === "function") persistReadConversationPeers();
+    if (typeof persistIncomingNotifiedState === "function") persistIncomingNotifiedState();
+    if (typeof dismissIncomingMessageNotice === "function") dismissIncomingMessageNotice();
     S.conversations = S.conversations.map((item) => ({
       ...item,
       unread_count: 0,
@@ -23390,15 +24055,6 @@ async function handleAction(action, button) {
       unread_observed_at: readObservedAt,
       unread_authoritative: true,
     }));
-    S.conversations.forEach((item) => {
-      const peer = conversationPeer(item);
-      if (peer) {
-        rememberConversationReadThrough(
-          peer,
-          conversationTimestamp(item) || readObservedAt
-        );
-      }
-    });
     S.unreadTotal = 0;
     updateUnreadBadges();
     toast("全部消息已标为已读");
