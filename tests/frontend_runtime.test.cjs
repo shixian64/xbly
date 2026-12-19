@@ -2566,3 +2566,285 @@ test("admin invite policy switch renders state and defers checkbox toggle until 
   switchInput = findSwitchInput(controlNode);
   assert.equal(switchInput.checked, false);
 });
+
+test("discovery nearby UI: human-first tag hierarchy, semantic meta kinds, and cross-tab friend-apply persistence", () => {
+  const state = {
+    route: "nearby",
+    nearbyTab: "nearby",
+    nearbyCustomCityEnabled: true,
+    nearbyFilters: {
+      online: { gender: "不限", property: "不限", age: "不限", city: "" },
+      nearby: { gender: "不限", property: "不限", age: "不限", city: "" },
+    },
+    friendAppliedPeers: new Set(),
+    panelCache: new Map([["nearby:online:%E4%B8%8D%E9%99%90:%E4%B8%8D%E9%99%90:%E4%B8%8D%E9%99%90:", { html: "stale" }]]),
+    panelDomCache: new Map(),
+  };
+  let savedPanelKey = "";
+  let savedPanelHtml = "";
+  let savedPageKey = "";
+  const applyButtons = [
+    {
+      dataset: { action: "add-friend", uid: "7001", pending: "true" },
+      textContent: "申请好友",
+      disabled: true,
+      classList: {
+        items: new Set(["btn", "soft", "small", "pending"]),
+        remove(cls) {
+          this.items.delete(cls);
+        },
+      },
+      attrs: new Map([["aria-busy", "true"]]),
+      removeAttribute(attr) {
+        this.attrs.delete(attr);
+        if (attr === "data-action") delete this.dataset.action;
+      },
+    },
+  ];
+  const panelNode = {
+    innerHTML: "<section>live-panel</section>",
+    getAttribute: () => null,
+  };
+  const context = {
+    S: state,
+    MATCH_GENDERS: ["不限", "男", "女"],
+    MATCH_PROPERTIES: ["双", "Z", "B"],
+    DISCOVERY_TABS: ["online", "nearby"],
+    DISCOVERY_AGES: ["不限", "18-24", "25-34", "35-44", "45+"],
+    esc: (v) => String(v ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch])),
+    itemsOf: (d) => (Array.isArray(d?.items) ? d.items : []),
+    seedEntityPresence: () => {},
+    canOpenPrivateChatEntry: () => true,
+    presenceBadgeHtml: (_id, u) => `<span class="presence-badge presence-online">${u.online || "在线"}</span>`,
+    avatarHtml: (src) => (src ? `<div class="avatar"><img src="${src}" alt="" /></div>` : ""),
+    errorInfo: (d, fallback) => ({ title: d?.error || fallback, detail: "" }),
+    $: (id) => (id === "discovery-panel" ? panelNode : null),
+    root: () => ({
+      querySelectorAll: (sel) => (sel === "button[data-uid]" ? applyButtons : []),
+    }),
+    rememberPanelSnapshot: (k, h) => {
+      savedPanelKey = k;
+      savedPanelHtml = h;
+    },
+    rememberPanelDomSnapshot: () => {},
+    rememberCurrentPageSnapshot: (k) => {
+      savedPageKey = k;
+    },
+    routeCacheKey: (r) => `route:${r}`,
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    app.slice(app.indexOf("function userCard(item, options = {})"), app.indexOf("function formatSocialTime")) +
+      "\n" +
+      app.slice(app.indexOf("function normalizeDiscoveryTab(value)"), app.indexOf("async function pageMessages")),
+    context
+  );
+
+  // Nearby card orders distance -> city -> gender -> age -> property -> UID last, with semantic data-meta-kind
+  const nearbyCardHtml = context.discoveryUserCard(
+    {
+      uid: "7001",
+      nickname: "海风旅人",
+      gender: "男",
+      age: 28,
+      property: "双",
+      city: "上海",
+      distance: "1.8km",
+      signature: "周末喜欢骑行和咖啡",
+      avatar: "",
+    },
+    "nearby"
+  );
+  assert.doesNotMatch(nearbyCardHtml, /has-avatar/);
+  assert.match(nearbyCardHtml, /data-uid="7001"/);
+  assert.match(nearbyCardHtml, /data-chat-origin="nearby"/);
+  const idxDistance = nearbyCardHtml.indexOf('data-meta-kind="distance">1.8km<');
+  const idxCity = nearbyCardHtml.indexOf('data-meta-kind="location">上海<');
+  const idxGender = nearbyCardHtml.indexOf('data-meta-kind="trait">男<');
+  const idxAge = nearbyCardHtml.indexOf('data-meta-kind="trait">28 岁<');
+  const idxProp = nearbyCardHtml.indexOf('data-meta-kind="trait">双<');
+  const idxUid = nearbyCardHtml.indexOf('data-meta-kind="uid">UID 7001<');
+  assert.ok(idxDistance > 0 && idxDistance < idxCity && idxCity < idxGender && idxGender < idxAge && idxAge < idxProp && idxProp < idxUid);
+  assert.match(nearbyCardHtml, /data-action="add-friend"/);
+
+  // Applying friend marks live button locked/disabled without transient pending state, invalidates stale nearby caches, and persists across tabs
+  context.markFriendAppliedInDiscoveryDom("7001");
+  assert.equal(state.friendAppliedPeers.has("7001"), true);
+  assert.equal(state.panelCache.has("nearby:online:%E4%B8%8D%E9%99%90:%E4%B8%8D%E9%99%90:%E4%B8%8D%E9%99%90:"), false);
+  assert.equal(applyButtons[0].textContent, "已申请");
+  assert.equal(applyButtons[0].disabled, true);
+  assert.equal(applyButtons[0].dataset.pending, "false");
+  assert.equal(applyButtons[0].classList.items.has("pending"), false);
+  assert.equal(applyButtons[0].attrs.has("aria-busy"), false);
+  assert.match(savedPanelKey, /^nearby:nearby:/);
+  assert.equal(savedPanelHtml, "<section>live-panel</section>");
+  assert.equal(savedPageKey, "route:nearby");
+
+  const onlineCardAfterApply = context.discoveryUserCard({ uid: "7001", nickname: "海风旅人" }, "online");
+  assert.doesNotMatch(onlineCardAfterApply, /data-action="add-friend"/);
+  assert.match(onlineCardAfterApply, /disabled>已申请<\/button>/);
+});
+
+test("discovery nearby UI: active filter highlights, reset action, actionable location state, and deduplicated load-more pagination", async () => {
+  const apiCalls = [];
+  const state = {
+    route: "nearby",
+    nearbyTab: "online",
+    nearbyCustomCityEnabled: false,
+    nearbyFilters: {
+      online: { gender: "不限", property: "不限", age: "不限", city: "" },
+      nearby: { gender: "不限", property: "不限", age: "不限", city: "" },
+    },
+    friendAppliedPeers: new Set(),
+    panelCache: new Map(),
+    panelDomCache: new Map(),
+  };
+
+  let appendedHtml = "";
+  let totalCardCount = 10;
+  const countBadge = { textContent: "10 人" };
+  let moreWrapHtml = null;
+  const moreWrap = {
+    set innerHTML(val) {
+      moreWrapHtml = val;
+    },
+    get innerHTML() {
+      return moreWrapHtml;
+    },
+  };
+  const gridNode = {
+    isConnected: true,
+    querySelectorAll(sel) {
+      if (sel === ".discovery-user-card[data-uid]") {
+        return Array.from({ length: 10 }, (_, idx) => ({ dataset: { uid: String(100 + idx) } }));
+      }
+      if (sel === ".discovery-user-card") {
+        return Array.from({ length: totalCardCount }, () => ({}));
+      }
+      return [];
+    },
+    insertAdjacentHTML(_pos, html) {
+      appendedHtml += html;
+      const matches = html.match(/discovery-user-card/g) || [];
+      totalCardCount += matches.length;
+    },
+  };
+  const panelNode = {
+    innerHTML: "<section>updated</section>",
+    getAttribute: () => null,
+    querySelector(sel) {
+      if (sel === ".people-grid") return gridNode;
+      if (sel === "[data-discovery-count]") return countBadge;
+      return null;
+    },
+  };
+
+  const context = {
+    S: state,
+    URLSearchParams,
+    MATCH_GENDERS: ["不限", "男", "女"],
+    MATCH_PROPERTIES: ["双", "Z", "B"],
+    DISCOVERY_TABS: ["online", "nearby"],
+    DISCOVERY_AGES: ["不限", "18-24", "25-34", "35-44", "45+"],
+    esc: (v) => String(v ?? ""),
+    itemsOf: (d) => (Array.isArray(d?.items) ? d.items : []),
+    seedEntityPresence: () => {},
+    applyCapabilities: () => {},
+    canOpenPrivateChatEntry: () => false,
+    presenceBadgeHtml: () => '<span class="presence-badge presence-online">在线</span>',
+    avatarHtml: () => "",
+    errorInfo: (d, fallback) => ({ title: d?.error || fallback, detail: "" }),
+    requireApiSuccess: (res) => res,
+    $: (id) => (id === "discovery-panel" ? panelNode : null),
+    root: () => ({ querySelectorAll: () => [] }),
+    rememberPanelSnapshot: () => {},
+    rememberPanelDomSnapshot: () => {},
+    rememberCurrentPageSnapshot: () => {},
+    routeCacheKey: (r) => `route:${r}`,
+    api: async (url) => {
+      apiCalls.push(url);
+      if (url.includes("page=2")) {
+        return {
+          data: {
+            ok: true,
+            source_count: 12,
+            items: [
+              { uid: "102", nickname: "重复用户" },
+              { uid: "201", nickname: "新增用户甲" },
+              { uid: "202", nickname: "新增用户乙" },
+            ],
+          },
+        };
+      }
+      return {
+        data: {
+          ok: true,
+          source_count: 4,
+          items: [{ uid: "203", nickname: "尾页用户丙" }],
+        },
+      };
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    app.slice(app.indexOf("function userCard(item, options = {})"), app.indexOf("function formatSocialTime")) +
+      "\n" +
+      app.slice(app.indexOf("function normalizeDiscoveryTab(value)"), app.indexOf("async function pageMessages")),
+    context
+  );
+
+  // Default panel has no reset button clutter and renders load-more when source_count >= 10
+  const page1Items = Array.from({ length: 10 }, (_, idx) => ({ uid: String(100 + idx), nickname: `用户${idx}` }));
+  const defaultHtml = context.discoveryPanelHtml({ ok: true, items: page1Items, source_count: 10, count: 10 }, "online");
+  assert.doesNotMatch(defaultHtml, /nearby-reset-filters/);
+  assert.match(defaultHtml, /全部条件 · 实时活跃用户/);
+  assert.match(defaultHtml, /data-action="nearby-load-more" data-tab="online" data-page="2"/);
+
+  // Applying non-default filters highlights active fields, exposes reset button, and empty result provides quick reset
+  context.applyDiscoveryFilterValues("online", { gender: "女", property: "不限", age: "25-34" });
+  const filteredEmptyHtml = context.discoveryPanelHtml({ ok: true, items: [], source_count: 0, count: 0 }, "online");
+  assert.match(filteredEmptyHtml, /has-active-filters/);
+  assert.match(filteredEmptyHtml, /性别 女 · 年龄 25-34/);
+  assert.match(filteredEmptyHtml, /重置筛选条件/);
+
+  // Location-required state offers direct navigation to profile settings and online fallback
+  const locationMissingHtml = context.discoveryPanelHtml({ ok: true, location_required: true, items: [] }, "nearby");
+  assert.match(locationMissingHtml, /data-route="me">前往完善资料<\/button>/);
+  assert.match(locationMissingHtml, /data-action="nearby-tab" data-tab="online">查看在线列表<\/button>/);
+
+  // Load more page 2 deduplicates uid 102, appends 201 & 202, updates count to 12, advances page to 3, and clears pending state
+  const moreBtn = {
+    dataset: { tab: "online", page: "2", pending: "true" },
+    disabled: true,
+    textContent: "加载更多",
+    classList: { remove() {} },
+    removeAttribute() {},
+    closest: (sel) => (sel === "[data-discovery-more]" ? moreWrap : null),
+  };
+  await context.loadMoreDiscoveryPeople(moreBtn);
+  assert.equal(apiCalls.length, 1);
+  assert.match(apiCalls[0], /^\/api\/match\/online-users\?page=2&gender=%E5%A5%B3/);
+  assert.doesNotMatch(appendedHtml, /重复用户/);
+  assert.match(appendedHtml, /新增用户甲/);
+  assert.match(appendedHtml, /新增用户乙/);
+  assert.equal(countBadge.textContent, "12 人");
+  assert.equal(moreBtn.dataset.page, "3");
+  assert.equal(moreBtn.disabled, false);
+  assert.equal(moreBtn.dataset.pending, "false");
+
+  // Load more page 3 with source_count=4 (<10) appends final user and transitions footer to end note
+  await context.loadMoreDiscoveryPeople(moreBtn);
+  assert.equal(apiCalls.length, 2);
+  assert.match(apiCalls[1], /page=3/);
+  assert.equal(countBadge.textContent, "13 人");
+  assert.match(moreWrapHtml, /已显示全部用户/);
+
+  // Reset restores default filters
+  context.resetDiscoveryFilters("online");
+  assert.deepEqual(JSON.parse(JSON.stringify(context.discoveryFilterState("online"))), {
+    gender: "不限",
+    property: "不限",
+    age: "不限",
+    city: "",
+  });
+});

@@ -4881,6 +4881,14 @@ class SocialFrontendContractTests(unittest.TestCase):
         self.assertIn(".discovery-user-card .card-meta-list", app_css)
         self.assertIn("white-space: nowrap", discovery_card_css)
         self.assertNotIn("MATCH_POOL_ONLINE_LIST_FORBIDDEN", bff_server_py)
+        self.assertIn('data-action="nearby-reset-filters"', nearby)
+        self.assertIn('data-action="nearby-load-more"', nearby)
+        self.assertIn("function discoveryLoadingPanelHtml", nearby)
+        self.assertIn("function markFriendAppliedInDiscoveryDom", nearby)
+        self.assertIn(".discovery-filter-form select", app_js)
+        self.assertIn(".discovery-user-card[data-uid] > .avatar, .discovery-user-card[data-uid] > .card-copy", app_js)
+        self.assertIn('.discovery-user-card .card-meta-list > .card-meta-item[data-meta-kind="distance"]', app_css)
+        self.assertIn(".discovery-skeleton-card", app_css)
 
     def test_unprivileged_non_match_users_remain_hidden_in_ui_and_rest_path(self) -> None:
         root = Path(__file__).resolve().parents[1]

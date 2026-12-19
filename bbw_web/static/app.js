@@ -243,6 +243,7 @@ const S = {
   },
   nearbyLoadSeq: 0,
   nearbyController: null,
+  friendAppliedPeers: new Set(),
   momentsTab: "推荐",
   momentsSearch: "",
   momentsFeedSeq: 0,
@@ -6786,7 +6787,10 @@ function userCard(item, options = {}) {
   }
   if (options.addFriend && id) {
     const isFriend = user.is_friend === true || String(user.is_friend || "") === "1";
-    const isApplied = user.is_friend_apply === true || String(user.is_friend_apply || "") === "1";
+    const isApplied =
+      user.is_friend_apply === true ||
+      String(user.is_friend_apply || "") === "1" ||
+      Boolean(typeof S.friendAppliedPeers?.has === "function" && S.friendAppliedPeers.has(id));
     if (isFriend) {
       actions.push('<button type="button" class="btn soft small" disabled>已是好友</button>');
     } else if (isApplied) {
@@ -6832,17 +6836,35 @@ function userCard(item, options = {}) {
   const cardClass = ["user-card", avatar ? "has-avatar" : "", String(options.className || "").trim()]
     .filter(Boolean)
     .join(" ");
+  const classifyMetaKind = (value) => {
+    if (/^UID\s+/i.test(value)) return "uid";
+    if (/(?:km|公里|米)$/i.test(value)) return "distance";
+    if (value === "男" || value === "女" || MATCH_PROPERTIES.includes(value) || /\d+\s*岁$/.test(value)) {
+      return "trait";
+    }
+    return "location";
+  };
   const detailsHtml =
     metaItems.length || description
       ? `${
           metaItems.length
             ? `<div class="card-meta-list">${metaItems
-                .map((value) => `<span class="card-meta-item">${esc(value)}</span>`)
+                .map(
+                  (value) =>
+                    `<span class="card-meta-item" data-meta-kind="${classifyMetaKind(value)}">${esc(value)}</span>`
+                )
                 .join("")}</div>`
             : ""
         }${description ? `<p class="card-description">${esc(description)}</p>` : ""}`
       : `<span>${esc(subtitle)}</span>`;
-  return `<article class="${esc(cardClass)}">
+  const cardAttrs = [
+    `class="${esc(cardClass)}"`,
+    id ? `data-uid="${esc(id)}"` : "",
+    chatOrigin ? `data-chat-origin="${esc(chatOrigin)}"` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return `<article ${cardAttrs}>
     ${avatar}
     <div class="card-copy"><div class="card-title-line"><strong>${esc(name)}</strong>${titleMetaHtml}</div>${detailsHtml}</div>
     ${actions.length || presence ? `<div class="card-actions">${presence}${actions.join("")}</div>` : ""}
@@ -19134,6 +19156,40 @@ function discoveryFilterState(tab) {
   };
 }
 
+function hasActiveDiscoveryFilters(filters, tab = S.nearbyTab) {
+  const activeTab = normalizeDiscoveryTab(tab);
+  if (!filters || typeof filters !== "object") return false;
+  return (
+    (filters.gender && filters.gender !== "不限") ||
+    (filters.property && filters.property !== "不限") ||
+    (filters.age && filters.age !== "不限") ||
+    Boolean(activeTab === "nearby" && S.nearbyCustomCityEnabled && String(filters.city || "").trim())
+  );
+}
+
+function resetDiscoveryFilters(tab = S.nearbyTab) {
+  const activeTab = normalizeDiscoveryTab(tab);
+  S.nearbyFilters[activeTab] = { gender: "不限", property: "不限", age: "不限", city: "" };
+  return S.nearbyFilters[activeTab];
+}
+
+function applyDiscoveryFilterValues(tab, rawValues = {}) {
+  const activeTab = normalizeDiscoveryTab(tab);
+  const gender = String(rawValues.gender || "不限");
+  const property = String(rawValues.property || "不限");
+  const age = String(rawValues.age || "不限");
+  const city = activeTab === "nearby" && S.nearbyCustomCityEnabled ? String(rawValues.city || "").trim() : "";
+  if (!MATCH_GENDERS.includes(gender)) throw new Error("请选择有效的性别条件");
+  if (property !== "不限" && !MATCH_PROPERTIES.includes(property)) throw new Error("请选择有效的属性条件");
+  if (!DISCOVERY_AGES.includes(age)) throw new Error("请选择有效的年龄条件");
+  if (String(rawValues.city || "").trim() && (!S.nearbyCustomCityEnabled || activeTab !== "nearby")) {
+    throw new Error("自定义城市筛选需要管理员授权");
+  }
+  if (city.length > 40) throw new Error("城市名称不能超过 40 个字符");
+  S.nearbyFilters[activeTab] = { gender, property, age, city };
+  return S.nearbyFilters[activeTab];
+}
+
 function discoverySelectOptions(values, selected) {
   return values
     .map((value) => `<option value="${esc(value)}"${value === selected ? " selected" : ""}>${esc(value)}</option>`)
@@ -19150,39 +19206,156 @@ function discoveryTabsHtml(tab) {
     .map(
       ([id, label]) => `<button type="button" id="discovery-tab-${id}" class="discovery-tab${activeTab === id ? " on" : ""}" role="tab" aria-selected="${String(
         activeTab === id
-      )}" aria-controls="discovery-panel" data-action="nearby-tab" data-tab="${id}">${label}</button>`
+      )}" aria-controls="discovery-panel" tabindex="${activeTab === id ? "0" : "-1"}" data-action="nearby-tab" data-tab="${id}">${label}</button>`
     )
     .join("")}</nav>`;
 }
 
+function discoveryUserId(item) {
+  if (!item || typeof item !== "object") return "";
+  return String(item.user_id || item.uid || item.id || "").trim();
+}
+
 function discoveryUserCard(item, tab) {
   const user = item && typeof item === "object" ? { ...item } : { nickname: String(item || "用户") };
-  const id = String(user.user_id || user.uid || user.id || "");
-  const metaItems = [
-    id && `UID ${id}`,
-    user.sex || user.gender,
-    user.property,
-    user.age && `${user.age} 岁`,
-    user.city,
-    user.distance,
-  ]
-    .filter(Boolean)
-    .map((value) => String(value));
-  const description = String(user.signature || "").trim().slice(0, 48);
+  const id = discoveryUserId(user);
+  const activeTab = normalizeDiscoveryTab(tab);
+  const orderedMeta =
+    activeTab === "nearby"
+      ? [
+          user.distance,
+          user.city,
+          user.sex || user.gender,
+          user.age && `${user.age} 岁`,
+          user.property,
+          id && `UID ${id}`,
+        ]
+      : [
+          user.sex || user.gender,
+          user.age && `${user.age} 岁`,
+          user.property,
+          user.city,
+          user.distance,
+          id && `UID ${id}`,
+        ];
+  const metaItems = orderedMeta.filter(Boolean).map((value) => String(value));
+  const description = String(user.signature || "").trim().slice(0, 60);
   user.subtitle = [...metaItems, description].filter(Boolean).join(" · ");
-  if (tab === "online" && !user.online && user.is_online == null) {
+  if (activeTab === "online" && !user.online && user.is_online == null) {
     user.online = "在线";
+  }
+  if (id && (user.is_friend_apply === true || String(user.is_friend_apply || "") === "1")) {
+    if (typeof S.friendAppliedPeers?.add === "function") S.friendAppliedPeers.add(id);
   }
   return userCard(user, {
     chat: true,
     profile: true,
     presence: true,
     addFriend: true,
-    chatOrigin: tab === "nearby" ? "nearby" : "online_list",
+    chatOrigin: activeTab === "nearby" ? "nearby" : "online_list",
     className: "discovery-user-card",
     metaItems,
     description,
   });
+}
+
+function discoveryFilterFormHtml(activeTab, filters) {
+  const isNearby = activeTab === "nearby";
+  const hasFilters = hasActiveDiscoveryFilters(filters, activeTab);
+  const genderActive = filters.gender !== "不限" ? " is-active" : "";
+  const propertyActive = filters.property !== "不限" ? " is-active" : "";
+  const ageActive = filters.age !== "不限" ? " is-active" : "";
+  const cityActive = filters.city ? " is-active" : "";
+  const customCityField =
+    isNearby && S.nearbyCustomCityEnabled
+      ? `<label class="discovery-filter-field discovery-city-field${cityActive}"><span>城市</span><input name="city" value="${esc(
+          filters.city
+        )}" maxlength="40" placeholder="留空使用资料城市" autocomplete="address-level2" /></label>`
+      : "";
+  const resetAction = hasFilters
+    ? '<button type="button" class="btn soft small discovery-reset-btn" data-action="nearby-reset-filters">重置</button>'
+    : "";
+  return `<form class="surface-card discovery-filter-form${hasFilters ? " has-active-filters" : ""}" data-form="nearby-filter" data-tab="${activeTab}">
+      <label class="discovery-filter-field${genderActive}"><span>性别</span><select name="gender">${discoverySelectOptions(
+        MATCH_GENDERS,
+        filters.gender
+      )}</select></label>
+      <label class="discovery-filter-field${propertyActive}"><span>属性</span><select name="property">${discoverySelectOptions(
+        ["不限", ...MATCH_PROPERTIES],
+        filters.property
+      )}</select></label>
+      <label class="discovery-filter-field${ageActive}"><span>年龄</span><select name="age">${discoverySelectOptions(
+        DISCOVERY_AGES,
+        filters.age
+      )}</select></label>
+      ${customCityField}
+      <div class="discovery-filter-actions">${resetAction}<button type="submit" class="btn primary small">应用筛选</button><button type="button" class="btn secondary small" data-action="nearby-refresh">刷新列表</button></div>
+    </form>`;
+}
+
+function discoveryFilterSummaryText(filters, activeTab) {
+  const activeParts = [];
+  if (filters.gender !== "不限") activeParts.push(`性别 ${filters.gender}`);
+  if (filters.property !== "不限") activeParts.push(`属性 ${filters.property}`);
+  if (filters.age !== "不限") activeParts.push(`年龄 ${filters.age}`);
+  if (activeTab === "nearby" && S.nearbyCustomCityEnabled && filters.city) {
+    activeParts.push(`筛选城市 ${filters.city}`);
+  }
+  if (activeParts.length) return activeParts.join(" · ");
+  return activeTab === "nearby" ? "全部条件 · 同城附近用户" : "全部条件 · 实时活跃用户";
+}
+
+function discoverySkeletonGridHtml(label) {
+  const cards = Array.from(
+    { length: 4 },
+    () => `<article class="user-card discovery-user-card discovery-skeleton-card" aria-hidden="true">
+      <div class="discovery-skeleton-avatar"></div>
+      <div class="card-copy">
+        <div class="discovery-skeleton-line discovery-skeleton-title"></div>
+        <div class="discovery-skeleton-tags">
+          <span class="discovery-skeleton-pill"></span>
+          <span class="discovery-skeleton-pill"></span>
+          <span class="discovery-skeleton-pill"></span>
+        </div>
+        <div class="discovery-skeleton-line discovery-skeleton-desc"></div>
+      </div>
+      <div class="card-actions discovery-skeleton-actions">
+        <span class="discovery-skeleton-pill"></span>
+        <span class="discovery-skeleton-btn"></span>
+        <span class="discovery-skeleton-btn"></span>
+      </div>
+    </article>`
+  ).join("");
+  return `<div class="discovery-loading-wrap" role="status" aria-live="polite"><span class="sr-only">${esc(
+    label
+  )}</span><div class="people-grid discovery-skeleton-grid">${cards}</div></div>`;
+}
+
+function discoveryLoadingPanelHtml(tab) {
+  const activeTab = normalizeDiscoveryTab(tab);
+  const filters = discoveryFilterState(activeTab);
+  const isNearby = activeTab === "nearby";
+  const title = isNearby ? "附近的人" : "在线列表";
+  const loadingText = `正在加载${title}…`;
+  return `<section class="discovery-content">${discoveryFilterFormHtml(activeTab, filters)}
+    <div class="section-head discovery-result-head"><div class="discovery-result-title-group"><div class="discovery-result-heading"><h2>${title}</h2><span class="discovery-stat-pill is-loading">${esc(
+      loadingText
+    )}</span></div><p>${esc(discoveryFilterSummaryText(filters, activeTab))}</p></div></div>
+    <div class="discovery-results">${discoverySkeletonGridHtml(loadingText)}</div>
+  </section>`;
+}
+
+function discoveryHasMorePages(data, peopleCount) {
+  if (!peopleCount) return false;
+  const sourceCount = Number(data?.source_count ?? peopleCount) || 0;
+  return sourceCount >= 10;
+}
+
+function discoveryMoreRowHtml(activeTab, nextPage, hasMore) {
+  if (!hasMore) return "";
+  return `<div class="discovery-more-row" data-discovery-more><button type="button" class="btn secondary discovery-load-more-btn" data-action="nearby-load-more" data-tab="${esc(
+    activeTab
+  )}" data-page="${esc(String(nextPage))}">加载更多</button></div>`;
 }
 
 function discoveryPanelHtml(data, tab) {
@@ -19190,74 +19363,76 @@ function discoveryPanelHtml(data, tab) {
   const filters = discoveryFilterState(activeTab);
   const isNearby = activeTab === "nearby";
   const title = isNearby ? "附近的人" : "在线列表";
-  const people = itemsOf(data);
+  const rawPeople = itemsOf(data);
+  const seenIds = new Set();
+  const people = rawPeople.filter((item) => {
+    const id = discoveryUserId(item);
+    if (!id) return true;
+    if (seenIds.has(id)) return false;
+    seenIds.add(id);
+    return true;
+  });
   seedEntityPresence(people, { assumeOnline: activeTab === "online" });
   const locationLabel = String(data?.location?.label || "").trim();
-  const filterSummary = [
-    `性别 ${filters.gender}`,
-    `属性 ${filters.property}`,
-    `年龄 ${filters.age}`,
-    locationLabel,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  const customCityField =
-    isNearby && S.nearbyCustomCityEnabled
-      ? `<label class="discovery-filter-field discovery-city-field"><span>城市</span><input name="city" value="${esc(
-          filters.city
-        )}" maxlength="40" placeholder="留空使用资料城市" autocomplete="address-level2" /></label>`
-      : "";
+  const hasFilters = hasActiveDiscoveryFilters(filters, activeTab);
+  const summaryParts = [locationLabel, discoveryFilterSummaryText(filters, activeTab)].filter(Boolean);
+  const visibleCount = people.length;
+  const countValue = data?.location_required || data?.ok === false ? null : (visibleCount || Number(data?.count ?? 0));
   let content;
   if (data?.location_required) {
+    const actionsHtml = S.nearbyCustomCityEnabled
+      ? '<div class="discovery-empty-actions"><button type="button" class="btn primary small" data-action="nearby-focus-city">填写筛选城市</button><button type="button" class="btn secondary small" data-route="me">完善个人资料</button></div>'
+      : '<div class="discovery-empty-actions"><button type="button" class="btn primary small" data-route="me">前往完善资料</button><button type="button" class="btn secondary small" data-action="nearby-tab" data-tab="online">查看在线列表</button></div>';
     content = `<div class="empty-state discovery-location-state"><div><strong>需要城市信息</strong><span>${esc(
       data?.error?.detail ||
         (S.nearbyCustomCityEnabled
           ? "资料中没有配置城市，请在上方填写城市后应用筛选，或先完善个人资料。"
           : "资料中没有配置城市，请先完善个人资料中的城市信息。")
-    )}</span></div></div>`;
+    )}</span>${actionsHtml}</div></div>`;
   } else if (data && data.ok === false) {
     const info = errorInfo(data, `${title}加载失败`);
     content = `<div class="error-state"><div><strong>${esc(info.title)}</strong><span>${esc(
       info.detail || "请稍后重试"
-    )}</span><button type="button" class="btn secondary small" data-action="nearby-refresh">重新加载</button></div></div>`;
+    )}</span><div class="discovery-empty-actions"><button type="button" class="btn secondary small" data-action="nearby-refresh">重新加载</button>${
+      hasFilters
+        ? '<button type="button" class="btn soft small discovery-reset-btn" data-action="nearby-reset-filters">重置筛选</button>'
+        : ""
+    }</div></div></div>`;
   } else if (people.length) {
-    content = `<div class="people-grid">${people
-      .slice(0, 50)
+    const renderedPeople = people.slice(0, 50);
+    const hasMore = discoveryHasMorePages(data, renderedPeople.length);
+    content = `<div class="people-grid" data-discovery-grid>${renderedPeople
       .map((item) => discoveryUserCard(item, activeTab))
-      .join("")}</div>`;
+      .join("")}</div>${discoveryMoreRowHtml(activeTab, 2, hasMore)}`;
   } else {
-    content = emptyState(
-      isNearby ? "当前条件下没有附近用户" : "当前条件下没有在线用户",
-      "可以调整筛选条件或稍后再试"
-    );
+    const emptyActions = `<div class="discovery-empty-actions">${
+      hasFilters
+        ? '<button type="button" class="btn secondary small" data-action="nearby-reset-filters">重置筛选条件</button>'
+        : ""
+    }<button type="button" class="btn soft small" data-action="nearby-refresh">刷新列表</button></div>`;
+    content = `<div class="empty-state discovery-empty-state"><div><strong>${esc(
+      isNearby ? "当前条件下没有附近用户" : "当前条件下没有在线用户"
+    )}</strong><span>${esc(
+      hasFilters ? "当前筛选范围较窄，可以一键重置筛选条件或刷新重试" : "可以稍后刷新列表再来看看"
+    )}</span>${emptyActions}</div></div>`;
   }
-  return `<section class="discovery-content"><form class="surface-card discovery-filter-form" data-form="nearby-filter" data-tab="${activeTab}">
-      <label class="discovery-filter-field"><span>性别</span><select name="gender">${discoverySelectOptions(
-        MATCH_GENDERS,
-        filters.gender
-      )}</select></label>
-      <label class="discovery-filter-field"><span>属性</span><select name="property">${discoverySelectOptions(
-        ["不限", ...MATCH_PROPERTIES],
-        filters.property
-      )}</select></label>
-      <label class="discovery-filter-field"><span>年龄</span><select name="age">${discoverySelectOptions(
-        DISCOVERY_AGES,
-        filters.age
-      )}</select></label>
-      ${customCityField}
-      <div class="discovery-filter-actions"><button type="submit" class="btn primary small">应用筛选</button><button type="button" class="btn secondary small" data-action="nearby-refresh">刷新列表</button></div>
-    </form>
-    <div class="section-head discovery-result-head"><div><h2>${title}</h2><p>${esc(filterSummary)}${data?.count != null ? ` · ${esc(
-      data.count
-    )} 人` : ""}</p></div></div>
+  return `<section class="discovery-content">${discoveryFilterFormHtml(activeTab, filters)}
+    <div class="section-head discovery-result-head"><div class="discovery-result-title-group"><div class="discovery-result-heading"><h2>${title}</h2>${
+      countValue != null
+        ? `<span class="discovery-stat-pill" data-discovery-count>${esc(countValue)} 人</span>`
+        : ""
+    }${locationLabel ? `<span class="discovery-location-pill">${esc(locationLabel)}</span>` : ""}</div><p>${esc(
+      summaryParts.join(" · ")
+    )}</p></div></div>
     <div class="discovery-results">${content}</div>
   </section>`;
 }
 
-function discoveryRequestPath(tab, filters) {
+function discoveryRequestPath(tab, filters, page = 1) {
   const activeTab = normalizeDiscoveryTab(tab);
+  const normalizedPage = Math.max(1, Number.parseInt(String(page || "1"), 10) || 1);
   const params = new URLSearchParams({
-    page: "1",
+    page: String(normalizedPage),
     gender: filters.gender,
     property: filters.property,
     age: filters.age,
@@ -19269,10 +19444,10 @@ function discoveryRequestPath(tab, filters) {
   return `${endpoint}?${params.toString()}`;
 }
 
-async function fetchDiscoveryPeople(tab, { signal } = {}) {
+async function fetchDiscoveryPeople(tab, { signal, page = 1 } = {}) {
   const activeTab = normalizeDiscoveryTab(tab);
   const filters = discoveryFilterState(activeTab);
-  const { data } = await api(discoveryRequestPath(activeTab, filters), { signal });
+  const { data } = await api(discoveryRequestPath(activeTab, filters, page), { signal });
   applyCapabilities(data?.capabilities);
   return data;
 }
@@ -19283,6 +19458,7 @@ function syncDiscoveryTabs(tab) {
     const selected = button.dataset.tab === activeTab;
     button.classList.toggle("on", selected);
     button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
   });
   const panel = $("discovery-panel");
   if (panel) panel.setAttribute("aria-labelledby", `discovery-tab-${activeTab}`);
@@ -19294,6 +19470,115 @@ function discoveryPanelCacheKey(tab) {
   return `nearby:${activeTab}:${[filters.gender, filters.property, filters.age, filters.city]
     .map((value) => encodeURIComponent(String(value || "")))
     .join(":")}`;
+}
+
+function persistLiveDiscoveryPanelSnapshot(tab = S.nearbyTab) {
+  if (S.route !== "nearby") return;
+  const panel = $("discovery-panel");
+  if (!panel || panel.getAttribute("aria-busy") === "true") return;
+  const activeTab = normalizeDiscoveryTab(tab);
+  const cacheKey = discoveryPanelCacheKey(activeTab);
+  rememberPanelSnapshot(cacheKey, panel.innerHTML);
+  rememberPanelDomSnapshot(cacheKey, panel);
+  rememberCurrentPageSnapshot(routeCacheKey("nearby"));
+}
+
+function clearTransientButtonPendingState(btn) {
+  if (!btn) return;
+  if (btn.dataset) btn.dataset.pending = "false";
+  btn.classList?.remove?.("pending");
+  btn.removeAttribute?.("aria-busy");
+  btn.disabled = btn.dataset?.locked === "true";
+}
+
+function markFriendAppliedInDiscoveryDom(uid) {
+  const targetUid = String(uid || "").trim();
+  if (!targetUid) return;
+  if (typeof S.friendAppliedPeers?.add === "function") S.friendAppliedPeers.add(targetUid);
+  if (typeof S.panelCache?.keys === "function") {
+    for (const key of [...S.panelCache.keys()]) {
+      if (String(key).startsWith("nearby:")) {
+        S.panelCache.delete(key);
+        S.panelDomCache?.delete?.(key);
+      }
+    }
+  }
+  root()
+    .querySelectorAll("button[data-uid]")
+    .forEach((btn) => {
+      if (String(btn.dataset?.uid || "") !== targetUid) return;
+      if (btn.dataset?.action && btn.dataset.action !== "add-friend") return;
+      if (!btn.dataset?.action && btn.textContent !== "已申请" && btn.textContent !== "申请好友") return;
+      btn.textContent = "已申请";
+      btn.dataset.locked = "true";
+      btn.removeAttribute("data-action");
+      clearTransientButtonPendingState(btn);
+    });
+  persistLiveDiscoveryPanelSnapshot(S.nearbyTab);
+}
+
+async function loadMoreDiscoveryPeople(button) {
+  if (!button || S.route !== "nearby") return;
+  const panel = $("discovery-panel");
+  const grid = panel?.querySelector(".people-grid");
+  if (!panel || !grid) return;
+  const activeTab = normalizeDiscoveryTab(button.dataset.tab || S.nearbyTab);
+  if (activeTab !== S.nearbyTab) return;
+  let currentPage = Math.max(2, Number.parseInt(String(button.dataset.page || "2"), 10) || 2);
+  const existingIds = new Set(
+    [...grid.querySelectorAll(".discovery-user-card[data-uid]")].map((card) => String(card.dataset.uid || "").trim()).filter(Boolean)
+  );
+  const maxAttempts = activeTab === "nearby" ? 2 : 1;
+  let attempts = 0;
+  let appended = [];
+  let hasMore = false;
+  while (attempts < maxAttempts) {
+    attempts += 1;
+    const data = requireApiSuccess(
+      { ok: true, status: 200, data: await fetchDiscoveryPeople(activeTab, { page: currentPage }) },
+      "更多用户暂时无法加载"
+    ).data;
+    if (S.route !== "nearby" || activeTab !== S.nearbyTab || !grid.isConnected) return;
+    const fetched = itemsOf(data);
+    seedEntityPresence(fetched, { assumeOnline: activeTab === "online" });
+    const freshItems = fetched.filter((item) => {
+      const id = discoveryUserId(item);
+      if (!id) return true;
+      if (existingIds.has(id)) return false;
+      existingIds.add(id);
+      return true;
+    });
+    const sourceCount = Number(data?.source_count ?? fetched.length) || 0;
+    hasMore = sourceCount >= 10;
+    currentPage += 1;
+    if (freshItems.length) {
+      appended = freshItems;
+      break;
+    }
+    if (!hasMore) break;
+  }
+  if (appended.length) {
+    grid.insertAdjacentHTML("beforeend", appended.map((item) => discoveryUserCard(item, activeTab)).join(""));
+    const totalCards = grid.querySelectorAll(".discovery-user-card").length;
+    const countBadge = panel.querySelector("[data-discovery-count]");
+    if (countBadge) countBadge.textContent = `${totalCards} 人`;
+  }
+  const moreWrap = button.closest("[data-discovery-more]");
+  if (!appended.length || !hasMore) {
+    if (moreWrap) {
+      moreWrap.innerHTML = '<span class="discovery-end-note">已显示全部用户</span>';
+    } else {
+      button.textContent = "已显示全部用户";
+      button.disabled = true;
+      button.dataset.locked = "true";
+    }
+  } else {
+    button.dataset.page = String(currentPage);
+    button.dataset.locked = "false";
+    button.textContent = "加载更多";
+    clearTransientButtonPendingState(button);
+  }
+  persistLiveDiscoveryPanelSnapshot(activeTab);
 }
 
 async function loadDiscoveryPanel(tab, { force = false } = {}) {
@@ -19327,7 +19612,19 @@ async function loadDiscoveryPanel(tab, { force = false } = {}) {
       return;
     }
   } else {
-    panel.innerHTML = `<div class="tab-panel-loading">正在加载${activeTab === "nearby" ? "附近的人" : "在线列表"}…</div>`;
+    const existingForm = panel.querySelector(`form.discovery-filter-form[data-tab="${activeTab}"]`);
+    const resultsBox = panel.querySelector(".discovery-results");
+    if (existingForm && resultsBox) {
+      const loadingLabel = `正在加载${activeTab === "nearby" ? "附近的人" : "在线列表"}…`;
+      resultsBox.innerHTML = discoverySkeletonGridHtml(loadingLabel);
+      const countPill = panel.querySelector(".discovery-result-head .discovery-stat-pill");
+      if (countPill) {
+        countPill.textContent = loadingLabel;
+        countPill.classList.add("is-loading");
+      }
+    } else {
+      panel.innerHTML = discoveryLoadingPanelHtml(activeTab);
+    }
   }
   panel.setAttribute("aria-busy", "true");
   if (cached) panel.classList.add("is-refreshing");
@@ -19336,10 +19633,9 @@ async function loadDiscoveryPanel(tab, { force = false } = {}) {
     const data = await fetchDiscoveryPeople(activeTab, { signal: controller.signal });
     if (seq !== S.nearbyLoadSeq || controller.signal.aborted || S.route !== "nearby") return;
     const nextHtml = discoveryPanelHtml(data, activeTab);
-    if (!panelDomRestored || cached?.html !== nextHtml) panel.innerHTML = nextHtml;
-    const html = panel.innerHTML;
+    if (force || !panelDomRestored || cached?.html !== nextHtml) panel.innerHTML = nextHtml;
     clearViewProgress(panel);
-    rememberPanelSnapshot(cacheKey, html);
+    rememberPanelSnapshot(cacheKey, nextHtml);
     rememberPanelDomSnapshot(cacheKey, panel);
     rememberCurrentPageSnapshot(routeCacheKey("nearby"));
   } catch (error) {
@@ -19351,9 +19647,10 @@ async function loadDiscoveryPanel(tab, { force = false } = {}) {
       toast("已显示缓存列表，最新数据暂时无法更新", "error", 3600);
       return;
     }
-    panel.innerHTML = `<div class="error-state"><div><strong>列表加载失败</strong><span>${esc(
+    const filters = discoveryFilterState(activeTab);
+    panel.innerHTML = `<section class="discovery-content">${discoveryFilterFormHtml(activeTab, filters)}<div class="discovery-results"><div class="error-state"><div><strong>列表加载失败</strong><span>${esc(
       error.message || String(error)
-    )}</span><button type="button" class="btn secondary small" data-action="nearby-refresh">重新加载</button></div></div>`;
+    )}</span><div class="discovery-empty-actions"><button type="button" class="btn secondary small" data-action="nearby-refresh">重新加载</button></div></div></div></div></section>`;
   } finally {
     if (S.nearbyController === controller) S.nearbyController = null;
     if (seq === S.nearbyLoadSeq && panel.isConnected) {
@@ -23306,6 +23603,9 @@ async function logout({ notifyServer = true } = {}) {
       nearby: { gender: "不限", property: "不限", age: "不限", city: "" },
     };
     S.nearbyLoadSeq += 1;
+    S.nearbyController?.abort();
+    S.nearbyController = null;
+    S.friendAppliedPeers.clear();
     S.nearbyCustomCityEnabled = false;
     S.localPasswordChangeEnabled = false;
     S.momentsTab = "推荐";
@@ -23668,10 +23968,32 @@ async function handleAction(action, button) {
     return switchMatchHubTab(tab);
   }
   if (action === "nearby-tab") {
-    if (button.dataset.tab !== S.nearbyTab) return loadDiscoveryPanel(button.dataset.tab);
+    const nextTab = normalizeDiscoveryTab(button.dataset.tab);
+    if (nextTab !== S.nearbyTab) return loadDiscoveryPanel(nextTab);
+    if (typeof window.scrollY === "number" && window.scrollY > 48) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+    if ($("discovery-panel")?.getAttribute("aria-busy") !== "true") {
+      return loadDiscoveryPanel(nextTab, { force: true });
+    }
     return;
   }
   if (action === "nearby-refresh") return loadDiscoveryPanel(S.nearbyTab, { force: true });
+  if (action === "nearby-reset-filters") {
+    const tab = normalizeDiscoveryTab(button.dataset.tab || S.nearbyTab);
+    resetDiscoveryFilters(tab);
+    return loadDiscoveryPanel(tab);
+  }
+  if (action === "nearby-load-more") return loadMoreDiscoveryPeople(button);
+  if (action === "nearby-focus-city") {
+    const cityInput = root().querySelector('.discovery-filter-form input[name="city"]');
+    if (cityInput) {
+      cityInput.focus();
+      cityInput.select?.();
+    }
+    return;
+  }
   if (action === "moment-tab") {
     const tab = normalizeMomentsTab(button.dataset.tab);
     const hadSearch = Boolean(S.momentsSearch);
@@ -24389,6 +24711,7 @@ async function handleAction(action, button) {
       button.textContent = "已申请";
       button.disabled = true;
       button.dataset.locked = "true";
+      markFriendAppliedInDiscoveryDom(uid);
     }
     return;
   }
@@ -24959,16 +25282,7 @@ async function handleProductForm(form, submitter, submittedValues = null) {
   }
   if (kind === "nearby-filter") {
     const tab = normalizeDiscoveryTab(form.dataset.tab || S.nearbyTab);
-    const gender = String(values.gender || "不限");
-    const property = String(values.property || "不限");
-    const age = String(values.age || "不限");
-    const city = String(values.city || "").trim();
-    if (!MATCH_GENDERS.includes(gender)) throw new Error("请选择有效的性别条件");
-    if (property !== "不限" && !MATCH_PROPERTIES.includes(property)) throw new Error("请选择有效的属性条件");
-    if (!DISCOVERY_AGES.includes(age)) throw new Error("请选择有效的年龄条件");
-    if (city && (!S.nearbyCustomCityEnabled || tab !== "nearby")) throw new Error("自定义城市筛选需要管理员授权");
-    if (city.length > 40) throw new Error("城市名称不能超过 40 个字符");
-    S.nearbyFilters[tab] = { gender, property, age, city };
+    applyDiscoveryFilterValues(tab, values);
     return loadDiscoveryPanel(tab);
   }
   if (kind === "match-filter") {
@@ -25601,6 +25915,24 @@ document.addEventListener("change", (event) => {
     scheduleMessageSearch(0);
     return;
   }
+  const discoverySelect = event.target.closest && event.target.closest(".discovery-filter-form select");
+  if (discoverySelect) {
+    const form = discoverySelect.closest("form.discovery-filter-form");
+    if (form) {
+      const tab = normalizeDiscoveryTab(form.dataset.tab || S.nearbyTab);
+      try {
+        applyDiscoveryFilterValues(tab, formValues(form));
+        discoverySelect.closest(".discovery-filter-field")?.classList.toggle(
+          "is-active",
+          String(discoverySelect.value || "不限") !== "不限"
+        );
+        void loadDiscoveryPanel(tab);
+      } catch (error) {
+        toast(error?.message || "筛选条件无效", "error", 3600);
+      }
+    }
+    return;
+  }
   const matchInput = event.target.closest && event.target.closest(".match-filter-form input");
   if (matchInput) {
     const form = matchInput.closest("form");
@@ -25822,6 +26154,19 @@ document.addEventListener("click", (event) => {
     return;
   }
   if (!actionButton) {
+    const discoveryIdentity =
+      !nativeInteractive &&
+      event.target.closest &&
+      event.target.closest(".discovery-user-card[data-uid] > .avatar, .discovery-user-card[data-uid] > .card-copy");
+    if (discoveryIdentity && !String(window.getSelection?.() || "").trim()) {
+      const card = discoveryIdentity.closest(".discovery-user-card[data-uid]");
+      const uid = String(card?.dataset?.uid || "").trim();
+      if (uid) {
+        event.preventDefault();
+        void openProfile(uid, { chatOrigin: card.dataset.chatOrigin || "" }).catch((error) => reportAsyncError(error));
+        return;
+      }
+    }
     const galleryImg = event.target.closest && event.target.closest(".moment-media-grid img[data-moment-gallery-index]");
     if (galleryImg) {
       const grid = galleryImg.closest(".moment-media-grid");
