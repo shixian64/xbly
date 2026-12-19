@@ -38,6 +38,7 @@ from .repositories import (
     AuditLogRepository,
     ExternalAccountRepository,
     InviteCodeRepository,
+    InviteSystemSettingRepository,
     MediaObjectRepository,
     RawUpstreamResponseRepository,
     UserRepository,
@@ -567,6 +568,16 @@ class InviteService:
         self.settings = settings
         self.audit = audit
         self.repo = InviteCodeRepository(db)
+        self.policy_repo = InviteSystemSettingRepository(db)
+
+    def is_invite_required(self) -> bool:
+        policy_repo = getattr(self, "policy_repo", None)
+        if policy_repo is None and getattr(self, "db", None) is not None:
+            policy_repo = InviteSystemSettingRepository(self.db)
+        row = policy_repo.get() if policy_repo is not None else None
+        if row is not None:
+            return bool(row.invite_required)
+        return bool(self.settings.invite_required)
 
     @staticmethod
     def _usable(row: InviteCode, now: datetime) -> bool:
@@ -920,6 +931,18 @@ class LoginAccountService:
         self.invites = InviteService(db, settings)
         self.user_credentials = UserCredentialService(db, phone_hmac_key)
 
+    def _is_invite_required(self) -> bool:
+        invites = getattr(self, "invites", None)
+        checker = getattr(invites, "is_invite_required", None)
+        if callable(checker):
+            return bool(checker())
+        db = getattr(self, "db", None)
+        if db is not None:
+            row = InviteSystemSettingRepository(db).get()
+            if row is not None:
+                return bool(row.invite_required)
+        return bool(self.settings.invite_required)
+
     def precheck_credentials(
         self, *, phone: str, provider: str = "beibeiwu"
     ) -> LoginPrecheck:
@@ -947,7 +970,7 @@ class LoginAccountService:
             None,
             None,
             None,
-            bool(self.settings.invite_required),
+            self._is_invite_required(),
             False,
         )
 
@@ -1099,7 +1122,7 @@ class LoginAccountService:
                     profile,
                 )
             invite = None
-            if require_invite and self.settings.invite_required:
+            if require_invite and self._is_invite_required():
                 if not invite_code:
                     raise InviteInvalid("an invitation code is required")
                 invite = self.invites.validate(invite_code, for_update=True)
@@ -1122,7 +1145,7 @@ class LoginAccountService:
             raise PermissionDenied(
                 "administrator phone login requires an existing account binding"
             )
-        if require_invite and self.settings.invite_required and not invite_code:
+        if require_invite and self._is_invite_required() and not invite_code:
             raise InviteInvalid("an invitation code is required")
         invite = (
             self.invites.validate(invite_code, for_update=True)

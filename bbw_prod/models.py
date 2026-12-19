@@ -722,6 +722,25 @@ class RawUpstreamResponse(UUIDPrimaryKeyMixin, SerializableMixin, Base):
     )
 
 
+class InviteSystemSetting(TimestampMixin, SerializableMixin, Base):
+    """管理员控制的登录邀请码准入单行总开关。"""
+
+    __tablename__ = "invite_system_settings"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="invite_system_setting_singleton"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        SmallInteger, primary_key=True, default=1, server_default="1"
+    )
+    invite_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    updated_by_admin_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("admin_users.id", ondelete="SET NULL"), index=True
+    )
+
+
 class AiModelRunnerSystemSetting(TimestampMixin, SerializableMixin, Base):
     """管理员控制的 BYOK 模型运行器单行总开关。"""
 

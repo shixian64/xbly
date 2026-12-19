@@ -395,6 +395,7 @@ class ProductionContractTests(unittest.TestCase):
             "/credentials/lock",
             "/password",
             "/invites",
+            "/invite-policy",
             "/invites/{invite_id}/disable",
             "/user-login",
             "/users",
@@ -451,6 +452,10 @@ class ProductionContractTests(unittest.TestCase):
         self.assertIn("在线用户列表、资料、动态和好友申请始终可用", js)
         self.assertIn("user.nearby_custom_city_changed", api)
         self.assertIn("附近的人自定义城市", js)
+        self.assertIn("ADMIN_ENDPOINTS.invitePolicy", js)
+        self.assertIn('id="admin-invite-policy-control"', html)
+        self.assertIn('id="admin-invite-policy-dialog"', html)
+        self.assertIn("invite.policy_changed", api)
         self.assertIn("ADMIN_ENDPOINTS.userLogin", js)
         self.assertIn('id="admin-user-login-open"', html)
         self.assertIn('id="admin-user-login-dialog"', html)
@@ -2332,17 +2337,18 @@ class ProductionContractTests(unittest.TestCase):
         self.assertIn("self.cipher.encrypt_json", persistence)
         self.assertIn("self.redis.getdel", persistence)
         self.assertIn('purpose="web-login.pending"', persistence)
+        self.assertIn("def _is_invite_required", services)
         self.assertIn("def precheck_credentials", services)
         self.assertIn("bool(self.settings.invite_required)", services)
         self.assertIn(
-            "if require_invite and self.settings.invite_required and not invite_code",
+            "if require_invite and self._is_invite_required() and not invite_code",
             services,
         )
         credential_precheck = services.split("def precheck_credentials", 1)[1].split(
             "def precheck", 1
         )[0]
         self.assertEqual(
-            credential_precheck.count("bool(self.settings.invite_required)"), 1
+            credential_precheck.count("self._is_invite_required()"), 1
         )
         self.assertIn("existing.id,\n                None,\n                False", credential_precheck)
         self.assertIn("login_context.requires_invite", persistence)

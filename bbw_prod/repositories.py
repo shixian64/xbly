@@ -27,6 +27,7 @@ from .models import (
     Conversation,
     ExternalAccount,
     InviteCode,
+    InviteSystemSetting,
     MediaObject,
     Message,
     OperationOutbox,
@@ -170,6 +171,37 @@ class InviteCodeRepository(Repository[InviteCode]):
             .limit(min(limit, 500))
         )
         return list(self.db.scalars(stmt))
+
+
+class InviteSystemSettingRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def get(self, *, for_update: bool = False) -> InviteSystemSetting | None:
+        if not hasattr(self.db, "scalar"):
+            return None
+        stmt = select(InviteSystemSetting).where(InviteSystemSetting.id == 1)
+        if for_update:
+            stmt = stmt.with_for_update()
+        row = self.db.scalar(stmt)
+        return row if isinstance(row, InviteSystemSetting) else None
+
+    def get_or_create(
+        self,
+        *,
+        default_invite_required: bool = True,
+        for_update: bool = False,
+    ) -> InviteSystemSetting:
+        row = self.get(for_update=for_update)
+        if row is not None:
+            return row
+        row = InviteSystemSetting(
+            id=1,
+            invite_required=bool(default_invite_required),
+        )
+        self.db.add(row)
+        self.db.flush()
+        return row
 
 
 class WebSessionRepository(Repository[WebSession]):

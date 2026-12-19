@@ -2447,3 +2447,122 @@ test("clicking into conversation after cold live replay: holds partial peer-only
   assert.equal(await loadTask, true);
   assert.equal(state.imMessageLoadedPeers.has("9"), true);
 });
+
+
+test("admin invite policy switch renders state and defers checkbox toggle until dialog confirmation", () => {
+  const nodes = new Map();
+  const makeNode = (tag = "div", className = "", text = "") => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className,
+      textContent: text,
+      value: "",
+      checked: false,
+      disabled: false,
+      open: false,
+      children: [],
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      append(...items) {
+        for (const item of items) this.children.push(item);
+      },
+      replaceChildren(...items) {
+        this.children = [...items];
+      },
+      setAttribute(name, val) {
+        attrs.set(name, String(val));
+      },
+      getAttribute(name) {
+        return attrs.get(name) ?? null;
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+      },
+      addEventListener(type, cb) {
+        listeners.set(type, cb);
+      },
+      dispatch(type) {
+        const cb = listeners.get(type);
+        if (cb) cb();
+      },
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        this.open = false;
+      },
+      focus() {},
+    };
+    return node;
+  };
+
+  const collectText = (node) =>
+    [node.textContent || "", ...(node.children || []).map(collectText)].join(" ").trim();
+  const findSwitchInput = (node) => {
+    if (node.tagName === "INPUT" && node.getAttribute("role") === "switch") return node;
+    for (const child of node.children || []) {
+      const found = findSwitchInput(child);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  const state = { invitePolicyControl: null, pendingInvitePolicy: null };
+  const context = {
+    ADMIN_STATE: state,
+    document: { createElement: (tag) => makeNode(tag) },
+    setTimeout: (cb) => { cb(); return 1; },
+    $: (id) => {
+      if (!nodes.has(id)) nodes.set(id, makeNode("div"));
+      return nodes.get(id);
+    },
+    element: (tag, cls, text = "") => makeNode(tag, cls, text),
+    dataMetric: (label, value) => makeNode("div", "metric", `${label}:${value}`),
+    formatDate: (v) => String(v),
+    clearInputValues: () => {},
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    [
+      fn(admin, "renderInvitePolicyControl"),
+      fn(admin, "syncInvitePolicyFromListResponse"),
+      fn(admin, "openInvitePolicyDialog"),
+    ].join("\n"),
+    context
+  );
+
+  // Enabled initially
+  context.syncInvitePolicyFromListResponse({
+    policy: { invite_required: true, source: "default", updated_at: null },
+  });
+  const controlNode = nodes.get("admin-invite-policy-control");
+  assert.match(collectText(controlNode), /首次登录邀请码限制已开启/);
+  let switchInput = findSwitchInput(controlNode);
+  assert.ok(switchInput);
+  assert.equal(switchInput.checked, true);
+
+  // User clicks switch to turn OFF invite requirement -> opens confirmation dialog, checkbox stays true until confirmed
+  switchInput.checked = false;
+  switchInput.dispatch("change");
+  assert.equal(switchInput.checked, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(state.pendingInvitePolicy)), { inviteRequired: false });
+  assert.equal(nodes.get("admin-invite-policy-dialog").open, true);
+  assert.match(nodes.get("admin-invite-policy-dialog-title").textContent, /关闭登录邀请码限制/);
+
+  // Server confirms disabled
+  context.syncInvitePolicyFromListResponse({
+    policy: {
+      invite_required: false,
+      source: "database",
+      updated_at: "2026-12-19T01:30:00Z",
+    },
+  });
+  assert.match(collectText(controlNode), /首次登录邀请码限制已关闭/);
+  assert.match(collectText(controlNode), /免邀请码直接登录/);
+  switchInput = findSwitchInput(controlNode);
+  assert.equal(switchInput.checked, false);
+});

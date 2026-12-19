@@ -3071,11 +3071,17 @@ async def complete_pending_invite(request: Request) -> JSONResponse:
     data = _json_object(await request.body())
     invite_code = str(data.get("invite_code") or "").strip()
     if not invite_code:
-        return _pending_login_response(
-            request,
-            {"ok": False, "error": "请输入有效邀请码"},
-            status_code=400,
+        persistence = getattr(request.app.state, "persistence", None)
+        checker = getattr(persistence, "is_invite_required", None)
+        invite_required = (
+            await run_in_threadpool(checker) if callable(checker) else True
         )
+        if invite_required:
+            return _pending_login_response(
+                request,
+                {"ok": False, "error": "请输入有效邀请码"},
+                status_code=400,
+            )
     return await run_in_threadpool(_finish_pending_invite_sync, request, invite_code)
 
 

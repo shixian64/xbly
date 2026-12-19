@@ -1611,6 +1611,10 @@ return 1
         except (InviteInvalid, PermissionDenied) as exc:
             raise PermissionError(str(exc)) from exc
 
+    def is_invite_required(self) -> bool:
+        with session_scope() as db:
+            return InviteService(db, self.settings).is_invite_required()
+
     def validate_invite_code(self, invite_code: str) -> None:
         if not invite_code:
             raise PermissionError("请输入有效邀请码")
@@ -1767,7 +1771,10 @@ return 1
         if str(web_user.app.session.uid or "") != pending.upstream_uid:
             self.cancel_pending_login(raw_sid)
             raise PendingLoginExpired("登录验证已失效，请重新登录")
-        self.validate_invite_code(invite_code)
+        if invite_code:
+            self.validate_invite_code(invite_code)
+        elif self.is_invite_required():
+            raise PermissionError("请输入有效邀请码")
         pending = self.claim_pending_login(
             raw_sid, client_ip=client_ip, user_agent=user_agent
         )

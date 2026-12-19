@@ -16,6 +16,7 @@ const ADMIN_ENDPOINTS = Object.freeze({
   byokAccountActions: `${ADMIN_API_ROOT}/byok-account-actions`,
   byokAutonomousAgent: `${ADMIN_API_ROOT}/byok-autonomous-agent`,
   invites: `${ADMIN_API_ROOT}/invites`,
+  invitePolicy: `${ADMIN_API_ROOT}/invite-policy`,
   inviteDisable: (inviteId) => `${ADMIN_API_ROOT}/invites/${encodeURIComponent(inviteId)}/disable`,
   users: `${ADMIN_API_ROOT}/users`,
   user: (userId) => `${ADMIN_API_ROOT}/users/${encodeURIComponent(userId)}`,
@@ -129,6 +130,7 @@ const ADMIN_STATE = {
   visibilityRefreshPending: false,
   needsRefresh: false,
   overviewSnapshot: null,
+  invitePolicyControl: null,
   byokModelRunnerControl: null,
   byokAccountActionsControl: null,
   byokAutonomousAgentControl: null,
@@ -164,6 +166,7 @@ const ADMIN_STATE = {
   pendingUserMediaQuota: null,
   pendingMatchPoolOnlineList: null,
   pendingNearbyCustomCity: null,
+  pendingInvitePolicy: null,
   pendingByokModelRunnerGlobal: null,
   pendingUserByokModelRunner: null,
   pendingByokAccountActionsGlobal: null,
@@ -236,6 +239,9 @@ const ADMIN_FIELD_LABELS = Object.freeze({
   reason: "操作理由",
   active_admin_sessions: "当前管理员会话",
   active_invites: "可用邀请码",
+  invite_required: "需要邀请码登录",
+  old_invite_required: "修改前需邀请码",
+  new_invite_required: "修改后需邀请码",
   conversations: "已保存会话",
   messages: "已保存消息",
   media: "已保存媒体",
@@ -1007,6 +1013,13 @@ function closeNearbyCustomCityDialog() {
   if (dialog.open) dialog.close();
 }
 
+function closeInvitePolicyDialog() {
+  ADMIN_STATE.pendingInvitePolicy = null;
+  clearInputValues($("admin-invite-policy-form"));
+  const dialog = $("admin-invite-policy-dialog");
+  if (dialog?.open) dialog.close();
+}
+
 function closeByokModelRunnerGlobalDialog() {
   ADMIN_STATE.pendingByokModelRunnerGlobal = null;
   clearInputValues($("admin-byok-model-runner-global-form"));
@@ -1076,6 +1089,7 @@ function clearDataViewDom() {
     "admin-overview-storage",
     "admin-overview-health",
     "admin-overview-jobs",
+    "admin-invite-policy-control",
     "admin-invite-table",
     "admin-invite-pagination",
     "admin-user-table",
@@ -1090,6 +1104,7 @@ function clearDataViewDom() {
     "admin-byok-autonomous-agent-control",
   ].forEach((id) => $(id)?.replaceChildren());
   ADMIN_STATE.overviewSnapshot = null;
+  ADMIN_STATE.invitePolicyControl = null;
   ADMIN_STATE.byokModelRunnerControl = null;
   ADMIN_STATE.byokAccountActionsControl = null;
   ADMIN_STATE.byokAutonomousAgentControl = null;
@@ -1120,6 +1135,7 @@ function clearSensitiveDom({ clearData = true } = {}) {
   closeAdminUserLoginDialog();
   closeMatchPoolOnlineListDialog();
   closeNearbyCustomCityDialog();
+  closeInvitePolicyDialog();
   closeByokModelRunnerGlobalDialog();
   closeUserByokModelRunnerDialog();
   closeByokAccountActionsGlobalDialog();
@@ -1526,7 +1542,15 @@ async function loadOverview() {
       metricCard("用户总数", formatNumber(totalUsers), `${formatNumber(disabledUsers)} 名已停用`),
       metricCard("当前用户会话", formatNumber(knownMetric(sessions, ["web_active"], 0)), "仍在有效期内的本站会话"),
       metricCard("已保存会话", formatNumber(knownMetric(archivedData, ["conversations"], 0)), `${formatNumber(knownMetric(archivedData, ["messages"], 0))} 条消息`),
-      metricCard("可用邀请码", formatNumber(activeInvites), `共创建 ${formatNumber(totalInvites)} 个`)
+      metricCard(
+        "可用邀请码",
+        formatNumber(activeInvites),
+        typeof invites.invite_required === "boolean"
+          ? invites.invite_required
+            ? `需邀请码准入，共创建 ${formatNumber(totalInvites)} 个`
+            : `已关闭邀请码限制，共创建 ${formatNumber(totalInvites)} 个`
+          : `共创建 ${formatNumber(totalInvites)} 个`
+      )
     );
     storage.replaceChildren();
     const storageSummary = element("div", "admin-storage-summary");
@@ -1599,8 +1623,113 @@ function inviteStatus(invite) {
   return invite.status === "active" ? "available" : invite.status || "available";
 }
 
+function prepareInvitePolicyLoading() {
+  const target = $("admin-invite-policy-control");
+  if (!target || ADMIN_STATE.invitePolicyControl) return;
+  target.replaceChildren(
+    element("p", "admin-field-note", "正在同步登录邀请码准入策略状态")
+  );
+}
+
+function renderInvitePolicyControl() {
+  const target = $("admin-invite-policy-control");
+  if (!target) return;
+  target.replaceChildren();
+  target.removeAttribute("aria-busy");
+  const policy = ADMIN_STATE.invitePolicyControl;
+  if (!policy || typeof policy !== "object") {
+    target.appendChild(
+      element("p", "admin-field-note", "正在同步登录邀请码准入策略状态")
+    );
+    return;
+  }
+
+  const inviteRequired = policy.invite_required !== false;
+  const featurePanel = element("section", "admin-feature-panel");
+  const featureCopy = element("div", "admin-feature-panel-copy");
+  featureCopy.appendChild(
+    element("h4", "", inviteRequired ? "首次登录邀请码限制已开启" : "首次登录邀请码限制已关闭")
+  );
+  featureCopy.appendChild(
+    element(
+      "p",
+      "",
+      inviteRequired
+        ? "新用户首次登录本站时必须验证有效邀请码；已绑定本站账号的老用户可直接登录。"
+        : "所有用户验证账号密码或短信验证码后即可直接登录，不再要求输入邀请码；下方邀请码记录仍保留可查。"
+    )
+  );
+  const featureToggle = element("label", "admin-feature-switch");
+  const featureInput = document.createElement("input");
+  featureInput.type = "checkbox";
+  featureInput.checked = inviteRequired;
+  featureInput.setAttribute("role", "switch");
+  featureInput.setAttribute("aria-label", "控制登录邀请码准入限制全局开关");
+  const featureTrack = element("span", "admin-feature-switch-track");
+  featureTrack.setAttribute("aria-hidden", "true");
+  const featureLabel = element(
+    "span",
+    "admin-feature-switch-label",
+    inviteRequired ? "已开启" : "已关闭"
+  );
+  featureInput.addEventListener("change", () => {
+    const targetRequired = featureInput.checked;
+    featureInput.checked = !targetRequired;
+    openInvitePolicyDialog(targetRequired);
+  });
+  featureToggle.append(featureInput, featureTrack, featureLabel);
+  featurePanel.append(featureCopy, featureToggle);
+  target.appendChild(featurePanel);
+
+  const metrics = element("div", "admin-data-metric-grid");
+  metrics.append(
+    dataMetric("新用户准入要求", inviteRequired ? "必须验证邀请码" : "免邀请码直接登录"),
+    dataMetric("策略来源", policy.source === "database" ? "管理端运行时配置" : "系统默认配置"),
+    dataMetric("最近变更时间", policy.updated_at ? formatDate(policy.updated_at) : "未变更")
+  );
+  target.appendChild(metrics);
+}
+
+function syncInvitePolicyFromListResponse(data) {
+  const rawPolicy = data?.policy || data?.data?.policy;
+  if (rawPolicy && typeof rawPolicy === "object") {
+    ADMIN_STATE.invitePolicyControl = { ...rawPolicy };
+  } else if (!ADMIN_STATE.invitePolicyControl) {
+    ADMIN_STATE.invitePolicyControl = { invite_required: true, source: "default" };
+  }
+  renderInvitePolicyControl();
+}
+
+function syncInvitePolicyLoadError() {
+  const target = $("admin-invite-policy-control");
+  if (!target || ADMIN_STATE.invitePolicyControl) return;
+  target.removeAttribute("aria-busy");
+  target.replaceChildren(
+    element("p", "admin-field-note", "准入策略状态暂未加载，请点击下方重试或右上角刷新。")
+  );
+}
+
+function openInvitePolicyDialog(inviteRequired) {
+  const nextRequired = Boolean(inviteRequired);
+  ADMIN_STATE.pendingInvitePolicy = { inviteRequired: nextRequired };
+  clearInputValues($("admin-invite-policy-form"));
+  $("admin-invite-policy-dialog-title").textContent = nextRequired
+    ? "开启登录邀请码限制"
+    : "关闭登录邀请码限制";
+  $("admin-invite-policy-dialog-description").textContent = nextRequired
+    ? "开启后，未绑定过本站账号的新手机号首次登录必须输入有效邀请码；已绑定过的老用户不受影响。"
+    : "关闭后，所有用户通过账号密码或短信验证码认证后即可直接登录并使用全部功能，不再要求输入邀请码。该设置实时生效，且可随时在当前页面重新开启。";
+  $("admin-invite-policy-submit").textContent = nextRequired
+    ? "确认开启邀请码限制"
+    : "确认关闭邀请码限制";
+  const dialog = $("admin-invite-policy-dialog");
+  if (!dialog.open) dialog.showModal();
+  setTimeout(() => $("admin-invite-policy-reason").focus(), 0);
+}
+
 async function loadInvites(page = ADMIN_STATE.invitePage) {
   ADMIN_STATE.invitePage = Math.max(1, Number(page) || 1);
+  if (typeof prepareInvitePolicyLoading === "function") prepareInvitePolicyLoading();
   const container = $("admin-invite-table");
   renderLoading(container);
   $("admin-invite-pagination").replaceChildren();
@@ -1613,6 +1742,9 @@ async function loadInvites(page = ADMIN_STATE.invitePage) {
       `${ADMIN_ENDPOINTS.invites}${queryString({ page: ADMIN_STATE.invitePage, limit: ADMIN_PAGE_LIMIT, state })}`
     );
     if (!isCurrentAdminListRequest(requestState)) return;
+    if (typeof syncInvitePolicyFromListResponse === "function") {
+      syncInvitePolicyFromListResponse(data);
+    }
     const rows = extractItems(data);
     renderTable(
       container,
@@ -1658,6 +1790,9 @@ async function loadInvites(page = ADMIN_STATE.invitePage) {
     return true;
   } catch (error) {
     if (isCurrentAdminListRequest(requestState)) {
+      if (typeof syncInvitePolicyLoadError === "function") {
+        syncInvitePolicyLoadError();
+      }
       renderError(container, error);
       summary.textContent = "邀请码数据加载失败";
     }
@@ -3316,6 +3451,8 @@ const AUDIT_ACTION_LABELS = {
   "invite.list": "查看邀请码列表",
   "invite.create": "创建邀请码",
   "invite.disable": "禁用邀请码",
+  "invite.policy_view": "查看邀请码准入策略",
+  "invite.policy_changed": "修改邀请码准入策略",
   "user.list": "查看用户列表",
   "user.view": "查看用户详情",
   "user.status_changed": "修改用户状态",
@@ -4242,6 +4379,49 @@ $("admin-copy-invite").addEventListener("click", (event) => {
 
 $("admin-invite-result-dialog").addEventListener("close", clearOneTimeInvite);
 $("admin-invite-result-dialog").addEventListener("cancel", () => setTimeout(clearOneTimeInvite, 0));
+
+$("admin-invite-policy-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const button = $("admin-invite-policy-submit");
+  void withPending(button, async () => {
+    const pending = ADMIN_STATE.pendingInvitePolicy;
+    const reason = $("admin-invite-policy-reason").value.trim();
+    if (!pending || typeof pending.inviteRequired !== "boolean") {
+      throw new AdminApiError("邀请码准入策略操作已经失效，请重新打开确认窗口");
+    }
+    if (reason.length < 3) {
+      throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
+    }
+    const data = await adminApi(ADMIN_ENDPOINTS.invitePolicy, {
+      method: "POST",
+      body: JSON.stringify({ invite_required: pending.inviteRequired, reason }),
+    });
+    const updatedPolicy = data.policy || data.data?.policy || data.data || {};
+    closeInvitePolicyDialog();
+    ADMIN_STATE.invitePolicyControl = {
+      ...(ADMIN_STATE.invitePolicyControl || {}),
+      ...updatedPolicy,
+      invite_required:
+        typeof updatedPolicy.invite_required === "boolean"
+          ? updatedPolicy.invite_required
+          : pending.inviteRequired,
+    };
+    renderInvitePolicyControl();
+    toast(
+      pending.inviteRequired
+        ? "已开启登录邀请码限制，新用户首次登录需验证邀请码"
+        : "已关闭登录邀请码限制，所有用户可直接登录",
+      "success",
+      4600
+    );
+  });
+});
+
+$("admin-invite-policy-cancel").addEventListener("click", closeInvitePolicyDialog);
+$("admin-invite-policy-dialog").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  closeInvitePolicyDialog();
+});
 
 $("admin-user-filter-form").addEventListener("submit", (event) => {
   event.preventDefault();

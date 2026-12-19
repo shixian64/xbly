@@ -49,6 +49,7 @@ from bbw_prod.models import (
     Conversation,
     ExternalAccount,
     InviteCode,
+    InviteSystemSetting,
     MediaObject,
     MediaUploadIntent,
     Message,
@@ -70,6 +71,7 @@ from bbw_agent.services import autonomy_task_public
 from bbw_prod.repositories import (
     AdminUserRepository,
     ExternalAccountRepository,
+    InviteSystemSettingRepository,
     MediaObjectRepository,
     UserRepository,
 )
@@ -233,6 +235,16 @@ class InviteCreateBody(_StrictBody):
         if value is not None and value.tzinfo is None:
             raise ValueError("invite expiry must include a timezone")
         return value
+
+
+class InvitePolicyBody(_StrictBody):
+    invite_required: StrictBool
+    reason: str = Field(min_length=3, max_length=500)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def strip_reason(cls, value: str) -> str:
+        return value.strip()
 
 
 class UserStatusBody(_StrictBody):
@@ -2254,6 +2266,7 @@ def list_invites(
             )
         )
         total = int(db.scalar(count_stmt) or 0)
+        policy = _invite_policy_public(db, _settings(request))
         _record_read(
             _audit_service(db, request),
             context,
@@ -2262,7 +2275,87 @@ def list_invites(
             details={"page": page, "limit": limit, "state": state},
         )
         items = [_invite_public(row) for row in rows]
-    return {"ok": True, "items": items, "total": total, "page": page, "limit": limit}
+    return {
+        "ok": True,
+        "items": items,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "policy": policy,
+    }
+
+
+def _invite_policy_public(db: Session, settings: Any) -> dict[str, Any]:
+    row = InviteSystemSettingRepository(db).get()
+    default_required = bool(getattr(settings, "invite_required", True))
+    invite_required = (
+        bool(row.invite_required) if row is not None else default_required
+    )
+    return {
+        "invite_required": invite_required,
+        "default_invite_required": default_required,
+        "source": "database" if row is not None else "default",
+        "updated_at": _iso(row.updated_at) if row is not None else None,
+        "updated_by_admin_id": (
+            str(row.updated_by_admin_id)
+            if row is not None and row.updated_by_admin_id
+            else None
+        ),
+    }
+
+
+@router.get("/invite-policy")
+def get_invite_policy_control(
+    request: Request,
+    context: AdminContext = Depends(_admin_context),
+) -> dict[str, Any]:
+    with session_scope() as db:
+        policy = _invite_policy_public(db, _settings(request))
+        _record_read(
+            _audit_service(db, request),
+            context,
+            action="invite.policy_view",
+            resource_type="system_feature",
+            resource_id="invite_policy",
+        )
+    return {"ok": True, "policy": policy}
+
+
+@router.post("/invite-policy")
+def set_invite_policy_control(
+    body: InvitePolicyBody,
+    request: Request,
+    context: AdminContext = Depends(_admin_context),
+) -> dict[str, Any]:
+    settings = _settings(request)
+    default_required = bool(getattr(settings, "invite_required", True))
+    with session_scope() as db:
+        row = InviteSystemSettingRepository(db).get_or_create(
+            default_invite_required=default_required,
+            for_update=True,
+        )
+        old_invite_required = bool(row.invite_required)
+        new_invite_required = bool(body.invite_required)
+        changed = old_invite_required != new_invite_required
+        row.invite_required = new_invite_required
+        row.updated_by_admin_id = context.admin_user_id
+        db.flush()
+        _audit_service(db, request).record(
+            actor_type="admin",
+            action="invite.policy_changed",
+            admin_user_id=context.admin_user_id,
+            resource_type="system_feature",
+            resource_id="invite_policy",
+            reason=body.reason,
+            client_ip=context.client_ip,
+            details={
+                "old_invite_required": old_invite_required,
+                "new_invite_required": new_invite_required,
+                "changed": changed,
+            },
+        )
+        policy = _invite_policy_public(db, settings)
+    return {"ok": True, "policy": policy}
 
 
 @router.post("/invites")
@@ -4334,6 +4427,9 @@ def admin_overview(
                     or_(InviteCode.expires_at.is_(None), InviteCode.expires_at > now),
                     InviteCode.use_count < InviteCode.max_uses,
                 ),
+                "invite_required": _invite_policy_public(db, _settings(request))[
+                    "invite_required"
+                ],
             },
             "data": {
                 "conversations": count(Conversation),

@@ -91,6 +91,21 @@ class OfflineAdmin:
             return route.fulfill(json={"user": self.user})
         if key.startswith("byok-"):
             return route.fulfill(json={"feature": {"enabled": False}})
+        if key == "invite-policy":
+            if req.method == "POST":
+                payload = req.post_data_json or {}
+                return route.fulfill(json={
+                    "ok": True,
+                    "policy": {
+                        "invite_required": bool(payload.get("invite_required", False)),
+                        "source": "database",
+                        "updated_at": "2026-12-19T01:30:00Z",
+                    },
+                })
+            return route.fulfill(json={
+                "ok": True,
+                "policy": {"invite_required": True, "source": "default"},
+            })
         if key == "invites" and req.method == "POST":
             return route.fulfill(json={"ok": True, "code": "synthetic-only"})
         if req.method != "GET":
