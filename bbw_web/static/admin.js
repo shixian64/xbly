@@ -395,18 +395,23 @@ function closeCompactNavigation({ restoreFocus = true } = {}) {
 }
 
 function primaryCell(primary, secondary = "") {
-  const wrapper = element("div");
+  const wrapper = element("div", "admin-cell-stack");
   wrapper.appendChild(element("span", "admin-table-primary", textOrDash(primary)));
-  if (secondary) wrapper.appendChild(element("span", "admin-table-secondary", secondary));
+  if (secondary) {
+    const sub = element("span", "admin-table-secondary", secondary);
+    sub.title = String(secondary);
+    wrapper.appendChild(sub);
+  }
   return wrapper;
 }
 
 function resultSummaryText(meta, visibleCount, filterDescription = "") {
-  const rangeStart = visibleCount ? (meta.page - 1) * meta.limit + 1 : 0;
-  const rangeEnd = visibleCount ? rangeStart + visibleCount - 1 : 0;
-  const totalText = meta.total === null ? `当前页 ${formatNumber(visibleCount)} 条` : `共 ${formatNumber(meta.total)} 条`;
-  const rangeText = visibleCount ? `，当前显示第 ${formatNumber(rangeStart)} 至 ${formatNumber(rangeEnd)} 条` : "，当前没有结果";
-  return `${filterDescription ? `${filterDescription}，` : ""}${totalText}${rangeText}`;
+  const totalText =
+    meta.total === null
+      ? `本页 ${formatNumber(visibleCount)} 条`
+      : `共 ${formatNumber(meta.total)} 条`;
+  const cleanFilter = String(filterDescription || "").replace(/^筛选条件：/, "").trim();
+  return cleanFilter ? `${totalText} · ${cleanFilter}` : totalText;
 }
 
 function textOrDash(value) {
@@ -1514,42 +1519,42 @@ async function loadOverview() {
     const storageTone = quota <= 0 || storagePercent < 80 ? "success" : storagePercent < 95 ? "warning" : "danger";
     alerts.replaceChildren(
       healthCard(
-        "用户可用性",
-        `${formatNumber(activeUsers)} 名正常，${formatNumber(disabledUsers)} 名已停用`,
-        totalUsers ? `${Math.round((activeUsers / totalUsers) * 100)}% 正常` : "暂无用户",
+        "用户状态",
+        `正常 ${formatNumber(activeUsers)} · 停用 ${formatNumber(disabledUsers)}`,
+        totalUsers ? `${Math.round((activeUsers / totalUsers) * 100)}% 正常` : "暂无",
         disabledUsers > 0 ? "warning" : "success"
       ),
       healthCard(
-        "存储容量",
-        quota > 0 ? `已使用 ${formatBytes(used)}，剩余 ${formatBytes(Math.max(0, quota - used))}` : "系统未返回存储额度",
+        "存储水位",
+        quota > 0 ? `剩余 ${formatBytes(Math.max(0, quota - used))}` : "未配置额度",
         quota > 0 ? `${storagePercent.toFixed(storagePercent >= 10 ? 0 : 1)}%` : "待配置",
         quota > 0 ? storageTone : "warning"
       ),
       healthCard(
-        "敏感访问保护",
-        ADMIN_STATE.me?.totp_enabled ? "身份验证器已启用，可按需解锁敏感数据" : "未绑定身份验证器，敏感数据保持锁定",
-        ADMIN_STATE.me?.totp_enabled ? "保护已启用" : "需要配置",
+        "敏感保护",
+        ADMIN_STATE.me?.totp_enabled ? "TOTP 验证器已绑定" : "未绑定 TOTP 验证器",
+        ADMIN_STATE.me?.totp_enabled ? "已保护" : "待配置",
         ADMIN_STATE.me?.totp_enabled ? "success" : "warning"
       ),
       healthCard(
         "外部依赖",
         dependencySummary,
-        dependencies.length ? `${formatNumber(dependencies.length)} 项已观测` : "等待请求样本",
+        dependencies.length ? `${formatNumber(dependencies.length)} 项` : "待采样",
         dependencyTone
       )
     );
     replaceLoaded(metrics,
-      metricCard("用户总数", formatNumber(totalUsers), `${formatNumber(disabledUsers)} 名已停用`),
-      metricCard("当前用户会话", formatNumber(knownMetric(sessions, ["web_active"], 0)), "仍在有效期内的本站会话"),
-      metricCard("已保存会话", formatNumber(knownMetric(archivedData, ["conversations"], 0)), `${formatNumber(knownMetric(archivedData, ["messages"], 0))} 条消息`),
+      metricCard("用户总数", formatNumber(totalUsers), `正常 ${formatNumber(activeUsers)} · 停用 ${formatNumber(disabledUsers)}`),
+      metricCard("活跃会话", formatNumber(knownMetric(sessions, ["web_active"], 0)), `管理会话 ${formatNumber(knownMetric(sessions, ["admin_active"], 0))}`),
+      metricCard("归档会话", formatNumber(knownMetric(archivedData, ["conversations"], 0)), `消息 ${formatNumber(knownMetric(archivedData, ["messages"], 0))} 条`),
       metricCard(
         "可用邀请码",
         formatNumber(activeInvites),
         typeof invites.invite_required === "boolean"
           ? invites.invite_required
-            ? `需邀请码准入，共创建 ${formatNumber(totalInvites)} 个`
-            : `已关闭邀请码限制，共创建 ${formatNumber(totalInvites)} 个`
-          : `共创建 ${formatNumber(totalInvites)} 个`
+            ? `需邀请码 · 共 ${formatNumber(totalInvites)} 个`
+            : `免邀请码 · 共 ${formatNumber(totalInvites)} 个`
+          : `共 ${formatNumber(totalInvites)} 个`
       )
     );
     storage.replaceChildren();
@@ -1577,10 +1582,9 @@ async function loadOverview() {
     health.replaceChildren();
     const healthGrid = element("div", "admin-data-metric-grid");
     healthGrid.append(
-      dataMetric("有效用户会话", formatNumber(knownMetric(sessions, ["web_active"], 0))),
-      dataMetric("有效管理会话", formatNumber(knownMetric(sessions, ["admin_active"], 0))),
-      dataMetric("可用邀请码", formatNumber(activeInvites)),
-      dataMetric("统计时间", overview.generated_at ? formatDate(overview.generated_at) : "未提供")
+      dataMetric("用户端有效会话", formatNumber(knownMetric(sessions, ["web_active"], 0))),
+      dataMetric("管理端有效会话", formatNumber(knownMetric(sessions, ["admin_active"], 0))),
+      dataMetric("快照时间", overview.generated_at ? formatDate(overview.generated_at) : "未提供")
     );
     const dependencyStatusLabels = {
       available: "可用",
@@ -1655,8 +1659,8 @@ function renderInvitePolicyControl() {
       "p",
       "",
       inviteRequired
-        ? "新用户首次登录本站时必须验证有效邀请码；已绑定本站账号的老用户可直接登录。"
-        : "所有用户验证账号密码或短信验证码后即可直接登录，不再要求输入邀请码；下方邀请码记录仍保留可查。"
+        ? "新手机号首次登录需校验邀请码，已绑定老用户不受影响。"
+        : "所有用户免邀请码直接登录，可随时重新开启限制。"
     )
   );
   const featureToggle = element("label", "admin-feature-switch");
@@ -1681,11 +1685,11 @@ function renderInvitePolicyControl() {
   featurePanel.append(featureCopy, featureToggle);
   target.appendChild(featurePanel);
 
-  const metrics = element("div", "admin-data-metric-grid");
+  const metrics = element("div", "admin-data-metric-grid admin-data-metric-grid-3");
   metrics.append(
-    dataMetric("新用户准入要求", inviteRequired ? "必须验证邀请码" : "免邀请码直接登录"),
-    dataMetric("策略来源", policy.source === "database" ? "管理端运行时配置" : "系统默认配置"),
-    dataMetric("最近变更时间", policy.updated_at ? formatDate(policy.updated_at) : "未变更")
+    dataMetric("准入要求", inviteRequired ? "需验证邀请码" : "免邀请码直接登录"),
+    dataMetric("配置来源", policy.source === "database" ? "管理端配置" : "系统默认"),
+    dataMetric("最近变更", policy.updated_at ? formatDate(policy.updated_at) : "未变更")
   );
   target.appendChild(metrics);
 }
@@ -1751,25 +1755,25 @@ async function loadInvites(page = ADMIN_STATE.invitePage) {
       [
         {
           label: "用途说明",
-          render: (row) => primaryCell(row.label || "未填写用途", row.id ? `记录编号 ${row.id}` : ""),
+          render: (row) => primaryCell(row.label || "未命名", row.id || ""),
         },
         { label: "状态", render: (row) => statusBadge(inviteStatus(row)) },
         {
-          label: "使用情况",
+          label: "已用 / 上限",
           render: (row) => {
             const used = Number(row.use_count || 0);
             const maximum = Number(row.max_uses || 1);
-            return primaryCell(`${formatNumber(used)} / ${formatNumber(maximum)}`, `剩余 ${formatNumber(Math.max(0, maximum - used))} 次`);
+            return primaryCell(`${formatNumber(used)} / ${formatNumber(maximum)}`, `余 ${formatNumber(Math.max(0, maximum - used))} 次`);
           },
         },
         { label: "失效时间", render: (row) => (row.expires_at ? formatDate(row.expires_at) : "长期有效") },
-        { label: "最近使用", render: (row) => formatDate(row.last_used_at) },
+        { label: "最近使用", render: (row) => (row.last_used_at ? formatDate(row.last_used_at) : "未使用") },
         { label: "创建时间", render: (row) => formatDate(row.created_at) },
         {
           label: "操作",
           render: (row) => {
             const actions = element("div", "admin-table-actions");
-            const button = element("button", "admin-button admin-button-danger admin-button-small", "禁用邀请码");
+            const button = element("button", "admin-button admin-button-danger admin-button-small", "禁用");
             button.type = "button";
             button.disabled = inviteStatus(row) === "disabled" || !row.id;
             button.setAttribute("aria-label", `禁用邀请码 ${row.label || row.id || "未填写用途"}`);
@@ -1823,13 +1827,13 @@ function userUpstreamUid(user) {
 
 function userPermissionCell(user) {
   const permissions = [];
-  if (user?.match_pool_online_list_enabled) permissions.push("非匹配主动私信");
-  if (user?.nearby_custom_city_enabled) permissions.push("自定义城市筛选");
-  if (user?.byok_model_runner_enabled) permissions.push("BYOK 模型运行器");
-  if (user?.byok_account_actions_enabled) permissions.push("模型账号动作执行");
-  if (user?.byok_autonomous_agent_enabled) permissions.push("无人值守运营 Agent");
-  if (!permissions.length) return primaryCell("无额外授权", "使用默认功能范围");
-  return primaryCell(permissions.join("、"), "已授权额外功能");
+  if (user?.match_pool_online_list_enabled) permissions.push("主动私信");
+  if (user?.nearby_custom_city_enabled) permissions.push("自选城市");
+  if (user?.byok_model_runner_enabled) permissions.push("模型运行");
+  if (user?.byok_account_actions_enabled) permissions.push("动作执行");
+  if (user?.byok_autonomous_agent_enabled) permissions.push("无人值守");
+  if (!permissions.length) return element("span", "admin-table-muted", "默认权限");
+  return primaryCell(permissions.join(" · "), `共 ${permissions.length} 项附加授权`);
 }
 
 async function loadUsers(page = ADMIN_STATE.userPage) {
@@ -1853,24 +1857,24 @@ async function loadUsers(page = ADMIN_STATE.userPage) {
       [
         {
           label: "用户",
-          render: (row) => primaryCell(userDisplayName(row), row.id ? `内部编号 ${row.id}` : ""),
+          render: (row) => primaryCell(userDisplayName(row), row.id || ""),
         },
         {
-          label: "上游账号",
-          render: (row) => primaryCell(userUpstreamUid(row) || "未提供", row.provider ? `来源 ${row.provider}` : ""),
+          label: "上游 UID",
+          render: (row) => primaryCell(userUpstreamUid(row) || "未绑定", row.provider || ""),
         },
         { label: "状态", render: (row) => statusBadge(row.status || (row.disabled_at ? "disabled" : "active")) },
         {
-          label: "功能权限",
+          label: "附加权限",
           render: (row) => userPermissionCell(row),
         },
         {
-          label: "媒体使用",
+          label: "媒体空间",
           render: (row) => primaryCell(formatBytes(row.media_used_bytes || 0), `额度 ${formatBytes(row.media_quota_bytes || 0)}`),
         },
         {
-          label: "最近活动",
-          render: (row) => primaryCell(formatDate(row.last_login_at), `创建于 ${formatDate(row.created_at)}`),
+          label: "最近登录",
+          render: (row) => primaryCell(formatDate(row.last_login_at), row.created_at ? `注册 ${formatDate(row.created_at)}` : ""),
         },
         {
           label: "操作",
@@ -1961,7 +1965,7 @@ function renderUserDetailHeader() {
   $("admin-user-detail-title").textContent = userDisplayName(user);
   const uid = userUpstreamUid(user);
   const status = formatStatus(user.status || (user.disabled_at ? "disabled" : "active"));
-  $("admin-user-detail-subtitle").textContent = [uid ? `上游用户编号 ${uid}` : "", `状态 ${status}`].filter(Boolean).join("，");
+  $("admin-user-detail-subtitle").textContent = [uid ? `UID ${uid}` : "", user.id ? `ID ${user.id}` : "", status].filter(Boolean).join(" · ");
 }
 
 function updateUserTabButtons() {
@@ -1997,113 +2001,80 @@ function renderUserProfile() {
   const container = $("admin-user-detail-content");
   const user = ADMIN_STATE.selectedUser || {};
   replaceLoaded(container);
+  const currentStatus = user.status || (user.disabled_at ? "disabled" : "active");
   const profileHeader = element("header", "admin-user-profile-header");
-  const profileCopy = element("div");
-  profileCopy.append(
-    element("h4", "", userDisplayName(user)),
-    element(
-      "p",
-      "",
-      [userUpstreamUid(user) ? `上游用户编号 ${userUpstreamUid(user)}` : "", user.id ? `内部编号 ${user.id}` : ""]
-        .filter(Boolean)
-        .join("，") || "用户身份信息未完整提供"
-    )
-  );
-  profileHeader.append(profileCopy, statusBadge(user.status || (user.disabled_at ? "disabled" : "active")));
-  container.appendChild(profileHeader);
-
   const counts = user.counts || {};
   const metricGrid = element("div", "admin-detail-metric-grid");
   metricGrid.append(
-    dataMetric("有效登录会话", formatNumber(counts.active_sessions || 0)),
+    dataMetric("有效会话", formatNumber(counts.active_sessions || 0)),
     dataMetric("归档消息", formatNumber(counts.messages || 0)),
     dataMetric("媒体资源", formatNumber(counts.media || 0)),
     dataMetric("关系与活动", formatNumber((Number(counts.relationships) || 0) + (Number(counts.activities) || 0)))
   );
   metricGrid.querySelectorAll(".admin-data-metric").forEach((item) => item.className = "admin-detail-metric");
-  container.appendChild(metricGrid);
+  profileHeader.appendChild(metricGrid);
+  container.appendChild(profileHeader);
 
-  const accountSection = element("section", "admin-detail-section");
+  const overviewGrid = element("div", "admin-user-overview-grid");
+  const leftColumn = element("div", "admin-user-overview-col");
+
+  const accountSection = element("section", "admin-detail-section admin-detail-card");
   accountSection.appendChild(element("h4", "", "账号与同步"));
   const accountContent = element("div");
   renderDefinitionList(
     accountContent,
     {
-      id: user.id,
-      display_name: user.display_name,
-      status: user.status,
-      upstream_uid: user.upstream_uid,
+      status: currentStatus,
       provider: user.provider,
       sync_enabled: user.sync_enabled,
       last_login_at: user.last_login_at,
-      last_authenticated_at: user.last_authenticated_at,
       last_sync_at: user.last_sync_at,
       created_at: user.created_at,
-      updated_at: user.updated_at,
     },
-    ["id", "display_name", "status", "upstream_uid", "provider", "sync_enabled", "last_login_at", "last_authenticated_at", "last_sync_at", "created_at", "updated_at"]
+    ["status", "provider", "sync_enabled", "last_login_at", "last_sync_at", "created_at"]
   );
   accountSection.appendChild(accountContent);
-  container.appendChild(accountSection);
+  leftColumn.appendChild(accountSection);
 
-  const dataSection = element("section", "admin-detail-section");
-  dataSection.appendChild(element("h4", "", "配额与数据保留"));
+  const dataSection = element("section", "admin-detail-section admin-detail-card");
+  const mediaUsedBytes = Math.max(0, Number(user.media_used_bytes) || 0);
+  const mediaPendingBytes = Math.max(0, Number(user.media_pending_bytes) || 0);
+  const mediaQuotaBytes = Math.max(0, Number(user.media_quota_bytes) || 0);
+  const mediaRemainingBytes = Math.max(0, mediaQuotaBytes - mediaUsedBytes - mediaPendingBytes);
+  const quotaHeader = element("div", "admin-card-title-row");
+  quotaHeader.appendChild(element("h4", "", "配额与数据保留"));
+  const quotaButton = element("button", "admin-button admin-button-secondary admin-button-small", "调整媒体额度");
+  quotaButton.type = "button";
+  quotaButton.disabled = !ADMIN_STATE.selectedUserId;
+  quotaButton.addEventListener("click", openUserMediaQuotaDialog);
+  quotaHeader.appendChild(quotaButton);
+  dataSection.appendChild(quotaHeader);
   const dataContent = element("div");
   renderDefinitionList(
     dataContent,
     {
-      media_used_bytes: user.media_used_bytes,
-      media_pending_bytes: user.media_pending_bytes,
-      media_quota_bytes: user.media_quota_bytes,
-      media_quota_limit_bytes: user.media_quota_limit_bytes,
+      media_used_bytes: mediaUsedBytes,
+      media_quota_bytes: mediaQuotaBytes,
+      media_pending_bytes: mediaPendingBytes,
       chat_retention_days: user.chat_retention_days,
       invite_code_id: user.invite_code_id,
     },
     [
       "media_used_bytes",
-      "media_pending_bytes",
       "media_quota_bytes",
-      "media_quota_limit_bytes",
+      "media_pending_bytes",
       "chat_retention_days",
       "invite_code_id",
     ]
   );
   dataSection.appendChild(dataContent);
-  const quotaPanel = element("section", "admin-feature-panel");
-  const quotaCopy = element("div", "admin-feature-panel-copy");
-  const mediaUsedBytes = Math.max(0, Number(user.media_used_bytes) || 0);
-  const mediaPendingBytes = Math.max(0, Number(user.media_pending_bytes) || 0);
-  const mediaQuotaBytes = Math.max(0, Number(user.media_quota_bytes) || 0);
-  const mediaRemainingBytes = Math.max(0, mediaQuotaBytes - mediaUsedBytes - mediaPendingBytes);
-  quotaCopy.append(
-    element("h4", "", "媒体存储额度"),
-    element(
-      "p",
-      "",
-      `已用 ${formatBytes(mediaUsedBytes)}，有效上传预留 ${formatBytes(mediaPendingBytes)}，当前可用 ${formatBytes(mediaRemainingBytes)}。`
-    )
+  dataSection.appendChild(
+    element("p", "admin-field-note", `当前剩余可用空间 ${formatBytes(mediaRemainingBytes)}`)
   );
-  const quotaButton = element("button", "admin-button admin-button-secondary", "调整媒体额度");
-  quotaButton.type = "button";
-  quotaButton.disabled = !ADMIN_STATE.selectedUserId;
-  quotaButton.addEventListener("click", openUserMediaQuotaDialog);
-  quotaPanel.append(quotaCopy, quotaButton);
-  dataSection.appendChild(quotaPanel);
-  container.appendChild(dataSection);
+  leftColumn.appendChild(dataSection);
 
-  const advancedSection = element("details", "admin-detail-section");
-  advancedSection.appendChild(element("summary", "", "查看用户资料与设备高级信息"));
-  const advancedContent = element("div", "admin-detail-advanced");
-  renderDefinitionList(
-    advancedContent,
-    { profile: user.profile || {}, device: user.device || {} },
-    ["profile", "device"]
-  );
-  advancedSection.appendChild(advancedContent);
-  container.appendChild(advancedSection);
-
-  const permissionsSection = element("section", "admin-detail-section admin-permission-section");
-  permissionsSection.appendChild(element("h4", "", "功能权限"));
+  const permissionsSection = element("section", "admin-detail-section admin-detail-card admin-permission-section");
+  permissionsSection.appendChild(element("h4", "", "功能权限授权"));
   const accountActive = user.status !== "disabled" && !user.disabled_at;
 
   const onlineListEnabled = Boolean(user.match_pool_online_list_enabled);
@@ -2114,7 +2085,7 @@ function renderUserProfile() {
     element(
       "p",
       "",
-      "在线用户列表、资料、动态和好友申请始终可用。开启后，该用户还可以从身边、资料、好友、访客和动态等非匹配入口主动发起私信；关闭后仅保留匹配私信和已有会话。"
+      "在线用户列表、资料、动态和好友申请始终可用；开启后可从非匹配入口主动私信。"
     )
   );
   const featureToggle = element("label", "admin-feature-switch");
@@ -2145,11 +2116,7 @@ function renderUserProfile() {
   const cityCopy = element("div", "admin-feature-panel-copy");
   cityCopy.appendChild(element("h4", "", "附近的人自定义城市"));
   cityCopy.appendChild(
-    element(
-      "p",
-      "",
-      "默认使用用户资料中配置的城市；资料没有城市时申请浏览器定位。开启后，该用户可以在附近的人中输入并筛选其他城市。"
-    )
+    element("p", "", "开启后可在附近的人中输入并筛选其他城市。")
   );
   const cityToggle = element("label", "admin-feature-switch");
   const cityInput = document.createElement("input");
@@ -2179,11 +2146,7 @@ function renderUserProfile() {
   const byokModelRunnerCopy = element("div", "admin-feature-panel-copy");
   byokModelRunnerCopy.appendChild(element("h4", "", "BYOK 模型运行器"));
   byokModelRunnerCopy.appendChild(
-    element(
-      "p",
-      "",
-      "授权后，该用户才能查看并使用个人模型运行器，配置自己的兼容模型接口和密钥，并进行语言风格分析与回复草稿生成。撤销授权会关闭用户运行开关、撤销账号动作执行与无人值守运营授权，并取消相关未开始任务。"
-    )
+    element("p", "", "允许配置个人兼容模型接口，使用风格分析与回复草稿。")
   );
   const byokModelRunnerToggle = element("label", "admin-feature-switch");
   const byokModelRunnerInput = document.createElement("input");
@@ -2217,11 +2180,7 @@ function renderUserProfile() {
   const byokAccountActionsCopy = element("div", "admin-feature-panel-copy");
   byokAccountActionsCopy.appendChild(element("h4", "", "模型账号动作执行"));
   byokAccountActionsCopy.appendChild(
-    element(
-      "p",
-      "",
-      "这是独立的高风险授权。授权后，该用户仍需满足模型运行器全局开关、动作执行全局开关和个人执行设置，才能请求发送私信、发布文字动态、关注或取关。撤销授权会关闭个人执行设置、撤销无人值守运营授权并取消相关未开始任务。"
-    )
+    element("p", "", "允许模型在门禁通过后请求发送私信、发布动态或关注操作。")
   );
   const byokAccountActionsToggle = element("label", "admin-feature-switch");
   const byokAccountActionsInput = document.createElement("input");
@@ -2240,10 +2199,10 @@ function renderUserProfile() {
     byokAccountActionsEnabled
       ? "已授权"
       : !accountActive
-        ? "用户已停用"
+        ? "已停用"
       : byokModelRunnerEnabled
         ? "未授权"
-        : "等待模型运行器授权"
+        : "需先开运行器"
   );
   byokAccountActionsInput.addEventListener("change", () => {
     const targetEnabled = byokAccountActionsInput.checked;
@@ -2263,11 +2222,7 @@ function renderUserProfile() {
   const byokAutonomousAgentCopy = element("div", "admin-feature-panel-copy");
   byokAutonomousAgentCopy.appendChild(element("h4", "", "无人值守运营 Agent"));
   byokAutonomousAgentCopy.appendChild(
-    element(
-      "p",
-      "",
-      "这是独立的最高风险授权。授权后，该用户仍需满足模型运行器、账号动作执行、自治 Agent 三项全局开关，并主动配置个人自治策略，系统才可处理自动回复、定时文字动态或受限关系动作。撤销授权会关闭个人自治设置并取消尚未开始的任务。"
-    )
+    element("p", "", "允许后台按个人自治策略处理自动回复、定时动态或关系动作。")
   );
   const byokAutonomousAgentToggle = element("label", "admin-feature-switch");
   const byokAutonomousAgentInput = document.createElement("input");
@@ -2287,10 +2242,10 @@ function renderUserProfile() {
     byokAutonomousAgentEnabled
       ? "已授权"
       : !accountActive
-        ? "用户已停用"
+        ? "已停用"
         : byokModelRunnerEnabled && byokAccountActionsEnabled
           ? "未授权"
-          : "等待前置授权"
+          : "需前置授权"
   );
   byokAutonomousAgentInput.addEventListener("change", () => {
     const targetEnabled = byokAutonomousAgentInput.checked;
@@ -2307,17 +2262,30 @@ function renderUserProfile() {
     byokAutonomousAgentToggle
   );
   permissionsSection.appendChild(byokAutonomousAgentPanel);
-  container.appendChild(permissionsSection);
-  const currentStatus = user.status || (user.disabled_at ? "disabled" : "active");
+
+  overviewGrid.append(leftColumn, permissionsSection);
+  container.appendChild(overviewGrid);
+
+  const advancedSection = element("details", "admin-detail-section admin-detail-collapsible");
+  advancedSection.appendChild(element("summary", "", "查看原始资料与设备信息"));
+  const advancedContent = element("div", "admin-detail-advanced");
+  renderDefinitionList(
+    advancedContent,
+    { profile: user.profile || {}, device: user.device || {} },
+    ["profile", "device"]
+  );
+  advancedSection.appendChild(advancedContent);
+  container.appendChild(advancedSection);
+
   const targetStatus = currentStatus === "disabled" ? "active" : "disabled";
-  const actionPanel = element("div", "admin-sensitive-panel");
+  const actionPanel = element("div", "admin-sensitive-panel admin-sensitive-panel-bar");
   actionPanel.appendChild(
     element(
       "p",
       "",
       targetStatus === "disabled"
-        ? "停用后会立即撤销该用户的本站会话并暂停后台同步，同时关闭个人模型、账号执行与无人值守设置，并取消相关未开始任务。"
-        : "重新启用后，用户可以再次登录，后台同步也会恢复。"
+        ? "停用将立即撤销会话、暂停同步并停止该用户所有自动化任务。"
+        : "重新启用后将恢复该用户的登录与同步能力。"
     )
   );
   const statusButton = element(
@@ -2329,7 +2297,6 @@ function renderUserProfile() {
   statusButton.addEventListener("click", () => openUserStatusDialog(targetStatus));
   actionPanel.appendChild(statusButton);
   const accountActionSection = element("section", "admin-detail-section admin-account-action-section");
-  accountActionSection.appendChild(element("h4", "", "账号状态操作"));
   accountActionSection.appendChild(actionPanel);
   container.appendChild(accountActionSection);
   $("admin-user-detail-pagination").replaceChildren();
@@ -2679,7 +2646,7 @@ async function loadUserConversations(page = 1) {
     );
     if (!isCurrentUserDetailRequest(requestState)) return;
     const rows = extractItems(data);
-    const shell = detailTableShell(container, "会话列表", "选择会话后可继续查看已归档消息。" );
+    const shell = detailTableShell(container, "会话列表");
     renderTable(
       shell.region,
       [
@@ -2781,7 +2748,7 @@ async function loadUserMedia(page = 1) {
     );
     if (!isCurrentUserDetailRequest(requestState)) return;
     const rows = extractItems(data);
-    const shell = detailTableShell(container, "媒体资源", "按归档状态筛选文件，并在弹框内预览可访问的媒体。" );
+    const shell = detailTableShell(container, "媒体资源");
     const stateSelect = optionSelect(
       [
         ["all", "全部状态"],
@@ -2891,7 +2858,7 @@ async function loadUserRelationships(page = 1) {
     );
     if (!isCurrentUserDetailRequest(requestState)) return;
     const rows = extractItems(data);
-    const shell = detailTableShell(container, "关系数据", "可按关系类型和状态精确筛选当前用户的社交关系。" );
+    const shell = detailTableShell(container, "关系数据");
     const kindOptions = [
       ["", "全部类型"],
       ...Object.entries(ADMIN_RELATIONSHIP_KIND_LABELS),
@@ -2967,7 +2934,7 @@ async function loadUserActivities(page = 1) {
     );
     if (!isCurrentUserDetailRequest(requestState)) return;
     const rows = extractItems(data);
-    const shell = detailTableShell(container, "活动记录", "按事件类型筛选用户活动，并展开查看结构化详情。" );
+    const shell = detailTableShell(container, "活动记录");
     const eventInput = document.createElement("input");
     eventInput.id = "admin-user-activity-event-filter";
     eventInput.type = "search";
@@ -3136,11 +3103,7 @@ async function loadUserAgentRecords(page = 1) {
     const data = await adminApi(`${endpoint}${queryString(query)}`);
     if (!isCurrentUserDetailRequest(requestState)) return;
     const rows = extractItems(data);
-    const shell = detailTableShell(
-      container,
-      "AI 助手记录",
-      "模型运行、账号动作与无人值守任务均为只读审计视图，不包含提示词、密钥或输出正文。"
-    );
+    const shell = detailTableShell(container, "AI 助手记录", "只读记录，不含提示词、密钥或正文");
     const kindSelect = optionSelect(
       Object.entries(ADMIN_AGENT_RECORD_KIND_META).map(([value, meta]) => [value, meta.label]),
       kind
@@ -3213,7 +3176,7 @@ async function loadUserRawResponses(page = 1) {
     );
     if (!isCurrentUserDetailRequest(requestState)) return;
     const rows = extractItems(data);
-    const shell = detailTableShell(container, "原始响应索引", "响应正文受敏感访问保护，索引仅显示接口、状态和保留时间。" );
+    const shell = detailTableShell(container, "原始响应索引", "查看正文需先解锁敏感访问");
     renderTable(
       shell.region,
       [
@@ -3599,11 +3562,9 @@ function renderSecurityStatus() {
   const enabled = Boolean(ADMIN_STATE.me?.totp_enabled);
   target.appendChild(
     element(
-      "p",
-      "",
-      enabled
-        ? "身份验证器已启用。重新绑定前需要当前验证码，重新绑定过程中请不要关闭页面。"
-        : "身份验证器尚未启用。未绑定时不能解锁和查看用户明文登录凭据或原始响应内容。"
+      "span",
+      "admin-totp-status-copy",
+      enabled ? "已绑定动态验证器，支持解锁敏感数据" : "未绑定动态验证器，无法解锁敏感数据"
     )
   );
   target.appendChild(statusBadge(enabled ? "enabled" : "inactive"));
@@ -3630,17 +3591,17 @@ function renderSecuritySummary() {
     securityCard(
       "身份验证器",
       totpEnabled ? "已启用" : "未启用",
-      totpEnabled ? "敏感访问可通过密码与动态验证码临时解锁" : "未绑定时无法查看明文凭据和原始响应正文"
+      totpEnabled ? "可验证解锁敏感访问" : "绑定后方可查看敏感数据"
     ),
     securityCard(
       "敏感访问",
       unlocked ? "临时解锁" : "已锁定",
-      unlocked ? `最晚于 ${formatDate(ADMIN_STATE.unlockUntil)} 自动锁定` : "默认锁定，解锁状态不会跨页面隐藏保留"
+      unlocked ? `${formatDate(ADMIN_STATE.unlockUntil)} 自动锁定` : "默认锁定，切出页面自动失效"
     ),
     securityCard(
-      "管理员账号",
+      "当前管理员",
       ADMIN_STATE.me?.username || "管理员",
-      passwordChanged ? `密码更新于 ${formatDate(passwordChanged)}` : lastLogin ? `最近登录 ${formatDate(lastLogin)}` : "会话已通过服务端验证"
+      passwordChanged ? `改密于 ${formatDate(passwordChanged)}` : lastLogin ? `登录于 ${formatDate(lastLogin)}` : "会话有效"
     )
   );
 }
@@ -3663,16 +3624,16 @@ function renderByokModelRunnerControl() {
   );
   const featurePanel = element("section", "admin-feature-panel");
   const featureCopy = element("div", "admin-feature-panel-copy");
-  featureCopy.appendChild(element("h4", "", "全局访问状态"));
+  featureCopy.appendChild(element("h4", "", enabled ? "全局已开启" : "全局已关闭"));
   featureCopy.appendChild(
     element(
       "p",
       "",
       enabled
-        ? "全局功能已开启。只有在用户详情中获得单独授权的用户才能查看并使用模型运行器。"
+        ? "已授权用户可配置个人模型接口与草稿辅助。"
         : allowlistBlocked
-          ? "全局功能已关闭。正式环境尚未配置模型服务域名白名单，完成服务端配置后才能开启。"
-          : "全局功能已关闭。逐用户授权会保留，但用户不能查看或使用模型运行器。"
+          ? "正式环境未配置模型域名白名单，暂不可开启。"
+          : "所有用户入口已隐藏，逐用户授权记录保留。"
     )
   );
   const featureToggle = element("label", "admin-feature-switch");
@@ -3705,24 +3666,23 @@ function renderByokModelRunnerControl() {
     const note = element(
       "p",
       "admin-field-note",
-      "请先通过服务端配置正式环境允许访问的模型服务域名。管理端不会接收或显示域名白名单明文。"
+      "需先在服务端配置正式环境模型域名白名单。"
     );
     note.id = "admin-byok-model-runner-allowlist-note";
     target.appendChild(note);
   }
 
-  const metrics = element("div", "admin-data-metric-grid");
+  const metrics = element("div", "admin-data-metric-grid admin-data-metric-grid-2");
   metrics.append(
-    dataMetric("逐用户授权", formatNumber(Number(feature.authorized_users) || 0)),
-    dataMetric("用户已启用", formatNumber(Number(feature.user_enabled_runners) || 0)),
-    dataMetric("已配置连接", formatNumber(Number(feature.configured_connections) || 0)),
+    dataMetric("已授权用户", formatNumber(Number(feature.authorized_users) || 0)),
+    dataMetric("启用中 / 连接", `${formatNumber(Number(feature.user_enabled_runners) || 0)} / ${formatNumber(Number(feature.configured_connections) || 0)}`),
     dataMetric(
       "域名白名单",
       feature.allowed_hosts_configured
-        ? `${formatNumber(Number(feature.allowed_host_count) || 0)} 个域名`
+        ? `${formatNumber(Number(feature.allowed_host_count) || 0)} 个`
         : "未配置"
     ),
-    dataMetric("最近修改", feature.updated_at ? formatDate(feature.updated_at) : "尚未修改")
+    dataMetric("最近变更", feature.updated_at ? formatDate(feature.updated_at) : "未变更")
   );
   target.appendChild(metrics);
 }
@@ -3762,16 +3722,16 @@ function renderByokAccountActionsControl() {
   const prerequisiteBlocked = !enabled && !modelRunnerEnabled;
   const featurePanel = element("section", "admin-feature-panel");
   const featureCopy = element("div", "admin-feature-panel-copy");
-  featureCopy.appendChild(element("h4", "", "全局执行状态"));
+  featureCopy.appendChild(element("h4", "", enabled ? "全局已开启" : "全局已关闭"));
   featureCopy.appendChild(
     element(
       "p",
       "",
       enabled
-        ? "全局账号动作执行已开启。用户仍需获得两项逐用户授权，并在个人页面开启执行设置；服务端会在每次动作前重新检查全部门禁。"
+        ? "允许双重授权用户请求执行受控社交动作。"
         : prerequisiteBlocked
-          ? "全局账号动作执行已关闭。请先开启 BYOK 模型运行器全局功能，才能开启动作执行。"
-          : "全局账号动作执行已关闭。新的执行请求会被拒绝，逐用户执行授权记录会保留。"
+          ? "需先开启 BYOK 模型运行器全局开关。"
+          : "新动作请求已拦截，逐用户授权记录保留。"
     )
   );
   const featureToggle = element("label", "admin-feature-switch");
@@ -3804,18 +3764,18 @@ function renderByokAccountActionsControl() {
     const note = element(
       "p",
       "admin-field-note",
-      "账号动作执行是模型运行器的附加高风险能力，不能在模型运行器全局关闭时单独开启。"
+      "前置条件：需先开启 BYOK 模型运行器。"
     );
     note.id = "admin-byok-account-actions-prerequisite-note";
     target.appendChild(note);
   }
 
-  const metrics = element("div", "admin-data-metric-grid");
+  const metrics = element("div", "admin-data-metric-grid admin-data-metric-grid-2");
   metrics.append(
-    dataMetric("逐用户执行授权", formatNumber(Number(feature.authorized_users) || 0)),
-    dataMetric("用户已启用执行", formatNumber(Number(feature.user_enabled_executors) || 0)),
-    dataMetric("依赖的模型运行器", modelRunnerEnabled ? "已开启" : "已关闭"),
-    dataMetric("最近修改", feature.updated_at ? formatDate(feature.updated_at) : "尚未修改")
+    dataMetric("已授权用户", formatNumber(Number(feature.authorized_users) || 0)),
+    dataMetric("启用中用户", formatNumber(Number(feature.user_enabled_executors) || 0)),
+    dataMetric("前置运行器", modelRunnerEnabled ? "已开启" : "已关闭"),
+    dataMetric("最近变更", feature.updated_at ? formatDate(feature.updated_at) : "未变更")
   );
   target.appendChild(metrics);
 }
@@ -3858,18 +3818,18 @@ function renderByokAutonomousAgentControl() {
     !enabled && (!modelRunnerEnabled || !accountActionsEnabled);
   const featurePanel = element("section", "admin-feature-panel");
   const featureCopy = element("div", "admin-feature-panel-copy");
-  featureCopy.appendChild(element("h4", "", "全局自治状态"));
+  featureCopy.appendChild(element("h4", "", enabled ? "全局已开启" : "全局已关闭"));
   featureCopy.appendChild(
     element(
       "p",
       "",
       enabled
         ? backgroundEnabled
-          ? "全局无人值守能力已开启，部署端后台调度也已启用。用户仍需获得三项逐用户授权并主动配置个人自治策略；任务在每次模型生成和派发前都会重新检查门禁。"
-          : "全局无人值守能力已开启，但部署端后台调度尚未启用。用户可以保存策略，系统不会扫描或执行新的无人值守任务。"
+          ? "三重授权用户可由后台按策略执行自治任务。"
+          : "全局已开启，但部署端后台调度未启用。"
         : prerequisiteBlocked
-          ? "全局无人值守能力已关闭。请先开启 BYOK 模型运行器和模型账号动作执行，才能开启本功能。"
-          : "全局无人值守能力已关闭。新的自治任务会被拒绝，逐用户授权记录会保留。"
+          ? "需先开启模型运行器与账号动作执行。"
+          : "新自治任务已拦截，逐用户授权记录保留。"
     )
   );
   const featureToggle = element("label", "admin-feature-switch");
@@ -3905,7 +3865,7 @@ function renderByokAutonomousAgentControl() {
     const note = element(
       "p",
       "admin-field-note",
-      "无人值守运营 Agent 会产生持续外部副作用，必须建立在模型运行器和固定账号动作两层门禁之上。"
+      "前置条件：需同时开启模型运行器与账号动作执行。"
     );
     note.id = "admin-byok-autonomous-agent-prerequisite-note";
     target.appendChild(note);
@@ -3921,14 +3881,12 @@ function renderByokAutonomousAgentControl() {
     );
   }
 
-  const metrics = element("div", "admin-data-metric-grid");
+  const metrics = element("div", "admin-data-metric-grid admin-data-metric-grid-2");
   metrics.append(
-    dataMetric("逐用户自治授权", formatNumber(Number(feature.authorized_users) || 0)),
-    dataMetric("用户已启用自治", formatNumber(Number(feature.user_enabled_agents) || 0)),
-    dataMetric("模型运行器", modelRunnerEnabled ? "已开启" : "已关闭"),
-    dataMetric("账号动作执行", accountActionsEnabled ? "已开启" : "已关闭"),
-    dataMetric("部署端后台调度", backgroundEnabled ? "已启用" : "未启用"),
-    dataMetric("最近修改", feature.updated_at ? formatDate(feature.updated_at) : "尚未修改")
+    dataMetric("已授权用户", formatNumber(Number(feature.authorized_users) || 0)),
+    dataMetric("启用中用户", formatNumber(Number(feature.user_enabled_agents) || 0)),
+    dataMetric("后台调度", backgroundEnabled ? "已启用" : "未启用"),
+    dataMetric("最近变更", feature.updated_at ? formatDate(feature.updated_at) : "未变更")
   );
   target.appendChild(metrics);
 }

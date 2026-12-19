@@ -9,7 +9,7 @@
   <meta http-equiv="Cache-Control" content="no-store" />
   <title>XBLY 管理工作台</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/admin.css?v=90286476fb3a4c46" />
+  <link rel="stylesheet" href="/static/admin.css?v=36b2fa3bb4d80223" />
 </head>
 <body>
   <a class="admin-skip-link" href="#admin-content">跳到主要内容</a>
@@ -19,21 +19,20 @@
   <main id="admin-login-screen" class="admin-login-screen">
     <div class="admin-login-frame">
       <section class="admin-login-intro" aria-labelledby="admin-login-intro-title">
-        <p class="admin-eyebrow">XBLY 管理工作台</p>
-        <h1 id="admin-login-intro-title">系统管理</h1>
-        <p>查看运行状态，管理用户和邀请码，追溯关键操作。</p>
+        <p class="admin-eyebrow">XBLY ADMIN</p>
+        <h1 id="admin-login-intro-title">管理工作台</h1>
+        <p>用户治理、准入控制与安全审计。</p>
         <div class="admin-login-capabilities" aria-label="管理能力">
-          <span>用户全景数据</span>
-          <span>邀请与准入管理</span>
-          <span>敏感操作审计</span>
-          <span>安全访问控制</span>
+          <span>用户治理</span>
+          <span>准入开关</span>
+          <span>操作审计</span>
+          <span>安全门禁</span>
         </div>
       </section>
       <section class="admin-login-card" aria-labelledby="admin-login-title">
         <header>
-          <p class="admin-eyebrow">受限访问</p>
-          <h2 id="admin-login-title">管理员登录</h2>
-          <p>仅限授权管理员使用。登录、数据查看和敏感操作都会写入审计日志。</p>
+          <p class="admin-eyebrow">管理员验证</p>
+          <h2 id="admin-login-title">登录工作台</h2>
         </header>
         <form id="admin-login-form" class="admin-form" method="post" action="/admin" novalidate>
           <div class="admin-field">
@@ -62,8 +61,8 @@
       </div>
       <form id="admin-global-search-form" class="admin-global-search" role="search" method="get" action="/admin">
         <label class="admin-visually-hidden" for="admin-global-search">全局搜索用户</label>
-        <input id="admin-global-search" name="search" type="search" maxlength="160" enterkeyhint="search" placeholder="昵称、内部编号或上游编号" />
-        <button class="admin-button admin-button-primary" type="submit">搜索用户</button>
+        <input id="admin-global-search" name="search" type="search" maxlength="160" enterkeyhint="search" placeholder="快速搜索用户（昵称 / UID / 内部编号）" />
+        <button class="admin-button admin-button-primary" type="submit">搜索</button>
       </form>
       <div class="admin-topbar-session">
         <div class="admin-session-copy">
@@ -89,11 +88,13 @@
         </div>
         <nav id="admin-navigation" class="admin-navigation">
           <div class="admin-navigation-group">
+            <p class="admin-navigation-group-title">总览</p>
             <button type="button" data-admin-view="overview" aria-current="page">
               <span class="admin-navigation-label">运行概览</span>
             </button>
           </div>
           <div class="admin-navigation-group">
+            <p class="admin-navigation-group-title">业务与准入</p>
             <button type="button" data-admin-view="users">
               <span class="admin-navigation-label">用户管理</span>
             </button>
@@ -102,6 +103,7 @@
             </button>
           </div>
           <div class="admin-navigation-group">
+            <p class="admin-navigation-group-title">治理与安全</p>
             <button type="button" data-admin-view="audit">
               <span class="admin-navigation-label">审计日志</span>
             </button>
@@ -119,9 +121,7 @@
         <section id="admin-view-overview" class="admin-view" data-view="overview" aria-labelledby="admin-overview-title">
           <header class="admin-section-header">
             <div>
-              <p class="admin-section-kicker">工作台</p>
               <h2 id="admin-overview-title">运行概览</h2>
-              <p>从用户、会话、数据资产和存储容量四个维度快速判断系统状态。</p>
             </div>
           </header>
           <div id="admin-overview-metrics" class="admin-metric-grid" aria-live="polite"></div>
@@ -130,8 +130,7 @@
             <section class="admin-panel" aria-labelledby="admin-storage-title">
               <div class="admin-panel-title">
                 <div>
-                  <p class="admin-panel-kicker">容量管理</p>
-                  <h3 id="admin-storage-title">媒体存储</h3>
+                  <h3 id="admin-storage-title">媒体存储容量</h3>
                 </div>
               </div>
               <div id="admin-overview-storage"></div>
@@ -139,8 +138,7 @@
             <section class="admin-panel" aria-labelledby="admin-health-title">
               <div class="admin-panel-title">
                 <div>
-                  <p class="admin-panel-kicker">运行状态</p>
-                  <h3 id="admin-health-title">访问与可用性</h3>
+                  <h3 id="admin-health-title">会话与依赖连通性</h3>
                 </div>
               </div>
               <div id="admin-overview-health"></div>
@@ -149,10 +147,8 @@
           <section class="admin-panel admin-overview-data-panel" aria-labelledby="admin-jobs-title">
             <div class="admin-panel-title">
               <div>
-                <p class="admin-panel-kicker">数据资产</p>
-                <h3 id="admin-jobs-title">归档与治理规模</h3>
+                <h3 id="admin-jobs-title">归档数据规模</h3>
               </div>
-              <p>统计系统当前保存的核心业务与审计数据。</p>
             </div>
             <div id="admin-overview-jobs"></div>
           </section>
@@ -161,55 +157,52 @@
         <section id="admin-view-invites" class="admin-view" data-view="invites" aria-labelledby="admin-invites-title" hidden>
           <header class="admin-section-header">
             <div>
-              <p class="admin-section-kicker">用户与准入</p>
               <h2 id="admin-invites-title">邀请码管理</h2>
-              <p>统一控制首次登录邀请码准入开关，以及邀请码用途、可用次数与有效期。邀请码原码只在创建成功时显示一次。</p>
             </div>
           </header>
-          <section class="admin-panel" aria-labelledby="admin-invite-policy-title">
-            <div class="admin-panel-title">
-              <div>
-                <p class="admin-panel-kicker">登录准入策略</p>
-                <h3 id="admin-invite-policy-title">邀请码登录限制</h3>
+          <div class="admin-panel-grid admin-panel-grid-invites">
+            <section class="admin-panel" aria-labelledby="admin-invite-policy-title">
+              <div class="admin-panel-title">
+                <div>
+                  <h3 id="admin-invite-policy-title">邀请码登录限制</h3>
+                </div>
               </div>
-              <p>控制新用户首次登录是否必须校验有效邀请码；关闭后所有用户可直接登录，无需输入邀请码。</p>
-            </div>
-            <div id="admin-invite-policy-control" aria-live="polite"></div>
-          </section>
-          <section class="admin-panel" aria-labelledby="admin-invite-create-title">
-            <div class="admin-panel-title">
-              <div>
-                <p class="admin-panel-kicker">新增准入</p>
-                <h3 id="admin-invite-create-title">创建邀请码</h3>
+              <div id="admin-invite-policy-control" aria-live="polite"></div>
+            </section>
+            <section class="admin-panel" aria-labelledby="admin-invite-create-title">
+              <div class="admin-panel-title">
+                <div>
+                  <h3 id="admin-invite-create-title">创建邀请码</h3>
+                </div>
+                <p>原码仅在创建时显示一次</p>
               </div>
-              <p>建议为不同渠道填写明确用途，并设置合理的使用次数和失效时间。</p>
-            </div>
-            <form id="admin-invite-create-form" class="admin-inline-form" method="post" action="/admin" novalidate>
-              <div class="admin-field">
-                <label for="admin-invite-label">用途说明</label>
-                <input id="admin-invite-label" name="label" type="text" maxlength="120" placeholder="例如内部测试用户" />
-              </div>
-              <div class="admin-field">
-                <label for="admin-invite-max-uses">最大使用次数</label>
-                <input id="admin-invite-max-uses" name="max_uses" type="number" inputmode="numeric" min="1" max="10000" value="1" required />
-              </div>
-              <div class="admin-field">
-                <label for="admin-invite-expires">失效时间</label>
-                <input id="admin-invite-expires" name="expires_at" type="datetime-local" />
-              </div>
-              <button id="admin-invite-create-submit" class="admin-button admin-button-primary" type="submit">创建邀请码</button>
-            </form>
-          </section>
+              <form id="admin-invite-create-form" class="admin-inline-form" method="post" action="/admin" novalidate>
+                <div class="admin-field">
+                  <label for="admin-invite-label">用途说明</label>
+                  <input id="admin-invite-label" name="label" type="text" maxlength="120" placeholder="例如：内部测试" />
+                </div>
+                <div class="admin-field">
+                  <label for="admin-invite-max-uses">可用次数</label>
+                  <input id="admin-invite-max-uses" name="max_uses" type="number" inputmode="numeric" min="1" max="10000" value="1" required />
+                </div>
+                <div class="admin-field">
+                  <label for="admin-invite-expires">失效时间（选填）</label>
+                  <input id="admin-invite-expires" name="expires_at" type="datetime-local" />
+                </div>
+                <button id="admin-invite-create-submit" class="admin-button admin-button-primary" type="submit">创建邀请码</button>
+              </form>
+            </section>
+          </div>
           <section class="admin-panel" aria-labelledby="admin-invite-list-title">
             <div class="admin-panel-heading">
-              <div>
-                <p class="admin-panel-kicker">准入记录</p>
+              <div class="admin-list-heading-copy">
                 <h3 id="admin-invite-list-title">邀请码列表</h3>
+                <p id="admin-invite-summary" class="admin-result-summary" aria-live="polite">加载中</p>
               </div>
               <form id="admin-invite-filter-form" class="admin-filter-form" method="post" action="/admin">
-                <label for="admin-invite-status">状态</label>
+                <label class="admin-visually-hidden" for="admin-invite-status">状态</label>
                 <select id="admin-invite-status" name="status">
-                  <option value="">全部</option>
+                  <option value="">全部状态</option>
                   <option value="active">可使用</option>
                   <option value="exhausted">已用尽</option>
                   <option value="expired">已过期</option>
@@ -219,7 +212,6 @@
                 <button id="admin-invite-filter-reset" class="admin-button admin-button-quiet" type="button">重置</button>
               </form>
             </div>
-            <p id="admin-invite-summary" class="admin-result-summary" aria-live="polite">等待加载邀请码数据</p>
             <div id="admin-invite-table" class="admin-table-region" aria-live="polite"></div>
             <div id="admin-invite-pagination" class="admin-pagination"></div>
           </section>
@@ -228,27 +220,25 @@
         <section id="admin-view-users" class="admin-view" data-view="users" aria-labelledby="admin-users-title" hidden>
           <header class="admin-section-header">
             <div>
-              <p class="admin-section-kicker">用户与准入</p>
               <h2 id="admin-users-title">用户管理</h2>
-              <p>按用户查看资料、会话、媒体、关系、活动、原始响应、访问权限及受保护凭据。</p>
             </div>
             <button id="admin-user-login-open" class="admin-button admin-button-primary" type="button">手机号登录用户端</button>
           </header>
           <section id="admin-user-list-panel" class="admin-panel" aria-labelledby="admin-user-list-title">
             <div class="admin-panel-heading">
-              <div>
-                <p class="admin-panel-kicker">用户检索</p>
+              <div class="admin-list-heading-copy">
                 <h3 id="admin-user-list-title">用户列表</h3>
+                <p id="admin-user-summary" class="admin-result-summary" aria-live="polite">加载中</p>
               </div>
               <form id="admin-user-filter-form" class="admin-filter-form" method="post" action="/admin">
                 <div class="admin-field admin-field-compact">
-                  <label for="admin-user-query">搜索</label>
-                  <input id="admin-user-query" name="q" type="search" maxlength="160" placeholder="昵称、内部编号或上游编号" />
+                  <label class="admin-visually-hidden" for="admin-user-query">搜索用户</label>
+                  <input id="admin-user-query" name="q" type="search" maxlength="160" placeholder="昵称 / UID / 内部编号" />
                 </div>
                 <div class="admin-field admin-field-compact">
-                  <label for="admin-user-status">状态</label>
+                  <label class="admin-visually-hidden" for="admin-user-status">用户状态</label>
                   <select id="admin-user-status" name="status">
-                    <option value="">全部</option>
+                    <option value="">全部状态</option>
                     <option value="active">正常</option>
                     <option value="disabled">已停用</option>
                   </select>
@@ -257,7 +247,6 @@
                 <button id="admin-user-filter-reset" class="admin-button admin-button-quiet" type="button">重置</button>
               </form>
             </div>
-            <p id="admin-user-summary" class="admin-result-summary" aria-live="polite">等待加载用户数据</p>
             <div id="admin-user-table" class="admin-table-region" aria-live="polite"></div>
             <div id="admin-user-pagination" class="admin-pagination"></div>
           </section>
@@ -265,7 +254,6 @@
           <section id="admin-user-detail" class="admin-user-detail" aria-labelledby="admin-user-detail-title" hidden>
             <header class="admin-detail-header">
               <div>
-                <p class="admin-section-kicker">用户全景</p>
                 <h3 id="admin-user-detail-title">用户数据</h3>
                 <p id="admin-user-detail-subtitle"></p>
               </div>
@@ -292,39 +280,39 @@
         <section id="admin-view-audit" class="admin-view" data-view="audit" aria-labelledby="admin-audit-title" hidden>
           <header class="admin-section-header">
             <div>
-              <p class="admin-section-kicker">治理与安全</p>
               <h2 id="admin-audit-title">审计日志</h2>
-              <p>按操作者、操作类型和目标用户追踪管理活动。日志默认保存一百八十天且不提供在线删除。</p>
+              <p>保留 180 天，只读不可删除</p>
             </div>
           </header>
           <section class="admin-panel">
-            <div class="admin-audit-notice">
-              <strong>审计原则</strong>
-              <span>数据读取、权限变更、敏感解锁与凭据查看均应具备可追溯记录。</span>
+            <div class="admin-panel-heading">
+              <div class="admin-list-heading-copy">
+                <h3>操作记录</h3>
+                <p id="admin-audit-summary" class="admin-result-summary" aria-live="polite">加载中</p>
+              </div>
+              <form id="admin-audit-filter-form" class="admin-filter-form admin-filter-form-audit" method="post" action="/admin">
+                <div class="admin-field admin-field-compact">
+                  <label class="admin-visually-hidden" for="admin-audit-action">操作类型</label>
+                  <input id="admin-audit-action" name="action" type="search" maxlength="96" placeholder="操作类型（如 invite.policy_changed）" list="admin-audit-action-options" />
+                  <datalist id="admin-audit-action-options"></datalist>
+                </div>
+                <div class="admin-field admin-field-compact">
+                  <label class="admin-visually-hidden" for="admin-audit-target">目标用户内部编号</label>
+                  <input id="admin-audit-target" name="target_user_id" type="text" maxlength="64" placeholder="目标用户内部编号" />
+                </div>
+                <div class="admin-field admin-field-compact">
+                  <label class="admin-visually-hidden" for="admin-audit-actor">操作者类型</label>
+                  <select id="admin-audit-actor" name="actor_type">
+                    <option value="">全部操作者</option>
+                    <option value="admin">管理员</option>
+                    <option value="system">系统任务</option>
+                    <option value="user">用户</option>
+                  </select>
+                </div>
+                <button class="admin-button admin-button-secondary" type="submit">筛选</button>
+                <button id="admin-audit-filter-reset" class="admin-button admin-button-quiet" type="button">重置</button>
+              </form>
             </div>
-            <form id="admin-audit-filter-form" class="admin-filter-form admin-filter-form-wide" method="post" action="/admin">
-              <div class="admin-field admin-field-compact">
-                <label for="admin-audit-action">操作类型</label>
-                <input id="admin-audit-action" name="action" type="search" maxlength="96" placeholder="例如 credentials.view" list="admin-audit-action-options" />
-                <datalist id="admin-audit-action-options"></datalist>
-              </div>
-              <div class="admin-field admin-field-compact">
-                <label for="admin-audit-target">目标用户内部编号</label>
-                <input id="admin-audit-target" name="target_user_id" type="text" maxlength="64" />
-              </div>
-              <div class="admin-field admin-field-compact">
-                <label for="admin-audit-actor">操作者类型</label>
-                <select id="admin-audit-actor" name="actor_type">
-                  <option value="">全部</option>
-                  <option value="admin">管理员</option>
-                  <option value="system">系统任务</option>
-                  <option value="user">用户</option>
-                </select>
-              </div>
-              <button class="admin-button admin-button-secondary" type="submit">筛选</button>
-              <button id="admin-audit-filter-reset" class="admin-button admin-button-quiet" type="button">重置</button>
-            </form>
-            <p id="admin-audit-summary" class="admin-result-summary" aria-live="polite">等待加载审计数据</p>
             <div id="admin-audit-table" class="admin-table-region" aria-live="polite"></div>
             <div id="admin-audit-pagination" class="admin-pagination"></div>
           </section>
@@ -333,113 +321,112 @@
         <section id="admin-view-security" class="admin-view" data-view="security" aria-labelledby="admin-security-title" hidden>
           <header class="admin-section-header">
             <div>
-              <p class="admin-section-kicker">治理与安全</p>
               <h2 id="admin-security-title">安全与访问</h2>
-              <p>统一管理模型运行器、账号动作、无人值守运营、身份验证器、敏感访问状态和管理员密码，降低高风险操作暴露面。</p>
             </div>
           </header>
           <div id="admin-security-summary" class="admin-security-summary" aria-live="polite"></div>
-          <div class="admin-panel-grid">
-            <section class="admin-panel" aria-labelledby="admin-byok-model-runner-title">
-              <div class="admin-panel-title">
-                <div>
-                  <p class="admin-panel-kicker">模型能力</p>
-                  <h3 id="admin-byok-model-runner-title">BYOK 模型运行器</h3>
-                </div>
-                <p>全局关闭时所有用户均不可见、不可使用；全局开启后仍需在用户详情中逐一授权。</p>
-              </div>
-              <div id="admin-byok-model-runner-control" aria-live="polite"></div>
-            </section>
 
-            <section class="admin-panel" aria-labelledby="admin-byok-account-actions-title">
-              <div class="admin-panel-title">
-                <div>
-                  <p class="admin-panel-kicker">高风险能力</p>
-                  <h3 id="admin-byok-account-actions-title">模型账号动作执行</h3>
-                </div>
-                <p>独立控制模型是否可以请求执行社交账号动作；必须同时开启模型运行器并完成逐用户授权。</p>
-              </div>
-              <div id="admin-byok-account-actions-control" aria-live="polite"></div>
-            </section>
-
-            <section class="admin-panel" aria-labelledby="admin-byok-autonomous-agent-title">
-              <div class="admin-panel-title">
-                <div>
-                  <p class="admin-panel-kicker">持续外部操作</p>
-                  <h3 id="admin-byok-autonomous-agent-title">无人值守运营 Agent</h3>
-                </div>
-                <p>独立控制持续自动化运营能力；必须同时开启模型运行器和账号动作执行，并完成第三层逐用户授权。</p>
-              </div>
-              <div id="admin-byok-autonomous-agent-control" aria-live="polite"></div>
-            </section>
-
-            <section class="admin-panel" aria-labelledby="admin-totp-title">
-              <div class="admin-panel-title">
-                <div>
-                  <p class="admin-panel-kicker">二次验证</p>
-                  <h3 id="admin-totp-title">身份验证器</h3>
-                </div>
-              </div>
-              <div id="admin-totp-status"></div>
-              <form id="admin-totp-start-form" class="admin-form admin-form-compact" method="post" action="/admin" novalidate>
-                <div class="admin-field">
-                  <label for="admin-totp-start-password">管理员密码</label>
-                  <input id="admin-totp-start-password" name="password" type="password" autocomplete="current-password" maxlength="1024" required />
-                </div>
-                <div class="admin-field">
-                  <label for="admin-totp-current-code">当前身份验证器验证码</label>
-                  <input id="admin-totp-current-code" name="current_totp" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" />
-                  <p class="admin-field-note">首次绑定时留空；重新绑定时填写当前验证码。</p>
-                </div>
-                <button id="admin-totp-start" class="admin-button admin-button-secondary" type="submit">开始绑定身份验证器</button>
-              </form>
-              <div id="admin-totp-enrollment" class="admin-sensitive-panel" hidden>
-                <p><strong>请立即添加到身份验证器，并妥善保管密钥。</strong></p>
-                <div class="admin-field">
-                  <label for="admin-totp-secret">手动输入密钥</label>
-                  <textarea id="admin-totp-secret" rows="2" readonly></textarea>
-                </div>
-                <button id="admin-totp-copy-secret" class="admin-button admin-button-secondary" type="button">复制手动输入密钥</button>
-                <div class="admin-field">
-                  <label for="admin-totp-uri">配置地址</label>
-                  <textarea id="admin-totp-uri" rows="4" readonly></textarea>
-                </div>
-                <button id="admin-totp-copy-uri" class="admin-button admin-button-secondary" type="button">复制配置地址</button>
-                <form id="admin-totp-confirm-form" class="admin-form admin-form-compact" method="post" action="/admin" novalidate>
-                  <div class="admin-field">
-                    <label for="admin-totp-confirm-code">身份验证器验证码</label>
-                    <input id="admin-totp-confirm-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required />
+          <div class="admin-security-group">
+            <h3 class="admin-group-heading">AI 与自动化全局门禁</h3>
+            <div class="admin-panel-grid admin-panel-grid-3">
+              <section class="admin-panel" aria-labelledby="admin-byok-model-runner-title">
+                <div class="admin-panel-title">
+                  <div>
+                    <h3 id="admin-byok-model-runner-title">BYOK 模型运行器</h3>
                   </div>
-                  <button class="admin-button admin-button-primary" type="submit">确认绑定</button>
-                  <button id="admin-totp-cancel" class="admin-button admin-button-secondary" type="button">清除本次绑定信息</button>
-                </form>
-              </div>
-            </section>
+                </div>
+                <div id="admin-byok-model-runner-control" aria-live="polite"></div>
+              </section>
 
-            <section class="admin-panel" aria-labelledby="admin-password-title">
-              <div class="admin-panel-title">
-                <div>
-                  <p class="admin-panel-kicker">账号安全</p>
-                  <h3 id="admin-password-title">修改管理员密码</h3>
+              <section class="admin-panel" aria-labelledby="admin-byok-account-actions-title">
+                <div class="admin-panel-title">
+                  <div>
+                    <h3 id="admin-byok-account-actions-title">模型账号动作执行</h3>
+                  </div>
                 </div>
-              </div>
-              <form id="admin-password-form" class="admin-form" method="post" action="/admin" novalidate>
-                <div class="admin-field">
-                  <label for="admin-current-password">当前密码</label>
-                  <input id="admin-current-password" name="current_password" type="password" autocomplete="current-password" maxlength="1024" required />
+                <div id="admin-byok-account-actions-control" aria-live="polite"></div>
+              </section>
+
+              <section class="admin-panel" aria-labelledby="admin-byok-autonomous-agent-title">
+                <div class="admin-panel-title">
+                  <div>
+                    <h3 id="admin-byok-autonomous-agent-title">无人值守运营 Agent</h3>
+                  </div>
                 </div>
-                <div class="admin-field">
-                  <label for="admin-new-password">新密码</label>
-                  <input id="admin-new-password" name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required />
-                  <p class="admin-field-note">至少十二个字符；不足二十个字符时需包含至少三类字符，且不能包含管理员账号。</p>
+                <div id="admin-byok-autonomous-agent-control" aria-live="polite"></div>
+              </section>
+            </div>
+          </div>
+
+          <div class="admin-security-group">
+            <h3 class="admin-group-heading">管理员认证与密码</h3>
+            <div class="admin-panel-grid">
+              <section class="admin-panel" aria-labelledby="admin-totp-title">
+                <div class="admin-panel-title">
+                  <div>
+                    <h3 id="admin-totp-title">身份验证器</h3>
+                  </div>
                 </div>
-                <div class="admin-field">
-                  <label for="admin-new-password-confirm">再次输入新密码</label>
-                  <input id="admin-new-password-confirm" name="new_password_confirm" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required />
+                <div id="admin-totp-status" class="admin-totp-status-bar"></div>
+                <form id="admin-totp-start-form" class="admin-form admin-form-compact" method="post" action="/admin" novalidate>
+                  <div class="admin-field">
+                    <label for="admin-totp-start-password">管理员密码</label>
+                    <input id="admin-totp-start-password" name="password" type="password" autocomplete="current-password" maxlength="1024" required />
+                  </div>
+                  <div class="admin-field">
+                    <label for="admin-totp-current-code">当前验证码（首次绑定留空）</label>
+                    <input id="admin-totp-current-code" name="current_totp" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="重绑时输入 6 位动态码" />
+                  </div>
+                  <button id="admin-totp-start" class="admin-button admin-button-secondary" type="submit">开始绑定身份验证器</button>
+                </form>
+                <div id="admin-totp-enrollment" class="admin-sensitive-panel admin-sensitive-panel-stack" hidden>
+                  <p><strong>请添加到身份验证器并确认验证码</strong></p>
+                  <div class="admin-field">
+                    <label for="admin-totp-secret">手动输入密钥</label>
+                    <textarea id="admin-totp-secret" rows="2" readonly></textarea>
+                  </div>
+                  <button id="admin-totp-copy-secret" class="admin-button admin-button-secondary admin-button-small" type="button">复制密钥</button>
+                  <div class="admin-field">
+                    <label for="admin-totp-uri">配置地址</label>
+                    <textarea id="admin-totp-uri" rows="3" readonly></textarea>
+                  </div>
+                  <button id="admin-totp-copy-uri" class="admin-button admin-button-secondary admin-button-small" type="button">复制配置地址</button>
+                  <form id="admin-totp-confirm-form" class="admin-form admin-form-compact" method="post" action="/admin" novalidate>
+                    <div class="admin-field">
+                      <label for="admin-totp-confirm-code">身份验证器验证码</label>
+                      <input id="admin-totp-confirm-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required />
+                    </div>
+                    <div class="admin-inline-actions">
+                      <button class="admin-button admin-button-primary" type="submit">确认绑定</button>
+                      <button id="admin-totp-cancel" class="admin-button admin-button-secondary" type="button">取消绑定</button>
+                    </div>
+                  </form>
                 </div>
-                <button id="admin-password-submit" class="admin-button admin-button-danger" type="submit">修改密码并重新登录</button>
-              </form>
-            </section>
+              </section>
+
+              <section class="admin-panel" aria-labelledby="admin-password-title">
+                <div class="admin-panel-title">
+                  <div>
+                    <h3 id="admin-password-title">修改管理员密码</h3>
+                  </div>
+                </div>
+                <form id="admin-password-form" class="admin-form" method="post" action="/admin" novalidate>
+                  <div class="admin-field">
+                    <label for="admin-current-password">当前密码</label>
+                    <input id="admin-current-password" name="current_password" type="password" autocomplete="current-password" maxlength="1024" required />
+                  </div>
+                  <div class="admin-field">
+                    <label for="admin-new-password">新密码</label>
+                    <input id="admin-new-password" name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" placeholder="至少 12 位，不满 20 位需含 3 类字符" required />
+                  </div>
+                  <div class="admin-field">
+                    <label for="admin-new-password-confirm">确认新密码</label>
+                    <input id="admin-new-password-confirm" name="new_password_confirm" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required />
+                  </div>
+                  <button id="admin-password-submit" class="admin-button admin-button-danger" type="submit">修改密码并重新登录</button>
+                </form>
+              </section>
+            </div>
           </div>
         </section>
       </main>
@@ -727,6 +714,6 @@
     </form>
   </dialog>
 
-  <script src="/static/admin.js?v=8b5e01d31d59818e"></script>
+  <script src="/static/admin.js?v=333b3652467400f8"></script>
 </body>
 </html>
