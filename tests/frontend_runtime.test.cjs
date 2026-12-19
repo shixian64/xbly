@@ -2848,6 +2848,511 @@ test("discovery nearby UI: active filter highlights, reset action, actionable lo
     city: "",
   });
 });
+test("moments UI: collapsible long content, interactive topics, active visibility scope, and optimistic like with error rollback", async () => {
+  let cacheCleared = 0;
+  let pendingLike = null;
+  let pendingCommentLike = null;
+  const toasts = [];
+  const context = {
+    S: { user: { uid: "42" } },
+    MOMENT_CONTENT_COLLAPSE_CHARS: 180,
+    MOMENT_CONTENT_COLLAPSE_LINES: 6,
+    esc: (v) =>
+      String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;"),
+    mediaUrl: (v) => String(v || ""),
+    avatarHtml: (u) => (u ? `<span class="avatar"><img src="${u}" /></span>` : ""),
+    clearMomentCache: () => {
+      cacheCleared += 1;
+    },
+    toastEnv: (data, fallback) => {
+      toasts.push(data?.message || fallback);
+      return Boolean(data?.ok);
+    },
+    api: (url) => {
+      if (url === "/api/social/like-post") return pendingLike.promise;
+      if (url === "/api/moments/comment-like") return pendingCommentLike.promise;
+      throw new Error(`Unexpected url ${url}`);
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    [
+      fn(app, "momentMediaHtml"),
+      fn(app, "momentOwnershipMenu"),
+      fn(app, "renderMomentCard"),
+      fn(app, "toggleMomentPostLike"),
+      fn(app, "toggleMomentCommentLike"),
+    ].join("\n"),
+    context
+  );
+
+  // Short post does not render collapse wrapper
+  const shortHtml = context.renderMomentCard({
+    id: "p-short",
+    author_id: "42",
+    is_self: true,
+    visibility_scope: "仅好友可见",
+    content: "今天天气真好",
+    topics: ["周末出游"],
+    like_count: 3,
+    is_liked: false,
+  });
+  assert.doesNotMatch(shortHtml, /data-moment-content-wrap/);
+  assert.match(shortHtml, /class="is-active-scope" aria-checked="true" data-action="moment-visibility" data-id="p-short" data-scope="仅好友可见"/);
+  assert.match(shortHtml, /data-action="moment-topic-search" data-topic="周末出游">话题 周末出游<\/span>/);
+
+  // Long post (>6 lines) renders collapsed wrapper with 展开全文 button
+  const longText = Array.from({ length: 8 }, (_, i) => `第 ${i + 1} 行动态长文内容分享`).join("\n");
+  const longHtml = context.renderMomentCard({
+    id: "p-long",
+    author_id: "88",
+    content: longText,
+    pictures: ["https://oss.banghua.xin/images/p1.jpg"],
+  });
+  assert.match(longHtml, /class="moment-content-wrap is-collapsed" data-moment-content-wrap/);
+  assert.match(longHtml, /data-action="moment-toggle-content" aria-expanded="false">展开全文<\/button>/);
+  assert.match(longHtml, /class="moment-media-item is-loading" data-moment-media-item/);
+  assert.doesNotMatch(
+    context.renderMomentCard({ id: "p-vid", video: "https://oss.banghua.xin/video/202607/1784275489034.mp4" }),
+    /<video[^>]*\scontrols[\s>]/
+  );
+
+  // Optimistic post like updates immediately before network finishes, then commits on ok
+  function makeLikeBtn(initialLiked, initialCount) {
+    const classes = new Set(initialLiked ? ["on"] : []);
+    const attrs = new Map([["aria-pressed", initialLiked ? "true" : "false"]]);
+    const countNode = { textContent: String(initialCount) };
+    return {
+      dataset: { id: "p-100", liked: initialLiked ? "1" : "0" },
+      offsetWidth: 48,
+      countNode,
+      classes,
+      attrs,
+      querySelector: (sel) => (sel === "[data-like-count]" || sel === "span" ? countNode : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      classList: {
+        contains: (c) => classes.has(c),
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, force) => {
+          const next = force === undefined ? !classes.has(c) : Boolean(force);
+          if (next) classes.add(c);
+          else classes.delete(c);
+          return next;
+        },
+      },
+    };
+  }
+
+  pendingLike = deferred();
+  const likeBtn = makeLikeBtn(false, 5);
+  const likeTask = context.toggleMomentPostLike(likeBtn);
+  assert.equal(likeBtn.classes.has("on"), true);
+  assert.equal(likeBtn.countNode.textContent, "6");
+  assert.equal(likeBtn.attrs.get("aria-pressed"), "true");
+  pendingLike.resolve({ ok: true, data: { ok: true } });
+  await likeTask;
+  assert.equal(cacheCleared, 1);
+
+  // Server rejection cleanly rolls back optimistic like state and count
+  pendingLike = deferred();
+  const rollbackTask = context.toggleMomentPostLike(likeBtn);
+  assert.equal(likeBtn.classes.has("on"), false);
+  assert.equal(likeBtn.countNode.textContent, "5");
+  pendingLike.resolve({ ok: false, data: { ok: false, message: "操作受限" } });
+  await rollbackTask;
+  assert.equal(likeBtn.classes.has("on"), true);
+  assert.equal(likeBtn.countNode.textContent, "6");
+  assert.equal(likeBtn.attrs.get("aria-pressed"), "true");
+
+  // Comment like optimistic update and network error rollback
+  pendingCommentLike = deferred();
+  const commentBtn = makeLikeBtn(false, 1);
+  const commentLikeTask = context.toggleMomentCommentLike(commentBtn);
+  assert.equal(commentBtn.classes.has("on"), true);
+  assert.equal(commentBtn.countNode.textContent, "2");
+  pendingCommentLike.reject(new Error("网络断开"));
+  await assert.rejects(commentLikeTask, /网络断开/);
+  assert.equal(commentBtn.classes.has("on"), false);
+  assert.equal(commentBtn.countNode.textContent, "1");
+});
+
+test("moment video playback: poster controls gating, flicker-free preload=auto startup, superseding compat lock, and scroll-host offscreen auto-pause", async () => {
+  const pausedMedia = [];
+  const apiCalls = [];
+  const state = {
+    momentVideoCompatEnabled: true,
+    momentVideoCompatControllers: new Map(),
+    momentVideoCompatActive: null,
+    imMediaRetryState: new Map(),
+  };
+
+  function makeFakeVideo(postId, source, rectTop = 100, rectBottom = 320, scrollHost = null) {
+    const attrs = new Map();
+    const startLabelNode = { textContent: "播放视频" };
+    const startButton = {
+      hidden: false,
+      textContent: "播放视频",
+      querySelector: (sel) => (sel === "[data-moment-video-start-label]" ? startLabelNode : null),
+    };
+    const fallbackSpan = { textContent: "" };
+    const retryButton = { hidden: true, disabled: true };
+    const fallbackBox = {
+      hidden: true,
+      querySelector: (sel) => (sel === "span" ? fallbackSpan : null),
+    };
+    const wrap = {
+      dataset: { videoWrapState: "poster" },
+      classes: new Set(),
+      classList: {
+        toggle: (c, force) => {
+          if (force) wrap.classes.add(c);
+          else wrap.classes.delete(c);
+        },
+      },
+      querySelector: (sel) => {
+        if (sel === '[data-action="play-moment-video"]') return startButton;
+        if (sel === "[data-playback-fallback]") return fallbackBox;
+        if (sel === '[data-action="retry-chat-playback"]') return retryButton;
+        if (sel === 'video[data-moment-video="true"]') return video;
+        return null;
+      },
+    };
+    const video = {
+      isConnected: true,
+      hidden: false,
+      paused: true,
+      controls: false,
+      preload: "none",
+      readyState: 0,
+      currentSrc: "",
+      src: "",
+      error: null,
+      loadCalls: 0,
+      playCalls: 0,
+      dataset: {
+        postId,
+        originalSource: source,
+        mediaSource: source,
+        mediaMode: "original",
+        videoState: "poster",
+      },
+      wrap,
+      startButton,
+      startLabelNode,
+      fallbackSpan,
+      fallbackBox,
+      matches: (sel) => sel.includes("data-moment-video") || sel === "video" || sel.includes("video"),
+      closest: (sel) => {
+        if (sel === "[data-playback-wrap]") return wrap;
+        if (sel === "#profile-dialog-body, #im-log") return scrollHost;
+        return null;
+      },
+      getAttribute: (k) => (k === "src" ? video.src || null : attrs.get(k) ?? null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => {
+        if (k === "src") video.src = "";
+        attrs.delete(k);
+      },
+      load: () => {
+        video.loadCalls += 1;
+      },
+      play: async () => {
+        video.playCalls += 1;
+        video.paused = false;
+      },
+      pause: () => {
+        if (!video.paused) pausedMedia.push(postId);
+        video.paused = true;
+      },
+      getBoundingClientRect: () => ({ top: rectTop, bottom: rectBottom }),
+      addEventListener: () => {},
+    };
+    return video;
+  }
+
+  const otherPlaying = makeFakeVideo("other-playing", "https://oss.banghua.xin/video/202607/10000000001.mp4");
+  otherPlaying.paused = false;
+  const freshPosterVideo = makeFakeVideo("fresh-1", "https://oss.banghua.xin/video/202607/10000000002.mp4");
+  const scrollHost = { getBoundingClientRect: () => ({ top: 80, bottom: 420 }) };
+  const clippedInProfileDialog = makeFakeVideo("clipped-dialog", "https://oss.banghua.xin/video/202607/10000000003.mp4", 470, 620, scrollHost);
+  clippedInProfileDialog.paused = false;
+  const fullscreenVideo = makeFakeVideo("fullscreen-vid", "https://oss.banghua.xin/video/202607/10000000004.mp4", -400, -200, null);
+  fullscreenVideo.paused = false;
+
+  const allVideos = [otherPlaying, freshPosterVideo, clippedInProfileDialog, fullscreenVideo];
+  const pollHoldA = deferred();
+
+  const context = {
+    S: state,
+    AbortController,
+    DOMException,
+    HTMLMediaElement: { HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3 },
+    MOMENT_VIDEO_COMPAT_TIMEOUT_MS: 60000,
+    MOMENT_VIDEO_COMPAT_POLL_DELAYS_MS: [50, 100],
+    ApiRequestError: class ApiRequestError extends Error {},
+    AuthExpiredError: class AuthExpiredError extends Error {},
+    window: { innerHeight: 800, addEventListener: () => {}, removeEventListener: () => {} },
+    document: {
+      documentElement: { clientHeight: 800 },
+      fullscreenElement: fullscreenVideo,
+      querySelectorAll: (sel) => {
+        if (sel === "video, audio" || sel.includes('video[data-moment-video="true"]')) return allVideos;
+        return [];
+      },
+    },
+    requestAnimationFrame: (cb) => cb(),
+    setTimeout,
+    clearTimeout,
+    localizedSystemText: (v, fb) => String(v || fb),
+    clearChatMediaRetryState: () => {},
+    api: async (url, opts = {}) => {
+      apiCalls.push(url);
+      if (url === "/api/media/compat-video/prepare") {
+        const payload = JSON.parse(opts.body);
+        if (payload.post_id === "compat-A") {
+          return {
+            ok: true,
+            data: {
+              status: "processing",
+              status_url: `/api/media/compat-video/${"a".repeat(64)}/status`,
+            },
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            status: "ready",
+            playback_url: `/api/media/compat-video/${"b".repeat(64)}/play`,
+          },
+        };
+      }
+      if (url.endsWith("/status")) {
+        return pollHoldA.promise;
+      }
+      throw new Error(`Unexpected url ${url}`);
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    [
+      fn(app, "setChatPlaybackFallback"),
+      fn(app, "isMomentVideo"),
+      fn(app, "setMomentVideoState"),
+      fn(app, "setMomentVideoStartLabel"),
+      fn(app, "setMomentVideoStartVisible"),
+      fn(app, "cancelMomentVideoCompatibility"),
+      fn(app, "startMomentVideoPlayback"),
+      fn(app, "momentVideoCompatUrl"),
+      fn(app, "setMomentVideoFallback"),
+      fn(app, "cancelPendingVideoFrameCallback"),
+      fn(app, "failMomentVideoCompatibility"),
+      fn(app, "applyMomentVideoCompatibility"),
+      fn(app, "momentVideoFailureText"),
+      fn(app, "isTransientMomentVideoRequest"),
+      fn(app, "momentVideoRequestFailure"),
+      fn(app, "waitForMomentVideoPoll"),
+      fn(app, "prepareMomentVideoCompatibility"),
+      fn(app, "pauseOtherPlayingMedia"),
+      fn(app, "pauseOffscreenMomentVideos"),
+    ].join("\n"),
+    context
+  );
+
+  // 1. Controls remain hidden in poster state, then enable when starting playback without double load()
+  context.setMomentVideoState(freshPosterVideo, "poster");
+  assert.equal(freshPosterVideo.controls, false);
+  await context.startMomentVideoPlayback(freshPosterVideo);
+  assert.equal(otherPlaying.paused, true);
+  assert.equal(freshPosterVideo.preload, "auto");
+  assert.equal(freshPosterVideo.controls, true);
+  assert.equal(freshPosterVideo.loadCalls, 0);
+  assert.equal(freshPosterVideo.playCalls, 1);
+
+  // 2. Scroll-host offscreen auto-pause pauses video scrolled below #profile-dialog-body even if still inside window.innerHeight, while sparing fullscreen video
+  clippedInProfileDialog.paused = false;
+  fullscreenVideo.paused = false;
+  context.pauseOffscreenMomentVideos();
+  assert.equal(clippedInProfileDialog.paused, true);
+  assert.equal(fullscreenVideo.paused, false);
+
+  // 3. Superseding compat lock: starting compat on video B cancels video A's background polling cleanly instead of failing video B
+  const videoA = makeFakeVideo("compat-A", "https://oss.banghua.xin/video/202607/10000000010.mov");
+  videoA.dataset.playbackRequested = "1";
+  const videoB = makeFakeVideo("compat-B", "https://oss.banghua.xin/video/202607/10000000011.mov");
+  videoB.dataset.playbackRequested = "1";
+  const taskA = context.prepareMomentVideoCompatibility(videoA);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(state.momentVideoCompatActive, videoA);
+
+  await context.prepareMomentVideoCompatibility(videoB);
+  await taskA;
+  assert.equal(videoA.dataset.videoState, "failed");
+  assert.match(videoA.fallbackSpan.textContent, /兼容版本仍在后台准备/);
+  assert.equal(videoB.dataset.mediaMode, "compat");
+  assert.equal(videoB.preload, "auto");
+  assert.match(videoB.src, /^\/api\/media\/compat-video\/b{64}\/play$/);
+});
+
+test("moment image loading & gallery viewer: progressive skeleton, orientation tagging, retry fallback, adjacent preloading, and viewer zoom/pan reset", () => {
+  const preloaded = [];
+  function FakeImage() {
+    const img = {
+      decoding: "",
+      referrerPolicy: "",
+      _src: "",
+      set src(v) {
+        this._src = v;
+        preloaded.push(v);
+      },
+      get src() {
+        return this._src;
+      },
+    };
+    return img;
+  }
+
+  const scheduledTimers = [];
+  const viewerImg = {
+    style: { transform: "" },
+    classes: new Set(),
+    classList: {
+      toggle: (c, force) => {
+        if (force) viewerImg.classes.add(c);
+        else viewerImg.classes.delete(c);
+      },
+    },
+  };
+  const zoomBtn = {
+    hidden: false,
+    textContent: "放大",
+    attrs: new Map(),
+    setAttribute: (k, v) => zoomBtn.attrs.set(k, String(v)),
+  };
+  const fakeDialog = {
+    open: true,
+    querySelector: (sel) => {
+      if (sel === "[data-viewer-image]") return viewerImg;
+      if (sel === '[data-action="zoom-viewer-media"]') return zoomBtn;
+      return null;
+    },
+  };
+
+  const context = {
+    S: { momentImageRetryState: new Map() },
+    MOMENT_IMAGE_RETRY_DELAYS_MS: [900, 2200],
+    Image: FakeImage,
+    $: (id) => (id === "chat-media-viewer" ? fakeDialog : null),
+    mediaUrl: (v) => String(v || ""),
+    avatarRetryUrlIsSafe: () => true,
+    requestAnimationFrame: (cb) => cb(),
+    setTimeout: (cb, ms) => {
+      scheduledTimers.push({ cb, ms });
+      return scheduledTimers.length;
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    "const mediaGalleryPreloadCache = new Map();\n" +
+      "const mediaViewerZoomState = { scale: 1, tx: 0, ty: 0, pointerId: null, moved: false };\n" +
+      [
+        fn(app, "annotateMomentSingleImageOrientation"),
+        fn(app, "hydrateMomentMediaItems"),
+        fn(app, "momentImageRetryState"),
+        fn(app, "setMomentImageFallback"),
+        fn(app, "handleMomentImageLoad"),
+        fn(app, "reloadMomentMediaImage"),
+        fn(app, "handleMomentImageError"),
+        fn(app, "applyMediaViewerZoomDom"),
+        fn(app, "resetMediaViewerZoom"),
+        fn(app, "setMediaViewerZoom"),
+        fn(app, "toggleMediaViewerZoom"),
+        fn(app, "preloadMediaGalleryUrl"),
+        fn(app, "preloadAdjacentGalleryImages"),
+      ].join("\n"),
+    context
+  );
+
+  // 1. Single-image orientation tagging & loading skeleton transition
+  const singleGrid = {};
+  const fallbackButton = { hidden: true, textContent: "" };
+  const itemClasses = new Set(["is-loading"]);
+  const mediaItem = {
+    dataset: {},
+    classList: {
+      add: (...cs) => cs.forEach((c) => itemClasses.add(c)),
+      remove: (...cs) => cs.forEach((c) => itemClasses.delete(c)),
+      toggle: (c, force) => {
+        if (force) itemClasses.add(c);
+        else itemClasses.delete(c);
+      },
+    },
+    closest: (sel) => (sel === ".moment-media-grid.media-count-1" ? singleGrid : null),
+    querySelector: (sel) => (sel === '[data-action="retry-moment-image"]' ? fallbackButton : null),
+  };
+  const momentImg = {
+    isConnected: true,
+    complete: false,
+    loading: "lazy",
+    fetchPriority: "auto",
+    naturalWidth: 400,
+    naturalHeight: 1200,
+    hidden: false,
+    src: "https://oss.banghua.xin/images/tall.jpg",
+    dataset: { momentImageSource: "https://oss.banghua.xin/images/tall.jpg" },
+    closest: (sel) => (sel === "[data-moment-media-item]" ? mediaItem : null),
+    removeAttribute: () => {
+      momentImg.src = "";
+    },
+  };
+  const firstCard = { querySelectorAll: () => [momentImg] };
+  context.hydrateMomentMediaItems({ querySelectorAll: (sel) => (sel === "[data-post-card]" ? [firstCard] : []) });
+  assert.equal(momentImg.loading, "eager");
+  assert.equal(momentImg.fetchPriority, "high");
+
+  context.handleMomentImageLoad(momentImg);
+  assert.equal(itemClasses.has("is-loading"), false);
+  assert.equal(itemClasses.has("is-loaded"), true);
+  assert.equal(mediaItem.dataset.orientation, "ultra-tall");
+
+  // 2. Transient errors retry automatically twice before exposing retry button
+  context.handleMomentImageError(momentImg);
+  assert.equal(scheduledTimers.length, 1);
+  assert.equal(scheduledTimers[0].ms, 900);
+  assert.equal(fallbackButton.hidden, true);
+  scheduledTimers[0].cb();
+
+  context.handleMomentImageError(momentImg);
+  assert.equal(scheduledTimers.length, 2);
+  assert.equal(scheduledTimers[1].ms, 2200);
+  scheduledTimers[1].cb();
+
+  context.handleMomentImageError(momentImg);
+  assert.equal(momentImg.hidden, true);
+  assert.equal(fallbackButton.hidden, false);
+  assert.equal(fallbackButton.textContent, "图片加载失败，点击重试");
+
+  // 3. Gallery adjacent preloading & viewer zoom toggle/reset
+  context.preloadAdjacentGalleryImages(
+    ["https://oss.banghua.xin/1.jpg", "https://oss.banghua.xin/2.jpg", "https://oss.banghua.xin/3.jpg"],
+    0
+  );
+  assert.deepEqual(preloaded, ["https://oss.banghua.xin/2.jpg", "https://oss.banghua.xin/3.jpg"]);
+
+  context.toggleMediaViewerZoom(fakeDialog);
+  assert.equal(zoomBtn.textContent, "还原");
+  assert.equal(zoomBtn.attrs.get("aria-pressed"), "true");
+  assert.match(viewerImg.style.transform, /scale\(2\.00\)/);
+
+  context.resetMediaViewerZoom(fakeDialog);
+  assert.equal(zoomBtn.textContent, "放大");
+  assert.equal(zoomBtn.attrs.get("aria-pressed"), "false");
+  assert.equal(viewerImg.style.transform, "");
+});
 
 test("discovery nearby UI: custom popover dropdown toggles cleanly, syncs backing select, and triggers filter load", () => {
   let loadedTab = "";

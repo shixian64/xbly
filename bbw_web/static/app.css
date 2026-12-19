@@ -5424,12 +5424,26 @@ body.has-toast .message-notice {
   background: rgba(255, 255, 255, 0.22);
 }
 
+.chat-viewer-bar button[aria-pressed="true"] {
+  background: rgba(145, 118, 242, 0.38);
+  color: #fff;
+}
+
 .chat-viewer-body {
   display: grid;
   max-height: calc(100dvh - 76px);
   place-items: center;
-  overflow: auto;
+  overflow: hidden;
   padding: 0.85rem;
+}
+
+.chat-viewer-stage {
+  position: relative;
+  display: grid;
+  width: 100%;
+  min-height: min(280px, 56dvh);
+  place-items: center;
+  overflow: hidden;
 }
 
 .chat-viewer-body img,
@@ -5439,6 +5453,52 @@ body.has-toast .message-notice {
   max-height: calc(100dvh - 108px);
   border-radius: 10px;
   object-fit: contain;
+}
+
+.chat-viewer-image {
+  opacity: 1;
+  cursor: zoom-in;
+  transform-origin: center center;
+  transition: opacity 0.18s ease, transform 0.14s ease-out;
+  user-select: none;
+  -webkit-user-drag: none;
+  touch-action: none;
+}
+
+.chat-viewer-image.is-loading {
+  opacity: 0;
+}
+
+.chat-viewer-image.is-zoomed {
+  cursor: grab;
+  transition: opacity 0.18s ease;
+}
+
+.chat-viewer-image.is-zoomed.is-panning {
+  cursor: grabbing;
+}
+
+.chat-viewer-status,
+.chat-viewer-error {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.55rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  background: rgba(24, 20, 32, 0.88);
+  color: rgba(255, 255, 255, 0.92);
+  padding: 0.65rem 1rem;
+  font-size: 0.76rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.chat-viewer-status[hidden],
+.chat-viewer-error[hidden] {
+  display: none;
 }
 
 .chat-flash-confirm {
@@ -6226,6 +6286,17 @@ html.flash-viewing body {
   display: none;
 }
 
+@keyframes momentPopoverIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 .moment-compose > form {
   position: absolute;
   top: calc(100% + 0.55rem);
@@ -6236,6 +6307,36 @@ html.flash-viewing body {
   background: var(--surface-solid);
   box-shadow: var(--shadow);
   padding: 0.9rem;
+  animation: momentPopoverIn 0.16s ease-out;
+}
+
+.moment-compose-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 0.36rem;
+  color: var(--muted);
+  font-size: 0.68rem;
+}
+
+.moment-compose-hint output.is-near-limit {
+  color: var(--danger);
+  font-weight: 750;
+}
+
+.moment-compose-submit-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.moment-compose-submit-row > .btn.soft {
+  flex: 0 0 auto;
+}
+
+.moment-compose-submit-row > .btn.full {
+  flex: 1 1 auto;
 }
 
 .moment-compose-options {
@@ -6345,11 +6446,17 @@ html.flash-viewing body {
 }
 
 .moment-tabs {
+  position: sticky;
+  top: calc(var(--top-h) + var(--safe-top));
+  z-index: 4;
   display: flex;
   gap: 1.25rem;
   margin-top: 1rem;
   overflow-x: auto;
   border-bottom: 1px solid var(--line);
+  background: rgba(248, 245, 255, 0.92);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
 }
 
 .moment-personal-mode {
@@ -6416,6 +6523,14 @@ html.flash-viewing body {
   background: var(--surface-solid);
   box-shadow: var(--shadow-sm);
   padding: 1rem;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+@media (hover: hover) {
+  .moment-card:hover {
+    border-color: var(--line-strong);
+    box-shadow: 0 10px 26px rgba(45, 31, 79, 0.06);
+  }
 }
 
 .moment-card-head,
@@ -6483,22 +6598,71 @@ html.flash-viewing body {
   word-break: break-word;
 }
 
+.moment-content-wrap {
+  margin-top: 0.65rem;
+}
+
+.moment-content-wrap .moment-content {
+  margin-top: 0;
+}
+
+.moment-content-wrap.is-collapsed .moment-content {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
+}
+
+.moment-content-toggle {
+  margin-top: 0.38rem;
+  border-radius: 8px;
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+  padding: 0.22rem 0.56rem;
+  font-size: 0.72rem;
+  font-weight: 750;
+  transition: background 0.16s ease;
+}
+
+.moment-content-toggle:hover {
+  background: rgba(115, 87, 217, 0.18);
+}
+
 .moment-topics span {
   border-radius: 999px;
   background: var(--brand-soft);
   color: var(--brand-dark);
-  padding: 0.2rem 0.55rem;
+  padding: 0.22rem 0.6rem;
   font-size: 0.68rem;
+  font-weight: 650;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.moment-topics span[data-action="moment-topic-search"] {
+  cursor: pointer;
+}
+
+.moment-topics span[data-action="moment-topic-search"]:hover {
+  background: rgba(115, 87, 217, 0.2);
 }
 
 .moment-media {
   margin-top: 0.75rem;
 }
 
+@keyframes momentMediaShimmer {
+  0% {
+    background-position: 180% 0;
+  }
+  100% {
+    background-position: -80% 0;
+  }
+}
+
 .moment-media-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0.34rem;
+  gap: 0.36rem;
   overflow: hidden;
   border-radius: 14px;
 }
@@ -6514,28 +6678,114 @@ html.flash-viewing body {
   max-width: 460px;
 }
 
-.moment-media-grid img {
-  width: 100%;
-  aspect-ratio: 1;
-  border-radius: 8px;
+.moment-media-item {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 10px;
   background: var(--bg-strong);
-  object-fit: cover;
-  cursor: zoom-in;
-  transition: transform 0.18s ease, filter 0.18s ease;
 }
 
-.moment-media-grid img:hover {
-  filter: brightness(0.97);
+.moment-media-grid:not(.media-count-1) .moment-media-item {
+  aspect-ratio: 1;
+}
+
+.moment-media-item.is-loading {
+  background: linear-gradient(
+    105deg,
+    rgba(115, 87, 217, 0.06) 20%,
+    rgba(115, 87, 217, 0.14) 48%,
+    rgba(115, 87, 217, 0.06) 76%
+  );
+  background-size: 220% 100%;
+  animation: momentMediaShimmer 1.35s ease-in-out infinite;
+}
+
+.moment-media-grid img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: 1;
+  border-radius: 10px;
+  background: transparent;
+  object-fit: cover;
+  cursor: zoom-in;
+  opacity: 1;
+  transition: opacity 0.2s ease, transform 0.22s ease, filter 0.18s ease;
+}
+
+.moment-media-item.is-loading img {
+  opacity: 0;
+}
+
+@media (hover: hover) {
+  .moment-media-grid:not(.media-count-1) .moment-media-item.is-loaded:hover img {
+    transform: scale(1.028);
+    filter: brightness(0.97);
+  }
+}
+
+.moment-media-grid.media-count-1 .moment-media-item {
+  width: fit-content;
+  max-width: 100%;
+  border-radius: 14px;
+  background: transparent;
+}
+
+.moment-media-grid.media-count-1 .moment-media-item.is-loading {
+  width: min(100%, 360px);
+  aspect-ratio: 4 / 3;
+  border: 1px solid var(--line);
+}
+
+.moment-media-grid.media-count-1 .moment-media-item.is-failed {
+  width: min(100%, 320px);
+  min-height: 144px;
 }
 
 .moment-media-grid.media-count-1 img {
   width: auto;
+  height: auto;
   max-width: 100%;
   max-height: min(480px, 68dvh);
   aspect-ratio: auto;
   border: 1px solid var(--line);
   border-radius: 14px;
+  background: var(--surface-soft);
   object-fit: contain;
+}
+
+.moment-media-grid.media-count-1 .moment-media-item[data-orientation="ultra-tall"] img {
+  max-height: min(440px, 62dvh);
+  min-width: min(180px, 100%);
+}
+
+.moment-image-fallback {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-height: 100px;
+  align-items: center;
+  justify-content: center;
+  border: 1px dashed var(--line-strong);
+  border-radius: inherit;
+  background: var(--surface-soft);
+  color: var(--muted);
+  padding: 0.6rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.45;
+  text-align: center;
+  cursor: pointer;
+}
+
+.moment-image-fallback:hover {
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+}
+
+.moment-image-fallback[hidden] {
+  display: none;
 }
 
 .moment-video {
@@ -6559,6 +6809,18 @@ html.flash-viewing body {
   background: #17141c;
 }
 
+.moment-video-wrap.is-posterless {
+  background: radial-gradient(circle at 50% 38%, #2c243b 0%, #16131c 76%);
+}
+
+.moment-video-wrap[data-video-wrap-state="poster"] {
+  cursor: pointer;
+}
+
+.moment-video-wrap[data-video-wrap-state="poster"] .moment-video {
+  pointer-events: none;
+}
+
 .moment-video-wrap[data-video-wrap-state="poster"] .moment-video::-webkit-media-controls {
   display: none !important;
 }
@@ -6575,7 +6837,7 @@ html.flash-viewing body {
   gap: 0.52rem;
   border: 0;
   border-radius: 14px;
-  background: radial-gradient(circle at center, rgba(20, 18, 28, 0.24) 0%, rgba(20, 18, 28, 0.5) 100%);
+  background: radial-gradient(circle at center, rgba(18, 15, 25, 0.18) 0%, rgba(18, 15, 25, 0.46) 100%);
   color: #fff;
   padding: 0.75rem 1.1rem;
   font-size: 0.86rem;
@@ -6585,16 +6847,34 @@ html.flash-viewing body {
 }
 
 .moment-video-start:hover {
-  background: radial-gradient(circle at center, rgba(20, 18, 28, 0.34) 0%, rgba(20, 18, 28, 0.6) 100%);
+  background: radial-gradient(circle at center, rgba(18, 15, 25, 0.28) 0%, rgba(18, 15, 25, 0.58) 100%);
 }
 
-.moment-video-start::before {
+.moment-video-start-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.52rem;
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  border-radius: 999px;
+  background: rgba(20, 17, 28, 0.72);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  padding: 0.54rem 1.05rem;
+  transition: transform 0.18s ease, background 0.18s ease;
+}
+
+.moment-video-start:hover .moment-video-start-pill {
+  background: rgba(26, 22, 37, 0.84);
+  transform: scale(1.03);
+}
+
+.moment-video-start-pill::before {
   width: 0;
   height: 0;
   border-style: solid;
-  border-width: 7px 0 7px 12px;
+  border-width: 6px 0 6px 11px;
   border-color: transparent transparent transparent #fff;
-  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.45));
   content: "";
 }
 
@@ -6633,12 +6913,30 @@ html.flash-viewing body {
   padding-top: 0.65rem;
 }
 
+@keyframes momentLikePop {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.05);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
 .moment-actions > button {
   flex: 1;
   border-radius: 10px;
   background: transparent;
   color: var(--muted);
-  padding: 0.45rem;
+  padding: 0.48rem;
+  font-weight: 650;
+  transition: background 0.16s ease, color 0.16s ease, transform 0.14s ease;
+}
+
+.moment-actions > button.is-like-burst {
+  animation: momentLikePop 0.24s ease-out;
 }
 
 .moment-actions > button:hover,
@@ -6646,6 +6944,11 @@ html.flash-viewing body {
 .moment-comment-actions button.on {
   background: var(--pink-soft);
   color: var(--pink);
+}
+
+.moment-actions > button[data-action="moment-toggle-comments"][aria-expanded="true"] {
+  background: var(--brand-soft);
+  color: var(--brand-dark);
 }
 
 .moment-menu {
@@ -6698,6 +7001,12 @@ html.flash-viewing body {
 
 .moment-menu-panel button:hover {
   background: var(--bg-strong);
+}
+
+.moment-menu-panel button.is-active-scope {
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+  font-weight: 750;
 }
 
 .danger-text {

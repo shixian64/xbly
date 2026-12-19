@@ -158,6 +158,9 @@ const MOMENT_VIDEO_INITIAL_FRAME_WAIT_MS = 15000;
 const MOMENT_VIDEO_COMPAT_TIMEOUT_MS = 32 * 60 * 1000;
 const MOMENT_VIDEO_COMPAT_POLL_DELAYS_MS = [2000, 3000, 5000];
 const MOMENT_VIEW_TASK_ASSIST_MAX_RETRIES = 2;
+const MOMENT_IMAGE_RETRY_DELAYS_MS = [900, 2200];
+const MOMENT_CONTENT_COLLAPSE_CHARS = 180;
+const MOMENT_CONTENT_COLLAPSE_LINES = 6;
 const MATCH_GENDERS = ["不限", "男", "女"];
 const MATCH_PROPERTIES = ["双", "Z", "B"];
 const DISCOVERY_TABS = ["online", "nearby"];
@@ -255,6 +258,9 @@ const S = {
   momentViewTaskAssistRetries: 0,
   momentVideoCompatControllers: new Map(),
   momentVideoCompatActive: null,
+  momentLoadMoreObserver: null,
+  momentImageRetryState: new Map(),
+  offscreenMediaCheckScheduled: false,
   socialTab: "friends",
   visitorTab: "seen_me",
   activePeer: "",
@@ -8596,9 +8602,15 @@ function resetMomentCardViewTracking(card) {
   delete card.dataset.momentViewState;
 }
 
+function disconnectMomentLoadMoreObserver() {
+  if (S.momentLoadMoreObserver) S.momentLoadMoreObserver.disconnect();
+  S.momentLoadMoreObserver = null;
+}
+
 function disconnectMomentViewTracking() {
   if (S.momentViewObserver) S.momentViewObserver.disconnect();
   S.momentViewObserver = null;
+  disconnectMomentLoadMoreObserver();
   S.momentViewRetryTimers.forEach((timer) => clearTimeout(timer));
   S.momentViewRetryTimers.clear();
   root()
@@ -8787,9 +8799,82 @@ function scheduleMomentViewScan(container = root()) {
   });
 }
 
+function annotateMomentSingleImageOrientation(image) {
+  if (!image) return;
+  const item = image.closest?.("[data-moment-media-item]");
+  const grid = item?.closest?.(".moment-media-grid.media-count-1");
+  if (!item || !grid) return;
+  const w = Number(image.naturalWidth || 0);
+  const h = Number(image.naturalHeight || 0);
+  if (w <= 0 || h <= 0) return;
+  const ratio = h / w;
+  item.dataset.orientation = ratio > 2.25 ? "ultra-tall" : ratio > 1.15 ? "portrait" : "landscape";
+}
+
+function hydrateMomentMediaItems(container = root()) {
+  if (!container?.querySelectorAll) return;
+  const cards = [...container.querySelectorAll("[data-post-card]")];
+  cards.forEach((card, cardIndex) => {
+    card.querySelectorAll("img[data-moment-image-source]").forEach((image, imgIndex) => {
+      if (cardIndex === 0 && !image.complete) {
+        image.loading = "eager";
+        if (imgIndex === 0 && "fetchPriority" in image) image.fetchPriority = "high";
+      }
+      if (image.complete && Number(image.naturalWidth || 0) > 0) {
+        handleMomentImageLoad(image);
+      }
+    });
+  });
+  if (!cards.length) {
+    container.querySelectorAll("img[data-moment-image-source]").forEach((image) => {
+      if (image.complete && Number(image.naturalWidth || 0) > 0) {
+        handleMomentImageLoad(image);
+      }
+    });
+  }
+}
+
+function observeMomentLoadMore(container = root()) {
+  disconnectMomentLoadMoreObserver();
+  if (S.route !== "moments" || typeof IntersectionObserver === "undefined") return;
+  const scope = container?.closest?.("#moments-tab-panel") || container || root();
+  const button = scope?.querySelector?.('[data-action="moment-load-more"]:not([data-locked="true"])');
+  if (!button || !button.dataset.cursor) return;
+  S.momentLoadMoreObserver = new IntersectionObserver(
+    (entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        const target = entry.target;
+        if (
+          !target?.isConnected ||
+          S.route !== "moments" ||
+          target.disabled ||
+          target.dataset.locked === "true" ||
+          target.dataset.loadingMore === "1" ||
+          !target.dataset.cursor ||
+          target.dataset.autoLoadFailedCursor === target.dataset.cursor
+        ) {
+          return;
+        }
+        target.dataset.autoTrigger = "1";
+        void withPending(target, () => handleAction("moment-load-more", target));
+      });
+    },
+    { rootMargin: "320px 0px", threshold: 0.01 }
+  );
+  S.momentLoadMoreObserver.observe(button);
+}
+
 function observeMomentCards(container = root()) {
-  if (S.route !== "moments" || S.momentsTab === "我的") {
+  hydrateMomentMediaItems(container);
+  if (S.route !== "moments") {
     disconnectMomentViewTracking();
+    return;
+  }
+  if (S.momentsTab === "我的") {
+    if (S.momentViewObserver) S.momentViewObserver.disconnect();
+    S.momentViewObserver = null;
+    observeMomentLoadMore(container);
     return;
   }
   if (!S.momentViewObserver && typeof IntersectionObserver !== "undefined") {
@@ -8807,6 +8892,7 @@ function observeMomentCards(container = root()) {
     S.momentViewObserver?.observe(card);
   });
   scanVisibleMomentCards(container, { force: true });
+  observeMomentLoadMore(container);
 }
 
 function clearRelationshipCache(tabs = SOCIAL_TABS) {
@@ -8834,20 +8920,24 @@ function momentMediaHtml(post) {
   const pictures = Array.isArray(post.pictures) ? post.pictures.filter(Boolean).slice(0, 9) : [];
   const pictureHtml = pictures.length
     ? `<div class="moment-media-grid media-count-${pictures.length}">${pictures
-        .map(
-          (url, index) =>
-            `<img src="${esc(mediaUrl(url))}" alt="动态图片 ${index + 1}" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-media data-moment-gallery-index="${index}" />`
-        )
+        .map((url, index) => {
+          const resolved = mediaUrl(url);
+          return `<div class="moment-media-item is-loading" data-moment-media-item><img src="${esc(
+            resolved
+          )}" alt="动态图片 ${index + 1}" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-media data-moment-image-source="${esc(
+            resolved
+          )}" data-moment-gallery-index="${index}" /><button type="button" class="moment-image-fallback" data-action="retry-moment-image" hidden>图片加载失败，点击重试</button></div>`;
+        })
         .join("")}</div>`
     : "";
   const video = pictures.length ? "" : mediaUrl(post.video);
   const cover = mediaUrl(post.cover);
   const videoHtml = video
-    ? `<div class="moment-video-wrap" data-playback-wrap data-video-wrap-state="poster"><video class="moment-video" controls controlslist="nodownload noremoteplayback" disablepictureinpicture disableremoteplayback draggable="false" preload="none" playsinline referrerpolicy="no-referrer" data-media-playback data-moment-video="true" data-post-id="${esc(
+    ? `<div class="moment-video-wrap${cover ? " has-poster" : " is-posterless"}" data-playback-wrap data-video-wrap-state="poster"><video class="moment-video" controlslist="nodownload noremoteplayback" disablepictureinpicture disableremoteplayback draggable="false" preload="none" playsinline referrerpolicy="no-referrer" data-media-playback data-moment-video="true" data-post-id="${esc(
         post.id || ""
       )}" data-media-mode="original" data-original-source="${esc(video)}" data-media-source="${esc(
         video
-      )}" data-video-state="poster" data-video-frame-required="true" ${cover ? `poster="${esc(cover)}"` : ""}></video><button type="button" class="moment-video-start" data-action="play-moment-video">播放视频</button><div class="chat-playback-fallback moment-playback-fallback" data-playback-fallback hidden><span>视频加载失败</span><button type="button" data-action="retry-chat-playback">重试</button></div></div>`
+      )}" data-video-state="poster" data-video-frame-required="true" ${cover ? `poster="${esc(cover)}"` : ""}></video><button type="button" class="moment-video-start" data-action="play-moment-video"><span class="moment-video-start-pill"><span class="moment-video-start-label" data-moment-video-start-label>播放视频</span></span></button><div class="chat-playback-fallback moment-playback-fallback" data-playback-fallback hidden><span>视频加载失败</span><button type="button" data-action="retry-chat-playback">重试</button></div></div>`
     : "";
   return pictureHtml || videoHtml ? `<div class="moment-media">${pictureHtml || videoHtml}</div>` : "";
 }
@@ -8857,12 +8947,15 @@ function momentOwnershipMenu(post) {
   if (!post.is_self) {
     return `<details class="moment-menu"><summary>更多</summary><div class="moment-menu-panel"><button type="button" data-action="moment-report" data-id="${id}">举报动态</button></div></details>`;
   }
+  const currentScope = String(post.visibility_scope || "").trim() || "公开";
   return `<details class="moment-menu"><summary>管理</summary><div class="moment-menu-panel">
       <strong>谁可以看</strong>
       ${["公开", "仅好友可见", "好友及粉丝可见", "仅自己可见"]
         .map(
           (scope) =>
-            `<button type="button" data-action="moment-visibility" data-id="${id}" data-scope="${esc(scope)}">${esc(scope)}</button>`
+            `<button type="button" class="${scope === currentScope ? "is-active-scope" : ""}" aria-checked="${
+              scope === currentScope ? "true" : "false"
+            }" data-action="moment-visibility" data-id="${id}" data-scope="${esc(scope)}">${esc(scope)}</button>`
         )
         .join("")}
       <button type="button" data-action="moment-pin" data-id="${id}" data-pinned="${post.is_pinned ? "1" : "0"}">${
@@ -8893,6 +8986,20 @@ function renderMomentCard(item, { showAuthor = true } = {}) {
     .filter(Boolean)
     .join("");
   const canComment = !post.comment_forbid;
+  const trimmedContent = String(post.content || "").trim();
+  const rawContent = String(post.content || "");
+  const collapseChars = typeof MOMENT_CONTENT_COLLAPSE_CHARS === "number" ? MOMENT_CONTENT_COLLAPSE_CHARS : 180;
+  const collapseLines = typeof MOMENT_CONTENT_COLLAPSE_LINES === "number" ? MOMENT_CONTENT_COLLAPSE_LINES : 6;
+  const shouldCollapseContent =
+    Boolean(trimmedContent) &&
+    (trimmedContent.length > collapseChars || rawContent.split(/\r?\n/).length > collapseLines);
+  const contentHtml = !trimmedContent
+    ? ""
+    : shouldCollapseContent
+      ? `<div class="moment-content-wrap is-collapsed" data-moment-content-wrap><p class="moment-content">${esc(
+          rawContent
+        )}</p><button type="button" class="moment-content-toggle" data-action="moment-toggle-content" aria-expanded="false">展开全文</button></div>`
+      : `<p class="moment-content">${esc(rawContent)}</p>`;
   return `<article class="moment-card" data-post-card data-post-id="${esc(id)}" data-author-id="${esc(authorId)}" data-hide-comment="${
     post.hide_comment ? "1" : "0"
   }" data-comment-forbid="${post.comment_forbid ? "1" : "0"}">
@@ -8909,16 +9016,29 @@ function renderMomentCard(item, { showAuthor = true } = {}) {
     </header>
     ${flags ? `<div class="moment-flags">${flags}</div>` : ""}
     ${post.title ? `<h3 class="moment-title">${esc(post.title)}</h3>` : ""}
-    ${String(post.content || "").trim() ? `<p class="moment-content">${esc(post.content)}</p>` : ""}
-    ${topics.length ? `<div class="moment-topics">${topics.map((topic) => `<span>话题 ${esc(topic)}</span>`).join("")}</div>` : ""}
+    ${contentHtml}
+    ${
+      topics.length
+        ? `<div class="moment-topics">${topics
+            .map(
+              (topic) =>
+                `<span role="button" tabindex="0" data-action="moment-topic-search" data-topic="${esc(topic)}">话题 ${esc(
+                  topic
+                )}</span>`
+            )
+            .join("")}</div>`
+        : ""
+    }
     ${momentMediaHtml(post)}
     <footer class="moment-actions">
-      <button type="button" data-action="moment-like" data-id="${esc(id)}" class="${post.is_liked ? "on" : ""}">点赞 <span data-like-count>${esc(
+      <button type="button" data-action="moment-like" data-id="${esc(id)}" data-liked="${
+        post.is_liked ? "1" : "0"
+      }" aria-pressed="${post.is_liked ? "true" : "false"}" class="${post.is_liked ? "on" : ""}">点赞 <span data-like-count>${esc(
         post.like_count || 0
       )}</span></button>
       <button type="button" data-action="moment-toggle-comments" data-id="${esc(id)}" data-author-id="${esc(authorId)}" data-hide-comment="${
     post.hide_comment ? "1" : "0"
-  }" data-comment-forbid="${post.comment_forbid ? "1" : "0"}">${canComment ? "评论" : "查看评论"} <span data-comment-count>${esc(
+  }" data-comment-forbid="${post.comment_forbid ? "1" : "0"}" aria-expanded="false">${canComment ? "评论" : "查看评论"} <span data-comment-count>${esc(
     post.comment_count || 0
   )}</span></button>
     </footer>
@@ -11499,7 +11619,7 @@ function chatMessageBodyHtml(entry) {
   }
   if (entry.kind === "video") {
     if (!media.url) return nativeMediaLoadButton(entry, "视频", "video") || `<span class="chat-message-text">视频暂不可用</span>`;
-    return `<div class="chat-video" data-playback-wrap><video controls preload="metadata" playsinline data-media-playback data-media-source="${esc(
+    return `<div class="chat-video" data-playback-wrap><video controls controlslist="nodownload noremoteplayback" preload="metadata" playsinline referrerpolicy="no-referrer" data-media-playback data-media-source="${esc(
       media.url
     )}" data-native-attachment-id="${esc(nativeMediaAttachmentId(entry))}" data-message-id="${esc(entry.id)}" ${
       media.poster ? `poster="${esc(media.poster)}"` : ""
@@ -17830,6 +17950,19 @@ async function toggleChatAudioPlayback(button) {
 }
 
 let activeMediaGallery = null;
+const mediaGalleryPreloadCache = new Map();
+const mediaViewerZoomState = {
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  pointerId: null,
+  startX: 0,
+  startY: 0,
+  originTx: 0,
+  originTy: 0,
+  moved: false,
+  suppressBackdropClickUntil: 0,
+};
 
 function ensureChatMediaViewer() {
   let dialog = $("chat-media-viewer");
@@ -17837,32 +17970,112 @@ function ensureChatMediaViewer() {
   dialog = document.createElement("dialog");
   dialog.id = "chat-media-viewer";
   dialog.className = "chat-media-viewer";
-  dialog.innerHTML = `<div class="chat-viewer-bar"><strong data-viewer-title>媒体预览</strong><div class="chat-viewer-actions"><button type="button" data-action="prev-viewer-media" hidden>上一张</button><button type="button" data-action="next-viewer-media" hidden>下一张</button><button type="button" data-action="close-chat-media">关闭</button></div></div><div class="chat-viewer-body ui-scrollbar ui-scrollbar--dark" data-viewer-body></div>`;
+  dialog.innerHTML = `<div class="chat-viewer-bar"><strong data-viewer-title>媒体预览</strong><div class="chat-viewer-actions"><button type="button" data-action="prev-viewer-media" hidden>上一张</button><button type="button" data-action="next-viewer-media" hidden>下一张</button><button type="button" data-action="zoom-viewer-media" hidden>放大</button><button type="button" data-action="close-chat-media">关闭</button></div></div><div class="chat-viewer-body ui-scrollbar ui-scrollbar--dark" data-viewer-body></div>`;
   document.body.appendChild(dialog);
   dialog.addEventListener("cancel", (event) => {
     event.preventDefault();
     closeChatMediaViewer();
   });
   dialog.addEventListener("click", (event) => {
-    if (event.target === dialog || event.target?.matches?.("[data-viewer-body]")) {
+    if (Date.now() < mediaViewerZoomState.suppressBackdropClickUntil) return;
+    if (
+      event.target === dialog ||
+      event.target?.matches?.("[data-viewer-body], [data-viewer-stage]")
+    ) {
       closeChatMediaViewer();
     }
   });
   dialog.addEventListener("keydown", (event) => {
-    if (!activeMediaGallery || activeMediaGallery.urls.length <= 1) return;
-    if (event.key === "ArrowLeft") {
+    if (event.key === "ArrowLeft" && activeMediaGallery && activeMediaGallery.urls.length > 1) {
       event.preventDefault();
       stepMediaGalleryViewer(-1);
-    } else if (event.key === "ArrowRight") {
+      return;
+    }
+    if (event.key === "ArrowRight" && activeMediaGallery && activeMediaGallery.urls.length > 1) {
       event.preventDefault();
       stepMediaGalleryViewer(1);
+      return;
+    }
+    const hasImage = Boolean(dialog.querySelector("[data-viewer-image]"));
+    if (!hasImage) return;
+    if (event.key === "+" || event.key === "=") {
+      event.preventDefault();
+      setMediaViewerZoom(mediaViewerZoomState.scale + 0.5);
+    } else if (event.key === "-") {
+      event.preventDefault();
+      setMediaViewerZoom(mediaViewerZoomState.scale - 0.5);
+    } else if (event.key === "0") {
+      event.preventDefault();
+      resetMediaViewerZoom();
     }
   });
+  dialog.addEventListener(
+    "wheel",
+    (event) => {
+      const img = dialog.querySelector("[data-viewer-image]");
+      if (!img || img.hidden) return;
+      event.preventDefault();
+      const delta = event.deltaY < 0 ? 0.25 : -0.25;
+      setMediaViewerZoom(mediaViewerZoomState.scale + delta);
+    },
+    { passive: false }
+  );
+  dialog.addEventListener("dblclick", (event) => {
+    const img = event.target?.closest?.("[data-viewer-image]");
+    if (!img || img.hidden) return;
+    event.preventDefault();
+    toggleMediaViewerZoom();
+  });
+  dialog.addEventListener("pointerdown", (event) => {
+    const img = event.target?.closest?.("[data-viewer-image]");
+    if (!img || mediaViewerZoomState.scale <= 1.02 || event.button > 0) return;
+    event.preventDefault();
+    mediaViewerZoomState.pointerId = event.pointerId;
+    mediaViewerZoomState.startX = event.clientX;
+    mediaViewerZoomState.startY = event.clientY;
+    mediaViewerZoomState.originTx = mediaViewerZoomState.tx;
+    mediaViewerZoomState.originTy = mediaViewerZoomState.ty;
+    mediaViewerZoomState.moved = false;
+    try {
+      img.setPointerCapture?.(event.pointerId);
+    } catch {
+      /* Pointer capture is optional on synthetic events. */
+    }
+    img.classList.add("is-panning");
+  });
+  dialog.addEventListener("pointermove", (event) => {
+    if (mediaViewerZoomState.pointerId === null || event.pointerId !== mediaViewerZoomState.pointerId) return;
+    const dx = event.clientX - mediaViewerZoomState.startX;
+    const dy = event.clientY - mediaViewerZoomState.startY;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) mediaViewerZoomState.moved = true;
+    const maxPan = Math.max(160, (mediaViewerZoomState.scale - 1) * 320);
+    mediaViewerZoomState.tx = Math.max(-maxPan, Math.min(maxPan, mediaViewerZoomState.originTx + dx));
+    mediaViewerZoomState.ty = Math.max(-maxPan, Math.min(maxPan, mediaViewerZoomState.originTy + dy));
+    applyMediaViewerZoomDom(dialog);
+  });
+  const finishViewerPan = (event) => {
+    if (mediaViewerZoomState.pointerId === null || event.pointerId !== mediaViewerZoomState.pointerId) return;
+    const img = dialog.querySelector("[data-viewer-image]");
+    img?.classList.remove("is-panning");
+    if (mediaViewerZoomState.moved) {
+      mediaViewerZoomState.suppressBackdropClickUntil = Date.now() + 240;
+    }
+    mediaViewerZoomState.pointerId = null;
+    mediaViewerZoomState.moved = false;
+  };
+  dialog.addEventListener("pointerup", finishViewerPan);
+  dialog.addEventListener("pointercancel", finishViewerPan);
   let touchStartX = 0;
   let touchStartY = 0;
+  let multiTouchGesture = false;
   dialog.addEventListener(
     "touchstart",
     (event) => {
+      if ((event.touches?.length || 0) > 1) {
+        multiTouchGesture = true;
+        return;
+      }
+      multiTouchGesture = false;
       const touch = event.touches?.[0];
       if (!touch) return;
       touchStartX = touch.clientX;
@@ -17873,7 +18086,14 @@ function ensureChatMediaViewer() {
   dialog.addEventListener(
     "touchend",
     (event) => {
-      if (!activeMediaGallery || activeMediaGallery.urls.length <= 1) return;
+      if (
+        multiTouchGesture ||
+        mediaViewerZoomState.scale > 1.02 ||
+        !activeMediaGallery ||
+        activeMediaGallery.urls.length <= 1
+      ) {
+        return;
+      }
       const touch = event.changedTouches?.[0];
       if (!touch) return;
       const dx = touch.clientX - touchStartX;
@@ -17885,6 +18105,70 @@ function ensureChatMediaViewer() {
     { passive: true }
   );
   return dialog;
+}
+
+function applyMediaViewerZoomDom(dialog = $("chat-media-viewer")) {
+  if (!dialog) return;
+  const img = dialog.querySelector("[data-viewer-image]");
+  const zoomBtn = dialog.querySelector('[data-action="zoom-viewer-media"]');
+  const zoomed = mediaViewerZoomState.scale > 1.02;
+  if (img) {
+    img.style.transform = zoomed
+      ? `translate3d(${Math.round(mediaViewerZoomState.tx)}px, ${Math.round(
+          mediaViewerZoomState.ty
+        )}px, 0) scale(${mediaViewerZoomState.scale.toFixed(2)})`
+      : "";
+    img.classList.toggle("is-zoomed", zoomed);
+  }
+  if (zoomBtn) {
+    zoomBtn.textContent = zoomed ? "还原" : "放大";
+    zoomBtn.setAttribute("aria-pressed", zoomed ? "true" : "false");
+  }
+}
+
+function resetMediaViewerZoom(dialog = $("chat-media-viewer")) {
+  mediaViewerZoomState.scale = 1;
+  mediaViewerZoomState.tx = 0;
+  mediaViewerZoomState.ty = 0;
+  mediaViewerZoomState.pointerId = null;
+  mediaViewerZoomState.moved = false;
+  applyMediaViewerZoomDom(dialog);
+}
+
+function setMediaViewerZoom(nextScale, dialog = $("chat-media-viewer")) {
+  const clamped = Math.max(1, Math.min(3.5, Number(nextScale) || 1));
+  mediaViewerZoomState.scale = clamped <= 1.04 ? 1 : clamped;
+  if (mediaViewerZoomState.scale === 1) {
+    mediaViewerZoomState.tx = 0;
+    mediaViewerZoomState.ty = 0;
+  }
+  applyMediaViewerZoomDom(dialog);
+}
+
+function toggleMediaViewerZoom(dialog = $("chat-media-viewer")) {
+  if (mediaViewerZoomState.scale > 1.02) resetMediaViewerZoom(dialog);
+  else setMediaViewerZoom(2, dialog);
+}
+
+function preloadMediaGalleryUrl(url) {
+  const safe = mediaUrl(url);
+  if (!safe || mediaGalleryPreloadCache.has(safe) || typeof Image === "undefined") return;
+  if (mediaGalleryPreloadCache.size >= 18) {
+    const oldest = mediaGalleryPreloadCache.keys().next().value;
+    if (oldest) mediaGalleryPreloadCache.delete(oldest);
+  }
+  const img = new Image();
+  img.decoding = "async";
+  img.referrerPolicy = "no-referrer";
+  img.src = safe;
+  mediaGalleryPreloadCache.set(safe, img);
+}
+
+function preloadAdjacentGalleryImages(urls, index) {
+  if (!Array.isArray(urls) || urls.length <= 1) return;
+  const total = urls.length;
+  preloadMediaGalleryUrl(urls[(index + 1) % total]);
+  if (total > 2) preloadMediaGalleryUrl(urls[(index - 1 + total) % total]);
 }
 
 function chatMediaRetryState(source, { reset = false } = {}) {
@@ -17975,6 +18259,99 @@ function setChatPlaybackFallback(media, text = "", visible = false) {
   fallback.hidden = !visible;
 }
 
+function momentImageRetryState(source, { reset = false } = {}) {
+  const key = String(source || "").trim();
+  if (!key) return { attempt: 0, failed: false };
+  if (reset || !S.momentImageRetryState.has(key)) {
+    if (!S.momentImageRetryState.has(key) && S.momentImageRetryState.size >= 240) {
+      S.momentImageRetryState.delete(S.momentImageRetryState.keys().next().value);
+    }
+    S.momentImageRetryState.set(key, { attempt: 0, failed: false });
+  }
+  return S.momentImageRetryState.get(key);
+}
+
+function setMomentImageFallback(image, text = "", visible = false) {
+  const item = image?.closest?.("[data-moment-media-item]");
+  const fallback = item?.querySelector?.('[data-action="retry-moment-image"]');
+  if (item) {
+    item.classList.toggle("is-failed", visible);
+    if (visible) item.classList.remove("is-loading");
+  }
+  if (!fallback) return;
+  if (text) fallback.textContent = text;
+  fallback.hidden = !visible;
+}
+
+function handleMomentImageLoad(image) {
+  if (!image) return;
+  const source = String(image.dataset?.momentImageSource || "").trim();
+  if (source) S.momentImageRetryState.delete(source);
+  image.dataset.mediaRetryPending = "0";
+  image.dataset.mediaFailed = "0";
+  image.hidden = false;
+  const item = image.closest?.("[data-moment-media-item]");
+  if (item) {
+    item.classList.remove("is-loading", "is-failed");
+    item.classList.add("is-loaded");
+  }
+  setMomentImageFallback(image, "", false);
+  annotateMomentSingleImageOrientation(image);
+}
+
+function reloadMomentMediaImage(image, { manual = false } = {}) {
+  if (!image?.isConnected) return;
+  const source = String(image.dataset?.momentImageSource || "").trim();
+  if (!source) return;
+  momentImageRetryState(source, { reset: manual });
+  image.dataset.mediaFailed = "0";
+  image.dataset.mediaRetryPending = "0";
+  const item = image.closest?.("[data-moment-media-item]");
+  if (item) {
+    item.classList.remove("is-loaded", "is-failed");
+    item.classList.add("is-loading");
+  }
+  setMomentImageFallback(image, "", false);
+  image.hidden = false;
+  image.removeAttribute("src");
+  let nextSrc = source;
+  if (manual && typeof avatarRetryUrlIsSafe === "function" && avatarRetryUrlIsSafe(source)) {
+    const hashIdx = source.indexOf("#");
+    const hash = hashIdx >= 0 ? source.slice(hashIdx) : "";
+    const base = hashIdx >= 0 ? source.slice(0, hashIdx) : source;
+    nextSrc = `${base}${base.includes("?") ? "&" : "?"}_retry=${Date.now()}${hash}`;
+  }
+  requestAnimationFrame(() => {
+    if (!image.isConnected) return;
+    image.src = nextSrc;
+  });
+}
+
+function handleMomentImageError(image) {
+  if (!image?.isConnected || image.dataset?.mediaRetryPending === "1") return;
+  const source = String(image.dataset?.momentImageSource || "").trim();
+  if (!source) return;
+  const state = momentImageRetryState(source);
+  const attempt = Math.max(0, Number(state.attempt || 0));
+  if (attempt >= MOMENT_IMAGE_RETRY_DELAYS_MS.length) {
+    state.failed = true;
+    image.dataset.mediaFailed = "1";
+    image.hidden = true;
+    setMomentImageFallback(image, "图片加载失败，点击重试", true);
+    return;
+  }
+  image.dataset.mediaRetryPending = "1";
+  state.attempt = attempt + 1;
+  state.failed = false;
+  const item = image.closest?.("[data-moment-media-item]");
+  if (item) item.classList.add("is-loading");
+  setTimeout(() => {
+    if (!image.isConnected) return;
+    image.dataset.mediaRetryPending = "0";
+    reloadMomentMediaImage(image);
+  }, MOMENT_IMAGE_RETRY_DELAYS_MS[attempt]);
+}
+
 function reloadChatPlayback(media, { manual = false } = {}) {
   if (!media?.isConnected) return;
   const source = String(media.dataset.mediaSource || "").trim();
@@ -17999,6 +18376,7 @@ function reloadChatPlayback(media, { manual = false } = {}) {
     if (!media.isConnected) return;
     media.dataset.mediaRetryPending = "0";
     media.hidden = false;
+    if (media.matches?.("video")) media.preload = "auto";
     media.src = source;
     try {
       media.load();
@@ -18034,8 +18412,22 @@ function isMomentVideo(media) {
 function setMomentVideoState(video, state) {
   const next = String(state || "poster");
   if (video?.dataset) video.dataset.videoState = next;
+  const showControls = !["poster", "failed", "compat-processing"].includes(next);
+  if (video) {
+    video.controls = showControls;
+    if (showControls) video.setAttribute?.("controls", "");
+    else video.removeAttribute?.("controls");
+  }
   const wrap = video?.closest?.("[data-playback-wrap]");
   if (wrap?.dataset) wrap.dataset.videoWrapState = next;
+}
+
+function setMomentVideoStartLabel(video, label) {
+  const button = video?.closest?.("[data-playback-wrap]")?.querySelector?.('[data-action="play-moment-video"]');
+  if (!button) return;
+  const labelNode = button.querySelector?.("[data-moment-video-start-label]");
+  if (labelNode) labelNode.textContent = label;
+  else button.textContent = label;
 }
 
 function setMomentVideoStartVisible(video, visible) {
@@ -18083,12 +18475,37 @@ function suspendMomentVideos(container = document, { cancelCompat = false } = {}
 
 async function startMomentVideoPlayback(video) {
   if (!isMomentVideo(video) || !video.isConnected) return;
+  if (typeof pauseOtherPlayingMedia === "function") pauseOtherPlayingMedia(video);
+  if (
+    video.dataset.mediaMode === "compat" &&
+    video.getAttribute("src") &&
+    !video.error &&
+    video.dataset.mediaFailed !== "1"
+  ) {
+    video.dataset.playbackRequested = "1";
+    setMomentVideoStartVisible(video, false);
+    setChatPlaybackFallback(video, "", false);
+    setMomentVideoState(
+      video,
+      video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA ? "playing" : "compat-loading"
+    );
+    try {
+      await video.play();
+    } catch {
+      if (!video.error && video.isConnected) {
+        setMomentVideoStartLabel(video, "再次播放");
+        setMomentVideoStartVisible(video, true);
+      }
+    }
+    return;
+  }
   const source = String(video.dataset.originalSource || "").trim();
   if (!source) {
     failMomentVideoCompatibility(video, "视频地址不可用", { retry: false });
     return;
   }
   cancelMomentVideoCompatibility(video);
+  const hadPreviousSrc = Boolean(video.getAttribute("src") || video.currentSrc);
   video.dataset.playbackRequested = "1";
   video.dataset.mediaMode = "original";
   video.dataset.mediaSource = source;
@@ -18103,21 +18520,23 @@ async function startMomentVideoPlayback(video) {
   setMomentVideoStartVisible(video, false);
   setChatPlaybackFallback(video, "", false);
   video.hidden = false;
-  video.removeAttribute("src");
-  try {
-    video.load();
-  } catch {
-    /* Reset the poster-only element before attaching the source. */
+  video.preload = "auto";
+  if (hadPreviousSrc) {
+    video.removeAttribute("src");
+    try {
+      video.load();
+    } catch {
+      /* Reset previous media pipeline before attaching a fresh source. */
+    }
   }
   video.dataset.mediaRetryPending = "0";
   video.src = source;
   try {
-    video.load();
+    if (hadPreviousSrc) video.load();
     await video.play();
   } catch {
     if (!video.error && video.isConnected) {
-      const button = video.closest?.("[data-playback-wrap]")?.querySelector?.('[data-action="play-moment-video"]');
-      if (button) button.textContent = "再次播放";
+      setMomentVideoStartLabel(video, "再次播放");
       setMomentVideoStartVisible(video, true);
       setChatPlaybackFallback(video, "", false);
     }
@@ -18205,6 +18624,7 @@ function applyMomentVideoCompatibility(video, data, { resumePlayback = false } =
   requestAnimationFrame(() => {
     if (!video.isConnected || video.dataset.mediaMode !== "compat") return;
     video.dataset.mediaRetryPending = "0";
+    video.preload = "auto";
     video.src = playbackUrl;
     try {
       video.load();
@@ -18215,11 +18635,17 @@ function applyMomentVideoCompatibility(video, data, { resumePlayback = false } =
     if (resumePlayback) {
       const resume = () => {
         if (!video.isConnected || video.dataset.mediaMode !== "compat") return;
+        if (typeof pauseOtherPlayingMedia === "function") pauseOtherPlayingMedia(video);
         video.play().catch(() => {
-          // Mobile browsers may require another user gesture after async source replacement.
+          if (!video.error && video.isConnected) {
+            setMomentVideoStartLabel(video, "点击播放兼容视频");
+            setMomentVideoStartVisible(video, true);
+            setChatPlaybackFallback(video, "", false);
+          }
         });
       };
-      video.addEventListener("canplay", resume, { once: true });
+      if (video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) resume();
+      else video.addEventListener("canplay", resume, { once: true });
     }
   });
   return true;
@@ -18335,8 +18761,9 @@ async function prepareMomentVideoCompatibility(video, { retry = false } = {}) {
     return;
   }
   if (S.momentVideoCompatActive && S.momentVideoCompatActive !== video) {
-    failMomentVideoCompatibility(video, "另一个视频正在准备兼容版本，请稍后重试");
-    return;
+    cancelMomentVideoCompatibility(S.momentVideoCompatActive, {
+      message: "兼容版本仍在后台准备，点击重试继续播放",
+    });
   }
   const sourceUrl = String(video.dataset.originalSource || "").trim();
   const postId = String(video.dataset.postId || "").trim();
@@ -18653,39 +19080,114 @@ function handleChatPlaybackError(media) {
   }, CHAT_MEDIA_RETRY_DELAYS_MS[attempt]);
 }
 
+function renderMediaViewerImageStage(dialog, imageUrl, altText) {
+  const body = dialog?.querySelector("[data-viewer-body]");
+  if (!body) return;
+  resetMediaViewerZoom(dialog);
+  const zoomBtn = dialog.querySelector('[data-action="zoom-viewer-media"]');
+  if (zoomBtn) zoomBtn.hidden = false;
+  body.innerHTML = `<div class="chat-viewer-stage" data-viewer-stage><div class="chat-viewer-status" data-viewer-status>正在加载图片…</div><div class="chat-viewer-error" data-viewer-error hidden><span>图片加载失败</span><button type="button" class="btn secondary small" data-action="retry-viewer-media">重新加载</button></div></div>`;
+  const stage = body.querySelector("[data-viewer-stage]");
+  const statusEl = body.querySelector("[data-viewer-status]");
+  const errorEl = body.querySelector("[data-viewer-error]");
+  const img = document.createElement("img");
+  img.alt = String(altText || "媒体预览");
+  img.decoding = "async";
+  img.referrerPolicy = "no-referrer";
+  img.setAttribute("data-media", "");
+  img.setAttribute("data-viewer-image", "");
+  img.dataset.viewerSource = imageUrl;
+  img.className = "chat-viewer-image is-loading";
+  const markReady = () => {
+    if (!img.isConnected) return;
+    img.hidden = false;
+    img.classList.remove("is-loading");
+    img.classList.add("is-loaded");
+    if (statusEl) statusEl.hidden = true;
+    if (errorEl) errorEl.hidden = true;
+  };
+  const markError = () => {
+    if (!img.isConnected) return;
+    img.hidden = true;
+    if (statusEl) statusEl.hidden = true;
+    if (errorEl) errorEl.hidden = false;
+  };
+  img.addEventListener("load", markReady, { once: true });
+  img.addEventListener("error", markError, { once: true });
+  stage?.appendChild(img);
+  img.src = imageUrl;
+  if (img.complete && Number(img.naturalWidth || 0) > 0) {
+    markReady();
+  }
+}
+
+function retryActiveMediaViewer() {
+  const dialog = $("chat-media-viewer");
+  if (!dialog) return;
+  if (activeMediaGallery) {
+    renderActiveMediaGallery({ cacheBust: true });
+    return;
+  }
+  const existing = dialog.querySelector("[data-viewer-image]");
+  const source = String(existing?.dataset?.viewerSource || "").trim();
+  if (!source) return;
+  let retryUrl = source;
+  if (typeof avatarRetryUrlIsSafe === "function" && avatarRetryUrlIsSafe(source)) {
+    const hashIdx = source.indexOf("#");
+    const hash = hashIdx >= 0 ? source.slice(hashIdx) : "";
+    const base = hashIdx >= 0 ? source.slice(0, hashIdx) : source;
+    retryUrl = `${base}${base.includes("?") ? "&" : "?"}_retry=${Date.now()}${hash}`;
+  }
+  renderMediaViewerImageStage(dialog, retryUrl, existing?.alt || "聊天媒体预览");
+}
+
 function openChatMediaViewer(kind, url) {
   const safeUrl = mediaUrl(url);
   if (!safeUrl) throw new Error("媒体地址不可用");
   activeMediaGallery = null;
   const dialog = ensureChatMediaViewer();
+  resetMediaViewerZoom(dialog);
   const titleEl = dialog.querySelector("[data-viewer-title]");
   if (titleEl) titleEl.textContent = kind === "video" ? "视频预览" : "媒体预览";
-  dialog.querySelectorAll('[data-action="prev-viewer-media"],[data-action="next-viewer-media"]').forEach((btn) => {
-    btn.hidden = true;
-  });
+  dialog
+    .querySelectorAll('[data-action="prev-viewer-media"],[data-action="next-viewer-media"]')
+    .forEach((btn) => {
+      btn.hidden = true;
+    });
+  const zoomBtn = dialog.querySelector('[data-action="zoom-viewer-media"]');
+  if (zoomBtn) zoomBtn.hidden = kind === "video";
   const body = dialog.querySelector("[data-viewer-body]");
-  body.innerHTML = kind === "video"
-    ? `<video controls autoplay playsinline src="${esc(safeUrl)}"></video>`
-    : `<img src="${esc(safeUrl)}" alt="聊天媒体预览" referrerpolicy="no-referrer" data-media />`;
+  if (kind === "video") {
+    if (typeof pauseOtherPlayingMedia === "function") pauseOtherPlayingMedia(null);
+    body.innerHTML = `<video controls controlslist="nodownload noremoteplayback" autoplay playsinline preload="auto" referrerpolicy="no-referrer" src="${esc(
+      safeUrl
+    )}"></video>`;
+  } else {
+    renderMediaViewerImageStage(dialog, safeUrl, "聊天媒体预览");
+  }
   if (!dialog.open) dialog.showModal();
 }
 
-function renderActiveMediaGallery() {
+function renderActiveMediaGallery({ cacheBust = false } = {}) {
   const dialog = $("chat-media-viewer");
   if (!dialog || !activeMediaGallery) return;
   const { urls, index, title } = activeMediaGallery;
   const total = urls.length;
-  const currentUrl = urls[index] || "";
+  let currentUrl = urls[index] || "";
+  if (cacheBust && currentUrl && typeof avatarRetryUrlIsSafe === "function" && avatarRetryUrlIsSafe(currentUrl)) {
+    const hashIdx = currentUrl.indexOf("#");
+    const hash = hashIdx >= 0 ? currentUrl.slice(hashIdx) : "";
+    const base = hashIdx >= 0 ? currentUrl.slice(0, hashIdx) : currentUrl;
+    currentUrl = `${base}${base.includes("?") ? "&" : "?"}_retry=${Date.now()}${hash}`;
+  }
   const titleEl = dialog.querySelector("[data-viewer-title]");
   if (titleEl) titleEl.textContent = total > 1 ? `${title} (${index + 1} / ${total})` : title;
   const prevBtn = dialog.querySelector('[data-action="prev-viewer-media"]');
   const nextBtn = dialog.querySelector('[data-action="next-viewer-media"]');
   if (prevBtn) prevBtn.hidden = total <= 1;
   if (nextBtn) nextBtn.hidden = total <= 1;
-  const body = dialog.querySelector("[data-viewer-body]");
-  if (body) {
-    body.innerHTML = `<img src="${esc(currentUrl)}" alt="${esc(title)} ${index + 1}" referrerpolicy="no-referrer" data-media />`;
-  }
+  renderMediaViewerImageStage(dialog, currentUrl, `${title} ${index + 1}`);
+  preloadAdjacentGalleryImages(urls, index);
 }
 
 function openMediaGalleryViewer(urls, startIndex = 0, title = "动态图片") {
@@ -18779,6 +19281,7 @@ async function openNativeMedia(messageId, attachmentId, kind) {
 function closeChatMediaViewer() {
   activeMediaGallery = null;
   const dialog = $("chat-media-viewer");
+  resetMediaViewerZoom(dialog);
   if (!dialog) return;
   dialog.querySelectorAll("video,audio").forEach((media) => media.pause());
   const body = dialog.querySelector("[data-viewer-body]");
@@ -20201,9 +20704,10 @@ async function pageMoments(signal, { force = false } = {}) {
       <div><h2>动态</h2><p id="moment-page-subtitle">${esc(momentsTabDescription(view.tab, view.data))}</p></div>
       <details class="moment-compose"><summary class="btn primary">发布动态</summary><form data-form="moment-publish">
         <textarea class="ui-scrollbar" name="text" rows="4" maxlength="2000" placeholder="分享此刻的想法" required></textarea>
+        <div class="moment-compose-hint"><span>支持 Ctrl + Enter 快捷发布</span><output data-moment-compose-count>0 / 2000</output></div>
         <div class="moment-compose-options"><label>可见范围<select name="visibility_scope"><option>公开</option><option>仅好友可见</option><option>好友及粉丝可见</option><option>仅自己可见</option></select></label><label>话题<input name="topic" maxlength="40" placeholder="可选" /></label></div>
         <div class="moment-compose-switches"><label><input type="checkbox" name="comment_forbid" value="1" />关闭评论</label><label><input type="checkbox" name="hide_comment" value="1" />评论仅双方可见</label></div>
-        <button type="submit" class="btn primary full">发布</button>
+        <div class="moment-compose-submit-row"><button type="button" class="btn soft" data-action="moment-compose-close">收起</button><button type="submit" class="btn primary full">发布</button></div>
       </form></details>
     </section>
     <nav class="moment-tabs ui-scrollbar ui-scrollbar--compact" role="tablist" aria-label="动态分类">${momentsTabsHtml(view.tab)}</nav>
@@ -21670,6 +22174,7 @@ async function toggleProfileMoments(button) {
     if (!button.isConnected || section.dataset.uid !== uid) return;
     section.innerHTML = profileMomentsHtml(requireProfileMomentsEnvelope(data, uid), uid, button.dataset.name || "");
     section.dataset.loaded = "1";
+    hydrateMomentMediaItems(section);
     section.scrollIntoView({ behavior: "smooth", block: "nearest" });
   } catch (error) {
     if (!button.isConnected || section.dataset.uid !== uid) return;
@@ -21699,6 +22204,7 @@ async function loadMoreProfileMoments(button) {
     return;
   }
   feed.insertAdjacentHTML("beforeend", posts.map(profileMomentCard).join(""));
+  hydrateMomentMediaItems(feed);
   button.dataset.page = String(data?.next_page || Number(page) + 1);
 }
 
@@ -23900,6 +24406,108 @@ function momentCardForButton(button) {
   return button.closest("[data-post-card]");
 }
 
+function closeOpenMomentPopovers({ except = null, includeCompose = true } = {}) {
+  let closed = false;
+  document.querySelectorAll("details.moment-menu[open]").forEach((menu) => {
+    if (menu === except) return;
+    menu.removeAttribute("open");
+    closed = true;
+  });
+  if (includeCompose) {
+    document.querySelectorAll("details.moment-compose[open]").forEach((compose) => {
+      if (compose === except) return;
+      compose.removeAttribute("open");
+      closed = true;
+    });
+  }
+  return closed;
+}
+
+function syncMomentComposeCounter(textarea) {
+  if (!textarea) return;
+  const counter = textarea.closest('form[data-form="moment-publish"]')?.querySelector("[data-moment-compose-count]");
+  if (!counter) return;
+  const length = String(textarea.value || "").length;
+  counter.textContent = `${length} / 2000`;
+  counter.classList.toggle("is-near-limit", length >= 1800);
+}
+
+async function toggleMomentPostLike(button) {
+  if (!button || button.dataset.likePending === "1") return;
+  const postId = String(button.dataset.id || "").trim();
+  if (!postId) return;
+  const countNode = button.querySelector("[data-like-count]");
+  const wasLiked = button.classList.contains("on");
+  const prevCount = Math.max(0, Number(countNode?.textContent || 0));
+  const nextLiked = !wasLiked;
+  const nextCount = Math.max(0, prevCount + (nextLiked ? 1 : -1));
+  button.dataset.likePending = "1";
+  button.classList.toggle("on", nextLiked);
+  button.dataset.liked = nextLiked ? "1" : "0";
+  button.setAttribute("aria-pressed", nextLiked ? "true" : "false");
+  button.classList.remove("is-like-burst");
+  void button.offsetWidth;
+  button.classList.add("is-like-burst");
+  if (countNode) countNode.textContent = String(nextCount);
+  try {
+    const { data, ok } = await api("/api/social/like-post", {
+      method: "POST",
+      body: JSON.stringify({ postid: postId }),
+    });
+    if (!ok || data?.ok === false) {
+      button.classList.toggle("on", wasLiked);
+      button.dataset.liked = wasLiked ? "1" : "0";
+      button.setAttribute("aria-pressed", wasLiked ? "true" : "false");
+      if (countNode) countNode.textContent = String(prevCount);
+      toastEnv(data, "点赞操作未生效");
+      return;
+    }
+    clearMomentCache();
+  } catch (error) {
+    button.classList.toggle("on", wasLiked);
+    button.dataset.liked = wasLiked ? "1" : "0";
+    button.setAttribute("aria-pressed", wasLiked ? "true" : "false");
+    if (countNode) countNode.textContent = String(prevCount);
+    throw error;
+  } finally {
+    delete button.dataset.likePending;
+  }
+}
+
+async function toggleMomentCommentLike(button) {
+  if (!button || button.dataset.likePending === "1") return;
+  const commentId = String(button.dataset.id || "").trim();
+  if (!commentId) return;
+  const countNode = button.querySelector("span");
+  const wasLiked = button.dataset.liked === "1";
+  const prevCount = Math.max(0, Number(countNode?.textContent || 0));
+  const nextLiked = !wasLiked;
+  const nextCount = Math.max(0, prevCount + (nextLiked ? 1 : -1));
+  button.dataset.likePending = "1";
+  button.dataset.liked = nextLiked ? "1" : "0";
+  button.classList.toggle("on", nextLiked);
+  if (countNode) countNode.textContent = String(nextCount);
+  try {
+    const { data, ok } = await api("/api/moments/comment-like", {
+      method: "POST",
+      body: JSON.stringify({ comment_id: commentId, liked: wasLiked ? "1" : "0" }),
+    });
+    if (!ok || data?.ok === false) {
+      button.dataset.liked = wasLiked ? "1" : "0";
+      button.classList.toggle("on", wasLiked);
+      if (countNode) countNode.textContent = String(prevCount);
+      toastEnv(data, "评论点赞未生效");
+    }
+  } catch (error) {
+    button.dataset.liked = wasLiked ? "1" : "0";
+    button.classList.toggle("on", wasLiked);
+    if (countNode) countNode.textContent = String(prevCount);
+    throw error;
+  } finally {
+    delete button.dataset.likePending;
+  }
+}
+
 const INLINE_CONFIRM_TIMERS = new WeakMap();
 
 function confirmInlineAction(button, confirmLabel) {
@@ -24180,50 +24788,86 @@ async function handleAction(action, button) {
     await loadMomentComments(momentCardForButton(button), { force: true });
     return;
   }
+  if (action === "moment-toggle-content") {
+    const wrap = button.closest("[data-moment-content-wrap]");
+    if (!wrap) return;
+    const collapsed = wrap.classList.toggle("is-collapsed");
+    button.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    button.textContent = collapsed ? "展开全文" : "收起全文";
+    return;
+  }
+  if (action === "moment-compose-close") {
+    button.closest("details.moment-compose")?.removeAttribute("open");
+    return;
+  }
+  if (action === "moment-topic-search") {
+    const topic = String(button.dataset.topic || "").trim();
+    if (!topic) return;
+    S.momentsSearch = topic;
+    const targetTab = S.momentsTab === "我的" ? "推荐" : S.momentsTab;
+    return switchMomentsTab(targetTab, { force: true });
+  }
+  if (action === "retry-moment-image") {
+    const image = button.closest("[data-moment-media-item]")?.querySelector("img[data-moment-image-source]");
+    if (image) reloadMomentMediaImage(image, { manual: true });
+    return;
+  }
   if (action === "moment-like") {
-    const { data } = await api("/api/social/like-post", {
-      method: "POST",
-      body: JSON.stringify({ postid: button.dataset.id }),
-    });
-    if (toastEnv(data, "点赞成功")) {
-      const count = button.querySelector("[data-like-count]");
-      if (count) count.textContent = String(Math.max(0, Number(count.textContent || 0) + (button.classList.contains("on") ? -1 : 1)));
-      button.classList.toggle("on");
-      clearMomentCache();
-    }
+    await toggleMomentPostLike(button);
     return;
   }
   if (action === "moment-load-more") {
+    const auto = button.dataset.autoTrigger === "1";
+    delete button.dataset.autoTrigger;
     const tab = button.dataset.tab || S.momentsTab;
     const cursor = button.dataset.cursor || "";
+    if (!cursor || button.dataset.locked === "true" || button.dataset.loadingMore === "1") return;
+    button.dataset.loadingMore = "1";
+    const prevText = button.textContent || "加载更多";
+    button.textContent = "正在加载更多…";
     const params = new URLSearchParams(tab === "我的" ? { tab, page: cursor } : { tab, cursor });
     if (S.momentsSearch && tab !== "我的") params.set("search", S.momentsSearch);
-    const { data } = requireApiSuccess(
-      await api(`/api/moments/posts?${params.toString()}`),
-      "更多动态暂时无法加载"
-    );
-    const fetchedPosts = itemsOf(data);
-    const feed = $("moment-feed");
-    if (!fetchedPosts.length) {
-      button.textContent = "没有更多动态";
-      button.dataset.locked = "true";
-      return;
-    }
-    const existingIds = new Set(
-      [...(feed?.querySelectorAll("[data-post-card][data-post-id]") || [])].map((card) => String(card.dataset.postId || ""))
-    );
-    const posts = fetchedPosts.filter((post) => {
-      const id = String(post?.id || "");
-      if (!id || existingIds.has(id)) return false;
-      existingIds.add(id);
-      return true;
-    });
-    feed?.insertAdjacentHTML("beforeend", posts.map(momentCard).join(""));
-    observeMomentCards(feed);
-    button.dataset.cursor = nextMomentsCursor(tab, cursor, fetchedPosts, data);
-    if (!button.dataset.cursor) {
-      button.textContent = "没有更多动态";
-      button.dataset.locked = "true";
+    try {
+      const { data } = requireApiSuccess(
+        await api(`/api/moments/posts?${params.toString()}`),
+        "更多动态暂时无法加载"
+      );
+      delete button.dataset.autoLoadFailedCursor;
+      const fetchedPosts = itemsOf(data);
+      const feed = $("moment-feed");
+      if (!fetchedPosts.length) {
+        button.textContent = "没有更多动态";
+        button.dataset.locked = "true";
+        disconnectMomentLoadMoreObserver();
+        return;
+      }
+      const existingIds = new Set(
+        [...(feed?.querySelectorAll("[data-post-card][data-post-id]") || [])].map((card) => String(card.dataset.postId || ""))
+      );
+      const posts = fetchedPosts.filter((post) => {
+        const id = String(post?.id || "");
+        if (!id || existingIds.has(id)) return false;
+        existingIds.add(id);
+        return true;
+      });
+      feed?.insertAdjacentHTML("beforeend", posts.map(momentCard).join(""));
+      button.dataset.cursor = nextMomentsCursor(tab, cursor, fetchedPosts, data);
+      if (!button.dataset.cursor) {
+        button.textContent = "没有更多动态";
+        button.dataset.locked = "true";
+        disconnectMomentLoadMoreObserver();
+      } else {
+        button.textContent = "加载更多";
+      }
+      observeMomentCards(feed);
+    } catch (error) {
+      if (button.isConnected && button.dataset.locked !== "true") {
+        button.textContent = prevText === "正在加载更多…" ? "加载更多" : prevText;
+        if (auto) button.dataset.autoLoadFailedCursor = cursor;
+      }
+      if (!auto) throw error;
+    } finally {
+      delete button.dataset.loadingMore;
     }
     return;
   }
@@ -24262,6 +24906,14 @@ async function handleAction(action, button) {
         badge = card.querySelector("[data-visibility-badge]");
       }
       if (badge) badge.textContent = scope;
+      button
+        .closest(".moment-menu-panel")
+        ?.querySelectorAll('[data-action="moment-visibility"]')
+        .forEach((item) => {
+          const active = item.dataset.scope === scope;
+          item.classList.toggle("is-active-scope", active);
+          item.setAttribute("aria-checked", active ? "true" : "false");
+        });
       button.closest("details")?.removeAttribute("open");
       clearMomentCache();
     }
@@ -24312,17 +24964,7 @@ async function handleAction(action, button) {
     return;
   }
   if (action === "moment-comment-like") {
-    const { data } = await api("/api/moments/comment-like", {
-      method: "POST",
-      body: JSON.stringify({ comment_id: button.dataset.id, liked: button.dataset.liked || "0" }),
-    });
-    if (toastEnv(data, "评论点赞成功")) {
-      const count = button.querySelector("span");
-      const wasLiked = button.dataset.liked === "1";
-      button.dataset.liked = wasLiked ? "0" : "1";
-      button.classList.toggle("on", !wasLiked);
-      if (count) count.textContent = String(Math.max(0, Number(count.textContent || 0) + (wasLiked ? -1 : 1)));
-    }
+    await toggleMomentCommentLike(button);
     return;
   }
   if (action === "moment-comment-delete" || action === "moment-comment-forbid") {
@@ -24595,6 +25237,14 @@ async function handleAction(action, button) {
   }
   if (action === "next-viewer-media") {
     stepMediaGalleryViewer(1);
+    return;
+  }
+  if (action === "zoom-viewer-media") {
+    toggleMediaViewerZoom();
+    return;
+  }
+  if (action === "retry-viewer-media") {
+    retryActiveMediaViewer();
     return;
   }
   if (action === "close-chat-media") {
@@ -25376,6 +26026,7 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     }
     if (toastEnv(data, "动态已发布")) {
       form.reset();
+      syncMomentComposeCounter(form.querySelector('textarea[name="text"]'));
       form.closest("details")?.removeAttribute("open");
       clearMomentCache();
       S.momentsSearch = "";
@@ -26243,6 +26894,10 @@ document.addEventListener("keydown", (event) => {
       clearMomentReplyTarget(commentForm);
       return;
     }
+    if (!hasOpenDialogSurface() && closeOpenMomentPopovers({ includeCompose: true })) {
+      event.preventDefault();
+      return;
+    }
     if (S.messageSearchOpen && document.querySelector(".message-search-view")) {
       event.preventDefault();
       messageSearchBack();
@@ -26275,6 +26930,12 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (event.repeat || ![" ", "Enter"].includes(event.key)) return;
+  const topicChip = event.target.closest && event.target.closest('[data-action="moment-topic-search"]');
+  if (topicChip && event.target === topicChip) {
+    event.preventDefault();
+    void handleAction("moment-topic-search", topicChip).catch((error) => reportAsyncError(error));
+    return;
+  }
   const bubble = event.target.closest && event.target.closest("[data-chat-message-bubble]");
   if (!bubble || event.target !== bubble) return;
   const row = bubble.closest(".chat-message-row");
@@ -26308,6 +26969,15 @@ document.addEventListener("click", (event) => {
     return;
   }
   closeChatMessageActions();
+  const insideMomentMenu = event.target.closest && event.target.closest("details.moment-menu");
+  const insideMomentCompose = event.target.closest && event.target.closest("details.moment-compose");
+  const insideToast = event.target.closest && event.target.closest("#toast");
+  if (!insideToast) {
+    closeOpenMomentPopovers({
+      except: insideMomentMenu || insideMomentCompose || null,
+      includeCompose: !insideMomentCompose,
+    });
+  }
   const swipedCard = event.target.closest && event.target.closest(".conversation-card");
   if (swipedCard?.closest("[data-conversation-item]")?.dataset.suppressConversationClick === "true") {
     event.preventDefault();
@@ -26336,10 +27006,10 @@ document.addEventListener("click", (event) => {
       }
     }
     const galleryImg = event.target.closest && event.target.closest(".moment-media-grid img[data-moment-gallery-index]");
-    if (galleryImg) {
+    if (galleryImg && galleryImg.dataset.mediaFailed !== "1" && !galleryImg.hidden) {
       const grid = galleryImg.closest(".moment-media-grid");
       const urls = [...(grid?.querySelectorAll("img[data-moment-gallery-index]") || [])]
-        .map((img) => img.getAttribute("src") || "")
+        .map((img) => img.dataset.momentImageSource || img.getAttribute("src") || "")
         .filter(Boolean);
       if (urls.length) {
         event.preventDefault();
@@ -26347,7 +27017,12 @@ document.addEventListener("click", (event) => {
         return;
       }
     }
-    const posterVideo = event.target.closest && event.target.closest('video[data-moment-video="true"]');
+    const posterWrap =
+      event.target.closest &&
+      event.target.closest('[data-playback-wrap][data-video-wrap-state="poster"]');
+    const posterVideo =
+      posterWrap?.querySelector?.('video[data-moment-video="true"]') ||
+      (event.target.closest && event.target.closest('video[data-moment-video="true"]'));
     if (posterVideo && !posterVideo.getAttribute("src") && posterVideo.dataset.videoState === "poster") {
       event.preventDefault();
       void startMomentVideoPlayback(posterVideo);
@@ -26361,6 +27036,23 @@ document.addEventListener("click", (event) => {
   if (actionButton.matches('[role="tab"]')) {
     void handleAction(actionButton.dataset.action, actionButton).catch((error) => reportAsyncError(error));
     syncVisibleTabs();
+    return;
+  }
+  if (
+    [
+      "moment-toggle-content",
+      "moment-compose-close",
+      "moment-like",
+      "moment-comment-like",
+      "retry-moment-image",
+      "prev-viewer-media",
+      "next-viewer-media",
+      "zoom-viewer-media",
+      "retry-viewer-media",
+      "close-chat-media",
+    ].includes(actionButton.dataset.action)
+  ) {
+    void handleAction(actionButton.dataset.action, actionButton).catch((error) => reportAsyncError(error));
     return;
   }
   void withPending(actionButton, () => handleAction(actionButton.dataset.action, actionButton));
@@ -26396,6 +27088,17 @@ document.addEventListener("keydown", (event) => {
   ) {
     return;
   }
+  const publishInput =
+    event.target.closest && event.target.closest('form[data-form="moment-publish"] textarea[name="text"]');
+  if (publishInput) {
+    const publishForm = publishInput.closest('form[data-form="moment-publish"]');
+    const publishSubmit = publishForm?.querySelector('button[type="submit"]');
+    if (publishForm && publishSubmit && !publishSubmit.disabled) {
+      event.preventDefault();
+      publishForm.requestSubmit(publishSubmit);
+    }
+    return;
+  }
   const commentInput = event.target.closest && event.target.closest('form[data-form="moment-comment"] input[name="text"]');
   const commentForm = commentInput?.closest('form[data-form="moment-comment"]');
   const commentSubmit = commentForm?.querySelector('button[type="submit"]');
@@ -26403,6 +27106,31 @@ document.addEventListener("keydown", (event) => {
   event.preventDefault();
   commentForm.requestSubmit(commentSubmit);
 });
+
+document.addEventListener("input", (event) => {
+  const publishTextarea =
+    event.target?.matches?.('form[data-form="moment-publish"] textarea[name="text"]')
+      ? event.target
+      : null;
+  if (publishTextarea) syncMomentComposeCounter(publishTextarea);
+});
+
+document.addEventListener(
+  "toggle",
+  (event) => {
+    const target = event.target;
+    if (!target?.open || !target.matches?.("details.moment-menu, details.moment-compose")) return;
+    closeOpenMomentPopovers({ except: target, includeCompose: true });
+    if (target.matches("details.moment-compose")) {
+      const textarea = target.querySelector('textarea[name="text"]');
+      syncMomentComposeCounter(textarea);
+      requestAnimationFrame(() => {
+        if (target.open) textarea?.focus({ preventScroll: true });
+      });
+    }
+  },
+  true
+);
 
 document.addEventListener("keydown", (event) => {
   if (
@@ -26430,6 +27158,10 @@ document.addEventListener(
       discardFailedAvatar(event.target);
       return;
     }
+    if (event.target && event.target.matches && event.target.matches("img[data-moment-image-source]")) {
+      handleMomentImageError(event.target);
+      return;
+    }
     if (event.target && event.target.matches && event.target.matches("img[data-media-source]")) {
       handleChatMediaError(event.target);
       return;
@@ -26452,6 +27184,10 @@ document.addEventListener(
   (event) => {
     if (event.target && event.target.matches && event.target.matches("img[data-avatar-image]")) {
       revealLoadedAvatar(event.target);
+      return;
+    }
+    if (event.target && event.target.matches && event.target.matches("img[data-moment-image-source]")) {
+      handleMomentImageLoad(event.target);
       return;
     }
     if (event.target && event.target.matches && event.target.matches("img[data-media-source]")) {
@@ -26510,16 +27246,35 @@ function pauseOtherPlayingMedia(activeMedia) {
 function pauseOffscreenMomentVideos() {
   const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
   if (!viewportH) return;
-  document.querySelectorAll('video[data-moment-video="true"]').forEach((video) => {
+  const fullscreenEl = document.fullscreenElement || document.webkitFullscreenElement || null;
+  document.querySelectorAll('video[data-moment-video="true"], .chat-video video').forEach((video) => {
     if (video.paused) return;
+    if (fullscreenEl && (fullscreenEl === video || fullscreenEl.contains?.(video))) return;
     const rect = video.getBoundingClientRect();
-    if (rect.bottom < -48 || rect.top > viewportH + 48) {
+    let outOfView = rect.bottom < -48 || rect.top > viewportH + 48;
+    if (!outOfView) {
+      const scrollHost = video.closest?.("#profile-dialog-body, #im-log");
+      if (scrollHost) {
+        const hostRect = scrollHost.getBoundingClientRect();
+        outOfView = rect.bottom < hostRect.top - 32 || rect.top > hostRect.bottom + 32;
+      }
+    }
+    if (outOfView) {
       try {
         video.pause();
       } catch {
         /* Ignore detached video elements. */
       }
     }
+  });
+}
+
+function scheduleOffscreenMediaPause() {
+  if (S.offscreenMediaCheckScheduled) return;
+  S.offscreenMediaCheckScheduled = true;
+  requestAnimationFrame(() => {
+    S.offscreenMediaCheckScheduled = false;
+    pauseOffscreenMomentVideos();
   });
 }
 
@@ -26554,6 +27309,27 @@ document.addEventListener(
     }
   },
   true
+);
+
+document.addEventListener(
+  "ended",
+  (event) => {
+    if (event.target && event.target.matches && event.target.matches('video[data-moment-video="true"]')) {
+      setMomentVideoState(event.target, "ended");
+    }
+  },
+  true
+);
+
+document.addEventListener(
+  "scroll",
+  (event) => {
+    if (event.target === document || event.target === document.documentElement) return;
+    if (event.target?.matches?.("#profile-dialog-body, #im-log")) {
+      scheduleOffscreenMediaPause();
+    }
+  },
+  { capture: true, passive: true }
 );
 
 document.addEventListener(
