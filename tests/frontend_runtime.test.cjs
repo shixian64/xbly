@@ -2848,3 +2848,138 @@ test("discovery nearby UI: active filter highlights, reset action, actionable lo
     city: "",
   });
 });
+
+test("discovery nearby UI: custom popover dropdown toggles cleanly, syncs backing select, and triggers filter load", () => {
+  let loadedTab = "";
+  const state = {
+    route: "nearby",
+    nearbyTab: "online",
+    nearbyCustomCityEnabled: false,
+    nearbyFilters: {
+      online: { gender: "不限", property: "不限", age: "不限", city: "" },
+      nearby: { gender: "不限", property: "不限", age: "不限", city: "" },
+    },
+  };
+
+  function makeOption(val, selected) {
+    const classes = new Set(["discovery-select-option", ...(selected ? ["is-selected"] : [])]);
+    const attrs = new Map([["aria-selected", String(selected)]]);
+    return {
+      dataset: { value: val },
+      classList: {
+        contains: (c) => classes.has(c),
+        toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k),
+      focus() {},
+      closest: (sel) => {
+        if (sel === ".discovery-filter-field[data-discovery-select]") return genderField;
+        return null;
+      },
+    };
+  }
+
+  const selectEl = { value: "不限" };
+  const valueEl = { textContent: "不限" };
+  const triggerAttrs = new Map([["aria-expanded", "false"]]);
+  const triggerEl = {
+    setAttribute: (k, v) => triggerAttrs.set(k, String(v)),
+    getAttribute: (k) => triggerAttrs.get(k),
+    focus() {},
+    closest: (sel) => (sel === ".discovery-filter-field[data-discovery-select]" ? genderField : null),
+  };
+  const options = [makeOption("不限", true), makeOption("男", false), makeOption("女", false)];
+  const menuEl = {
+    hidden: true,
+    querySelector: (sel) =>
+      sel === ".discovery-select-option.is-selected"
+        ? options.find((o) => o.classList.contains("is-selected"))
+        : options[0],
+  };
+  const fieldClasses = new Set(["discovery-filter-field"]);
+  const formEl = { dataset: { tab: "online" } };
+  var genderField = {
+    classList: {
+      contains: (c) => fieldClasses.has(c),
+      remove: (c) => fieldClasses.delete(c),
+      toggle: (c, on) => (on ? fieldClasses.add(c) : fieldClasses.delete(c)),
+    },
+    querySelector: (sel) => {
+      if (sel === ".discovery-select-trigger") return triggerEl;
+      if (sel === ".discovery-select-menu") return menuEl;
+      if (sel === "select") return selectEl;
+      if (sel === ".discovery-select-value") return valueEl;
+      return null;
+    },
+    querySelectorAll: (sel) => (sel === ".discovery-select-option" ? options : []),
+    closest: (sel) => {
+      if (sel === ".discovery-filter-field[data-discovery-select]") return genderField;
+      if (sel === "form.discovery-filter-form") return formEl;
+      return null;
+    },
+  };
+
+  const context = {
+    S: state,
+    MATCH_GENDERS: ["不限", "男", "女"],
+    MATCH_PROPERTIES: ["双", "Z", "B"],
+    DISCOVERY_TABS: ["online", "nearby"],
+    DISCOVERY_AGES: ["不限", "18-24", "25-34", "35-44", "45+"],
+    document: {
+      querySelectorAll: (sel) =>
+        sel === ".discovery-filter-field.is-open" && fieldClasses.has("is-open") ? [genderField] : [],
+    },
+    esc: (v) => String(v ?? ""),
+    formValues: () => ({ gender: selectEl.value, property: "不限", age: "不限", city: "" }),
+    toast: () => {},
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    [
+      fn(app, "normalizeDiscoveryTab"),
+      fn(app, "hasActiveDiscoveryFilters"),
+      fn(app, "applyDiscoveryFilterValues"),
+      fn(app, "discoverySelectOptions"),
+      fn(app, "discoveryDropdownFieldHtml"),
+      fn(app, "closeAllDiscoveryDropdowns"),
+      fn(app, "toggleDiscoveryDropdown"),
+      fn(app, "syncDiscoveryDropdownFieldUi"),
+      fn(app, "chooseDiscoveryDropdownOption"),
+      fn(app, "discoveryFilterFormHtml"),
+    ].join("\n"),
+    context
+  );
+  context.loadDiscoveryPanel = async (tab) => {
+    loadedTab = tab;
+  };
+
+  // Rendered HTML includes both backing <select name="gender"> and custom listbox popover menu
+  const formHtml = context.discoveryFilterFormHtml("online", {
+    gender: "不限",
+    property: "不限",
+    age: "不限",
+    city: "",
+  });
+  assert.match(formHtml, /data-discovery-select="gender"/);
+  assert.match(formHtml, /<select name="gender" tabindex="-1" aria-hidden="true">/);
+  assert.match(formHtml, /class="discovery-select-menu" role="listbox"/);
+
+  // Toggle open -> aria-expanded=true, menu.hidden=false
+  context.toggleDiscoveryDropdown(triggerEl);
+  assert.equal(fieldClasses.has("is-open"), true);
+  assert.equal(triggerEl.getAttribute("aria-expanded"), "true");
+  assert.equal(menuEl.hidden, false);
+
+  // Choosing option "女" updates backing <select>, visible trigger text, active highlight, closes popover, and triggers load
+  context.chooseDiscoveryDropdownOption(options[2]);
+  assert.equal(selectEl.value, "女");
+  assert.equal(valueEl.textContent, "女");
+  assert.equal(fieldClasses.has("is-active"), true);
+  assert.equal(fieldClasses.has("is-open"), false);
+  assert.equal(menuEl.hidden, true);
+  assert.equal(options[2].classList.contains("is-selected"), true);
+  assert.equal(options[0].classList.contains("is-selected"), false);
+  assert.equal(state.nearbyFilters.online.gender, "女");
+  assert.equal(loadedTab, "online");
+});

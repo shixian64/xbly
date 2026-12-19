@@ -4889,6 +4889,11 @@ class SocialFrontendContractTests(unittest.TestCase):
         self.assertIn(".discovery-user-card[data-uid] > .avatar, .discovery-user-card[data-uid] > .card-copy", app_js)
         self.assertIn('.discovery-user-card .card-meta-list > .card-meta-item[data-meta-kind="distance"]', app_css)
         self.assertIn(".discovery-skeleton-card", app_css)
+        self.assertIn('data-action="nearby-select-toggle"', nearby)
+        self.assertIn('data-action="nearby-select-option"', nearby)
+        self.assertIn(".discovery-select-menu", app_css)
+        self.assertNotIn(".discovery-panel.is-loading::before", app_css)
+        self.assertNotIn(".discovery-panel.is-refreshing::before", app_css)
 
     def test_unprivileged_non_match_users_remain_hidden_in_ui_and_rest_path(self) -> None:
         root = Path(__file__).resolve().parents[1]

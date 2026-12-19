@@ -5294,6 +5294,50 @@ function syncVisibleTabs() {
   });
 }
 
+document.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.isComposing) return;
+  const openDiscoveryField = document.querySelector?.(".discovery-filter-field.is-open");
+  if (event.key === "Escape" && openDiscoveryField) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeAllDiscoveryDropdowns({ restoreFocus: true });
+    return;
+  }
+  if (event.key === "Tab" && openDiscoveryField) {
+    closeAllDiscoveryDropdowns();
+    return;
+  }
+  const focusedDiscoveryField =
+    event.target?.closest?.(".discovery-filter-field[data-discovery-select]");
+  if (
+    focusedDiscoveryField &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)
+  ) {
+    event.preventDefault();
+    if (!focusedDiscoveryField.classList.contains("is-open")) {
+      toggleDiscoveryDropdown(focusedDiscoveryField, { forceOpen: true, focusSelected: true });
+      return;
+    }
+    const options = [...focusedDiscoveryField.querySelectorAll(".discovery-select-option")];
+    if (!options.length) return;
+    const currentIndex = options.indexOf(document.activeElement);
+    let nextIndex = 0;
+    if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = options.length - 1;
+    else if (currentIndex < 0) {
+      const selectedIdx = options.findIndex((opt) => opt.classList.contains("is-selected"));
+      nextIndex = selectedIdx >= 0 ? selectedIdx : 0;
+    } else {
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      nextIndex = (currentIndex + step + options.length) % options.length;
+    }
+    options[nextIndex]?.focus?.({ preventScroll: true });
+  }
+});
+
 // Manual activation: arrow keys move focus, Enter/Space use the existing action.
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -5499,8 +5543,17 @@ async function switchMineTab(id, { force = false, replace = false, pageData = nu
     panel.innerHTML = loadingState("正在准备页面…");
   }
   panel.setAttribute("aria-busy", "true");
-  if (cached) panel.classList.add("is-refreshing");
-  else panel.classList.add("is-loading");
+  if (cached) {
+    panel.classList.add("is-refreshing");
+    const countPill = panel.querySelector(".discovery-result-head .discovery-stat-pill");
+    if (countPill) {
+      countPill.dataset.prevText = countPill.textContent || "";
+      countPill.textContent = "正在更新…";
+      countPill.classList.add("is-loading");
+    }
+  } else {
+    panel.classList.add("is-loading");
+  }
 
   try {
     const page = PAGE_RENDERERS[target] || pageMe;
@@ -19259,37 +19312,132 @@ function discoveryUserCard(item, tab) {
   });
 }
 
+function discoveryDropdownFieldHtml(activeTab, fieldName, selectNameAttr, labelText, values, selectedValue) {
+  const isActive = selectedValue !== "不限";
+  const labelId = `discovery-label-${activeTab}-${fieldName}`;
+  const valueId = `discovery-value-${activeTab}-${fieldName}`;
+  const optionsHtml = values
+    .map((val) => {
+      const selected = val === selectedValue;
+      return `<button type="button" role="option" class="discovery-select-option${
+        selected ? " is-selected" : ""
+      }" aria-selected="${String(selected)}" data-action="nearby-select-option" data-name="${esc(
+        fieldName
+      )}" data-value="${esc(val)}"><span class="discovery-select-option-label">${esc(
+        val
+      )}</span><span class="discovery-select-check" aria-hidden="true"></span></button>`;
+    })
+    .join("");
+  return `<div class="discovery-filter-field${
+    isActive ? " is-active" : ""
+  }" data-discovery-select="${esc(fieldName)}"><span class="discovery-filter-label" id="${esc(
+    labelId
+  )}" data-action="nearby-select-toggle">${esc(labelText)}</span><div class="discovery-select-box"><select ${selectNameAttr} tabindex="-1" aria-hidden="true">${discoverySelectOptions(
+    values,
+    selectedValue
+  )}</select><button type="button" class="discovery-select-trigger" data-action="nearby-select-toggle" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="${esc(
+    `${labelId} ${valueId}`
+  )}"><span class="discovery-select-value" id="${esc(valueId)}">${esc(
+    selectedValue
+  )}</span><span class="discovery-select-chevron" aria-hidden="true"></span></button><div class="discovery-select-menu" role="listbox" aria-labelledby="${esc(
+    labelId
+  )}" hidden>${optionsHtml}</div></div></div>`;
+}
+
+function closeAllDiscoveryDropdowns({ except = null, restoreFocus = false } = {}) {
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+  document.querySelectorAll(".discovery-filter-field.is-open").forEach((field) => {
+    if (except && field === except) return;
+    field.classList.remove("is-open");
+    const trigger = field.querySelector(".discovery-select-trigger");
+    const menu = field.querySelector(".discovery-select-menu");
+    if (trigger) trigger.setAttribute("aria-expanded", "false");
+    if (menu) menu.hidden = true;
+    if (restoreFocus && trigger && typeof trigger.focus === "function") {
+      trigger.focus({ preventScroll: true });
+    }
+  });
+}
+
+function toggleDiscoveryDropdown(target, { forceOpen = null, focusSelected = false } = {}) {
+  const field = target?.closest?.(".discovery-filter-field[data-discovery-select]");
+  if (!field) return;
+  const trigger = field.querySelector(".discovery-select-trigger");
+  const menu = field.querySelector(".discovery-select-menu");
+  if (!trigger || !menu) return;
+  const shouldOpen = forceOpen != null ? Boolean(forceOpen) : !field.classList.contains("is-open");
+  closeAllDiscoveryDropdowns({ except: shouldOpen ? field : null });
+  field.classList.toggle("is-open", shouldOpen);
+  trigger.setAttribute("aria-expanded", String(shouldOpen));
+  menu.hidden = !shouldOpen;
+  if (shouldOpen && focusSelected) {
+    const targetOption =
+      menu.querySelector(".discovery-select-option.is-selected") ||
+      menu.querySelector(".discovery-select-option");
+    targetOption?.focus?.({ preventScroll: true });
+  }
+}
+
+function syncDiscoveryDropdownFieldUi(field, nextValue) {
+  if (!field) return;
+  const normalized = String(nextValue || "不限");
+  field.classList.toggle("is-active", normalized !== "不限");
+  const select = field.querySelector("select");
+  if (select && select.value !== normalized) select.value = normalized;
+  const valueEl = field.querySelector(".discovery-select-value");
+  if (valueEl) valueEl.textContent = normalized;
+  field.querySelectorAll(".discovery-select-option").forEach((opt) => {
+    const selected = String(opt.dataset?.value || "") === normalized;
+    opt.classList.toggle("is-selected", selected);
+    opt.setAttribute("aria-selected", String(selected));
+  });
+}
+
+function chooseDiscoveryDropdownOption(optionBtn) {
+  const field = optionBtn?.closest?.(".discovery-filter-field[data-discovery-select]");
+  const form = field?.closest?.("form.discovery-filter-form");
+  if (!field || !form) return;
+  const nextValue = String(optionBtn.dataset?.value || "不限");
+  const trigger = field.querySelector(".discovery-select-trigger");
+  const select = field.querySelector("select");
+  const changed = !select || select.value !== nextValue;
+  syncDiscoveryDropdownFieldUi(field, nextValue);
+  closeAllDiscoveryDropdowns({ restoreFocus: false });
+  trigger?.focus?.({ preventScroll: true });
+  if (!changed) return;
+  const tab = normalizeDiscoveryTab(form.dataset.tab || S.nearbyTab);
+  try {
+    applyDiscoveryFilterValues(tab, formValues(form));
+    void loadDiscoveryPanel(tab);
+  } catch (error) {
+    toast(error?.message || "筛选条件无效", "error", 3600);
+  }
+}
+
 function discoveryFilterFormHtml(activeTab, filters) {
   const isNearby = activeTab === "nearby";
+  const showCityInput = Boolean(isNearby && S.nearbyCustomCityEnabled);
   const hasFilters = hasActiveDiscoveryFilters(filters, activeTab);
-  const genderActive = filters.gender !== "不限" ? " is-active" : "";
-  const propertyActive = filters.property !== "不限" ? " is-active" : "";
-  const ageActive = filters.age !== "不限" ? " is-active" : "";
   const cityActive = filters.city ? " is-active" : "";
-  const customCityField =
-    isNearby && S.nearbyCustomCityEnabled
-      ? `<label class="discovery-filter-field discovery-city-field${cityActive}"><span>城市</span><input name="city" value="${esc(
-          filters.city
-        )}" maxlength="40" placeholder="留空使用资料城市" autocomplete="address-level2" /></label>`
-      : "";
+  const customCityField = showCityInput
+    ? `<label class="discovery-filter-field discovery-city-field${cityActive}"><span class="discovery-filter-label">城市</span><input name="city" value="${esc(
+        filters.city
+      )}" maxlength="40" placeholder="留空使用资料城市" autocomplete="address-level2" /></label>`
+    : "";
   const resetAction = hasFilters
     ? '<button type="button" class="btn soft small discovery-reset-btn" data-action="nearby-reset-filters">重置</button>'
     : "";
-  return `<form class="surface-card discovery-filter-form${hasFilters ? " has-active-filters" : ""}" data-form="nearby-filter" data-tab="${activeTab}">
-      <label class="discovery-filter-field${genderActive}"><span>性别</span><select name="gender">${discoverySelectOptions(
-        MATCH_GENDERS,
-        filters.gender
-      )}</select></label>
-      <label class="discovery-filter-field${propertyActive}"><span>属性</span><select name="property">${discoverySelectOptions(
-        ["不限", ...MATCH_PROPERTIES],
-        filters.property
-      )}</select></label>
-      <label class="discovery-filter-field${ageActive}"><span>年龄</span><select name="age">${discoverySelectOptions(
-        DISCOVERY_AGES,
-        filters.age
-      )}</select></label>
+  const submitAction = showCityInput
+    ? '<button type="submit" class="btn primary small">应用筛选</button>'
+    : '<button type="submit" class="sr-only" tabindex="-1">应用筛选</button>';
+  return `<form class="surface-card discovery-filter-form${hasFilters ? " has-active-filters" : ""}${
+    showCityInput ? " has-city-field" : ""
+  }" data-form="nearby-filter" data-tab="${activeTab}">
+      ${discoveryDropdownFieldHtml(activeTab, "gender", 'name="gender"', "性别", MATCH_GENDERS, filters.gender)}
+      ${discoveryDropdownFieldHtml(activeTab, "property", 'name="property"', "属性", ["不限", ...MATCH_PROPERTIES], filters.property)}
+      ${discoveryDropdownFieldHtml(activeTab, "age", 'name="age"', "年龄", DISCOVERY_AGES, filters.age)}
       ${customCityField}
-      <div class="discovery-filter-actions">${resetAction}<button type="submit" class="btn primary small">应用筛选</button><button type="button" class="btn secondary small" data-action="nearby-refresh">刷新列表</button></div>
+      <div class="discovery-filter-actions">${resetAction}${submitAction}<button type="button" class="btn secondary small" data-action="nearby-refresh">刷新列表</button></div>
     </form>`;
 }
 
@@ -19586,6 +19734,7 @@ async function loadDiscoveryPanel(tab, { force = false } = {}) {
   const previousCacheKey = discoveryPanelCacheKey(S.nearbyTab);
   const panel = $("discovery-panel");
   if (!panel || S.route !== "nearby") return;
+  closeAllDiscoveryDropdowns();
   leaveTabPanel(previousCacheKey, panel);
   discardCurrentRouteDomSnapshot();
   S.nearbyTab = activeTab;
@@ -19642,6 +19791,11 @@ async function loadDiscoveryPanel(tab, { force = false } = {}) {
     if (error?.name === "AbortError" || seq !== S.nearbyLoadSeq || S.route !== "nearby") return;
     clearViewProgress(panel);
     if (cached) {
+      const countPill = panel.querySelector(".discovery-result-head .discovery-stat-pill");
+      if (countPill && countPill.dataset.prevText) {
+        countPill.textContent = countPill.dataset.prevText;
+        countPill.classList.remove("is-loading");
+      }
       rememberPanelDomSnapshot(cacheKey, panel);
       rememberCurrentPageSnapshot(routeCacheKey("nearby"));
       toast("已显示缓存列表，最新数据暂时无法更新", "error", 3600);
@@ -25917,15 +26071,14 @@ document.addEventListener("change", (event) => {
   }
   const discoverySelect = event.target.closest && event.target.closest(".discovery-filter-form select");
   if (discoverySelect) {
+    const field = discoverySelect.closest(".discovery-filter-field[data-discovery-select]");
+    syncDiscoveryDropdownFieldUi(field, discoverySelect.value);
+    closeAllDiscoveryDropdowns();
     const form = discoverySelect.closest("form.discovery-filter-form");
     if (form) {
       const tab = normalizeDiscoveryTab(form.dataset.tab || S.nearbyTab);
       try {
         applyDiscoveryFilterValues(tab, formValues(form));
-        discoverySelect.closest(".discovery-filter-field")?.classList.toggle(
-          "is-active",
-          String(discoverySelect.value || "不限") !== "不限"
-        );
         void loadDiscoveryPanel(tab);
       } catch (error) {
         toast(error?.message || "筛选条件无效", "error", 3600);
@@ -26132,6 +26285,21 @@ document.addEventListener("keydown", (event) => {
 
 document.addEventListener("click", (event) => {
   const actionButton = event.target.closest && event.target.closest("[data-action]");
+  const clickedDiscoveryField =
+    event.target.closest && event.target.closest(".discovery-filter-field[data-discovery-select]");
+  if (!clickedDiscoveryField) {
+    closeAllDiscoveryDropdowns();
+  }
+  if (actionButton?.dataset?.action === "nearby-select-toggle") {
+    event.preventDefault();
+    toggleDiscoveryDropdown(actionButton);
+    return;
+  }
+  if (actionButton?.dataset?.action === "nearby-select-option") {
+    event.preventDefault();
+    chooseDiscoveryDropdownOption(actionButton);
+    return;
+  }
   const messageBubble = event.target.closest && event.target.closest("[data-chat-message-bubble]");
   const nativeInteractive = event.target.closest && event.target.closest("button, a, input, textarea, select, audio, video");
   if (messageBubble && !actionButton && !nativeInteractive) {
