@@ -1839,10 +1839,9 @@ class AdminAuthService:
         client_ip: str,
         password: str,
         totp_code: str,
-        reason: str,
+        reason: str | None = None,
     ) -> datetime:
-        if not reason.strip():
-            raise ValueError("a credential access reason is required")
+        reason = str(reason or "").strip() or None
         # The request dependency has already refreshed the session.  Avoid
         # taking the session row lock before the administrator row lock here;
         # TOTP enrollment and password rotation consistently lock admin first
@@ -2025,10 +2024,9 @@ class CredentialAccessService:
         raw_admin_sid: str,
         client_ip: str,
         target_user_id: uuid.UUID,
-        reason: str,
+        reason: str | None = None,
     ) -> ExternalCredentials:
-        if not reason.strip():
-            raise ValueError("a credential access reason is required")
+        reason = str(reason or "").strip() or None
         admin_state = self.admin_auth.require_credentials_unlocked(
             raw_admin_sid=raw_admin_sid, client_ip=client_ip
         )

@@ -464,10 +464,6 @@
         <label for="admin-unlock-totp">身份验证器验证码</label>
         <input id="admin-unlock-totp" name="totp_code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required />
       </div>
-      <div class="admin-field">
-        <label for="admin-unlock-reason">查看理由</label>
-        <textarea id="admin-unlock-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
-      </div>
       <p id="admin-unlock-message" class="admin-form-message" role="alert"></p>
       <div class="admin-dialog-actions">
         <button id="admin-unlock-submit" class="admin-button admin-button-primary" type="submit">验证并解锁</button>
@@ -508,10 +504,6 @@
         <h2 id="admin-byok-model-runner-global-title">修改 BYOK 模型运行器全局开关</h2>
         <p id="admin-byok-model-runner-global-description"></p>
       </header>
-      <div class="admin-field">
-        <label for="admin-byok-model-runner-global-reason">操作理由</label>
-        <textarea id="admin-byok-model-runner-global-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
-      </div>
       <div class="admin-dialog-actions">
         <button id="admin-byok-model-runner-global-submit" class="admin-button admin-button-primary" type="submit">确认修改全局开关</button>
         <button id="admin-byok-model-runner-global-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
@@ -525,10 +517,6 @@
         <h2 id="admin-byok-account-actions-global-title">修改模型账号动作执行全局开关</h2>
         <p id="admin-byok-account-actions-global-description"></p>
       </header>
-      <div class="admin-field">
-        <label for="admin-byok-account-actions-global-reason">操作理由</label>
-        <textarea id="admin-byok-account-actions-global-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
-      </div>
       <div class="admin-dialog-actions">
         <button id="admin-byok-account-actions-global-submit" class="admin-button admin-button-primary" type="submit">确认修改全局开关</button>
         <button id="admin-byok-account-actions-global-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
@@ -542,10 +530,6 @@
         <h2 id="admin-byok-autonomous-agent-global-title">修改无人值守运营 Agent 全局开关</h2>
         <p id="admin-byok-autonomous-agent-global-description"></p>
       </header>
-      <div class="admin-field">
-        <label for="admin-byok-autonomous-agent-global-reason">操作理由</label>
-        <textarea id="admin-byok-autonomous-agent-global-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
-      </div>
       <div class="admin-dialog-actions">
         <button id="admin-byok-autonomous-agent-global-submit" class="admin-button admin-button-primary" type="submit">确认修改全局开关</button>
         <button id="admin-byok-autonomous-agent-global-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
@@ -559,10 +543,6 @@
         <h2 id="admin-user-status-title">修改用户状态</h2>
         <p id="admin-user-status-description"></p>
       </header>
-      <div class="admin-field">
-        <label for="admin-user-status-reason">操作理由</label>
-        <textarea id="admin-user-status-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
-      </div>
       <div class="admin-dialog-actions">
         <button id="admin-user-status-submit" class="admin-button admin-button-danger" type="submit">确认修改状态</button>
         <button id="admin-user-status-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
@@ -579,10 +559,6 @@
       <div class="admin-field">
         <label for="admin-user-media-quota-mib">新额度（兆字节）</label>
         <input id="admin-user-media-quota-mib" name="quota_mib" type="number" inputmode="numeric" min="1" step="1" required>
-      </div>
-      <div class="admin-field">
-        <label for="admin-user-media-quota-reason">操作理由</label>
-        <textarea id="admin-user-media-quota-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
       </div>
       <div class="admin-dialog-actions">
         <button id="admin-user-media-quota-submit" class="admin-button admin-button-primary" type="submit">确认调整额度</button>
@@ -601,10 +577,6 @@
         <label for="admin-user-login-phone">手机号</label>
         <input id="admin-user-login-phone" name="phone" type="tel" inputmode="tel" autocomplete="off" minlength="6" maxlength="32" required>
       </div>
-      <div class="admin-field">
-        <label for="admin-user-login-reason">操作理由</label>
-        <textarea id="admin-user-login-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
-      </div>
       <div class="admin-dialog-actions">
         <button id="admin-user-login-submit" class="admin-button admin-button-primary" type="submit">登录并进入用户端</button>
         <button id="admin-user-login-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
@@ -618,10 +590,6 @@
         <h2 id="admin-match-pool-online-list-title">修改非匹配主动私信授权</h2>
         <p id="admin-match-pool-online-list-description"></p>
       </header>
-      <div class="admin-field">
-        <label for="admin-match-pool-online-list-reason">操作理由</label>
-        <textarea id="admin-match-pool-online-list-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
-      </div>
       <div class="admin-dialog-actions">
         <button id="admin-match-pool-online-list-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
         <button id="admin-match-pool-online-list-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
@@ -635,10 +603,6 @@
         <h2 id="admin-nearby-custom-city-title">修改自定义城市筛选授权</h2>
         <p id="admin-nearby-custom-city-description"></p>
       </header>
-      <div class="admin-field">
-        <label for="admin-nearby-custom-city-reason">操作理由</label>
-        <textarea id="admin-nearby-custom-city-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
-      </div>
       <div class="admin-dialog-actions">
         <button id="admin-nearby-custom-city-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
         <button id="admin-nearby-custom-city-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
@@ -652,10 +616,6 @@
         <h2 id="admin-user-byok-model-runner-title">修改 BYOK 模型运行器授权</h2>
         <p id="admin-user-byok-model-runner-description"></p>
       </header>
-      <div class="admin-field">
-        <label for="admin-user-byok-model-runner-reason">操作理由</label>
-        <textarea id="admin-user-byok-model-runner-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
-      </div>
       <div class="admin-dialog-actions">
         <button id="admin-user-byok-model-runner-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
         <button id="admin-user-byok-model-runner-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
@@ -669,10 +629,6 @@
         <h2 id="admin-user-byok-account-actions-title">修改模型账号动作执行授权</h2>
         <p id="admin-user-byok-account-actions-description"></p>
       </header>
-      <div class="admin-field">
-        <label for="admin-user-byok-account-actions-reason">操作理由</label>
-        <textarea id="admin-user-byok-account-actions-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
-      </div>
       <div class="admin-dialog-actions">
         <button id="admin-user-byok-account-actions-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
         <button id="admin-user-byok-account-actions-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
@@ -686,10 +642,6 @@
         <h2 id="admin-user-byok-autonomous-agent-title">修改无人值守运营 Agent 授权</h2>
         <p id="admin-user-byok-autonomous-agent-description"></p>
       </header>
-      <div class="admin-field">
-        <label for="admin-user-byok-autonomous-agent-reason">操作理由</label>
-        <textarea id="admin-user-byok-autonomous-agent-reason" name="reason" rows="3" minlength="3" maxlength="500" required></textarea>
-      </div>
       <div class="admin-dialog-actions">
         <button id="admin-user-byok-autonomous-agent-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
         <button id="admin-user-byok-autonomous-agent-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
@@ -703,10 +655,6 @@
         <h2 id="admin-invite-policy-dialog-title">修改邀请码登录限制</h2>
         <p id="admin-invite-policy-dialog-description"></p>
       </header>
-      <div class="admin-field">
-        <label for="admin-invite-policy-reason">操作理由</label>
-        <textarea id="admin-invite-policy-reason" name="reason" rows="3" minlength="3" maxlength="500" placeholder="例如：关闭登录邀请码限制，允许用户直接登录" required></textarea>
-      </div>
       <div class="admin-dialog-actions">
         <button id="admin-invite-policy-submit" class="admin-button admin-button-primary" type="submit">确认修改准入策略</button>
         <button id="admin-invite-policy-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
@@ -714,6 +662,6 @@
     </form>
   </dialog>
 
-  <script src="/static/admin.js?v=333b3652467400f8"></script>
+  <script src="/static/admin.js?v=cb6cae36e55e39a6"></script>
 </body>
 </html>

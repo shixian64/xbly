@@ -201,8 +201,9 @@ class InvitePolicyAdminTests(unittest.TestCase):
     def test_admin_invite_policy_endpoints_persist_and_audit_changes(self) -> None:
         with self.assertRaises(ValidationError):
             admin_api.InvitePolicyBody(invite_required="false", reason="合法理由")  # type: ignore[arg-type]
-        with self.assertRaises(ValidationError):
-            admin_api.InvitePolicyBody(invite_required=False, reason="太短")
+        self.assertIsNone(admin_api.InvitePolicyBody(invite_required=False).reason)
+        self.assertIsNone(admin_api.InvitePolicyBody(invite_required=False, reason="   ").reason)
+        self.assertEqual(admin_api.InvitePolicyBody(invite_required=False, reason="短").reason, "短")
 
         fake_db = FakeInvitePolicyDB(None)
         recorded_audits: list[dict[str, object]] = []
@@ -283,6 +284,40 @@ class InvitePolicyAdminTests(unittest.TestCase):
                 change_audits[0]["reason"],
                 "关闭登录邀请码限制，开放用户直接登录",
             )
+
+    def test_all_admin_actions_and_ui_do_not_require_reason(self) -> None:
+        bodies = [
+            admin_api.CredentialUnlockBody(password="secret", totp_code="123456"),
+            admin_api.CredentialViewBody(),
+            admin_api.InvitePolicyBody(invite_required=False),
+            admin_api.UserStatusBody(status="disabled"),
+            admin_api.UserMediaQuotaBody(quota_bytes=1024 * 1024),
+            admin_api.UserMatchPoolOnlineListBody(enabled=True),
+            admin_api.UserNearbyCustomCityBody(enabled=True),
+            admin_api.AdminUserLoginBody(phone="13800138000"),
+            admin_api.UserByokModelRunnerBody(enabled=True),
+            admin_api.SystemByokModelRunnerBody(enabled=True),
+            admin_api.UserByokAccountActionsBody(enabled=True),
+            admin_api.SystemByokAccountActionsBody(enabled=True),
+            admin_api.UserByokAutonomousAgentBody(enabled=True),
+            admin_api.SystemByokAutonomousAgentBody(enabled=True),
+        ]
+        for parsed in bodies:
+            self.assertIsNone(parsed.reason)
+
+        self.assertIsNone(admin_api.UserStatusBody(status="active", reason="   ").reason)
+        self.assertEqual(admin_api.UserStatusBody(status="active", reason=" a ").reason, "a")
+        with self.assertRaises(ValidationError):
+            admin_api.UserStatusBody(status="active", reason="x" * 501)
+        with self.assertRaises(ValidationError):
+            admin_api.UserStatusBody(status="active", reason=123)  # type: ignore[arg-type]
+
+        admin_html = (ROOT / "bbw_web/static/admin.html").read_text(encoding="utf-8")
+        admin_js = (ROOT / "bbw_web/static/admin.js").read_text(encoding="utf-8")
+        for forbidden in ('name="reason"', '-reason"', "操作理由", "查看理由"):
+            self.assertNotIn(forbidden, admin_html)
+        for forbidden in ("请填写至少三个字符", "reason.length < 3", "操作理由", "查看理由"):
+            self.assertNotIn(forbidden, admin_js)
 
 
 if __name__ == "__main__":

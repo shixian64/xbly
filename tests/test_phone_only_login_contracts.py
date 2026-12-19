@@ -76,7 +76,7 @@ class AdminPhoneLoginContractTests(unittest.TestCase):
         self.assertIn('id="admin-user-login-open"', admin_html)
         self.assertIn('id="admin-user-login-dialog"', admin_html)
         self.assertIn('id="admin-user-login-phone"', admin_html)
-        self.assertIn('id="admin-user-login-reason"', admin_html)
+        self.assertNotIn('id="admin-user-login-reason"', admin_html)
         self.assertIn("ADMIN_ENDPOINTS.userLogin", admin_js)
         self.assertIn("closeAdminUserLoginDialog();", clear_sensitive)
         self.assertIn('@router.post("/user-login")', admin_api)

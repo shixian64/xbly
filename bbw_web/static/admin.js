@@ -236,7 +236,7 @@ const ADMIN_FIELD_LABELS = Object.freeze({
   target_user_id: "目标用户内部编号",
   resource_type: "资源类型",
   resource_id: "资源编号",
-  reason: "操作理由",
+  reason: "备注",
   active_admin_sessions: "当前管理员会话",
   active_invites: "可用邀请码",
   invite_required: "需要邀请码登录",
@@ -1258,7 +1258,7 @@ function applyAdminMe(data) {
     ? "身份验证器已启用"
     : "身份验证器未启用";
   const unlockedUntil = firstValue(admin, ["sensitive_unlocked_until", "credentials_unlocked_until"], firstValue(data, ["unlocked_until"], ""));
-  if (unlockedUntil && new Date(unlockedUntil).getTime() > Date.now() && ADMIN_STATE.unlockReason) {
+  if (unlockedUntil && new Date(unlockedUntil).getTime() > Date.now()) {
     setUnlockUntil(unlockedUntil, ADMIN_STATE.unlockReason);
   }
   renderSecurityStatus();
@@ -1728,7 +1728,7 @@ function openInvitePolicyDialog(inviteRequired) {
     : "确认关闭邀请码限制";
   const dialog = $("admin-invite-policy-dialog");
   if (!dialog.open) dialog.showModal();
-  setTimeout(() => $("admin-invite-policy-reason").focus(), 0);
+  setTimeout(() => $("admin-invite-policy-submit").focus(), 0);
 }
 
 async function loadInvites(page = ADMIN_STATE.invitePage) {
@@ -2337,7 +2337,7 @@ function openUserStatusDialog(targetStatus) {
     : "admin-button admin-button-primary";
   const dialog = $("admin-user-status-dialog");
   showUserActionDialog(dialog);
-  setTimeout(() => $("admin-user-status-reason").focus(), 0);
+  setTimeout(() => $("admin-user-status-submit").focus(), 0);
 }
 
 function openUserMediaQuotaDialog() {
@@ -2385,7 +2385,7 @@ function openMatchPoolOnlineListDialog(enabled) {
   $("admin-match-pool-online-list-submit").textContent = enabled ? "确认授权" : "确认撤销授权";
   const dialog = $("admin-match-pool-online-list-dialog");
   showUserActionDialog(dialog);
-  setTimeout(() => $("admin-match-pool-online-list-reason").focus(), 0);
+  setTimeout(() => $("admin-match-pool-online-list-submit").focus(), 0);
 }
 
 function openNearbyCustomCityDialog(enabled) {
@@ -2404,7 +2404,7 @@ function openNearbyCustomCityDialog(enabled) {
   $("admin-nearby-custom-city-submit").textContent = enabled ? "确认授权" : "确认撤销授权";
   const dialog = $("admin-nearby-custom-city-dialog");
   showUserActionDialog(dialog);
-  setTimeout(() => $("admin-nearby-custom-city-reason").focus(), 0);
+  setTimeout(() => $("admin-nearby-custom-city-submit").focus(), 0);
 }
 
 function openAdminUserLoginDialog() {
@@ -2428,7 +2428,7 @@ function openByokModelRunnerGlobalDialog(enabled) {
     : "确认关闭全局功能";
   const dialog = $("admin-byok-model-runner-global-dialog");
   if (!dialog.open) dialog.showModal();
-  setTimeout(() => $("admin-byok-model-runner-global-reason").focus(), 0);
+  setTimeout(() => $("admin-byok-model-runner-global-submit").focus(), 0);
 }
 
 function openUserByokModelRunnerDialog(enabled) {
@@ -2449,7 +2449,7 @@ function openUserByokModelRunnerDialog(enabled) {
     : "确认撤销授权";
   const dialog = $("admin-user-byok-model-runner-dialog");
   showUserActionDialog(dialog);
-  setTimeout(() => $("admin-user-byok-model-runner-reason").focus(), 0);
+  setTimeout(() => $("admin-user-byok-model-runner-submit").focus(), 0);
 }
 
 function openByokAccountActionsGlobalDialog(enabled) {
@@ -2466,7 +2466,7 @@ function openByokAccountActionsGlobalDialog(enabled) {
     : "确认关闭动作执行";
   const dialog = $("admin-byok-account-actions-global-dialog");
   if (!dialog.open) dialog.showModal();
-  setTimeout(() => $("admin-byok-account-actions-global-reason").focus(), 0);
+  setTimeout(() => $("admin-byok-account-actions-global-submit").focus(), 0);
 }
 
 function openUserByokAccountActionsDialog(enabled) {
@@ -2498,7 +2498,7 @@ function openUserByokAccountActionsDialog(enabled) {
     : "确认撤销动作执行授权";
   const dialog = $("admin-user-byok-account-actions-dialog");
   showUserActionDialog(dialog);
-  setTimeout(() => $("admin-user-byok-account-actions-reason").focus(), 0);
+  setTimeout(() => $("admin-user-byok-account-actions-submit").focus(), 0);
 }
 
 function openByokAutonomousAgentGlobalDialog(enabled) {
@@ -2515,7 +2515,7 @@ function openByokAutonomousAgentGlobalDialog(enabled) {
     : "确认关闭无人值守能力";
   const dialog = $("admin-byok-autonomous-agent-global-dialog");
   if (!dialog.open) dialog.showModal();
-  setTimeout(() => $("admin-byok-autonomous-agent-global-reason").focus(), 0);
+  setTimeout(() => $("admin-byok-autonomous-agent-global-submit").focus(), 0);
 }
 
 function openUserByokAutonomousAgentDialog(enabled) {
@@ -2549,7 +2549,7 @@ function openUserByokAutonomousAgentDialog(enabled) {
     : "确认撤销无人值守授权";
   const dialog = $("admin-user-byok-autonomous-agent-dialog");
   showUserActionDialog(dialog);
-  setTimeout(() => $("admin-user-byok-autonomous-agent-reason").focus(), 0);
+  setTimeout(() => $("admin-user-byok-autonomous-agent-submit").focus(), 0);
 }
 
 async function selectUserTab(tab) {
@@ -3255,7 +3255,7 @@ async function loadRawResponseDetail(record, button) {
 }
 
 function credentialsUnlocked() {
-  return ADMIN_STATE.unlockUntil > Date.now() && Boolean(ADMIN_STATE.unlockReason);
+  return ADMIN_STATE.unlockUntil > Date.now();
 }
 
 function renderCredentialsTab() {
@@ -3269,7 +3269,7 @@ function renderCredentialsTab() {
       "",
       credentialsUnlocked()
         ? `敏感凭据已临时解锁，最晚于 ${formatDate(ADMIN_STATE.unlockUntil)} 自动锁定。`
-        : "查看明文账号、手机号、密码和上游凭据前，必须重新验证管理员密码、身份验证器并填写理由。"
+        : "查看明文账号、手机号、密码和上游凭据前，需重新验证管理员密码与身份验证器。"
     )
   );
   const button = element(
@@ -3353,7 +3353,7 @@ async function viewUserCredentials(userId) {
   try {
     const data = await adminApi(ADMIN_ENDPOINTS.userCredentials(requestState.userId), {
       method: "POST",
-      body: JSON.stringify({ reason: ADMIN_STATE.unlockReason }),
+      body: JSON.stringify({}),
     });
     if (!isCurrentUserDetailRequest(requestState, { requireUnlocked: true })) return;
     const credentials = data.credentials || data.data?.credentials || data.data || data;
@@ -3520,13 +3520,14 @@ async function loadAudits(page = ADMIN_STATE.auditPage) {
         { label: "操作", render: (row) => auditActionCell(row.action) },
         { label: "目标用户", render: (row) => row.target_display_name || row.target_user_id || "无" },
         { label: "资源", render: (row) => primaryCell(row.resource_type || "无", row.resource_id ? `编号 ${row.resource_id}` : "") },
-        { label: "理由", render: (row) => row.reason || "未填写" },
         {
           label: "详细信息",
           render: (row) => {
             const details = document.createElement("details");
             details.appendChild(element("summary", "", "查看详细信息"));
-            const payload = row.details || {};
+            const payload = row.reason
+              ? { reason: row.reason, ...(row.details || {}) }
+              : (row.details || {});
             details.addEventListener("toggle", () => {
               if (details.open && !details.querySelector("pre")) {
                 details.appendChild(element("pre", "admin-data-block", safeJson(payload)));
@@ -4343,16 +4344,12 @@ $("admin-invite-policy-form").addEventListener("submit", (event) => {
   const button = $("admin-invite-policy-submit");
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingInvitePolicy;
-    const reason = $("admin-invite-policy-reason").value.trim();
     if (!pending || typeof pending.inviteRequired !== "boolean") {
       throw new AdminApiError("邀请码准入策略操作已经失效，请重新打开确认窗口");
     }
-    if (reason.length < 3) {
-      throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
-    }
     const data = await adminApi(ADMIN_ENDPOINTS.invitePolicy, {
       method: "POST",
-      body: JSON.stringify({ invite_required: pending.inviteRequired, reason }),
+      body: JSON.stringify({ invite_required: pending.inviteRequired }),
     });
     const updatedPolicy = data.policy || data.data?.policy || data.data || {};
     closeInvitePolicyDialog();
@@ -4431,14 +4428,12 @@ $("admin-user-status-form").addEventListener("submit", (event) => {
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingUserStatus;
     const requestState = captureUserDetailRequest("profile");
-    const reason = $("admin-user-status-reason").value.trim();
     if (!pending?.userId || !["active", "disabled"].includes(pending.status)) {
       throw new AdminApiError("用户状态操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userStatus(pending.userId), {
       method: "POST",
-      body: JSON.stringify({ status: pending.status, reason }),
+      body: JSON.stringify({ status: pending.status }),
     });
     const updated = data.user || data.data?.user || data.data || {};
     const revokedSessions = Number(data.revoked_sessions || data.data?.revoked_sessions || 0);
@@ -4472,7 +4467,6 @@ $("admin-user-media-quota-form").addEventListener("submit", (event) => {
     const pending = ADMIN_STATE.pendingUserMediaQuota;
     const requestState = captureUserDetailRequest("profile");
     const quotaMib = Number($("admin-user-media-quota-mib").value);
-    const reason = $("admin-user-media-quota-reason").value.trim();
     if (!pending?.userId) {
       throw new AdminApiError("媒体额度操作已经失效，请重新打开用户详情");
     }
@@ -4489,10 +4483,9 @@ $("admin-user-media-quota-form").addEventListener("submit", (event) => {
     if (pending.limitBytes > 0 && quotaBytes > pending.limitBytes) {
       throw new AdminInputError("新额度不能超过系统媒体总额度", $("admin-user-media-quota-mib"));
     }
-    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userMediaQuota(pending.userId), {
       method: "POST",
-      body: JSON.stringify({ quota_bytes: quotaBytes, reason }),
+      body: JSON.stringify({ quota_bytes: quotaBytes }),
     });
     const updated = data.user || data.data?.user || data.data || {};
     closeUserMediaQuotaDialog();
@@ -4518,13 +4511,11 @@ $("admin-user-login-form").addEventListener("submit", (event) => {
   const button = $("admin-user-login-submit");
   void withPending(button, async () => {
     const phone = $("admin-user-login-phone").value.trim();
-    const reason = $("admin-user-login-reason").value.trim();
     if (!phone) throw new AdminInputError("请输入手机号", $("admin-user-login-phone"));
     if (phone.length < 6) throw new AdminInputError("请输入完整手机号", $("admin-user-login-phone"));
-    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userLogin, {
       method: "POST",
-      body: JSON.stringify({ phone, reason }),
+      body: JSON.stringify({ phone }),
     });
     if (!data?.ok) throw new AdminApiError("服务未能建立用户会话");
     closeAdminUserLoginDialog();
@@ -4544,14 +4535,12 @@ $("admin-match-pool-online-list-form").addEventListener("submit", (event) => {
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingMatchPoolOnlineList;
     const requestState = captureUserDetailRequest("profile");
-    const reason = $("admin-match-pool-online-list-reason").value.trim();
     if (!pending?.userId || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("非匹配主动私信授权操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userMatchPoolOnlineList(pending.userId), {
       method: "POST",
-      body: JSON.stringify({ enabled: pending.enabled, reason }),
+      body: JSON.stringify({ enabled: pending.enabled }),
     });
     const updated = data.user || data.data?.user || data.data || {};
     closeMatchPoolOnlineListDialog();
@@ -4576,14 +4565,12 @@ $("admin-nearby-custom-city-form").addEventListener("submit", (event) => {
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingNearbyCustomCity;
     const requestState = captureUserDetailRequest("profile");
-    const reason = $("admin-nearby-custom-city-reason").value.trim();
     if (!pending?.userId || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("自定义城市筛选授权操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userNearbyCustomCity(pending.userId), {
       method: "POST",
-      body: JSON.stringify({ enabled: pending.enabled, reason }),
+      body: JSON.stringify({ enabled: pending.enabled }),
     });
     const updated = data.user || data.data?.user || data.data || {};
     closeNearbyCustomCityDialog();
@@ -4607,14 +4594,12 @@ $("admin-byok-model-runner-global-form").addEventListener("submit", (event) => {
   const button = $("admin-byok-model-runner-global-submit");
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingByokModelRunnerGlobal;
-    const reason = $("admin-byok-model-runner-global-reason").value.trim();
     if (!pending || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("BYOK 模型运行器全局开关操作已经失效，请重新打开确认窗口");
     }
-    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.byokModelRunner, {
       method: "POST",
-      body: JSON.stringify({ enabled: pending.enabled, reason }),
+      body: JSON.stringify({ enabled: pending.enabled }),
     });
     const updatedFeature = data.feature || data.data?.feature || data.data || {};
     const cancelledRuns = Number(data.cancelled_runs || data.data?.cancelled_runs || 0);
@@ -4655,14 +4640,12 @@ $("admin-byok-account-actions-global-form").addEventListener("submit", (event) =
   const button = $("admin-byok-account-actions-global-submit");
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingByokAccountActionsGlobal;
-    const reason = $("admin-byok-account-actions-global-reason").value.trim();
     if (!pending || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("模型账号动作执行全局开关操作已经失效，请重新打开确认窗口");
     }
-    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.byokAccountActions, {
       method: "POST",
-      body: JSON.stringify({ enabled: pending.enabled, reason }),
+      body: JSON.stringify({ enabled: pending.enabled }),
     });
     const updatedFeature = data.feature || data.data?.feature || data.data || {};
     const cancelledQueuedExecutions = Number(
@@ -4704,14 +4687,12 @@ $("admin-byok-autonomous-agent-global-form").addEventListener("submit", (event) 
   const button = $("admin-byok-autonomous-agent-global-submit");
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingByokAutonomousAgentGlobal;
-    const reason = $("admin-byok-autonomous-agent-global-reason").value.trim();
     if (!pending || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("无人值守运营 Agent 全局开关操作已经失效，请重新打开确认窗口");
     }
-    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.byokAutonomousAgent, {
       method: "POST",
-      body: JSON.stringify({ enabled: pending.enabled, reason }),
+      body: JSON.stringify({ enabled: pending.enabled }),
     });
     const updatedFeature = data.feature || data.data?.feature || data.data || {};
     const cancelledTasks = Number(
@@ -4751,14 +4732,12 @@ $("admin-user-byok-model-runner-form").addEventListener("submit", (event) => {
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingUserByokModelRunner;
     const requestState = captureUserDetailRequest("profile");
-    const reason = $("admin-user-byok-model-runner-reason").value.trim();
     if (!pending?.userId || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("BYOK 模型运行器授权操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userByokModelRunner(pending.userId), {
       method: "POST",
-      body: JSON.stringify({ enabled: pending.enabled, reason }),
+      body: JSON.stringify({ enabled: pending.enabled }),
     });
     const updated = data.user || data.data?.user || data.data || {};
     const cancelledRuns = Number(data.cancelled_runs || data.data?.cancelled_runs || 0);
@@ -4795,14 +4774,12 @@ $("admin-user-byok-account-actions-form").addEventListener("submit", (event) => 
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingUserByokAccountActions;
     const requestState = captureUserDetailRequest("profile");
-    const reason = $("admin-user-byok-account-actions-reason").value.trim();
     if (!pending?.userId || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("模型账号动作执行授权操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userByokAccountActions(pending.userId), {
       method: "POST",
-      body: JSON.stringify({ enabled: pending.enabled, reason }),
+      body: JSON.stringify({ enabled: pending.enabled }),
     });
     const updated = data.user || data.data?.user || data.data || {};
     const cancelledQueuedExecutions = Number(
@@ -4841,14 +4818,12 @@ $("admin-user-byok-autonomous-agent-form").addEventListener("submit", (event) =>
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingUserByokAutonomousAgent;
     const requestState = captureUserDetailRequest("profile");
-    const reason = $("admin-user-byok-autonomous-agent-reason").value.trim();
     if (!pending?.userId || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("无人值守运营 Agent 授权操作已经失效，请重新打开用户详情");
     }
-    if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的操作理由", button.form.elements.reason);
     const data = await adminApi(ADMIN_ENDPOINTS.userByokAutonomousAgent(pending.userId), {
       method: "POST",
-      body: JSON.stringify({ enabled: pending.enabled, reason }),
+      body: JSON.stringify({ enabled: pending.enabled }),
     });
     const updated = data.user || data.data?.user || data.data || {};
     const cancelledTasks = Number(
@@ -4997,19 +4972,17 @@ $("admin-unlock-form").addEventListener("submit", (event) => {
     try {
       const password = $("admin-unlock-password").value;
       const totpCode = $("admin-unlock-totp").value.trim();
-      const reason = $("admin-unlock-reason").value.trim();
       $("admin-unlock-message").textContent = "";
       if (!password) throw new AdminInputError("请输入管理员密码", $("admin-unlock-password"));
       if (!/^\d{6}$/.test(totpCode)) throw new AdminInputError("请输入六位身份验证器验证码", $("admin-unlock-totp"));
-      if (reason.length < 3) throw new AdminInputError("请填写至少三个字符的查看理由", $("admin-unlock-reason"));
       const pendingUserId = ADMIN_STATE.pendingCredentialUserId;
       const pendingRawResponse = ADMIN_STATE.pendingRawResponse;
       const data = await adminApi(ADMIN_ENDPOINTS.credentialUnlock, {
         method: "POST",
-        body: JSON.stringify({ password, totp_code: totpCode, reason }),
+        body: JSON.stringify({ password, totp_code: totpCode }),
       });
       const unlockedUntil = firstValue(data, ["unlocked_until", "expires_at"], firstValue(data?.data, ["unlocked_until", "expires_at"], ""));
-      setUnlockUntil(unlockedUntil, reason);
+      setUnlockUntil(unlockedUntil);
       closeUnlockDialog();
       toast("敏感访问已临时解锁", "success");
       if (ADMIN_STATE.selectedUserTab === "credentials") renderCredentialsTab();

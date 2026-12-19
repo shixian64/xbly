@@ -23,10 +23,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Mapping, NoReturn
+from typing import Annotated, Any, Literal, Mapping, NoReturn
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from sqlalchemy import func, or_, select, text as sql_text
 
@@ -198,24 +198,31 @@ class TotpConfirmBody(_StrictBody):
     code: str = Field(pattern=r"^[0-9]{6}$")
 
 
-class CredentialUnlockBody(_StrictBody):
+def _normalize_optional_reason(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("reason must be a string")
+    normalized = value.strip()
+    return normalized or None
+
+
+class _OptionalReasonBody(_StrictBody):
+    reason: str | None = Field(default=None, max_length=500)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def strip_reason(cls, value: Any) -> str | None:
+        return _normalize_optional_reason(value)
+
+
+class CredentialUnlockBody(_OptionalReasonBody):
     password: str = Field(min_length=1, max_length=1024)
     totp_code: str = Field(pattern=r"^[0-9]{6}$")
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
-class CredentialViewBody(_StrictBody):
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
+class CredentialViewBody(_OptionalReasonBody):
+    pass
 
 
 class InviteCreateBody(_StrictBody):
@@ -237,124 +244,59 @@ class InviteCreateBody(_StrictBody):
         return value
 
 
-class InvitePolicyBody(_StrictBody):
+class InvitePolicyBody(_OptionalReasonBody):
     invite_required: StrictBool
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
-class UserStatusBody(_StrictBody):
+class UserStatusBody(_OptionalReasonBody):
     status: Literal["active", "disabled"]
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
-class UserMediaQuotaBody(_StrictBody):
+class UserMediaQuotaBody(_OptionalReasonBody):
     quota_bytes: int = Field(ge=1, le=_SIGNED_BIGINT_MAX)
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
-class UserMatchPoolOnlineListBody(_StrictBody):
+class UserMatchPoolOnlineListBody(_OptionalReasonBody):
     enabled: StrictBool
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
-class UserNearbyCustomCityBody(_StrictBody):
+class UserNearbyCustomCityBody(_OptionalReasonBody):
     enabled: StrictBool
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
-class AdminUserLoginBody(_StrictBody):
+class AdminUserLoginBody(_OptionalReasonBody):
     phone: str = Field(min_length=6, max_length=32)
-    reason: str = Field(min_length=3, max_length=500)
 
-    @field_validator("phone", "reason", mode="before")
+    @field_validator("phone", mode="before")
     @classmethod
-    def strip_fields(cls, value: str) -> str:
+    def strip_phone(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("phone must be a string")
         return value.strip()
 
 
-class UserByokModelRunnerBody(_StrictBody):
+class UserByokModelRunnerBody(_OptionalReasonBody):
     enabled: StrictBool
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
-class SystemByokModelRunnerBody(_StrictBody):
+class SystemByokModelRunnerBody(_OptionalReasonBody):
     enabled: StrictBool
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
-class UserByokAccountActionsBody(_StrictBody):
+class UserByokAccountActionsBody(_OptionalReasonBody):
     enabled: StrictBool
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
-class SystemByokAccountActionsBody(_StrictBody):
+class SystemByokAccountActionsBody(_OptionalReasonBody):
     enabled: StrictBool
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
-class UserByokAutonomousAgentBody(_StrictBody):
+class UserByokAutonomousAgentBody(_OptionalReasonBody):
     enabled: StrictBool
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
-class SystemByokAutonomousAgentBody(_StrictBody):
+class SystemByokAutonomousAgentBody(_OptionalReasonBody):
     enabled: StrictBool
-    reason: str = Field(min_length=3, max_length=500)
-
-    @field_validator("reason", mode="before")
-    @classmethod
-    def strip_reason(cls, value: str) -> str:
-        return value.strip()
 
 
 class PasswordChangeBody(_StrictBody):
@@ -3731,7 +3673,7 @@ def set_user_byok_autonomous_agent(
 @router.post("/users/{user_id}/credentials")
 def view_user_credentials(
     user_id: uuid.UUID,
-    body: CredentialViewBody,
+    body: Annotated[CredentialViewBody, Body(default_factory=CredentialViewBody)],
     request: Request,
     context: AdminContext = Depends(_admin_context),
 ) -> dict[str, Any]:

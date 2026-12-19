@@ -598,19 +598,23 @@ class ByokManagementAndMigrationContractTests(unittest.TestCase):
             "admin-byok-model-runner-control",
             "admin-byok-model-runner-global-dialog",
             "admin-byok-model-runner-global-form",
-            "admin-byok-model-runner-global-reason",
             "admin-user-byok-model-runner-dialog",
             "admin-user-byok-model-runner-form",
-            "admin-user-byok-model-runner-reason",
             "admin-byok-account-actions-control",
             "admin-byok-account-actions-global-dialog",
             "admin-byok-account-actions-global-form",
-            "admin-byok-account-actions-global-reason",
             "admin-user-byok-account-actions-dialog",
             "admin-user-byok-account-actions-form",
-            "admin-user-byok-account-actions-reason",
         ):
             self.assertIn(f'id="{element_id}"', admin_html)
+
+        for removed_reason_id in (
+            "admin-byok-model-runner-global-reason",
+            "admin-user-byok-model-runner-reason",
+            "admin-byok-account-actions-global-reason",
+            "admin-user-byok-account-actions-reason",
+        ):
+            self.assertNotIn(f'id="{removed_reason_id}"', admin_html)
 
         self.assertIn("byokModelRunner:", admin_js)
         self.assertIn("userByokModelRunner:", admin_js)
@@ -650,17 +654,17 @@ class ByokManagementAndMigrationContractTests(unittest.TestCase):
 
         self.assertIn("ADMIN_ENDPOINTS.byokModelRunner", global_submit)
         self.assertIn(
-            "JSON.stringify({ enabled: pending.enabled, reason })", global_submit
+            "JSON.stringify({ enabled: pending.enabled })", global_submit
         )
         self.assertIn("ADMIN_ENDPOINTS.userByokModelRunner(pending.userId)", user_submit)
         self.assertIn(
-            "JSON.stringify({ enabled: pending.enabled, reason })", user_submit
+            "JSON.stringify({ enabled: pending.enabled })", user_submit
         )
         self.assertIn(
             "ADMIN_ENDPOINTS.byokAccountActions", account_actions_global_submit
         )
         self.assertIn(
-            "JSON.stringify({ enabled: pending.enabled, reason })",
+            "JSON.stringify({ enabled: pending.enabled })",
             account_actions_global_submit,
         )
         self.assertIn(
@@ -668,7 +672,7 @@ class ByokManagementAndMigrationContractTests(unittest.TestCase):
             account_actions_user_submit,
         )
         self.assertIn(
-            "JSON.stringify({ enabled: pending.enabled, reason })",
+            "JSON.stringify({ enabled: pending.enabled })",
             account_actions_user_submit,
         )
 
@@ -771,12 +775,15 @@ class ByokManagementAndMigrationContractTests(unittest.TestCase):
             "admin-byok-autonomous-agent-control",
             "admin-byok-autonomous-agent-global-dialog",
             "admin-byok-autonomous-agent-global-form",
-            "admin-byok-autonomous-agent-global-reason",
             "admin-user-byok-autonomous-agent-dialog",
             "admin-user-byok-autonomous-agent-form",
-            "admin-user-byok-autonomous-agent-reason",
         ):
             self.assertIn(f'id="{element_id}"', admin_html)
+        for removed_reason_id in (
+            "admin-byok-autonomous-agent-global-reason",
+            "admin-user-byok-autonomous-agent-reason",
+        ):
+            self.assertNotIn(f'id="{removed_reason_id}"', admin_html)
 
         self.assertIn("byokAutonomousAgent:", admin_js)
         self.assertIn("userByokAutonomousAgent:", admin_js)
@@ -804,13 +811,13 @@ class ByokManagementAndMigrationContractTests(unittest.TestCase):
         )[0]
         self.assertIn("ADMIN_ENDPOINTS.byokAutonomousAgent", global_submit)
         self.assertIn(
-            "JSON.stringify({ enabled: pending.enabled, reason })", global_submit
+            "JSON.stringify({ enabled: pending.enabled })", global_submit
         )
         self.assertIn(
             "ADMIN_ENDPOINTS.userByokAutonomousAgent(pending.userId)", user_submit
         )
         self.assertIn(
-            "JSON.stringify({ enabled: pending.enabled, reason })", user_submit
+            "JSON.stringify({ enabled: pending.enabled })", user_submit
         )
         for action, label in (
             (
