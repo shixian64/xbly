@@ -1969,6 +1969,67 @@ class SocialBffRoutingTests(unittest.TestCase):
         self.assertFalse(assist["retryable"])
         self.assertEqual(assist["state"], "not_found")
 
+    def test_moment_view_task_assist_continues_across_partial_batch_commit_and_concurrent_pv(
+        self,
+    ) -> None:
+        view_calls = []
+        progress = 78
+
+        def record_post_view(postid):
+            nonlocal progress
+            view_calls.append(postid)
+            count = len(view_calls)
+            if count == 2:
+                # Probe batch (1 repeat PV) advances 78 -> 79
+                progress = 79
+            elif count == 12:
+                # First 10-PV batch partially commits 8 PVs before poll (79 -> 87)
+                progress = 87
+            elif count == 22:
+                # Next 10-PV batch commits its 10 PVs plus 2 delayed/concurrent PVs (87 -> 99)
+                progress = 99
+            elif count == 23:
+                # Final 1-PV batch completes 99 -> 100
+                progress = 100
+            return ApiResult(False, 200, "", data=None, kind="empty")
+
+        def call(action, **_kwargs):
+            data = (
+                [
+                    {
+                        "id": "view-task",
+                        "name": "观看动态100条",
+                        "content": "匹配卡一张",
+                        "progress": progress,
+                        "num": 100,
+                        "available": "可领取" if progress >= 100 else "未完成",
+                    }
+                ]
+                if action == "createHotActivityList"
+                else []
+            )
+            return ApiResult(True, 200, "[]", data=data)
+
+        app = SimpleNamespace(
+            session=SimpleNamespace(uid="42"),
+            social=SimpleNamespace(record_post_view=record_post_view),
+            call=call,
+        )
+        with patch.object(bff_server.time, "sleep", return_value=None):
+            _, response = self._run_moment_view_post(
+                {"post_id": "123", "assist_task": True},
+                app=app,
+            )
+
+        assist = response[1]["task_assist"]
+        self.assertTrue(assist["task_found"])
+        self.assertTrue(assist["completed"])
+        self.assertFalse(assist["retryable"])
+        self.assertEqual(assist["state"], "completed")
+        self.assertEqual(assist["remaining_before"], 22)
+        self.assertEqual(assist["remaining_after"], 0)
+        self.assertEqual(assist["progress_delta"], 22)
+
     def test_friend_applications_scan_past_accepted_first_page(self) -> None:
         calls = []
         pages = {

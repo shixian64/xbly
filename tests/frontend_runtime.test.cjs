@@ -3488,3 +3488,212 @@ test("discovery nearby UI: custom popover dropdown toggles cleanly, syncs backin
   assert.equal(state.nearbyFilters.online.gender, "女");
   assert.equal(loadedTab, "online");
 });
+
+test("moments task assist: profile moments tracking, zero-queue retry recovery, cached visibility re-trigger, and tasks-page direct assist", async () => {
+  const app = fs.readFileSync(path.join(__dirname, "..", "bbw_web", "static", "app.js"), "utf8");
+  const scheduledTimers = [];
+  const apiCalls = [];
+  const toasts = [];
+  let clearedCacheKey = "";
+  let activatedRoute = null;
+
+  const profileCard = {
+    isConnected: true,
+    dataset: { postId: "8801", momentViewVisible: "1", momentViewQueuedEntries: "0" },
+    getBoundingClientRect: () => ({ top: 40, bottom: 260, left: 20, right: 320 }),
+    closest: (sel) => {
+      if (sel === "#profile-moment-feed") return profileFeed;
+      return null;
+    },
+  };
+  const profileDialog = {
+    open: true,
+    classList: { contains: () => true },
+    contains: (node) => node === profileFeed || node === profileCard,
+    querySelectorAll: (sel) =>
+      sel === "#profile-moment-feed"
+        ? [profileFeed]
+        : sel === "[data-post-card][data-post-id]"
+        ? [profileCard]
+        : [],
+  };
+  const profileFeed = {
+    matches: (sel) => String(sel).includes("#profile-moment-feed"),
+    closest: (sel) => (sel === "[hidden]" ? null : sel === "dialog" ? profileDialog : null),
+    querySelectorAll: (sel) => (sel === "[data-post-card][data-post-id]" ? [profileCard] : []),
+  };
+  const rootEl = {
+    matches: () => false,
+    contains: () => false,
+    querySelectorAll: () => [],
+  };
+
+  let viewAttempt = 0;
+  const state = {
+    route: "nearby",
+    momentsTab: "推荐",
+    momentViewObserver: null,
+    momentViewRetryTimers: new Set(),
+    momentViewScanScheduled: false,
+    momentViewTaskAssistState: "idle",
+    momentViewTaskAssistSeq: 0,
+    momentViewTaskAssistRetries: 2,
+    sessionGeneration: 1,
+  };
+
+  const context = {
+    S: state,
+    MOMENT_VIEW_TASK_ASSIST_MAX_RETRIES: 5,
+    URLSearchParams,
+    document: { hidden: false, documentElement: { clientHeight: 800, clientWidth: 400 } },
+    window: { innerHeight: 800, innerWidth: 400 },
+    $: (id) => (id === "profile-dialog" ? profileDialog : null),
+    root: () => rootEl,
+    esc: (v) => String(v ?? ""),
+    itemsOf: (d) => (Array.isArray(d?.items) ? d.items : []),
+    suspendMomentVideos: () => {},
+    clearViewCacheKey: (k) => {
+      clearedCacheKey = k;
+    },
+    toast: (msg, kind) => {
+      toasts.push({ msg, kind });
+    },
+    go: () => {},
+    activateRoute: async (id, opts) => {
+      activatedRoute = { id, opts };
+    },
+    setTimeout: (cb, ms) => {
+      const token = { cb, ms };
+      scheduledTimers.push(token);
+      return token;
+    },
+    clearTimeout: () => {},
+    console: { info: () => {} },
+    api: async (url, opts = {}) => {
+      apiCalls.push({ url, opts });
+      if (url.startsWith("/api/moments/posts?")) {
+        return { ok: true, data: { ok: true, items: [{ id: "9902" }] } };
+      }
+      if (url === "/api/moments/view") {
+        viewAttempt += 1;
+        const body = JSON.parse(opts.body || "{}");
+        if (viewAttempt === 1) {
+          return {
+            ok: true,
+            data: {
+              ok: true,
+              task_assist: {
+                checked: true,
+                task_found: true,
+                completed: false,
+                retryable: true,
+                progress_delta: 45,
+                state: "partial",
+              },
+            },
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            task_assist: {
+              checked: true,
+              task_found: true,
+              completed: true,
+              retryable: false,
+              progress_delta: 55,
+              state: "completed",
+               post_id: body.post_id,
+            },
+          },
+        };
+      }
+      throw new Error(`unexpected url ${url}`);
+    },
+  };
+
+  vm.createContext(context);
+  vm.runInContext(
+    [
+      fn(app, "validMomentTrackPostId"),
+      fn(app, "momentCardInTrackableFeed"),
+      fn(app, "trackableMomentCards"),
+      fn(app, "ensureMomentViewTaskAssistQueued"),
+      fn(app, "momentCardIsVisible"),
+      fn(app, "retryMomentViewReport"),
+      fn(app, "retryMomentViewTaskAssist"),
+      fn(app, "queuedMomentViewEntries"),
+      fn(app, "drainMomentViewReports"),
+      fn(app, "drainQueuedMomentViews"),
+      fn(app, "updateMomentCardVisibility"),
+      fn(app, "reportMomentView"),
+      fn(app, "isBrowseMomentsTaskTitle"),
+      fn(app, "taskCard"),
+      fn(app, "resolveAssistableMomentPostId"),
+      fn(app, "completeMomentViewTaskFromTasksPage"),
+    ].join("\n"),
+    context
+  );
+
+  // 1. Even on S.route === "nearby" with an already-visible card (momentViewVisible === "1", queued === "0"),
+  //    updateMomentCardVisibility queues task assist inside #profile-moment-feed.
+  assert.equal(context.momentCardIsVisible(profileCard), true);
+  context.updateMomentCardVisibility(profileCard, true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(apiCalls.length, 1);
+  assert.deepEqual(JSON.parse(apiCalls[0].opts.body), { post_id: "8801", assist_task: true });
+  // progress_delta > 0 reset prior retry count (2 -> 0) before scheduling retry attempt #1
+  assert.equal(state.momentViewTaskAssistRetries, 1);
+  assert.equal(scheduledTimers.length, 1);
+  assert.equal(profileCard.dataset.momentViewQueuedEntries, "0");
+
+  // 2. Firing the retry timer recovers even when queuedEntries === 0 and finishes completion
+  scheduledTimers.shift().cb();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(apiCalls.length, 2);
+  assert.deepEqual(JSON.parse(apiCalls[1].opts.body), { post_id: "8801", assist_task: true });
+  assert.equal(state.momentViewTaskAssistState, "done");
+  assert.equal(state.momentViewTaskAssistRetries, 0);
+  assert.equal(clearedCacheKey, "tasks");
+  assert.equal(toasts.some((t) => t.msg.includes("已完成浏览动态任务")), true);
+
+  // 3. taskCard renders reward and shows "刷动态完成" only on uncompleted browse-moments tasks
+  const browseCardHtml = context.taskCard({
+    id: "t-view",
+    title: "观看动态100条",
+    progress: 0,
+    total: 100,
+    progress_text: "0/100",
+    status_text: "未完成",
+    reward: "匹配卡一张",
+    is_claimed: false,
+    can_receive: false,
+  });
+  assert.match(browseCardHtml, /奖励 匹配卡一张/);
+  assert.match(browseCardHtml, /data-action="assist-moment-task"/);
+
+  const chatCardHtml = context.taskCard({
+    id: "t-chat",
+    title: "聊天30句",
+    progress: 0,
+    total: 30,
+    progress_text: "0/30",
+    status_text: "未完成",
+    reward: "匹配卡一张",
+    is_claimed: false,
+    can_receive: false,
+  });
+  assert.match(chatCardHtml, /奖励 匹配卡一张/);
+  assert.doesNotMatch(chatCardHtml, /data-action="assist-moment-task"/);
+
+  // 4. Direct completion from Tasks page resolves post ID and triggers /api/moments/view assist
+  await context.completeMomentViewTaskFromTasksPage();
+  assert.equal(apiCalls.some((c) => c.url.startsWith("/api/moments/posts?")), true);
+  assert.equal(
+    apiCalls.some((c) => c.url === "/api/moments/view" && c.opts.body.includes('"post_id":"9902"')),
+    true
+  );
+  assert.equal(activatedRoute?.id, "tasks");
+  assert.equal(activatedRoute?.opts?.force, true);
+});

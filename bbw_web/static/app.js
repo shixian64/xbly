@@ -157,7 +157,7 @@ const MOMENT_VIDEO_FRAME_CHECK_MS = 2500;
 const MOMENT_VIDEO_INITIAL_FRAME_WAIT_MS = 15000;
 const MOMENT_VIDEO_COMPAT_TIMEOUT_MS = 32 * 60 * 1000;
 const MOMENT_VIDEO_COMPAT_POLL_DELAYS_MS = [2000, 3000, 5000];
-const MOMENT_VIEW_TASK_ASSIST_MAX_RETRIES = 2;
+const MOMENT_VIEW_TASK_ASSIST_MAX_RETRIES = 5;
 const MOMENT_IMAGE_RETRY_DELAYS_MS = [900, 2200];
 const MOMENT_CONTENT_COLLAPSE_CHARS = 180;
 const MOMENT_CONTENT_COLLAPSE_LINES = 6;
@@ -5964,8 +5964,8 @@ async function activateRoute(id, { force = false } = {}) {
   if (previousDomKey && (previousDomKey !== cacheKey || force)) {
     suspendMomentVideos(root(), { cancelCompat: true });
   }
-  if (previousDomKey) rememberRouteDomSnapshot(previousDomKey);
   disconnectMomentViewTracking();
+  if (previousDomKey) rememberRouteDomSnapshot(previousDomKey);
   if (S.routeController) S.routeController.abort();
   const controller = new AbortController();
   const seq = ++S.routeSeq;
@@ -8616,16 +8616,77 @@ function disconnectMomentViewTracking() {
   root()
     ?.querySelectorAll?.("[data-post-card][data-post-id]")
     .forEach(resetMomentCardViewTracking);
+  $("profile-dialog")
+    ?.querySelectorAll?.("[data-post-card][data-post-id]")
+    .forEach(resetMomentCardViewTracking);
+}
+
+function validMomentTrackPostId(rawPostId) {
+  const postId = String(rawPostId || "").trim();
+  return Boolean(postId && postId !== "0" && (/^\d{1,32}$/.test(postId) || /^pst_[0-9a-f]{32}$/.test(postId)));
+}
+
+function momentCardInTrackableFeed(card) {
+  if (!card?.isConnected) return false;
+  const profileFeed = card.closest?.("#profile-moment-feed");
+  if (profileFeed) {
+    if (profileFeed.closest?.("[hidden]")) return false;
+    const dialog = profileFeed.closest?.("dialog");
+    return !dialog || Boolean(dialog.open || dialog.classList?.contains?.("is-open"));
+  }
+  return S.route === "moments" && S.momentsTab !== "我的" && Boolean(card.closest?.("#moment-feed"));
+}
+
+function trackableMomentCards(container = root()) {
+  const feeds = [];
+  const scope = container || root();
+  if (scope?.matches?.("#moment-feed, #profile-moment-feed")) {
+    feeds.push(scope);
+  } else if (scope?.querySelectorAll) {
+    feeds.push(...scope.querySelectorAll("#moment-feed, #profile-moment-feed"));
+  }
+  const profileDialog = typeof $ === "function" ? $("profile-dialog") : null;
+  if (
+    profileDialog &&
+    (profileDialog.open || profileDialog.classList?.contains?.("is-open")) &&
+    scope !== profileDialog &&
+    !scope?.contains?.(profileDialog) &&
+    !profileDialog.contains?.(scope)
+  ) {
+    feeds.push(...(profileDialog.querySelectorAll?.("#profile-moment-feed") || []));
+  }
+  const cards = [];
+  const seen = new Set();
+  feeds.forEach((feed) => {
+    feed?.querySelectorAll?.("[data-post-card][data-post-id]").forEach((card) => {
+      if (!seen.has(card)) {
+        seen.add(card);
+        cards.push(card);
+      }
+    });
+  });
+  return cards;
+}
+
+function ensureMomentViewTaskAssistQueued(container = root()) {
+  if (S.momentViewTaskAssistState !== "idle" || document.hidden) return false;
+  const cards = trackableMomentCards(container).filter(
+    (card) => momentCardInTrackableFeed(card) && validMomentTrackPostId(card?.dataset.postId)
+  );
+  if (!cards.length) return false;
+  if (cards.some((card) => card.dataset.momentViewState === "pending" || queuedMomentViewEntries(card) > 0)) {
+    cards.forEach(drainMomentViewReports);
+    return true;
+  }
+  const target = cards.find((card) => momentCardIsVisible(card)) || cards[0];
+  if (!target) return false;
+  target.dataset.momentViewQueuedEntries = "1";
+  drainMomentViewReports(target);
+  return true;
 }
 
 function momentCardIsVisible(card) {
-  if (
-    !card?.isConnected ||
-    document.hidden ||
-    S.route !== "moments" ||
-    S.momentsTab === "我的" ||
-    !card.closest("#moment-feed")
-  ) {
+  if (!card?.isConnected || document.hidden || !momentCardInTrackableFeed(card)) {
     return false;
   }
   const rect = card.getBoundingClientRect();
@@ -8668,6 +8729,7 @@ function retryMomentViewTaskAssist(assistToken) {
       return;
     }
     drainQueuedMomentViews();
+    ensureMomentViewTaskAssistQueued();
   }, 1500 * attempt);
   S.momentViewRetryTimers.add(timer);
 }
@@ -8683,8 +8745,7 @@ function drainMomentViewReports(card) {
 }
 
 function drainQueuedMomentViews(container = root()) {
-  const feed = container?.matches?.("#moment-feed") ? container : container?.querySelector?.("#moment-feed");
-  feed?.querySelectorAll?.("[data-post-card][data-post-id]").forEach(drainMomentViewReports);
+  trackableMomentCards(container).forEach(drainMomentViewReports);
 }
 
 function updateMomentCardVisibility(card, visible) {
@@ -8696,21 +8757,28 @@ function updateMomentCardVisibility(card, visible) {
     return;
   }
   card.dataset.momentViewVisible = "1";
-  if (wasVisible) return;
+  if (wasVisible) {
+    if (
+      S.momentViewTaskAssistState === "idle" &&
+      card.dataset.momentViewState !== "pending" &&
+      queuedMomentViewEntries(card) <= 0
+    ) {
+      card.dataset.momentViewQueuedEntries = "1";
+      drainMomentViewReports(card);
+    }
+    return;
+  }
   card.dataset.momentViewQueuedEntries = String(queuedMomentViewEntries(card) + 1);
   drainMomentViewReports(card);
 }
 
 async function reportMomentView(card) {
   const postId = String(card?.dataset.postId || "").trim();
-  const validPostId = /^\d{1,32}$/.test(postId) || /^pst_[0-9a-f]{32}$/.test(postId);
+  const validPostId = validMomentTrackPostId(postId);
   if (
     !validPostId ||
-    postId === "0" ||
     !card?.isConnected ||
-    S.route !== "moments" ||
-    S.momentsTab === "我的" ||
-    !card.closest("#moment-feed") ||
+    !momentCardInTrackableFeed(card) ||
     queuedMomentViewEntries(card) <= 0
   ) {
     return;
@@ -8746,7 +8814,9 @@ async function reportMomentView(card) {
       (!taskAssist || taskAssist.retryable === true || taskAssist.checked === false);
     if (assistTask && assistToken === S.momentViewTaskAssistSeq) {
       S.momentViewTaskAssistState = assistRetryable ? "idle" : "done";
-      if (!assistRetryable) S.momentViewTaskAssistRetries = 0;
+      if (!assistRetryable || Number(taskAssist?.progress_delta || 0) > 0) {
+        S.momentViewTaskAssistRetries = 0;
+      }
       if (taskAssist?.task_found && taskAssist?.completed) {
         toast("已完成浏览动态任务，可前往任务页领取奖励", "success", 4200);
       }
@@ -8784,8 +8854,7 @@ async function reportMomentView(card) {
 
 function scanVisibleMomentCards(container = root(), { force = false } = {}) {
   if (S.momentViewObserver && !force) return;
-  const feed = container?.matches?.("#moment-feed") ? container : container?.querySelector?.("#moment-feed");
-  feed?.querySelectorAll?.("[data-post-card][data-post-id]").forEach((card) => {
+  trackableMomentCards(container).forEach((card) => {
     updateMomentCardVisibility(card, momentCardIsVisible(card));
   });
 }
@@ -8867,14 +8936,20 @@ function observeMomentLoadMore(container = root()) {
 
 function observeMomentCards(container = root()) {
   hydrateMomentMediaItems(container);
-  if (S.route !== "moments") {
-    disconnectMomentViewTracking();
-    return;
-  }
-  if (S.momentsTab === "我的") {
-    if (S.momentViewObserver) S.momentViewObserver.disconnect();
-    S.momentViewObserver = null;
-    observeMomentLoadMore(container);
+  const hasProfileMoments = Boolean(
+    container?.matches?.("#profile-moments, #profile-moment-feed") ||
+      container?.closest?.("#profile-moments, #profile-dialog") ||
+      container?.querySelector?.("#profile-moment-feed")
+  );
+  const canObserveMainFeed = S.route === "moments" && S.momentsTab !== "我的";
+  if (!canObserveMainFeed && !hasProfileMoments) {
+    if (S.route !== "moments") {
+      disconnectMomentViewTracking();
+    } else {
+      if (S.momentViewObserver) S.momentViewObserver.disconnect();
+      S.momentViewObserver = null;
+      observeMomentLoadMore(container);
+    }
     return;
   }
   if (!S.momentViewObserver && typeof IntersectionObserver !== "undefined") {
@@ -8887,12 +8962,14 @@ function observeMomentCards(container = root()) {
       { threshold: 0.01 }
     );
   }
-  const feed = container?.matches?.("#moment-feed") ? container : container?.querySelector?.("#moment-feed");
-  feed?.querySelectorAll?.("[data-post-card][data-post-id]").forEach((card) => {
+  trackableMomentCards(container).forEach((card) => {
     S.momentViewObserver?.observe(card);
   });
   scanVisibleMomentCards(container, { force: true });
-  observeMomentLoadMore(container);
+  ensureMomentViewTaskAssistQueued(container);
+  if (S.route === "moments" && !hasProfileMoments) {
+    observeMomentLoadMore(container);
+  }
 }
 
 function clearRelationshipCache(tabs = SOCIAL_TABS) {
@@ -9221,9 +9298,14 @@ function bottleCard(item) {
   </article>`;
 }
 
+function isBrowseMomentsTaskTitle(title) {
+  return /(观看|浏览).*(动态|帖子)|(动态|帖子).*(观看|浏览)/.test(String(title || ""));
+}
+
 function taskCard(item) {
   const task = item && typeof item === "object" ? item : {};
   const id = String(task.id || task.task_id || "");
+  const titleText = String(task.title || task.name || "成长任务");
   const statusText = String(task.status_text || "");
   const claimedByStatus = /(已领取|已领|完成领取|领取成功|claimed|received)/i.test(statusText);
   const done = task.is_claimed === true || claimedByStatus;
@@ -9231,6 +9313,7 @@ function taskCard(item) {
   const total = Number(task.total);
   const completedByProgress = Number.isFinite(progress) && Number.isFinite(total) && total > 0 && progress >= total;
   const canReceive = !done && (Boolean(task.can_receive) || completedByProgress);
+  const canAssistMoments = !done && !canReceive && isBrowseMomentsTaskTitle(titleText);
   const displayStatus = done ? "已领取" : canReceive ? "已完成，待领取" : statusText || "进行中";
   // 服务端偶尔会在已领取任务上返回重置后的 0/N 进度；领取状态更权威，避免并排展示矛盾信息。
   const meta = [
@@ -9240,12 +9323,61 @@ function taskCard(item) {
   ]
     .filter(Boolean)
     .join(" · ");
-  return `<article class="task-card${done ? " done" : ""}"><div class="card-copy"><strong>${esc(task.title || task.name || "成长任务")}</strong><span>${esc(
+  const assistButton = canAssistMoments
+    ? `<button type="button" class="btn soft small" data-action="assist-moment-task" data-id="${esc(id)}">刷动态完成</button>`
+    : "";
+  return `<article class="task-card${done ? " done" : ""}"><div class="card-copy"><strong>${esc(titleText)}</strong><span>${esc(
       meta || "完成后领取奖励"
     )}</span></div>
-    <div class="card-actions"><button type="button" class="btn ${canReceive ? "primary" : "secondary"} small" data-action="receive-task" data-id="${esc(
+    <div class="card-actions">${assistButton}<button type="button" class="btn ${canReceive ? "primary" : "secondary"} small" data-action="receive-task" data-id="${esc(
     id
   )}" ${!id || done || !canReceive ? "disabled" : ""}>${done ? "已领取" : canReceive ? "领取奖励" : "未完成"}</button></div></article>`;
+}
+
+async function resolveAssistableMomentPostId() {
+  for (const tab of ["推荐", "最新"]) {
+    const params = new URLSearchParams({ tab, cursor: "1" });
+    const res = await api(`/api/moments/posts?${params.toString()}`);
+    const candidate = itemsOf(res?.data).find((post) => validMomentTrackPostId(post?.id));
+    if (candidate) return String(candidate.id).trim();
+  }
+  return "";
+}
+
+async function completeMomentViewTaskFromTasksPage() {
+  const postId = await resolveAssistableMomentPostId();
+  if (!postId) {
+    go("moments");
+    return;
+  }
+  let completed = false;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const result = await api("/api/moments/view", {
+      method: "POST",
+      body: JSON.stringify({ post_id: postId, assist_task: true }),
+      timeout: 90000,
+    });
+    if (!result.ok || !result.data?.ok) {
+      throw new Error(result.data?.error?.message || result.data?.error || "浏览动态任务推进失败");
+    }
+    const assist = result.data?.task_assist;
+    if (assist?.completed) {
+      completed = true;
+      break;
+    }
+    if (!assist?.retryable || (attempt > 0 && Number(assist?.progress_delta || 0) <= 0)) {
+      break;
+    }
+  }
+  clearViewCacheKey("tasks");
+  S.momentViewTaskAssistState = completed ? "done" : "idle";
+  if (completed) {
+    S.momentViewTaskAssistRetries = 0;
+    toast("已完成浏览动态任务，现在可以领取奖励", "success", 4200);
+  } else {
+    toast("已同步最新浏览动态进度", "info", 3200);
+  }
+  await activateRoute("tasks", { force: true });
 }
 
 function applyTaskClaimSuccess(button, data) {
@@ -22154,6 +22286,7 @@ async function toggleProfileMoments(button) {
   const uid = String(button.dataset.uid || "").trim();
   if (!section || !uid) return;
   if (section.dataset.loaded === "1" && !section.hidden) {
+    section.querySelectorAll("[data-post-card][data-post-id]").forEach(resetMomentCardViewTracking);
     section.hidden = true;
     button.textContent = "查看动态";
     button.setAttribute("aria-expanded", "false");
@@ -22163,6 +22296,7 @@ async function toggleProfileMoments(button) {
   button.textContent = "收起动态";
   button.setAttribute("aria-expanded", "true");
   if (section.dataset.loaded === "1") {
+    observeMomentCards(section);
     section.scrollIntoView({ behavior: "smooth", block: "nearest" });
     return;
   }
@@ -22174,7 +22308,7 @@ async function toggleProfileMoments(button) {
     if (!button.isConnected || section.dataset.uid !== uid) return;
     section.innerHTML = profileMomentsHtml(requireProfileMomentsEnvelope(data, uid), uid, button.dataset.name || "");
     section.dataset.loaded = "1";
-    hydrateMomentMediaItems(section);
+    observeMomentCards(section);
     section.scrollIntoView({ behavior: "smooth", block: "nearest" });
   } catch (error) {
     if (!button.isConnected || section.dataset.uid !== uid) return;
@@ -22204,7 +22338,7 @@ async function loadMoreProfileMoments(button) {
     return;
   }
   feed.insertAdjacentHTML("beforeend", posts.map(profileMomentCard).join(""));
-  hydrateMomentMediaItems(feed);
+  observeMomentCards(feed);
   button.dataset.page = String(data?.next_page || Number(page) + 1);
 }
 
@@ -22215,6 +22349,7 @@ function closeProfileDialog() {
   const dialog = $("profile-dialog");
   if (!dialog) return;
   suspendMomentVideos(dialog, { cancelCompat: true });
+  dialog.querySelectorAll("[data-post-card][data-post-id]").forEach(resetMomentCardViewTracking);
   if (typeof dialog.close === "function" && dialog.open) dialog.close();
   dialog.classList.remove("is-open");
 }
@@ -22225,6 +22360,10 @@ async function openProfile(uid, { chatOrigin = "" } = {}) {
   const dialog = $("profile-dialog");
   const body = $("profile-dialog-body");
   if (!dialog || !body) return;
+  if (!body.dataset.momentScrollBound) {
+    body.dataset.momentScrollBound = "1";
+    body.addEventListener("scroll", () => scheduleMomentViewScan(dialog), { passive: true });
+  }
   if (S.profileController) S.profileController.abort();
   const controller = new AbortController();
   const seq = ++S.profileSeq;
@@ -25657,6 +25796,9 @@ async function handleAction(action, button) {
   if (VOICE_MATCH_ENABLED && action === "voice-call-reject") return hangupVoiceCall("已拒绝语音来电");
   if (VOICE_MATCH_ENABLED && action === "voice-call-hangup") return hangupVoiceCall();
   if (VOICE_MATCH_ENABLED && action === "voice-call-mute") return toggleVoiceCallMute();
+  if (action === "assist-moment-task") {
+    return completeMomentViewTaskFromTasksPage();
+  }
   if (action === "receive-task") {
     const id = button.dataset.id;
     if (!id) throw new Error("缺少任务编号");

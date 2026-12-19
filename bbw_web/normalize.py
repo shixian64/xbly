@@ -2444,6 +2444,11 @@ def normalize_task(item: Any) -> Optional[Dict[str, Any]]:
         status_text = "可领取"
     else:
         status_text = available or ("未完成" if explicitly_blocked else "进行中")
+    reward = str(_first(item, ["reward", "prize", "gift", "card"], "")).strip()
+    if not reward:
+        raw_content = str(item.get("content") or "").strip()
+        if raw_content and raw_content != title:
+            reward = raw_content
     return {
         "id": tid,
         "title": title,
@@ -2453,7 +2458,7 @@ def normalize_task(item: Any) -> Optional[Dict[str, Any]]:
         "status_text": status_text,
         "is_claimed": is_claimed,
         "can_receive": can_receive,
-        "reward": str(_first(item, ["reward", "prize", "gift", "card"], "")),
+        "reward": reward,
     }
 
 

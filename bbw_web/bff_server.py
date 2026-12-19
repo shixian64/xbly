@@ -923,7 +923,7 @@ def _moment_view_progress_change(
         if task_id not in after:
             return "unknown"
         delta = before[task_id] - after[task_id]
-        if delta < 0 or delta > expected_events:
+        if delta < 0:
             return "unknown"
         deltas.append(delta)
     return "advanced" if any(delta > 0 for delta in deltas) else "unchanged"
@@ -1133,8 +1133,16 @@ def _assist_moment_view_task(
         payload.update(completed=True, state="already_complete", remaining_after=0)
         return payload
 
-    repeat_budget = min(remaining_before, MOMENT_VIEW_TASK_MAX_REPEAT_EVENTS)
-    payload["capped"] = remaining_before > repeat_budget
+    capped = remaining_before > MOMENT_VIEW_TASK_MAX_REPEAT_EVENTS
+    repeat_budget = (
+        MOMENT_VIEW_TASK_MAX_REPEAT_EVENTS
+        if capped
+        else min(
+            MOMENT_VIEW_TASK_MAX_REPEAT_EVENTS,
+            remaining_before + MOMENT_VIEW_TASK_BATCH_SIZE * 2,
+        )
+    )
+    payload["capped"] = capped
     current_snapshot = snapshot
     current_remaining = remaining_before
     remaining_budget = repeat_budget
@@ -1202,9 +1210,6 @@ def _assist_moment_view_task(
         current_snapshot = next_snapshot
         current_remaining = next_remaining
         first_batch = False
-        if current_remaining > 0 and progressed < successful:
-            payload.update(state="verification_pending", retryable=True)
-            break
         if successful < attempted or attempted < chunk_count:
             payload.update(state="partial", retryable=True)
             break

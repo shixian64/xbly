@@ -275,6 +275,27 @@ class NormalizerContractTests(unittest.TestCase):
         self.assertTrue(stale_claimed["is_claimed"])
         self.assertFalse(stale_claimed["can_receive"])
 
+        upstream_content_reward = normalize_task(
+            {
+                "id": "6",
+                "name": "观看动态100条",
+                "content": "匹配卡一张",
+                "available": "未完成",
+                "progress": 0,
+                "num": 100,
+            }
+        )
+        self.assertIsNotNone(upstream_content_reward)
+        self.assertEqual(upstream_content_reward["title"], "观看动态100条")
+        self.assertEqual(upstream_content_reward["reward"], "匹配卡一张")
+
+        content_only_title = normalize_task(
+            {"id": "7", "content": "匹配3次", "available": "未完成", "progress": 1, "num": 3}
+        )
+        self.assertIsNotNone(content_only_title)
+        self.assertEqual(content_only_title["title"], "匹配3次")
+        self.assertEqual(content_only_title["reward"], "")
+
     def test_entity_lists_keep_domain_fields(self) -> None:
         slide = normalize_slides(
             {"slides": [{"id": "s1", "title": "活动", "image": "banner.jpg", "url": "/event"}]}
