@@ -17,6 +17,10 @@
 }
 
 :8000 {
+	# Compress public text assets before the private hop, not only at the
+	# edge. Keep session/API responses and media streams off this path.
+	encode /static/* zstd gzip
+
 	@internal path /internal/*
 	handle @internal {
 		respond 404
@@ -32,7 +36,8 @@
 		lb_try_interval 250ms
 		fail_duration 5s
 		max_fails 1
-		unhealthy_status 5xx
+		# A provider failure is not a failed app slot. In single-slot mode
+		# counting API 502/503 responses would stall every route for 5s.
 
 		health_uri /readyz
 		health_interval 1s

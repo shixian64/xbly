@@ -6,7 +6,7 @@ import contextvars
 import sys
 import time
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any, Callable, Iterable, Iterator, TypeVar
 
 
 _SHARED_ATTR = "_bbw_request_metrics_contextvar"
@@ -71,3 +71,29 @@ def snapshot_request_metrics(state: dict[str, Any] | None = None) -> dict[str, A
         "upstream_ms": round(float(target.get("upstream_ms", 0.0)), 2),
         "upstream_calls": int(target.get("upstream_calls", 0)),
     }
+
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def measured_pool_map(pool: Any, function: Callable[[_T], _R], values: Iterable[_T]) -> list[_R]:
+    """Collect child metrics without sharing a mutable ContextVar across workers.
+
+    Count actual calls (not short circuits), but cap elapsed time at wall time
+    for parallel work. Only use with synchronous maps joined by this request.
+    """
+    parent = _REQUEST_METRICS.get()
+    if parent is None or parent.get("upstream_depth"):
+        return list(pool.map(function, values))
+
+    def measured(value: _T) -> tuple[_R, dict[str, Any]]:
+        with request_telemetry_scope() as child:
+            return function(value), child
+
+    started = time.monotonic()
+    results = list(pool.map(measured, values))
+    wall_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+    parent["upstream_calls"] += sum(state["upstream_calls"] for _, state in results)
+    parent["upstream_ms"] += min(wall_ms, sum(state["upstream_ms"] for _, state in results))
+    return [value for value, _ in results]

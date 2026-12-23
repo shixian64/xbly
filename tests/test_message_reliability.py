@@ -152,6 +152,7 @@ class BrowserReadReliabilityTests(unittest.TestCase):
             "conversationReadReportTimers: new Map(), "
             "conversationReadReportVersions: new Map(), readConversationPeers: new Map([['9', 1]]), "
             "conversations: [{peer: '9', unread_count: 0}]};\n"
+            "function conversationReadSnapshot(peer) { return {peer}; }\n"
             "function reportConversationRead() { return Promise.resolve(false); }\n"
             "function conversationPeer(item) { return item.peer; }\n"
             "function conversationUnreadCount(item) { return Number(item.unread_count || 0); }\n"
@@ -179,6 +180,8 @@ class BrowserReadReliabilityTests(unittest.TestCase):
             "async function reportConversationsRead", 1
         )[1].split("function isVisibleActiveConversation", 1)[0]
         script = (
+            "const S = {conversations: [{peer: '9'}], readConversationSequences: new Map([['9', 7]])};\n"
+            "function conversationPeer(item) { return item.peer; }\n"
             "async function runCrossTabOperation() { return null; }\n"
             "function archiveHash(value) { return value; }\n"
             + batch_report
@@ -208,7 +211,9 @@ class BrowserReadReliabilityTests(unittest.TestCase):
             "imMessages: [{id: 'old', peer: '9', type: 'mine', timestamp: 1000, peerRead: false}, "
             "{id: 'new', peer: '9', type: 'mine', timestamp: 2000, peerRead: false}]};\n"
             "const document = {hidden: false, hasFocus: () => true, modalOpen: false, "
+            "getElementById: () => document.log, log: {isConnected: true, clientHeight: 360}, "
             "querySelector: () => document.modalOpen ? {} : null};\n"
+            "function chatLogShouldFollowBottom() { return true; }\n"
             "function timEventRows(event) { return event.data; }\n"
             "function timMessageReadTimestamp() { return 0; }\n"
             "function timMessagePeer(item) { return item.peer; }\n"
@@ -217,6 +222,9 @@ class BrowserReadReliabilityTests(unittest.TestCase):
             "function refreshChatLog() {}\n"
             + visibility + receipt_handler
             + "if (!isVisibleActiveConversation('9')) throw new Error('visible chat not recognized');\n"
+            + "document.log.clientHeight = 0; if (isVisibleActiveConversation('9')) throw new Error('hidden pane marked visible');\n"
+            + "document.log.clientHeight = 360; document.log.isConnected = false; if (isVisibleActiveConversation('9')) throw new Error('detached pane marked visible');\n"
+            + "document.log.isConnected = true;\n"
             + "document.hidden = true; if (isVisibleActiveConversation('9')) throw new Error('hidden chat marked visible');\n"
             + "document.hidden = false; S.route = 'nearby'; if (isVisibleActiveConversation('9')) throw new Error('other route marked visible');\n"
             + "S.route = 'msg'; document.modalOpen = true; if (isVisibleActiveConversation('9')) throw new Error('covered chat marked visible');\n"

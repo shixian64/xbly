@@ -152,6 +152,37 @@ class CanonicalImReadDispatchTests(unittest.TestCase):
     def tearDown(self) -> None:
         bff_server.STORE = self.previous_store
 
+    def test_archive_queue_ack_does_not_change_the_canonical_history_payload(self) -> None:
+        class History(_CapturedHandler):
+            response_payload = {"ok": True, "items": [{"id": "jd-1", "source": "jd_chat"}]}
+
+        for accepted in (True, False, None):
+            with self.subTest(accepted=accepted):
+                request, persistence = _request("/api/im/messages", query="peer=9")
+                with patch.object(web_api, "CapturingHandler", History), patch.object(
+                    persistence, "capture_product_response", return_value=accepted,
+                ) as capture:
+                    response = web_api._legacy_dispatch_sync(request, b"")
+                self.assertEqual(_payload(response), History.response_payload)
+                capture.assert_called_once()
+                self.assertEqual(response.headers.get("X-XBLY-Archive"), "accepted" if accepted else None)
+
+    def test_me_includes_only_a_verified_boolean_preference_for_the_current_account(self) -> None:
+        class Session(_CapturedHandler):
+            response_payload = {"ok": True, "user": {"logged_in": True, "uid": "42"}}
+
+        for preference in (True, False, None):
+            with self.subTest(preference=preference):
+                request, persistence = _request("/api/me")
+                persistence.identity.show_all_conversations = preference
+                with patch.object(web_api, "CapturingHandler", Session):
+                    response = web_api._legacy_dispatch_sync(request, b"")
+                expected = dict(Session.response_payload)
+                if preference is not None:
+                    expected["show_all_conversations"] = preference
+                self.assertEqual(_payload(response), expected)
+                self.assertIsNone(response.headers.get("X-XBLY-Archive"))
+
     def test_main_im_reads_return_provider_results_without_archive_merge(self) -> None:
         cases = (
             (

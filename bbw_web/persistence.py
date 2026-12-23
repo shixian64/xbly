@@ -99,6 +99,9 @@ class UserIdentity:
     match_pool_online_list_enabled: bool = False
     nearby_custom_city_enabled: bool = False
     auth_source: str = "provider"
+    # Snapshot from the same account row used to validate this request. Not an
+    # authorization flag and never stored in the provider's session cache.
+    show_all_conversations: Optional[bool] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1896,6 +1899,7 @@ return 1
             nearby_custom_city_enabled=bool(
                 completion.user.nearby_custom_city_enabled
             ),
+            show_all_conversations=getattr(completion.user, "show_all_conversations", None),
         )
         web_user.clear_pending()
         setattr(web_user, "authentication_source", "provider")
@@ -2349,6 +2353,7 @@ return 1
                 ),
                 nearby_custom_city_enabled=bool(user.nearby_custom_city_enabled),
                 auth_source="provider",
+                show_all_conversations=getattr(user, "show_all_conversations", None),
             )
 
     def get_show_all_conversations(self, identity: UserIdentity) -> bool:
@@ -4074,10 +4079,16 @@ return 1
         response_data: dict[str, Any],
         status: int,
         client_ip: str,
-    ) -> None:
+    ) -> bool:
+        """Return whether this response was accepted for server-side IM archiving.
+
+        This acknowledges queue ownership, not durable delivery or a read receipt.
+        On failure the browser can still use its existing archive fallback.
+        """
         identity = identity or self.require_identity(str(sid or ""))
         if identity is None:
-            return
+            return False
+        archive_accepted = False
         transport_ok = 200 <= int(status) < 300
         response_ok = transport_ok and response_data.get("ok") is not False
         if transport_ok and path == "/api/frontback":
@@ -4113,13 +4124,16 @@ return 1
         ):
             digest = _history_response_digest(path, query, response_data)
             if self._claim_response_digest("history", identity, digest):
-                self._queue_history_response(
+                archive_accepted = self._queue_history_response(
                     identity=identity,
                     path=path,
                     query=query,
                     response_data=response_data,
                     digest=digest,
                 )
+            else:
+                # An identical response is already owned by the history queue.
+                archive_accepted = True
         if (
             method.upper() == "POST"
             and path
@@ -4211,7 +4225,7 @@ return 1
                     "media": dict(raw_media) if isinstance(raw_media, Mapping) else None,
                     "quote": dict(raw_quote) if isinstance(raw_quote, Mapping) else None,
                 }
-                self.enqueue_message_archive(
+                archive_accepted = self.enqueue_message_archive(
                     identity=identity,
                     payload=send_archive_payload,
                     client_ip=client_ip,
@@ -4312,3 +4326,4 @@ return 1
                     payload=event_payload,
                     digest=digest,
                 )
+        return archive_accepted

@@ -516,7 +516,7 @@ class FrontendMessageDeduplicationContracts(unittest.TestCase):
         entry = source.split("function timMessageEntry", 1)[1].split(
             "function chatMessageReadState", 1
         )[0]
-        merge = source.split("function mergePeerMessages(peer, incoming)", 1)[1].split(
+        merge = source.split("function mergePeerMessages(", 1)[1].split(
             "async function loadConversationMessages", 1
         )[0]
         pending_revoke = source.split("function mergePendingMessageRevocations", 1)[1].split(
@@ -619,7 +619,7 @@ if (shouldApplyCompatibilityRevocation(timActive, timRevoked) !== true) {
         self.assertIn("function findIndexedMessage(", source)
         self.assertIn("const key = messageIdentityKey(entry);", source)
         self.assertIn("messagesReferToSameMessage(previous, entry)", source)
-        merge = source.split("function mergePeerMessages(peer, incoming)", 1)[1].split(
+        merge = source.split("function mergePeerMessages(", 1)[1].split(
             "async function loadConversationMessages", 1
         )[0]
         self.assertNotIn("[...byKey.entries()].find", merge)

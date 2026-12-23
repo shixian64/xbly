@@ -60,6 +60,8 @@ const MESSAGE_SUMMARY_BACKGROUND_MS = 60 * 1000;
 const MESSAGE_POLICY_SYNC_MS = 60 * 1000;
 const MESSAGE_PEER_SYNC_REALTIME_MS = 90 * 1000;
 const MESSAGE_PEER_SYNC_FALLBACK_MS = 12 * 1000;
+const MESSAGE_RESUME_COALESCE_MS = 2000;
+const MESSAGE_PREVIEW_BUDGET = 4;
 // The provider history and the browser archive can describe the same message
 // with different ids (for example the JD message id vs. the legacy mirror
 // id).  A short compatibility window lets us reconcile those projections
@@ -135,9 +137,11 @@ const CHAT_LOG_SCROLL_TIMERS = new WeakMap();
 const CHAT_LOG_MAINTENANCE_FRAMES = new WeakMap();
 const CHAT_LOG_MESSAGE_COUNTS = new WeakMap();
 const CONVERSATION_LIST_RENDER_HTML = new WeakMap();
+const CONVERSATION_CONTROLS_HTML = new WeakMap();
 const CHAT_LOG_BOTTOM_SETTLE_DELAYS_MS = [80, 240, 600];
 const CHAT_MESSAGE_RENDER_WINDOW = 400;
 const CHAT_MESSAGE_RENDER_PAGE = 200;
+const CHAT_MESSAGE_CACHE_LIMIT = 2000;
 let bootSessionRecoveryToken = 0;
 let bootSessionRecoveryWake = null;
 const MESSAGE_SEARCH_FILTERS = [
@@ -220,6 +224,7 @@ const S = {
   matchPollRequestId: "",
   matchPollExpiresAt: 0,
   matchResultRevision: 0,
+  matchSubmitting: null,
   voiceMatchServerState: { state: "idle", active: false, target: null },
   voiceMatchQuota: { free: null, cards: null },
   voiceMatchSdkLoading: null,
@@ -249,6 +254,8 @@ const S = {
   friendAppliedPeers: new Set(),
   momentsTab: "推荐",
   momentsSearch: "",
+  momentDraft: null,
+  momentPublishing: false,
   momentsFeedSeq: 0,
   momentViewObserver: null,
   momentViewRetryTimers: new Set(),
@@ -264,6 +271,7 @@ const S = {
   socialTab: "friends",
   visitorTab: "seen_me",
   activePeer: "",
+  chatOpenSeq: 0,
   activePeerName: "",
   conversationListCollapsed: false,
   showAllConversations: false,
@@ -293,6 +301,8 @@ const S = {
   conversationDeleteTimers: new Map(),
   conversationSwipeGesture: null,
   conversationBatchMode: false,
+  unreadOnly: false,
+  systemNotice: null,
   selectedConversationPeers: new Set(),
   conversationBatchDeleteTimer: null,
   conversationBatchDeleteStage: "idle",
@@ -348,7 +358,9 @@ const S = {
   imPendingRevocations: new Map(),
   imMessageLoadingPeers: new Set(),
   imMessageLoadingPromises: new Map(),
+  imSubmittingDrafts: new Set(),
   imMessagePendingForcePeers: new Set(),
+  imHistoryRetryAt: new Map(),
   imMessageLoadedPeers: new Set(),
   imMessageUnavailablePeers: new Set(),
   imHistoryGapPeers: new Set(),
@@ -403,15 +415,16 @@ const S = {
   imVoiceTranscriptLoading: new Set(),
   presenceByUid: new Map(),
   presenceLoadingUids: new Set(),
+  presenceRetryAt: new Map(),
   subscribedPresenceUids: new Set(),
-  presenceWarningShown: false,
+  presenceScrollTimer: null,
   messageSyncTimer: null,
   messageSyncChannel: null,
   authenticatedServicesTimer: null,
-  authenticatedServicesPending: false,
   messagePolicyRefreshPromise: null,
   messageLastPolicySyncAt: 0,
   messageLastSummarySyncAt: 0,
+  messageLastResumeAt: 0,
   messageLastPeerSyncAt: 0,
   messageLastPeerSyncPeer: "",
   archiveQueue: new Map(),
@@ -1289,7 +1302,9 @@ function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0, s
       : Number(sequence || 0);
   const validSeq = Number.isFinite(rawSeq) && rawSeq > 0 ? rawSeq : 0;
   const cleanMsgId = String(messageId || "").trim();
-  if (isVisibleActiveConversation(target)) {
+  if (isVisibleActiveConversation(target) ||
+      (typeof document !== "undefined" && !document.hidden && S.route === "msg" &&
+        S.activePeer === target && S.pendingChatScrollUnread?.has(target))) {
     if (typeof rememberIncomingMessageNotified === "function") {
       rememberIncomingMessageNotified(target, {
         timestamp: validTs,
@@ -1357,22 +1372,124 @@ function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0, s
   S.incomingNoticeTimer = setTimeout(() => {
     dismissIncomingMessageNotice({ peer: target });
   }, 5200);
-  if (
-    typeof document !== "undefined" &&
-    document.hidden &&
-    typeof Notification === "function" &&
-    Notification.permission === "granted"
-  ) {
+  if (typeof document !== "undefined" && document.hidden) void showSystemNotice(target);
+  return true;
+}
+
+function noticePreferenceKey() {
+  const account = messageSyncAccountId();
+  return account ? `bbw:im:notify:${account}` : "";
+}
+
+function systemNoticeEnabled() {
+  try {
+    return Boolean(S.authenticated && typeof Notification === "function" &&
+      Notification.permission === "granted" && localStorage.getItem(noticePreferenceKey()) === "true");
+  } catch {
+    return false;
+  }
+}
+
+function messageReminderHtml() {
+  const supported = window.isSecureContext && typeof Notification === "function" &&
+    typeof Notification.requestPermission === "function";
+  const blocked = supported && Notification.permission === "denied";
+  const enabled = systemNoticeEnabled();
+  const detail = !supported ? "当前浏览器不支持系统提醒，仍可使用页面内提醒。"
+    : blocked ? "此站点的通知被阻止，请在浏览器的网站设置中允许通知。"
+    : "页面在后台运行时提醒，不显示昵称和消息内容。关闭页面或系统暂停网页后无法提醒。";
+  return `<div class="notice-preference"><div><strong>系统消息提醒</strong><p>${esc(detail)}</p></div>${
+    supported && !blocked
+      ? `<button type="button" class="btn secondary small" data-action="toggle-message-reminders" aria-pressed="${enabled}">${enabled ? "关闭提醒" : "开启提醒"}</button>`
+      : ""
+  }</div>`;
+}
+
+function refreshMessageReminderSetting() {
+  const slot = $("message-reminders");
+  if (slot && !slot.querySelector('[data-pending="true"]')) slot.innerHTML = messageReminderHtml();
+}
+
+async function toggleSystemNotice() {
+  const generation = S.sessionGeneration;
+  const key = noticePreferenceKey();
+  if (!key || typeof Notification !== "function") return;
+  const enable = !systemNoticeEnabled();
+  const permission = enable && Notification.permission === "default"
+    ? await Notification.requestPermission() : Notification.permission;
+  if (!isCurrentAuthenticatedSession(generation) || key !== noticePreferenceKey()) return;
+  if (enable && permission !== "granted") {
+    toast("未开启系统提醒，页面内仍会提示新消息", "info");
+  } else {
     try {
-      new Notification(`收到 ${cleanName} 的新消息`, {
-        body: cleanPreview,
-        tag: `xbly-im-${target}`,
-      });
+      localStorage.setItem(key, String(enable));
     } catch {
-      // Ignore environments where the Notification constructor is restricted.
+      throw new Error("浏览器不允许保存提醒偏好，请检查网站存储权限");
+    }
+    if (!enable) clearSystemNotice();
+    toast(enable ? "已开启系统消息提醒" : "已关闭系统消息提醒");
+  }
+  clearViewCacheKey("settings");
+  const slot = $("message-reminders");
+  if (slot) slot.innerHTML = messageReminderHtml();
+}
+
+function clearSystemNotice() {
+  const notice = S.systemNotice;
+  S.systemNotice = null;
+  try {
+    notice?.popup?.close();
+    notice?.worker?.postMessage({ type: "close-message", key: notice.key });
+  } catch {
+    // A terminated worker or dismissed OS popup must not block logout.
+  }
+}
+
+function openSystemNotice(key) {
+  const notice = S.systemNotice;
+  if (!notice || notice.key !== key || !isCurrentAuthenticatedSession(notice.generation) || !systemNoticeEnabled()) return;
+  clearSystemNotice();
+  window.focus();
+  dismissIncomingMessageNotice({ peer: notice.peer });
+  void openPrivateConversation(notice.peer, { chatOrigin: "conversation" }).catch(reportAsyncError);
+}
+
+async function showSystemNotice(peer) {
+  if (!systemNoticeEnabled()) return;
+  clearSystemNotice();
+  const notice = { peer, generation: S.sessionGeneration, key: crypto.randomUUID?.() || String(Date.now()) };
+  S.systemNotice = notice;
+  try {
+    // Do not put account ids, peer ids or message text on the lock screen.
+    notice.popup = new Notification("XBLY 收到新消息", { body: "点击查看聊天", tag: "xbly-message" });
+    notice.popup.onclick = () => openSystemNotice(notice.key);
+  } catch {
+    // On mobile the Notification constructor may be disabled. This narrowly
+    // scoped worker handles display/click only, not requests or offline push.
+    try {
+      const registration = await navigator.serviceWorker.register("/static/notify/worker.js");
+      const worker = registration.active || registration.waiting || registration.installing;
+      const send = () => {
+        if (worker?.state !== "activated") return;
+        worker.removeEventListener("statechange", send);
+        if (S.systemNotice !== notice || !document.hidden || !systemNoticeEnabled()) return;
+        notice.worker = worker;
+        worker.postMessage({ type: "show-message", key: notice.key });
+      };
+      worker?.addEventListener("statechange", send);
+      send();
+    } catch {
+      // The in-page notice and unread count remain usable without OS alerts.
     }
   }
-  return true;
+}
+
+try {
+  navigator.serviceWorker?.addEventListener("message", (event) => {
+    if (event.data?.type === "open-message") openSystemNotice(event.data.key);
+  });
+} catch {
+  // Some privacy modes throw while reading the serviceWorker getter.
 }
 
 function updateDocumentUnreadTitle() {
@@ -1552,10 +1669,11 @@ async function api(path, options = {}) {
       S.meStats = null;
       S.meStatsAt = 0;
       clearAllViewCaches();
-      resetMessageSearchState();
+      finishVoiceRecording(null, true);
+      resetMessageSession();
+      revokeAllChatObjectUrls();
       clearTimeout(S.authenticatedServicesTimer);
       S.authenticatedServicesTimer = null;
-      S.authenticatedServicesPending = false;
       stopPresenceTimer();
       stopMessageSyncTimer();
       closeMessageSyncChannel();
@@ -1576,8 +1694,6 @@ async function api(path, options = {}) {
         }
       });
       showLogin(true, true);
-      if (typeof dismissIncomingMessageNotice === "function") dismissIncomingMessageNotice();
-      if (typeof updateDocumentUnreadTitle === "function") updateDocumentUnreadTitle();
       toast("登录已失效，请重新登录", "error");
       throw new AuthExpiredError("登录已失效");
     }
@@ -1606,6 +1722,7 @@ async function api(path, options = {}) {
       status: response.status,
       data,
       ok: response.ok,
+      archiveAccepted: response.headers?.get?.("X-XBLY-Archive") === "accepted",
       retryAfterMs,
       requestId,
     };
@@ -2060,7 +2177,9 @@ async function withPending(button, task) {
     if (error && error.name === "AbortError") return;
     if (!(error instanceof AuthExpiredError)) toast(error.message || String(error), "error", 3600);
   } finally {
-    if (button.isConnected) {
+    // A tab switch detaches nodes without destroying them. Cached buttons
+    // must be usable again when their panel is restored.
+    if (button.dataset.pending === "true") {
       button.dataset.pending = "false";
       button.classList.remove("pending");
       button.removeAttribute("aria-busy");
@@ -2079,11 +2198,9 @@ function withFormPending(form, button, task) {
     control.disabled = true;
   });
   return Promise.resolve(withPending(button, task)).finally(() => {
-    if (!form.isConnected) return;
     form.dataset.pending = "false";
     form.removeAttribute("aria-busy");
     disabledStates.forEach(([control, wasDisabled]) => {
-      if (!control.isConnected) return;
       control.disabled = wasDisabled || control.dataset.locked === "true";
     });
   });
@@ -2307,7 +2424,7 @@ function clearLocalStoragePreservingFlashAcknowledgements() {
   }
   const now = Date.now();
   keys.forEach((key) => {
-    if (key.startsWith(CONVERSATION_SHOW_ALL_STORAGE_PREFIX)) return;
+    if (key.startsWith(CONVERSATION_SHOW_ALL_STORAGE_PREFIX) || key.startsWith("bbw:im:notify:")) return;
     if (!key.startsWith(FLASH_ACK_STORAGE_PREFIX)) {
       localStorage.removeItem(key);
       return;
@@ -2987,7 +3104,10 @@ function setAiAgentAccess(enabled, status = null, { redirect = true } = {}) {
       void loadChatAssistStatus(S.activePeer, { force: true });
     }
   }
-  if (changed) buildNav();
+  if (changed) {
+    buildNav();
+    syncVisibleTabs();
+  }
   if (!nextEnabled && redirect && S.authenticated && S.route === "agent") {
     go("me", { replace: true, force: true });
   }
@@ -3280,6 +3400,9 @@ function resumeMessageChannelAfterPolicyReady() {
         return;
       }
       if (S.messagePolicyCleanupPromise || S._imConnecting) continue;
+      // The first sync tick normally ran before policy was known. Start
+      // receiving now rather than waiting for another timer after login.
+      void pollJdLiveMessages();
       if (S.imConnected || S.imConnecting) return;
       S.imNextReconnectAt = 0;
       void ensureTimConnected({ force: true, background: true });
@@ -3372,10 +3495,16 @@ function persistConversationPreference() {
   }
 }
 
-async function loadConversationPreference() {
+async function loadConversationPreference(session) {
   const account = messageSyncAccountId();
   const sessionGeneration = S.sessionGeneration;
   if (!S.authenticated || !account) return S.showAllConversations;
+  if (typeof session?.show_all_conversations === "boolean") {
+    S.showAllConversations = session.show_all_conversations;
+    persistConversationPreference();
+    return S.showAllConversations;
+  }
+  // Fallback for older backends and login flows without an account snapshot.
   try {
     const { status, data } = await api("/api/preferences/conversations", {
       timeout: 5000,
@@ -4087,20 +4216,18 @@ function advanceConversationReadWatermark(
   if (typeof dismissIncomingMessageNotice === "function") {
     dismissIncomingMessageNotice({ peer: target });
   }
-  if (readChanged && broadcast && typeof ensureMessageSyncChannel === "function") {
-    try {
-      ensureMessageSyncChannel()?.postMessage({
-        type: "read-watermark",
-        account: messageSyncAccountId(),
-        peer: target,
-        timestamp: Number(S.readConversationPeers.get(target) || 0),
-        sequence: Number(S.readConversationSequences?.get?.(target) || 0),
-      });
-    } catch {
-      // Cross-tab broadcast is best-effort.
-    }
-  }
+  if (readChanged && broadcast) broadcastConversationRead(target, ts, seq);
   return readChanged;
+}
+
+function broadcastConversationRead(peer, timestamp, sequence) {
+  try {
+    ensureMessageSyncChannel()?.postMessage({
+      type: "read-watermark", account: messageSyncAccountId(), peer, timestamp, sequence,
+    });
+  } catch {
+    // Cross-tab broadcast is best-effort.
+  }
 }
 
 function ensureMessageSyncChannel() {
@@ -4114,9 +4241,24 @@ function ensureMessageSyncChannel() {
     if (payload.type === "read-watermark") {
       const peer = String(payload.peer || "").trim();
       if (!peer) return;
+      // The other tab may have acknowledged an older snapshot while this
+      // one already has a new reply. Compare sequences before wall clocks.
+      const current = S.conversations.find((item) => conversationPeer(item) === peer);
+      const seen = conversationSequenceValue(payload.sequence);
+      const timestamp = conversationSequenceValue(payload.timestamp);
+      const currentSeq = conversationActivitySequence(current);
+      const latest = Math.max(currentSeq, Number(S.incomingNotifiedSequences.get(peer) || 0));
+      const latestAt = Math.max(conversationTimestamp(current), Number(S.incomingNotifiedWatermarks.get(peer) || 0));
+      if (seen < latest || (!currentSeq && (!timestamp || timestamp < latestAt))) return;
+      if (S.systemNotice?.peer === peer) clearSystemNotice();
+      if (S.conversationReadReportVersions.has(peer)) {
+        clearTimeout(S.conversationReadReportTimers.get(peer));
+        S.conversationReadReportTimers.delete(peer);
+        S.conversationReadReportVersions.set(peer, S.conversationReadReportVersions.get(peer) + 1);
+      }
       advanceConversationReadWatermark(peer, {
-        timestamp: payload.timestamp,
-        sequence: payload.sequence,
+        timestamp,
+        sequence: seen,
         persist: true,
         broadcast: false,
       });
@@ -4182,10 +4324,11 @@ function ensureMessageSyncChannel() {
     ) {
       return;
     }
-    S.messageLastSummarySyncAt = Math.max(
-      S.messageLastSummarySyncAt,
-      Number(payload.updatedAt || Date.now())
-    );
+    // Only successful live summaries are broadcast. An empty one counts
+    // as a completed first load for tabs that yielded the sync lock.
+    S.messageLastSummarySyncAt = Date.now();
+    S.conversationLastRefreshAt = S.messageLastSummarySyncAt;
+    S.conversationNextRefreshAt = 0;
     applyConversationSummaries(payload.items, { broadcast: false });
   };
   S.messageSyncChannel = channel;
@@ -4291,11 +4434,13 @@ function applyConversationSummaries(
     authority === "live" &&
     activePeer &&
     nextRevision &&
-    nextRevision !== previousRevision
+    nextRevision !== previousRevision &&
+    !peerHistoryCoversSummary(activePeer, nextActive)
   ) {
-    S.messageLastPeerSyncAt = Date.now();
-    S.messageLastPeerSyncPeer = activePeer;
-    void loadConversationMessages(activePeer, { force: true });
+    // A newer summary is evidence that the current read might miss a message.
+    // A timer tick, a focus event or a second click alone is not.
+    if (S.imMessageLoadingPeers.has(activePeer)) S.imMessagePendingForcePeers.add(activePeer);
+    else void loadConversationMessages(activePeer, { force: true, automatic: true });
   }
   if (broadcast) {
     const channel = ensureMessageSyncChannel();
@@ -4382,7 +4527,7 @@ async function loadConversationPreview(peer, activityTimestamp, { refreshList = 
 }
 
 async function hydrateStaleConversationPreviews() {
-  if (!S.authenticated || document.hidden) return [];
+  if (!S.authenticated || document.hidden || S.route !== "msg") return [];
   if (S.conversationPreviewHydrationPromise) return S.conversationPreviewHydrationPromise;
   const generation = S.sessionGeneration;
   const task = (async () => {
@@ -4391,10 +4536,10 @@ async function hydrateStaleConversationPreviews() {
     while (
       S.authenticated &&
       generation === S.sessionGeneration &&
-      !document.hidden
+      !document.hidden && S.route === "msg" && results.length < MESSAGE_PREVIEW_BUDGET
     ) {
       const now = Date.now();
-      const available = Math.max(0, 2 - S.conversationPreviewLoadingPeers.size);
+      const available = Math.min(MESSAGE_PREVIEW_BUDGET - results.length, Math.max(0, 2 - S.conversationPreviewLoadingPeers.size));
       if (!available) break;
       const candidates = S.conversations
         .filter(conversationInSelectedRange)
@@ -4402,6 +4547,8 @@ async function hydrateStaleConversationPreviews() {
           const peer = conversationPeer(item);
           return (
             peer &&
+            peer !== S.activePeer &&
+            !S.imMessageLoadingPeers.has(peer) &&
             item.preview_stale === true &&
             !S.conversationPreviewLoadingPeers.has(peer) &&
             now - Number(S.conversationPreviewFetchedAt.get(peer) || 0) >= CONVERSATION_PREVIEW_REFRESH_MS
@@ -4433,7 +4580,12 @@ async function hydrateStaleConversationPreviews() {
 }
 
 function refreshEmptyConversationState() {
-  if (S.route !== "msg" || !S.authenticated || S.conversations.length) return;
+  if (S.route !== "msg" || !S.authenticated) return;
+  if (S.conversations.length) {
+    const stale = $("conversation-sync-warning");
+    if (stale) stale.hidden = !S.conversationNextRefreshAt;
+    return;
+  }
   const list = $("conversation-list");
   if (list) renderConversationList(list);
 }
@@ -4488,7 +4640,9 @@ function refreshConversationSummary({ force = false } = {}) {
     return Promise.resolve(S.conversations);
   }
   const showAllAtRequest = S.showAllConversations;
-  const task = api(`/api/im/conversations?page=1${conversationSummaryQuery("&")}`, { timeout: 8000 })
+  // Return chat summaries immediately, including on first entry. Avatars
+  // and nicknames are optional and use a separate, bounded batch below.
+  const task = api(`/api/im/conversations?page=1${conversationSummaryQuery("&")}&profiles=cached`, { timeout: 8000 })
     .then((result) => {
       if (showAllAtRequest !== S.showAllConversations) return S.conversations;
       const { data } = requireApiSuccess(result, "聊天列表暂时不可用");
@@ -4653,6 +4807,7 @@ function refreshConversationSummary({ force = false } = {}) {
     .finally(() => {
       if (S.conversationRefreshPromise !== task) return;
       S.conversationRefreshPromise = null;
+      if (!S.conversationLastRefreshAt && S.conversations.length) void hydrateConversationProfiles();
       refreshEmptyConversationState();
     });
   S.conversationRefreshPromise = task;
@@ -4673,12 +4828,38 @@ function resetJdLiveMessages() {
   S.imHistoryGapPeers?.clear?.();
 }
 
+function mergeJdLiveBatch(peer, entries) {
+  const inserted = new Set();
+  const updated = [];
+  const previousEntries = [];
+  const changed = mergePeerMessages(peer, entries, (entry, merged, previous) => {
+    if (!previous) inserted.add(entry);
+    updated.push(merged);
+    previousEntries.push(previous);
+  });
+  const log = changed && S.route === "msg" && peer === S.activePeer ? $("im-log") : null;
+  if (log) {
+    const following = chatLogShouldFollowBottom(log);
+    refreshChatMessageEntries(updated, { previousEntries });
+    if (!following) {
+      const incoming = [...inserted].filter((entry) => entry.type !== "mine").length;
+      if (incoming) {
+        S.pendingChatScrollUnread.set(peer, (S.pendingChatScrollUnread.get(peer) || 0) + incoming);
+        syncChatJumpLatestUi(log);
+      }
+    }
+  }
+  return inserted;
+}
+
 function applyJdLiveMessages(rows) {
   const me = String(S.user?.uid || S.user?.id || "");
   const hadLiveCursor = Boolean(S.jdLiveCursor);
   const suppressReplayBanner = !hadLiveCursor || S.jdLiveEpochRotated === true;
   const changedPeers = new Set();
   const activeReadPeers = new Set();
+  const batches = new Map();
+  const events = [];
   let latestIncomingNotice = null;
   (Array.isArray(rows) ? rows : []).slice(0, 50).forEach((message) => {
     const sender = String(message?.from || "");
@@ -4687,9 +4868,6 @@ function applyJdLiveMessages(rows) {
     const peer = sender === me ? recipient : sender;
     if (!canStartPrivateChat(peer)) return;
     const entry = timMessageEntry(message, peer, me);
-    const duplicate = S.imMessages.some((previous) =>
-      String(previous.peer || "") === peer && messagesReferToSameMessage(previous, entry)
-    );
     const active = isVisibleActiveConversation(peer);
     const preEntryTimestamp = Number(entry.timestamp || 0);
     const preEntrySequence =
@@ -4711,29 +4889,33 @@ function applyJdLiveMessages(rows) {
             S.dismissedConversationPeers?.has?.(peer) &&
               preEntryTimestamp <= Number(S.dismissedConversationPeers.get(peer) || 0)
           ));
-    if (stillDismissedOnLive) {
-      if (S.imMessageLoadedPeers?.has?.(peer)) {
-        addImMessage(entry.text, entry.type, peer, entry);
-      }
-      return;
-    }
-    const conversation = ensureConversationForPeer(peer);
-    const priorTimestamp = conversation ? conversationTimestamp(conversation) : 0;
-    const priorUnread = conversation ? conversationUnreadCount(conversation) : 0;
-    const priorAuthoritativeZero = Boolean(
-      conversation &&
-      conversationUnreadAuthoritative(conversation) &&
-      priorUnread === 0 &&
-      priorTimestamp > 0
-    );
+    if (stillDismissedOnLive && !S.imMessageLoadedPeers?.has?.(peer)) return;
+    if (!batches.has(peer)) batches.set(peer, { entries: [], conversation: null });
+    const batch = batches.get(peer);
+    batch.entries.push(entry);
+    if (stillDismissedOnLive) return;
+    if (!batch.conversation) batch.conversation = ensureConversationForPeer(peer);
     const peerHistoryReady = Boolean(
       S.imMessageLoadedPeers?.has?.(peer) || S.imArchiveLoadedPeers?.has?.(peer)
     );
     if (!peerHistoryReady && !active) {
       entry._unloadedLiveBuffer = true;
     }
-    addImMessage(entry.text, entry.type, peer, entry);
+    events.push({ peer, message, entry, active, batch });
+  });
+  // Reconcile identities and paint once per peer, but apply unread state
+  // and choose the latest notification in the original event order.
+  batches.forEach((batch, peer) => {
+    batch.inserted = mergeJdLiveBatch(peer, batch.entries);
+  });
+  events.forEach(({ peer, message, entry, active, batch }) => {
+    const conversation = batch.conversation;
+    const duplicate = !batch.inserted.has(entry);
     if (conversation) {
+      const priorTimestamp = conversationTimestamp(conversation);
+      const priorUnread = conversationUnreadCount(conversation);
+      const priorAuthoritativeZero = conversationUnreadAuthoritative(conversation) &&
+        priorUnread === 0 && priorTimestamp > 0;
       const readThrough = Math.max(
         Number(S.readConversationPeers.get(peer) || 0),
         typeof conversationReadThroughTimestamp === "function"
@@ -4799,7 +4981,13 @@ function applyJdLiveMessages(rows) {
           });
         }
       } else if (!duplicate) {
-        if (active) {
+        // A delayed replay may trail the unread summary even in a focused
+        // chat. Never acknowledge the newer, as yet unseen sequence.
+        const coversSummary = priorSequence > 0
+          ? entrySequence >= priorSequence
+          : !priorUnread || entryTimestamp >= priorTimestamp;
+        if (active && !coversSummary && priorUnread) S.messageLastPeerSyncAt = 0;
+        if (active && coversSummary) {
           conversation.unread_count = 0;
           conversation.unread = 0;
           conversation.unread_observed_at = Date.now();
@@ -4850,12 +5038,14 @@ function applyJdLiveMessages(rows) {
           }
         }
       }
-      updateConversationPreviewFromMessages(peer);
     }
     // The server committed this event before releasing the polling cursor.
     // Do not issue an additional browser archive write for the same JD event.
-    if (!duplicate) {
-      changedPeers.add(peer);
+    if (!duplicate) changedPeers.add(peer);
+  });
+  batches.forEach((batch, peer) => {
+    if (batch.conversation) updateConversationPreviewFromMessages(peer);
+    if (changedPeers.has(peer)) {
       invalidateChatAssistSuggestion(peer);
       scheduleChatAssistRefresh(peer, 800);
     }
@@ -4970,11 +5160,11 @@ function pollJdLiveMessages({ force = false, allowHidden = false } = {}) {
     : "";
   let task;
   task = api(`/api/im/live?cursor=${encodeURIComponent(S.jdLiveCursor)}${controlParam}`, { timeout: 8000 })
-    .then(({ data, ok }) => {
+    .then(({ data, ok, retryAfterMs }) => {
       if (!current()) return false;
       if (!ok || data?.ok !== true) {
         S.jdLiveConnected = false;
-        S.jdLiveNextPollAt = Date.now() + 15000;
+        S.jdLiveNextPollAt = Date.now() + Math.max(15000, Number(retryAfterMs || 0), Number(data?.retry_after || 0) * 1000);
         updateImConnectionStatus();
         return false;
       }
@@ -5061,7 +5251,7 @@ function pollJdLiveMessages({ force = false, allowHidden = false } = {}) {
       if (freshLiveInterruption) {
         S.messageLastPeerSyncAt = 0;
         if (S.route === "msg" && S.activePeer && typeof loadConversationMessages === "function") {
-          void loadConversationMessages(S.activePeer, { force: true });
+          void loadConversationMessages(S.activePeer, { force: true, automatic: true });
         }
       }
       if (
@@ -5078,7 +5268,9 @@ function pollJdLiveMessages({ force = false, allowHidden = false } = {}) {
           void refreshMessagePolicy();
         }
       }
-      S.jdLiveNextPollAt = Date.now() + (data.has_more ? 1000 : 5000);
+      // The foreground clock ticks every 3s. Don't wait an extra tick just
+      // because this response spent a second in transit.
+      S.jdLiveNextPollAt = Date.now() + (data.has_more ? 1000 : S.route === "msg" && nextConnected ? 1500 : 5000);
       updateImConnectionStatus();
       return true;
     })
@@ -5097,6 +5289,7 @@ function pollJdLiveMessages({ force = false, allowHidden = false } = {}) {
 }
 
 const BACKGROUND_JD_LIVE_KEEPALIVE_MS = 25000;
+const BACKGROUND_JD_NOTICE_MS = 8000;
 
 function stopBackgroundMessageKeepaliveTimer() {
   clearInterval(S.backgroundMessageKeepaliveTimer);
@@ -5106,13 +5299,25 @@ function stopBackgroundMessageKeepaliveTimer() {
 function startBackgroundMessageKeepaliveTimer() {
   stopBackgroundMessageKeepaliveTimer();
   if (!S.authenticated || typeof document === "undefined" || !document.hidden) return;
+  const generation = S.sessionGeneration;
+  const interval = systemNoticeEnabled() ? BACKGROUND_JD_NOTICE_MS : BACKGROUND_JD_LIVE_KEEPALIVE_MS;
+  let lastAttempt = Date.now();
   S.backgroundMessageKeepaliveTimer = setInterval(() => {
-    if (!S.authenticated || typeof document === "undefined" || !document.hidden) {
+    if (!isCurrentAuthenticatedSession(generation) || !document.hidden) {
       stopBackgroundMessageKeepaliveTimer();
       return;
     }
-    void pollJdLiveMessages({ allowHidden: true });
-  }, BACKGROUND_JD_LIVE_KEEPALIVE_MS);
+    // Speed up only the opt-in receiver, never full history or presence.
+    // Keep the original cadence if a visible window can receive this account.
+    if (interval === BACKGROUND_JD_NOTICE_MS &&
+        (!systemNoticeEnabled() || hasOtherVisiblePresenceTab()) &&
+        Date.now() - lastAttempt < BACKGROUND_JD_LIVE_KEEPALIVE_MS) return;
+    lastAttempt = Date.now();
+    void runCrossTabOperation("im-hidden-live", () => {
+      if (!isCurrentAuthenticatedSession(generation) || !document.hidden) return;
+      return pollJdLiveMessages({ allowHidden: true });
+    }, { leaseMs: 9000 }).catch(() => {});
+  }, interval);
 }
 
 function stopMessageSyncTimer() {
@@ -5132,7 +5337,7 @@ function syncConversationSummaryInBackground({ force = false } = {}) {
     S.messageLastSummarySyncAt = now;
     return Promise.allSettled([
       refreshConversationSummary({ force }),
-      loadArchivedConversationSummary({ force: true }),
+      force ? loadArchivedConversationSummary({ force: true }) : loadArchivedConversationSummary(),
       refreshVisiblePeerPresence(),
     ]);
   }
@@ -5165,14 +5370,15 @@ function syncMessagesInBackground({ force = false } = {}) {
     tasks.push(refreshMessagePolicy());
   }
   if (S.route === "msg" && S.activePeer) {
-    const peerInterval = S.imConnected && S.imMode === "sdk"
+    const realtime = S.jdLiveConnected || (S.imConnected && S.imMode === "sdk");
+    const peerInterval = realtime && S.imMessageLoadedPeers.has(S.activePeer) && !S.imHistoryGapPeers.has(S.activePeer)
       ? MESSAGE_PEER_SYNC_REALTIME_MS
       : MESSAGE_PEER_SYNC_FALLBACK_MS;
     const peerChanged = S.messageLastPeerSyncPeer !== S.activePeer;
     if (force || peerChanged || now - S.messageLastPeerSyncAt >= peerInterval) {
       S.messageLastPeerSyncAt = now;
       S.messageLastPeerSyncPeer = S.activePeer;
-      tasks.push(loadConversationMessages(S.activePeer, { force: true }));
+      tasks.push(loadConversationMessages(S.activePeer, { force: true, automatic: !force }));
     }
   }
   if (!S.imConnected && !S.jdLiveConnected && !S.imConnecting && Date.now() >= S.imNextReconnectAt) {
@@ -5209,21 +5415,34 @@ function startMessageServices() {
   startMessageSyncTimer();
   restorePendingFlashAcknowledgements();
   const tasks = [
-    runMessageSyncCycle({ force: true }),
+    S.messageLastSummarySyncAt ? runMessageSyncCycle() : runMessageSyncCycle({ force: true }),
     loadArchivedConversationSummary(),
   ];
   if (!VOICE_MATCH_ENABLED) tasks.push(cleanupDisabledVoiceMatchQueue());
   return Promise.allSettled(tasks);
 }
 
+function resumeVisibleMessages() {
+  if (!S.authenticated || document.hidden) return;
+  const now = Date.now();
+  if (now - S.messageLastResumeAt < MESSAGE_RESUME_COALESCE_MS) return;
+  S.messageLastResumeAt = now;
+  // visibilitychange and focus normally fire together. Catch up with the
+  // lightweight cursor first and retain normal policy/history freshness.
+  if (S.jdLiveConnected) void pollJdLiveMessages({ force: true });
+  if (now - S.conversationLastRefreshAt >= CONVERSATION_REFRESH_MIN_MS) S.messageLastSummarySyncAt = 0;
+  void runMessageSyncCycle();
+}
+
 function scheduleAuthenticatedServices(delay = 250) {
   clearTimeout(S.authenticatedServicesTimer);
-  S.authenticatedServicesPending = false;
+  const generation = S.sessionGeneration;
   S.authenticatedServicesTimer = setTimeout(() => {
     S.authenticatedServicesTimer = null;
-    if (!S.authenticated) return;
+    if (!isCurrentAuthenticatedSession(generation)) return;
     updatePresence(!document.hidden);
     void startMessageServices();
+    if (document.hidden) startBackgroundMessageKeepaliveTimer();
   }, delay);
 }
 
@@ -5288,6 +5507,10 @@ function syncVisibleTabs() {
   if (tabLayoutFrame) return;
   tabLayoutFrame = requestAnimationFrame(() => {
     tabLayoutFrame = 0;
+    const mineNav = root().querySelector(".mine-subnav");
+    if (mineNav && Boolean(mineNav.querySelector("#mine-tab-agent")) !== S.aiAgentAccessEnabled) {
+      mineNav.outerHTML = mineSubnavHtml();
+    }
     root().querySelectorAll('[role="tablist"]').forEach((list) => {
       const selected = list.querySelector('[role="tab"][aria-selected="true"]');
       if (!selected) return;
@@ -5850,6 +6073,8 @@ function rememberPanelElementSnapshot(key, panel) {
   rememberPanelDomSnapshot(key, panel);
 }
 
+const ME_STATS_REQUESTS = new WeakMap();
+
 function updateMeStatsDom() {
   if (S.route !== "me") return;
   ["friends", "follows", "fans", "visitors"].forEach((key) => {
@@ -5862,30 +6087,51 @@ function updateMeStatsDom() {
 
 async function hydrateMeStats(signal, { force = false } = {}) {
   updateMeStatsDom();
+  if (signal.aborted || S.route !== "me") return;
+  if (ME_STATS_REQUESTS.has(signal)) return ME_STATS_REQUESTS.get(signal);
   if (!force && S.meStats && Date.now() - S.meStatsAt < ME_STATS_TTL_MS) return;
-  const results = await Promise.allSettled([
-    api("/api/social/friends?summary=1", { signal }),
-    api("/api/social/follows?summary=1", { signal }),
-    api("/api/social/fans?summary=1", { signal }),
-    api("/api/social/visitors?type=seen_me&page=0&summary=1", { signal }),
-  ]);
-  if (signal?.aborted || S.route !== "me") return;
-  const previous = S.meStats || {};
-  const keys = ["friends", "follows", "fans", "visitors"];
-  S.meStats = Object.fromEntries(
-    keys.map((key, index) => {
-      const result = results[index];
-      const payload = result.status === "fulfilled" ? result.value.data : null;
-      const count = payload?.ok !== false ? Number(payload?.count) : NaN;
-      return [key, Number.isFinite(count) && count >= 0 ? count : previous[key]];
-    })
-  );
-  S.meStatsAt = Date.now();
-  updateMeStatsDom();
+  const endpoints = {
+    friends: "/api/social/friends?summary=1",
+    follows: "/api/social/follows?summary=1",
+    fans: "/api/social/fans?summary=1",
+    visitors: "/api/social/visitors?type=seen_me&page=0&summary=1",
+  };
+  const notice = $("me-stats-retry");
+  const missing = force ? notice?.dataset.missing?.split(",") : null;
+  if (notice) notice.hidden = true;
+  const keys = Object.keys(endpoints).filter((key) => !missing?.length || missing.includes(key));
+  const task = Promise.allSettled(keys.map(async (key) => {
+    const { data } = requireApiSuccess(await api(endpoints[key], { signal, timeout: 6000 }));
+    if (signal.aborted || S.route !== "me") return;
+    const count = Number(data.count);
+    if (data.count == null || data.count === "" || !Number.isSafeInteger(count) || count < 0) {
+      throw new Error("暂无统计");
+    }
+    S.meStats = { ...S.meStats, [key]: count };
+    updateMeStatsDom();
+  })).then((results) => {
+    if (signal.aborted || S.route !== "me") return;
+    const failed = keys.filter((_, index) => results[index].status === "rejected");
+    S.meStatsAt = failed.length ? 0 : Date.now();
+    const retry = $("me-stats-retry");
+    if (retry) {
+      retry.hidden = !failed.length;
+      retry.dataset.missing = failed.join(",");
+    }
+  }).finally(() => ME_STATS_REQUESTS.delete(signal));
+  ME_STATS_REQUESTS.set(signal, task);
+  return task;
 }
 
 function hydrateRenderedRoute(route, signal, seq) {
+  if (route === "msg") {
+    void hydrateConversationProfiles();
+    void hydrateStaleConversationPreviews();
+  }
+  if (route === "settings") refreshMessageReminderSetting();
+  if (route === "social" && S.socialTab === "friends") void hydrateFriendApplicationCount(signal);
   if (route === "me") {
+    syncProfileSignature();
     void hydrateMeStats(signal).catch((error) => {
       if (error?.name !== "AbortError" && seq === S.routeSeq && S.route === "me") {
         console.info("[me-stats]", error?.message || error);
@@ -5901,7 +6147,17 @@ function hydrateRenderedRoute(route, signal, seq) {
   }
   if (route === "match" && S.matchTab === "match") hydrateMatchStatusPolling();
   if (route === "moments") {
-    observeMomentCards();
+    hydrateMomentComposer();
+    const panel = $("moments-tab-panel");
+    if (panel?.hasAttribute("data-load-feed")) {
+      // The toolbar is useful even when the provider is slow. Do not cache
+      // the temporary skeleton; switchMomentsTab caches the resolved feed.
+      panel.removeAttribute("data-load-feed");
+      S.pageCache.delete(routeCacheKey("moments"));
+      void switchMomentsTab(S.momentsTab, { force: true });
+    } else {
+      observeMomentCards();
+    }
   }
   if (route === "agent") {
     document
@@ -5915,7 +6171,6 @@ function hydrateRenderedRoute(route, signal, seq) {
       .forEach((form) => syncAgentAutonomySettingsForm(form));
     renderAiAgentExecutionConfirmation();
   }
-  if (S.authenticatedServicesPending) scheduleAuthenticatedServices(1000);
 }
 
 async function activateRoute(id, { force = false } = {}) {
@@ -6094,7 +6349,6 @@ async function activateRoute(id, { force = false } = {}) {
     S.routeDomKey = cacheKey;
     syncVisibleTabs();
     if (target !== "agent") rememberRouteDomSnapshot(cacheKey);
-    if (S.authenticatedServicesPending) scheduleAuthenticatedServices(1000);
   } finally {
     if (seq === S.routeSeq) {
       root().classList.remove("is-refreshing");
@@ -6439,10 +6693,13 @@ function normalizePeerPresence(value, hidden = false) {
   return { status: "unknown", label: "状态未知", isOnline: null };
 }
 
+function entityHidesPresence(item) {
+  return flagEnabled(item?.hide_online) || flagEnabled(item?.hideOnline) || flagEnabled(item?.hideOnlineStatus);
+}
+
 function presenceFromEntity(entity) {
   const item = entity && typeof entity === "object" ? entity : {};
-  const hidden = flagEnabled(item.hide_online ?? item.hideOnline);
-  if (hidden) return normalizePeerPresence("", true);
+  if (entityHidesPresence(item)) return normalizePeerPresence("", true);
   if (Object.prototype.hasOwnProperty.call(item, "is_online") && item.is_online != null) {
     return normalizePeerPresence(item.is_online);
   }
@@ -6498,6 +6755,7 @@ function presenceUidFromRow(item) {
 }
 
 function presenceFromRow(item) {
+  if (entityHidesPresence(item)) return normalizePeerPresence("", true);
   const rawStatus = item?.status ?? item?.Status ?? item?.state ?? item?.online;
   let presence = normalizePeerPresence(rawStatus);
   if (presence.status === "unknown" && Object.prototype.hasOwnProperty.call(item || {}, "statusType")) {
@@ -6524,6 +6782,11 @@ function rememberPeerPresence(items, source = "rest", retryAfterMs = 0) {
     if (!uid) return;
     const presence = presenceFromRow(item);
     const existing = S.presenceByUid.get(uid);
+    if (existing?.status === "hidden" && source !== "rest" && presence.status !== "hidden") {
+      // A compatibility SDK update must not reveal a hidden status. Ask
+      // the BFF when refreshing instead of treating this as resolved.
+      return;
+    }
     if (
       presence.status === "unknown" &&
       source !== "tim-event" &&
@@ -6592,16 +6855,25 @@ async function subscribePeerPresence(uids) {
 }
 
 async function refreshVisiblePeerPresence({ force = false } = {}) {
+  if (!S.authenticated || document.hidden) return;
+  const generation = S.sessionGeneration;
   updatePeerPresenceDom();
   const now = Date.now();
   const uids = [...new Set(
     [...document.querySelectorAll("[data-presence-uid]")]
       .filter((element) => element.dataset.presenceHidden !== "true")
+      .filter((element) => {
+        const card = element.closest("[data-conversation-item], .user-card, .match-history-card");
+        if (!card) return true;
+        const rect = card.getBoundingClientRect();
+        return rect.height > 0 && rect.bottom >= -120 && rect.top < window.innerHeight + 120;
+      })
       .map((element) => String(element.dataset.presenceUid || "").trim())
       .filter(Boolean)
   )];
   const stale = uids.filter((uid) => {
     if (S.presenceLoadingUids.has(uid)) return false;
+    if (now < Number(S.presenceRetryAt.get(uid) || 0)) return false;
     const cached = S.presenceByUid.get(uid);
     return force || !cached || now - Number(cached.updatedAt || 0) >= PEER_PRESENCE_TTL_MS;
   });
@@ -6609,7 +6881,14 @@ async function refreshVisiblePeerPresence({ force = false } = {}) {
     void subscribePeerPresence(uids);
     return;
   }
-  stale.forEach((uid) => S.presenceLoadingUids.add(uid));
+  stale.forEach((uid) => {
+    S.presenceLoadingUids.add(uid);
+    // Missing rows and network failures should not refetch on every DOM update.
+    S.presenceRetryAt.set(uid, now + 30000);
+  });
+  if (S.presenceRetryAt.size > 500) {
+    for (const [uid, at] of S.presenceRetryAt) if (at <= now) S.presenceRetryAt.delete(uid);
+  }
   try {
     let remaining = stale;
     if (S.imMode === "sdk" && S.chat && typeof S.chat.getUserStatus === "function") {
@@ -6621,6 +6900,7 @@ async function refreshVisiblePeerPresence({ force = false } = {}) {
             withTimeout(S.chat.getUserStatus({ userIDList: chunk }), 6000, "获取在线状态")
           )
         );
+        if (generation !== S.sessionGeneration) return;
         const rows = sdkResults.flatMap((result) =>
           result.status === "fulfilled" ? timPresenceRows(result.value) : []
         );
@@ -6632,6 +6912,7 @@ async function refreshVisiblePeerPresence({ force = false } = {}) {
         // Fall through to the BFF batch query.
       }
     }
+    if (generation !== S.sessionGeneration) return;
     if (remaining.length) {
       const chunks = [];
       for (let index = 0; index < remaining.length; index += 100) chunks.push(remaining.slice(index, index + 100));
@@ -6640,20 +6921,18 @@ async function refreshVisiblePeerPresence({ force = false } = {}) {
           api(`/api/im/presence?uids=${encodeURIComponent(chunk.join(","))}`, { timeout: 9000 })
         )
       );
-      results.forEach((result) => {
-        if (result.status !== "fulfilled") return;
-        const payload = result.value.data;
-        const retryAfterSec = Math.max(0, Number(payload?.retry_after || 0));
-        rememberPeerPresence(itemsOf(payload), "rest", retryAfterSec * 1000);
-        if (payload?.ok === false && retryAfterSec <= 0 && !S.presenceWarningShown) {
-          S.presenceWarningShown = true;
-          toast("部分用户的在线状态暂时不可用", "info", 4200);
-        }
+      if (generation !== S.sessionGeneration) return;
+      results.forEach((result, index) => {
+        const payload = result.value?.data;
+        const backoff = Math.max(Number(result.value?.retryAfterMs || result.reason?.retryAfterMs || 0),
+          Number(payload?.retry_after || 0) * 1000);
+        if (backoff > 0) chunks[index].forEach((uid) => S.presenceRetryAt.set(uid, Date.now() + backoff));
+        if (payload) rememberPeerPresence(itemsOf(payload), "rest", backoff);
       });
     }
     void subscribePeerPresence(uids);
   } finally {
-    stale.forEach((uid) => S.presenceLoadingUids.delete(uid));
+    if (generation === S.sessionGeneration) stale.forEach((uid) => S.presenceLoadingUids.delete(uid));
   }
 }
 
@@ -6670,7 +6949,8 @@ function seedEntityPresence(items, { assumeOnline = false } = {}) {
     }
     if (presence.status === "unknown") return;
     const cached = S.presenceByUid.get(uid);
-    if (cached && cached.source === "web" && cached.status === "online") return;
+    if (presence.status !== "hidden" && (cached?.status === "hidden" ||
+        (cached?.source === "web" && cached.status === "online"))) return;
     S.presenceByUid.set(uid, { ...presence, source: "entity", updatedAt: now });
     changed = true;
   });
@@ -6930,6 +7210,24 @@ function userCard(item, options = {}) {
   </article>`;
 }
 
+// A history page formats hundreds of dates. Reuse the locale formatters
+// instead of constructing one for every date, clock and tooltip.
+let socialDateFormats;
+function messageDateFormats() {
+  if (!socialDateFormats) {
+    socialDateFormats = {
+      clock: new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }),
+      shortDate: new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit" }),
+      fullDate: new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" }),
+      tooltip: new Intl.DateTimeFormat("zh-CN", {
+        year: "numeric", month: "numeric", day: "numeric", hour: "numeric",
+        minute: "numeric", second: "numeric", hour12: false,
+      }),
+    };
+  }
+  return socialDateFormats;
+}
+
 function formatSocialTime(value) {
   if (value == null || value === "") return "";
   const raw = String(value).trim();
@@ -6944,9 +7242,9 @@ function formatSocialTime(value) {
   if (Number.isNaN(date.getTime())) return raw;
   const now = new Date();
   if (date.toDateString() === now.toDateString()) {
-    return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+    return messageDateFormats().clock.format(date);
   }
-  return date.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
+  return messageDateFormats().shortDate.format(date);
 }
 
 function formatVisitorTime(value) {
@@ -7246,6 +7544,7 @@ function rememberConversationProfile(
     avatar,
     portrait: avatar,
     avatar_fallback: avatarFallback,
+    _noAvatar: !avatar && !avatarFallback && previous._noAvatar === true,
     _resolved: incoming._resolved === true,
   });
   S.conversationProfileFetchedAt.set(target, Date.now());
@@ -8044,6 +8343,11 @@ function conversationPeerNeedsHydration(peer) {
 }
 
 async function hydrateConversationProfiles() {
+  if (!S.authenticated || document.hidden || S.route !== "msg") return;
+  if (!S.conversationLastRefreshAt && S.conversationRefreshPromise) return;
+  const available = CONVERSATION_PROFILE_REST_BATCH_SIZE * 2 - S.conversationProfileLoadingUids.size;
+  if (available <= 0) return;
+  const generation = S.sessionGeneration;
   const now = Date.now();
   const peers = [...new Set(
     S.conversations
@@ -8055,9 +8359,9 @@ async function hydrateConversationProfiles() {
           const avatarRetryAt = Number(S.conversationAvatarRetryAt.get(peer) || 0);
           if (avatarRetryAt > now) return false;
           const fetchedAt = Number(S.conversationProfileFetchedAt.get(peer) || 0);
-          const ttl = conversationPeerNeedsHydration(peer)
-            ? CONVERSATION_PROFILE_ERROR_TTL_MS
-            : CONVERSATION_PROFILE_TTL_MS;
+          const ttl = S.conversationProfilesByUid.get(peer)?._noAvatar
+            ? CONVERSATION_PROFILE_TTL_MS
+            : CONVERSATION_PROFILE_ERROR_TTL_MS;
           return (
             peer &&
             now - fetchedAt >= ttl &&
@@ -8067,9 +8371,13 @@ async function hydrateConversationProfiles() {
       )
   )];
   if (!peers.length) return;
+  const activeIndex = peers.indexOf(S.activePeer);
+  if (activeIndex > 0) peers.unshift(...peers.splice(activeIndex, 1));
+  peers.splice(available);
   peers.forEach((peer) => S.conversationProfileLoadingUids.add(peer));
   try {
     if (await waitForConversationProfileSdk()) {
+      if (generation !== S.sessionGeneration) return;
       const chunks = [];
       for (let index = 0; index < peers.length; index += 100) chunks.push(peers.slice(index, index + 100));
       const results = await Promise.allSettled(
@@ -8077,6 +8385,7 @@ async function hydrateConversationProfiles() {
           withTimeout(S.chat.getUserProfile({ userIDList }), 9000, "获取会话头像")
         )
       );
+      if (generation !== S.sessionGeneration) return;
       results.forEach((result) => {
         if (result.status === "fulfilled") rememberTimConversationProfiles(timUserProfileRows(result.value));
       });
@@ -8097,14 +8406,17 @@ async function hydrateConversationProfiles() {
       }
     }
     for (const { batch, forceRefresh } of restBatches) {
+      if (generation !== S.sessionGeneration || S.route !== "msg" || document.hidden) return;
       try {
-        const { data } = await api(
+        const { data } = requireApiSuccess(await api(
           `/api/profile/users?uids=${encodeURIComponent(batch.join(","))}${
-            forceRefresh ? "&refresh=1" : ""
+            forceRefresh ? "&refresh=1" : S.conversationAuthorityProvider === "jd-chat" ? "&brief=1" : ""
           }`,
-          { timeout: 8000 }
-        );
-        const profiles = itemsOf(data);
+          { timeout: 8000, priority: "low" }
+        ));
+        if (generation !== S.sessionGeneration) return;
+        const rows = itemsOf(data);
+        const profiles = batch.length === 1 ? rows : rows.filter((profile) => profile?.uid || profile?.id);
         const pending = new Set(
           (Array.isArray(data?.pending_uids) ? data.pending_uids : [])
             .map((peer) => String(peer || "").trim())
@@ -8125,22 +8437,28 @@ async function hydrateConversationProfiles() {
                 ? Date.now() - CONVERSATION_PROFILE_ERROR_TTL_MS + Math.max(1000, Number(data?.retry_after || 2) * 1000)
                 : Date.now()
             );
+          } else if (profile?.avatar === "" && !profile.portrait && !profile.avatar_fallback) {
+            // The server resolved this peer and confirmed there is no
+            // avatar. Do not re-request a missing asset every minute.
+            S.conversationProfilesByUid.get(peer)._noAvatar = true;
           }
         });
         if (pending.size) {
           setTimeout(
-            () => void hydrateConversationProfiles(),
+            () => { if (generation === S.sessionGeneration) void hydrateConversationProfiles(); },
             Math.max(1000, Number(data?.retry_after || 2) * 1000)
           );
         }
-      } catch {
-        batch.forEach((peer) => S.conversationProfileFetchedAt.set(peer, Date.now()));
+      } catch (error) {
+        if (generation !== S.sessionGeneration) return;
+        const backoff = Math.max(0, Number(error?.retryAfterMs || 0) - CONVERSATION_PROFILE_ERROR_TTL_MS);
+        batch.forEach((peer) => S.conversationProfileFetchedAt.set(peer, Date.now() + backoff));
       }
       persistConversationProfiles();
       renderHydratedConversationProfiles();
     }
   } finally {
-    peers.forEach((peer) => S.conversationProfileLoadingUids.delete(peer));
+    if (generation === S.sessionGeneration) peers.forEach((peer) => S.conversationProfileLoadingUids.delete(peer));
   }
 }
 
@@ -8545,6 +8863,33 @@ function syncFriendApplicationCount(count, hasMore = false) {
   tab.textContent = suffix ? `好友申请 ${suffix}` : "好友申请";
 }
 
+const FRIEND_COUNT_REQUESTS = new WeakMap();
+
+async function hydrateFriendApplicationCount(signal) {
+  const current = () => !signal.aborted && S.authenticated && S.route === "social" && S.socialTab === "friends";
+  if (!current()) return;
+  const cached = S.panelCache.get("social:friends")?.metadata;
+  if (cached?.applyFetchedAt && Date.now() - cached.applyFetchedAt < 30000) {
+    syncFriendApplicationCount(cached.applyCount, cached.applyHasMore);
+    return;
+  }
+  if (!FRIEND_COUNT_REQUESTS.has(signal)) {
+    FRIEND_COUNT_REQUESTS.set(signal,
+      api("/api/social/friend-apply?page=1&summary=1", { signal, timeout: 6000 })
+        .then((result) => requireApiSuccess(result).data)
+        .catch(() => null)
+    );
+  }
+  const data = await FRIEND_COUNT_REQUESTS.get(signal);
+  if (!current() || data?.count == null) return;
+  const count = Number(data.count);
+  if (!Number.isSafeInteger(count) || count < 0) return;
+  const hasMore = data.has_more === true;
+  syncFriendApplicationCount(count, hasMore);
+  const metadata = S.panelCache.get("social:friends")?.metadata;
+  if (metadata) Object.assign(metadata, { applyCount: count, applyHasMore: hasMore, applyFetchedAt: Date.now() });
+}
+
 function giftCard(item) {
   const gift = item && typeof item === "object" ? item : { name: String(item || "礼物") };
   return `<article class="gift-card">
@@ -8678,7 +9023,7 @@ function ensureMomentViewTaskAssistQueued(container = root()) {
     cards.forEach(drainMomentViewReports);
     return true;
   }
-  const target = cards.find((card) => momentCardIsVisible(card)) || cards[0];
+  const target = cards.find((card) => momentCardIsVisible(card));
   if (!target) return false;
   target.dataset.momentViewQueuedEntries = "1";
   drainMomentViewReports(target);
@@ -8768,8 +9113,16 @@ function updateMomentCardVisibility(card, visible) {
     }
     return;
   }
-  card.dataset.momentViewQueuedEntries = String(queuedMomentViewEntries(card) + 1);
-  drainMomentViewReports(card);
+  // Do not send a burst of writes for every card crossed by a fast swipe.
+  const sequence = card.dataset.momentViewRequestSeq;
+  const timer = setTimeout(() => {
+    S.momentViewRetryTimers.delete(timer);
+    if (card.dataset.momentViewRequestSeq !== sequence || !momentCardIsVisible(card) ||
+        card.dataset.momentViewState === "pending") return;
+    card.dataset.momentViewQueuedEntries = "1";
+    drainMomentViewReports(card);
+  }, 450);
+  S.momentViewRetryTimers.add(timer);
 }
 
 async function reportMomentView(card) {
@@ -8973,6 +9326,7 @@ function observeMomentCards(container = root()) {
 }
 
 function clearRelationshipCache(tabs = SOCIAL_TABS) {
+  S.meStatsAt = 0;
   const selected = new Set(Array.isArray(tabs) ? tabs : [tabs]);
   const matchesSelectedRoute = (value) =>
     (value.startsWith("social:") || value.startsWith("mine:social:")) &&
@@ -9762,12 +10116,19 @@ function setActiveProfileQuery(action) {
 }
 
 async function loadProfileQuery(action, title, path, renderer) {
+  const panel = $("me-result");
+  const signal = S.routeController?.signal;
+  if (!panel) return;
+  const request = String(Number(panel.dataset.request || 0) + 1);
+  panel.dataset.request = request;
+  const current = () => !signal?.aborted && panel === $("me-result") && panel.dataset.request === request;
   setActiveProfileQuery(action);
   setPanel("me-result", `<div class="profile-query-loading" role="status">正在查询${esc(title)}…</div>`);
   try {
-    const { data } = await api(path);
-    setPanel("me-result", renderer(data));
+    const { data } = await api(path, { signal });
+    if (current()) setPanel("me-result", renderer(data));
   } catch (error) {
+    if (!current()) return;
     setPanel("me-result", profileQueryErrorView({ ok: false, message: error?.message || "请求失败" }, title));
     throw error;
   }
@@ -9785,11 +10146,19 @@ function matchQuotaCard(value, mode) {
   return statCard(mode === "在线" ? "1 张卡" : "2 张卡", `${mode}匹配消耗`);
 }
 
-function matchStatsHtml(display = {}, user = {}) {
-  return `${matchQuotaCard(display.online, "在线")}${matchQuotaCard(display.local, "同城")}${statCard(
-    display.card ?? "—",
+function matchStatsHtml(data = {}) {
+  const display = data.display || data.status?.display || {};
+  const parsed = data.status?.parsed || {};
+  const online = data.nums_ok === false || parsed.online_ok === false ? null : display.online;
+  const local = data.nums_ok === false || parsed.local_ok === false ? null : display.local;
+  const cards = data.cards_ok === false || parsed.card_ok === false ? null : display.card;
+  const incomplete = online === null || local === null || cards === null;
+  return `${matchQuotaCard(online, "在线")}${matchQuotaCard(local, "同城")}${statCard(
+    cards ?? "—",
     "匹配卡"
-  )}${statCard(display.money ?? user?.money ?? "0", "乐园币")}`;
+  )}${statCard(display.money ?? data.user?.money ?? "—", "乐园币")}${incomplete
+    ? '<div class="match-quota-retry" role="status">部分次数未知，建议先核对<button type="button" class="btn secondary small" data-action="match-stats-refresh">刷新次数</button></div>'
+    : ""}`;
 }
 
 function voiceMatchStatsHtml(status = {}, display = {}) {
@@ -11160,16 +11529,12 @@ function messageComparableMedia(entry) {
 }
 
 function messageCompatibilityFingerprint(entry) {
-  if (!entry || !messageIsArchiveProjection(entry) && !messageIsProviderProjection(entry)) return "";
-  const kind = String(entry?.kind || "text").trim().toLowerCase() || "text";
-  const text = messageComparableText(entry);
-  const media = messageComparableMedia(entry);
-  if (kind === "text" && !text) return "";
-  if (kind !== "text" && !media) return "";
-  const peer = String(entry?.peer || "").trim();
-  const direction = timMessageDirection(entry) || "unknown";
-  if (!peer) return "";
-  const raw = [peer, direction, kind, text, media].join("\u001f");
+  // The index is per peer. Legacy projections can omit direction or carry
+  // extra media on text rows. Only index fields required by the comparator.
+  const kind = String(entry?.kind || "text").trim().toLowerCase();
+  const value = kind === "text" ? messageComparableText(entry) : messageComparableMedia(entry);
+  if (!value) return "";
+  const raw = [kind, value].join("\u001f");
   return typeof archiveHash === "function" ? archiveHash(raw) : raw.slice(0, 512);
 }
 
@@ -11248,16 +11613,33 @@ function messagesShareSameJdProviderDuplicate(left, right) {
   return Boolean(leftSequence && rightSequence && Math.abs(leftSequence - rightSequence) <= 1);
 }
 
-function messageCompatibilityLookupKeys(entry) {
+function messageCompatibilityLookupKeys(entry, lookup = false) {
+  const archive = messageIsArchiveProjection(entry);
+  if (!archive && !messageIsProviderProjection(entry)) return [];
+  const keys = [];
   const fingerprint = messageCompatibilityFingerprint(entry);
   const timestamp = messageCompatibilityTimestamp(entry);
-  if (!fingerprint || !timestamp) return [];
-  const bucket = Math.floor(timestamp / MESSAGE_COMPATIBILITY_BUCKET_MS);
-  // Include neighbouring buckets because the archive timestamp and the JD
-  // provider timestamp are generated by different requests.
-  return [-3, -2, -1, 0, 1, 2, 3].map(
-    (offset) => `compat|${fingerprint}|${bucket + offset}`
-  );
+  if (fingerprint && timestamp) {
+    // Archive/provider compatibility only applies across the two sources.
+    // Store one bucket and query its neighbours, not every row in the chat.
+    const side = (lookup ? !archive : archive) ? "archive" : "provider";
+    const bucket = Math.floor(timestamp / MESSAGE_COMPATIBILITY_BUCKET_MS);
+    const radius = lookup ? Math.ceil(MESSAGE_COMPATIBILITY_DEDUPE_WINDOW_MS / MESSAGE_COMPATIBILITY_BUCKET_MS) : 0;
+    for (let offset = -radius; offset <= radius; offset++) {
+      keys.push(`compat|${side}|${fingerprint}|${bucket + offset}`);
+    }
+  }
+  // A separate JD mirror rule requires adjacent sequences and can apply
+  // even without comparable text. The exact checks still run on candidates.
+  const provider = String(entry?.provider || entry?.source || "").trim().toLowerCase();
+  if (!archive && ["jd-chat", "jd_chat", "jd"].includes(provider)) {
+    const seq = Math.floor(conversationSequenceValue(entry.sequence || timMessageSequence(entry)));
+    if (seq > 0) {
+      keys.push(`jd-seq|${seq}`);
+      if (lookup) keys.push(`jd-seq|${seq - 1}`, `jd-seq|${seq + 1}`);
+    }
+  }
+  return keys;
 }
 
 function messagesReferToSameMessage(left, right) {
@@ -11569,17 +11951,18 @@ function chatMessageTimeInfo(value) {
   }
   if (Number.isNaN(date.getTime())) return { label: raw, title: raw, datetime: "" };
   const now = new Date();
-  const clock = date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const formats = messageDateFormats();
+  const clock = formats.clock.format(date);
   const label =
     date.toDateString() === now.toDateString()
       ? clock
       : date.getFullYear() === now.getFullYear()
-        ? `${date.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })} ${clock}`
-        : `${date.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" })} ${clock}`;
+        ? `${formats.shortDate.format(date)} ${clock}`
+        : `${formats.fullDate.format(date)} ${clock}`;
   return {
     label,
     clock,
-    title: date.toLocaleString("zh-CN", { hour12: false }),
+    title: formats.tooltip.format(date),
     datetime: date.toISOString(),
     timestamp: date.getTime(),
   };
@@ -11737,7 +12120,7 @@ function chatMessageBodyHtml(entry) {
       duration
     )} 秒" aria-pressed="false"><span class="chat-audio-status" data-audio-status>播放语音</span><span class="chat-audio-duration" data-audio-duration>${esc(
       duration
-    )} 秒</span>${played ? "" : '<span class="chat-audio-unplayed">未听</span>'}<span class="chat-audio-progress" aria-hidden="true"><span data-audio-progress></span></span></button><audio preload="metadata" data-audio-message-id="${esc(
+    )} 秒</span>${played ? "" : '<span class="chat-audio-unplayed">未听</span>'}<span class="chat-audio-progress" aria-hidden="true"><span data-audio-progress></span></span></button><audio preload="none" data-audio-message-id="${esc(
       entry.id
     )}" data-audio-message-random="${esc(
       entry.messageRandom || timMessageRandom(entry)
@@ -11751,7 +12134,7 @@ function chatMessageBodyHtml(entry) {
   }
   if (entry.kind === "video") {
     if (!media.url) return nativeMediaLoadButton(entry, "视频", "video") || `<span class="chat-message-text">视频暂不可用</span>`;
-    return `<div class="chat-video" data-playback-wrap><video controls controlslist="nodownload noremoteplayback" preload="metadata" playsinline referrerpolicy="no-referrer" data-media-playback data-media-source="${esc(
+    return `<div class="chat-video" data-playback-wrap><video controls controlslist="nodownload noremoteplayback" preload="none" playsinline referrerpolicy="no-referrer" data-media-playback data-media-source="${esc(
       media.url
     )}" data-native-attachment-id="${esc(nativeMediaAttachmentId(entry))}" data-message-id="${esc(entry.id)}" ${
       media.poster ? `poster="${esc(media.poster)}"` : ""
@@ -11821,7 +12204,7 @@ function chatMessageRenderLimit(peer = S.activePeer) {
   const configured = Number(S.imMessageRenderLimits.get(target) || 0);
   return Math.max(
     CHAT_MESSAGE_RENDER_WINDOW,
-    Math.min(2000, Number.isFinite(configured) ? configured : 0)
+    Math.min(CHAT_MESSAGE_CACHE_LIMIT, Number.isFinite(configured) ? configured : 0)
   );
 }
 
@@ -11829,7 +12212,7 @@ function expandChatMessageRenderLimit(peer, count = CHAT_MESSAGE_RENDER_PAGE) {
   const target = String(peer || "");
   if (!target) return CHAT_MESSAGE_RENDER_WINDOW;
   const current = chatMessageRenderLimit(target);
-  const next = Math.min(2000, current + Math.max(0, Number(count) || 0));
+  const next = Math.min(CHAT_MESSAGE_CACHE_LIMIT, current + Math.max(0, Number(count) || 0));
   S.imMessageRenderLimits.set(target, next);
   return next;
 }
@@ -11849,7 +12232,7 @@ function ensureChatMessageRenderWindowIncludes(entry) {
   if (index < 0) return false;
   const required = entries.length - index;
   if (required <= chatMessageRenderLimit(peer)) return false;
-  S.imMessageRenderLimits.set(peer, Math.min(2000, required));
+  S.imMessageRenderLimits.set(peer, Math.min(CHAT_MESSAGE_CACHE_LIMIT, required));
   return true;
 }
 
@@ -11861,6 +12244,9 @@ function chatHistoryStatusHtml(hiddenCount = hiddenChatMessageCount()) {
   }
   if (hiddenCount > 0) {
     return `<div class="chat-history-status" data-chat-window-hidden="${hiddenCount}">继续向上滚动查看更早消息</div>`;
+  }
+  if (chatMessageRenderLimit(peer) >= CHAT_MESSAGE_CACHE_LIMIT) {
+    return '<div class="chat-history-status">已到当前窗口上限，<button type="button" class="btn small soft" data-action="open-conversation-message-search">查找更早消息</button></div>';
   }
   if (S.imMessageHistoryExhaustedPeers.has(peer)) {
     return '<div class="chat-history-status">没有更早的消息</div>';
@@ -12499,10 +12885,12 @@ function addImMessage(text, type = "system", peer = "", meta = {}) {
       ) || entry;
   } else {
     S.imMessages.push(entry);
-    trimChatMessages(100);
+    trimChatMessages();
   }
   const log = $("im-log");
-  if (log && changed) {
+  // Background peers only update their own preview. Rebuilding the active
+  // log for another conversation disrupts scroll position and audio playback.
+  if (log && changed && (!entry.peer || entry.peer === String(S.activePeer || ""))) {
     const shouldStickToBottom = type === "mine" || chatLogShouldFollowBottom(log);
     if (!renderChatMessageIncrementally(log, renderedEntry)) renderChatLog(log);
     if (shouldStickToBottom) {
@@ -12518,10 +12906,47 @@ function addImMessage(text, type = "system", peer = "", meta = {}) {
   return renderedEntry;
 }
 
-function trimChatMessages(limit = 500) {
-  const overflow = Math.max(0, S.imMessages.length - Math.max(1, Number(limit) || 1));
-  if (!overflow) return;
-  const removed = S.imMessages.splice(0, overflow);
+function chatMessageAwaitingDelivery(entry) {
+  return entry.type === "mine" && ["sending", "pending", "unconfirmed", "failed"].includes(entry.delivery);
+}
+
+function trimChatMessages() {
+  const overflow = S.imMessages.length - CHAT_MESSAGE_CACHE_LIMIT;
+  if (overflow <= 0) return;
+  // A background history load must not evict the visible chat or an upload
+  // awaiting confirmation. History pages are not stored in timestamp order.
+  const removed = new Set();
+  const active = [];
+  for (const entry of S.imMessages) {
+    if (chatMessageAwaitingDelivery(entry)) continue;
+    if (S.activePeer && entry.peer === S.activePeer) active.push(entry);
+    else removed.add(entry);
+    if (removed.size === overflow) break;
+  }
+  if (removed.size < overflow) {
+    active.sort(compareMessageOrder).slice(0, overflow - removed.size).forEach((entry) => removed.add(entry));
+  }
+  // Still keep a hard bound if the entire cache consists of unsent messages.
+  for (const entry of S.imMessages) {
+    if (removed.size >= overflow) break;
+    removed.add(entry);
+  }
+  evictChatMessages(removed);
+}
+
+function evictChatMessages(removed) {
+  if (!removed.size) return;
+  S.imMessages = S.imMessages.filter((entry) => !removed.has(entry));
+  const evictedPeers = new Set([...removed].map((entry) => entry.peer).filter(Boolean));
+  evictedPeers.forEach((peer) => {
+    S.imMessageArchiveCursors.delete(peer);
+    S.imMessageHistoryExhaustedPeers.delete(peer);
+    if (peer === S.activePeer && S.imMessages.some((entry) => entry.peer === peer)) return;
+    S.imMessageLoadedPeers.delete(peer);
+    S.imMessageRenderLimits.delete(peer);
+    S.imArchiveLoadedPeers.delete(peer);
+    S.imArchiveLoadedAt?.delete(peer);
+  });
   const retainedBlobUrls = new Set();
   S.imMessages.forEach((entry) => collectBlobObjectUrls(entry.media, retainedBlobUrls));
   removed.forEach((entry) => {
@@ -12619,8 +13044,6 @@ function schedulePeerMediaReconcile(peer) {
 
 function messageIdentityLookupKeys(entry) {
   const keys = new Set();
-  const primary = messageIdentityKey(entry);
-  if (primary && !primary.startsWith("fallback|")) keys.add(`primary|${primary}`);
   const canonicalID = canonicalMessageID(entry);
   const clientMessageID = String(entry?.clientMessageId || entry?.client_message_id || "").trim();
   const messageRandom = String(entry?.messageRandom || timMessageRandom(entry) || "").trim();
@@ -12633,12 +13056,11 @@ function messageIdentityLookupKeys(entry) {
   if (messageKey) keys.add(`message-key|${messageKey}`);
   if (id) keys.add(`id-sequence|${id}`);
   if (sequence) keys.add(`id-sequence|${sequence}`);
-  messageCompatibilityLookupKeys(entry).forEach((alias) => keys.add(alias));
   return [...keys];
 }
 
 function addIndexedMessage(identityIndex, aliasesByKey, orderByKey, key, entry) {
-  const aliases = messageIdentityLookupKeys(entry);
+  const aliases = messageIdentityLookupKeys(entry).concat(messageCompatibilityLookupKeys(entry));
   aliasesByKey.set(key, aliases);
   if (!orderByKey.has(key)) orderByKey.set(key, orderByKey.size);
   aliases.forEach((alias) => {
@@ -12661,15 +13083,11 @@ function removeIndexedMessage(identityIndex, aliasesByKey, orderByKey, key) {
 function findIndexedMessage(identityIndex, byKey, orderByKey, entry, key) {
   if (byKey.has(key)) return [key, byKey.get(key)];
   const candidates = new Set();
-  messageIdentityLookupKeys(entry).forEach((alias) => {
+  const aliases = messageIdentityLookupKeys(entry).concat(messageCompatibilityLookupKeys(entry, true));
+  aliases.forEach((alias) => {
     (identityIndex.get(alias) || []).forEach((candidateKey) => candidates.add(candidateKey));
   });
-  // A provider/archive projection may not share any explicit id.  The
-  // compatibility aliases above normally find it; retain a bounded fallback
-  // scan for older rows that have no usable timestamp/media identity.
-  if (!candidates.size && byKey.size <= 2500) {
-    byKey.forEach((_value, candidateKey) => candidates.add(candidateKey));
-  }
+  if (!candidates.size) return undefined;
   return [...candidates]
     .map((candidateKey) => [candidateKey, byKey.get(candidateKey)])
     .filter(([, previous]) => previous && messagesReferToSameMessage(previous, entry))
@@ -12735,7 +13153,7 @@ function peerMessageRevisionEquals(left, right) {
   return true;
 }
 
-function mergePeerMessages(peer, incoming) {
+function mergePeerMessages(peer, incoming, onIncoming = null) {
   const target = String(peer || "");
   const targetMessages = [];
   const otherPeers = [];
@@ -12761,7 +13179,7 @@ function mergePeerMessages(peer, incoming) {
   const identityIndex = new Map();
   const aliasesByKey = new Map();
   const orderByKey = new Map();
-  [...targetMessages, ...incoming].forEach((entry) => {
+  [...targetMessages, ...incoming].forEach((entry, index) => {
     const key = messageIdentityKey(entry);
     const matched = findIndexedMessage(identityIndex, byKey, orderByKey, entry, key);
     const previousKey = matched?.[0] || "";
@@ -12878,9 +13296,10 @@ function mergePeerMessages(peer, incoming) {
     }
     byKey.set(mergedKey, merged);
     addIndexedMessage(identityIndex, aliasesByKey, orderByKey, mergedKey, merged);
+    if (onIncoming && index >= targetMessages.length) onIncoming(entry, merged, previous);
   });
   S.imMessages = [...otherPeers, ...byKey.values()];
-  trimChatMessages(2000);
+  trimChatMessages();
   const retainedBlobUrls = new Set();
   S.imMessages.forEach((entry) => collectBlobObjectUrls(entry.media, retainedBlobUrls));
   previousBlobUrls.forEach((url) => {
@@ -12889,16 +13308,23 @@ function mergePeerMessages(peer, incoming) {
   return !peerMessageRevisionEquals(previousRevision, peerMessageRevision(target));
 }
 
-async function loadConversationMessages(peer, { force = false } = {}) {
+function peerHistoryCoversSummary(peer, item) {
+  if (!item || !S.imMessageLoadedPeers.has(peer) || S.imHistoryGapPeers.has(peer)) return false;
+  const seq = conversationActivitySequence(item);
+  const loadedSeq = latestLoadedPeerMessageSequence(peer);
+  if (seq && isJdConversationRevisionItem(item)) return loadedSeq >= seq;
+  const loadedAt = latestLoadedPeerMessageTimestamp(peer);
+  return loadedAt > 0 && loadedAt >= conversationTimestamp(item);
+}
+
+async function loadConversationMessages(peer, { force = false, automatic = false } = {}) {
   const target = String(peer || "").trim();
   if (!target) return false;
   if (S.imMessageLoadingPeers.has(target)) {
-    if (force) {
-      (S.imMessagePendingForcePeers || (S.imMessagePendingForcePeers = new Set())).add(target);
-    }
     const inflight = S.imMessageLoadingPromises?.get?.(target);
     return inflight || false;
   }
+  if (automatic && Date.now() < Number(S.imHistoryRetryAt.get(target) || 0)) return false;
   const targetConversation = S.conversations.find((item) => conversationPeer(item) === target);
   if (!force && S.imMessageLoadedPeers.has(target) && conversationUnreadCount(targetConversation) <= 0) return true;
   const sessionGeneration = S.sessionGeneration;
@@ -12910,14 +13336,19 @@ async function loadConversationMessages(peer, { force = false } = {}) {
     Date.now() - Number(archiveLoadedAtMap.get(target) || 0) < 45000;
   S.imMessageLoadingPeers.add(target);
   if (S.activePeer === target) {
+    S.messageLastPeerSyncAt = Date.now();
+    S.messageLastPeerSyncPeer = target;
     if (!wasLoaded) refreshChatLog();
     updateImConnectionStatus();
   }
   const me = String(S.user?.uid || S.user?.id || "");
   const runPromise = (async () => {
+    let historyAccepted = false;
+    let earlyHistory = null;
     const tasks = [
-      api(`/api/im/messages?peer=${encodeURIComponent(target)}`, { timeout: 8000 }).then(({ data, ok }) => {
-        if (!ok || data?.ok === false) throw new Error("服务器聊天记录暂时不可用");
+      api(`/api/im/messages?peer=${encodeURIComponent(target)}`, { timeout: 8000 }).then((result) => {
+        const { data } = requireApiSuccess(result, "服务器聊天记录暂时不可用");
+        historyAccepted = result.archiveAccepted === true;
         const entries = itemsOf(data).map((item) =>
           timMessageEntry({ ...item, source: item?.source || "http" }, target, me)
         );
@@ -12928,10 +13359,12 @@ async function loadConversationMessages(peer, { force = false } = {}) {
           !(S.imPendingRevocations?.get?.(target)?.length)
         ) {
           const earlyChanged = mergePeerMessages(target, entries);
+          earlyHistory = entries;
           S.imMessageLoadedPeers.add(target);
           S.imMessageUnavailablePeers.delete(target);
           if (S.activePeer === target && (earlyChanged || !wasLoaded)) {
             refreshChatLog();
+            acknowledgeVisibleChat();
           }
         }
         return entries;
@@ -12997,9 +13430,12 @@ async function loadConversationMessages(peer, { force = false } = {}) {
         .filter((result) => result.status === "fulfilled")
         .map((result) => result.value);
       if (liveLoaded) {
+        S.imHistoryRetryAt?.delete(target);
         S.imMessageUnavailablePeers.delete(target);
         S.imHistoryGapPeers?.delete?.(target);
       } else {
+        const retryAfter = Number(results[0]?.reason?.retryAfterMs || 0);
+        S.imHistoryRetryAt?.set(target, Date.now() + Math.max(12000, retryAfter));
         if (!wasLoaded) S.imMessageUnavailablePeers.add(target);
         S.imHistoryGapPeers?.add?.(target);
       }
@@ -13008,9 +13444,16 @@ async function loadConversationMessages(peer, { force = false } = {}) {
         target,
         fulfilled.flat()
       );
-      const changed = mergePeerMessages(target, incoming);
+      const unchanged = earlyHistory && earlyHistory.length === incoming.length &&
+        incoming.every((entry, index) => entry === earlyHistory[index]);
+      const changed = !unchanged && mergePeerMessages(target, incoming);
       const archiveCandidates = new Map();
-      incoming.forEach((entry) => {
+      // Keep SDK-only messages and fall back for HTTP if the queue was
+      // unavailable or the older server did not acknowledge ownership.
+      const sdkHistory = sdkTaskIndex >= 0 && results[sdkTaskIndex]?.status === "fulfilled"
+        ? results[sdkTaskIndex].value : [];
+      const fallbackHistory = !historyAccepted && results[0]?.status === "fulfilled" ? results[0].value : [];
+      [...sdkHistory, ...fallbackHistory].forEach((entry) => {
         if (["archive", "http", "history"].includes(String(entry.source || "").toLowerCase())) return;
         const identity = messageIdentityKey(entry);
         const remoteMedia = archiveRemoteUrl(entry.media?.url) || archiveRemoteUrl(entry.media?.thumbnail);
@@ -13023,6 +13466,14 @@ async function loadConversationMessages(peer, { force = false } = {}) {
       );
       if (liveLoaded) {
         S.imMessageLoadedPeers.add(target);
+        // A 200 can still be an older replica snapshot than the unread card.
+        // Do not treat that as a successful reconciliation or wait 90s.
+        const summary = S.conversations.find((item) => conversationPeer(item) === target);
+        if (conversationUnreadCount(summary) > 0 && isJdConversationRevisionItem(summary) &&
+            conversationActivitySequence(summary) > latestLoadedPeerMessageSequence(target)) {
+          S.imHistoryGapPeers.add(target);
+          if (!latestLoadedPeerMessageTimestamp(target)) S.imMessageUnavailablePeers.add(target);
+        }
         if (typeof updateConversationPreviewFromMessages === "function") {
           const prevCard = S.conversations.find((item) => conversationPeer(item) === target);
           const beforePreview = String(prevCard?.last_message || "");
@@ -13046,10 +13497,12 @@ async function loadConversationMessages(peer, { force = false } = {}) {
             : 0;
         const knownReadSeq = Number(S.readConversationSequences?.get?.(target) || 0);
         const pendingReadReport = Boolean(S.conversationReadReportTimers?.has?.(target));
+        const unread = conversationUnreadCount(activeConversation());
         if (liveLoaded && isVisibleActiveConversation(target) &&
-            (conversationUnreadCount(activeConversation()) > 0 || (pendingReadReport && loadedSeq > knownReadSeq))) {
+            (unread > 0 || (pendingReadReport && loadedSeq > knownReadSeq)) &&
+            peerHistoryCoversSummary(target, activeConversation())) {
           markConversationRead(target);
-        } else if (liveLoaded && isVisibleActiveConversation(target)) {
+        } else if (liveLoaded && !unread && isVisibleActiveConversation(target)) {
           if (typeof advanceConversationReadWatermark === "function") {
             advanceConversationReadWatermark(target, {
               timestamp: loadedTs,
@@ -13076,10 +13529,16 @@ async function loadConversationMessages(peer, { force = false } = {}) {
       if (sessionGeneration === S.sessionGeneration) {
         S.imMessageLoadingPeers.delete(target);
         S.imMessageLoadingPromises?.delete?.(target);
-        if (!wasLoaded && S.activePeer === target) refreshChatLog();
+        // An optional archive request may finish seconds after the first
+        // render. Do not destroy selected text, media or open message actions
+        // merely to clear a loader that was already replaced.
+        if (!wasLoaded && S.activePeer === target && document.querySelector("#im-log .chat-line.system.is-loading")) {
+          refreshChatLog();
+        }
         if (S.activePeer === target) updateImConnectionStatus();
-        if (S.imMessagePendingForcePeers?.delete?.(target) && S.activePeer === target) {
-          void loadConversationMessages(target, { force: true });
+        if (S.imMessagePendingForcePeers?.delete?.(target) && S.activePeer === target &&
+            S.route === "msg" && !peerHistoryCoversSummary(target, activeConversation())) {
+          void loadConversationMessages(target, { force: true, automatic: true });
         }
       }
     }
@@ -13153,6 +13612,7 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
     return false;
   }
   if (revealOlderRenderedMessages(target, log)) return true;
+  if (chatMessageRenderLimit(target) >= CHAT_MESSAGE_CACHE_LIMIT) return false;
   if (S.imMessageHistoryExhaustedPeers.has(target)) return false;
   const oldestTimestamp = oldestPeerMessageTimestamp(target);
   if (!oldestTimestamp) return false;
@@ -13160,6 +13620,7 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
   const previousHeight = log.scrollHeight;
   const previousTop = log.scrollTop;
   const me = String(S.user?.uid || S.user?.id || "");
+  const generation = S.sessionGeneration;
   const beforeSeconds = Math.max(1, Math.floor(oldestTimestamp / 1000));
   const oldestSequence = typeof oldestPeerMessageSequence === "function" ? oldestPeerMessageSequence(target) : 0;
   const beforeSeqQuery = oldestSequence > 0 ? `&before_seq=${encodeURIComponent(oldestSequence)}` : "";
@@ -13217,6 +13678,7 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
 
   try {
     const results = await Promise.allSettled(tasks);
+    if (!isCurrentAuthenticatedSession(generation)) return false;
     const fulfilled = results
       .filter((result) => result.status === "fulfilled")
       .map((result) => result.value);
@@ -13255,13 +13717,13 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
     }
     return newCount > 0;
   } catch (error) {
-    if (String(S.activePeer || "") === target) {
+    if (isCurrentAuthenticatedSession(generation) && String(S.activePeer || "") === target) {
       toast(error?.message || "更早的聊天记录暂时无法加载", "error", 3600);
     }
     return false;
   } finally {
-    S.imMessageOlderLoadingPeers.delete(target);
-    if (String(S.activePeer || "") === target && log.isConnected) {
+    if (generation === S.sessionGeneration) S.imMessageOlderLoadingPeers.delete(target);
+    if (generation === S.sessionGeneration && String(S.activePeer || "") === target && log.isConnected) {
       const status = log.querySelector(".chat-history-status.is-loading");
       if (status) {
         const nextStatus = chatHistoryStatusHtml();
@@ -13416,11 +13878,18 @@ function isSystemCustomerServicePeer(peer) {
 }
 
 function conversationListHtml() {
+  if (S.unreadOnly && S.conversations.length) {
+    const unread = S.conversations.filter((item) => conversationUnreadCount(item) > 0);
+    return unread.length ? unread.map(conversationCard).join("") :
+      '<div class="empty-state" role="status"><div><strong>没有未读消息</strong><button type="button" class="btn secondary small" data-action="toggle-unread-only">显示全部会话</button></div></div>';
+  }
   if (S.conversations.length) return S.conversations.map(conversationCard).join("");
   if (S.conversationNextRefreshAt) {
     return `<div class="empty-state" role="status"><div><strong>聊天列表暂时无法加载</strong><span>稍后会自动重试，也可以立即重新请求</span><button type="button" class="btn secondary small" data-action="retry-conversation-list">立即重试</button></div></div>`;
   }
-  if (!S.conversationLastRefreshAt && (S.conversationRefreshPromise || S.conversationArchivePromise)) {
+  // Web Locks may grant the live request after the archive already resolved.
+  // No in-flight promise does not prove that the first summary was empty.
+  if (!S.conversationLastRefreshAt || (!S.conversationArchiveLoadedAt && S.conversationArchivePromise)) {
     return `<div class="loading-state" role="status"><span>正在加载聊天列表…</span></div>`;
   }
   return `<div class="empty-state"><div><strong>还没有聊天记录</strong><span>可以从通讯录或身边的人开始一段对话</span><button type="button" class="btn soft small" data-action="social-open-tab" data-tab="friends">打开通讯录</button></div></div>`;
@@ -13491,12 +13960,13 @@ function conversationListControlsHtml() {
     : "";
   const searchTrigger = S.conversationBatchMode
     ? ""
-    : '<div class="conversation-search-row"><button type="button" class="message-search-trigger" data-action="open-global-message-search">搜索聊天记录</button></div>';
+    : `<div class="conversation-search-row"><button type="button" class="message-search-trigger" data-action="open-global-message-search">搜索聊天记录</button><button type="button" class="btn secondary small unread-filter" data-action="toggle-unread-only" aria-pressed="${S.unreadOnly}">${S.unreadOnly ? "显示全部" : "只看未读"}</button></div>`;
+  const warning = `<div id="conversation-sync-warning" role="status" ${S.conversations.length && S.conversationNextRefreshAt ? "" : "hidden"}><span>列表未更新，已保留现有会话</span><button type="button" class="utility-btn" data-action="retry-conversation-list">重试</button></div>`;
   return `<div class="pane-head"><div class="pane-head-copy"><h2>${
     S.conversationBatchMode ? "批量管理" : "聊天列表"
   }</h2><p data-conversation-count aria-live="polite">${esc(
     summary
-  )}</p></div><div class="pane-head-actions">${actions}</div></div>${searchTrigger}${batchToolbar}`;
+  )}</p></div><div class="pane-head-actions">${actions}</div></div>${searchTrigger}${batchToolbar}${warning}`;
 }
 
 function stopMessageSearchRequest({ invalidate = true } = {}) {
@@ -14149,45 +14619,62 @@ async function openPrivateConversation(
     seedMessages = [],
   } = {}
 ) {
-  const target = String(uid || "").trim();
-  if (!target) throw new Error("缺少对方 UID");
-  if (!(await ensurePrivateChatEntryPermission(target, chatOrigin))) {
+  uid = String(uid || "").trim();
+  if (!uid) throw new Error("缺少对方 UID");
+  const request = ++S.chatOpenSeq;
+  const generation = S.sessionGeneration;
+  const { routeSeq, profileSeq, messageSearchSeq } = S;
+  const allowed = await ensurePrivateChatEntryPermission(uid, chatOrigin);
+  if (!isCurrentAuthenticatedSession(generation) || request !== S.chatOpenSeq ||
+      routeSeq !== S.routeSeq || profileSeq !== S.profileSeq || messageSearchSeq !== S.messageSearchSeq) return false;
+  if (!allowed) {
     toast("当前无法打开与该用户的私聊", "error", 4200);
     return false;
   }
-  if (target !== S.activePeer) {
+  const hadActivePeer = Boolean(S.activePeer);
+  if (uid !== S.activePeer) {
     S.imComposerPanel = "";
     setChatComposerDraft($("im-text")?.value ?? S.imComposerDraft);
     S.imVoiceMode = false;
     finishVoiceRecording(null, true);
     closeFlashViewer();
   }
-  const existedInList = S.conversations.some((item) => conversationPeer(item) === target);
-  S.activePeer = target;
-  restoreChatComposerDraft(target);
-  restoreChatMessageQuote(target);
-  if (!existedInList && typeof reportConversationRestoredRemote === "function") {
-    reportConversationRestoredRemote(target);
-  }
-  const conversation = ensureConversationForPeer(target, {
-    name,
-    avatar,
-    avatarFallback,
-    replaceName,
+  dismissIncomingMessageNotice({ peer: uid });
+  S.pendingChatScrollUnread.delete(uid);
+  const existedInList = S.conversations.some((item) => conversationPeer(item) === uid);
+  S.activePeer = uid;
+  restoreChatComposerDraft(uid);
+  restoreChatMessageQuote(uid);
+  if (!existedInList) reportConversationRestoredRemote(uid);
+  const requestedName = String(name || "").trim();
+  const conversation = ensureConversationForPeer(uid, {
+    name: requestedName, avatar, avatarFallback, replaceName,
   });
-  S.activePeerName = conversationEntryDisplayName(conversation, name, target);
-  void loadChatAssistStatus(target);
-  if (Array.isArray(seedMessages) && seedMessages.length) {
-    mergePeerMessages(target, seedMessages.map((entry) => ({ ...entry, peer: target })));
+  S.activePeerName = conversationEntryDisplayName(conversation, requestedName, uid);
+  void loadChatAssistStatus(uid);
+  if (seedMessages.length) {
+    // Reserve room for the selected search result and its surrounding rows
+    // instead of immediately evicting an old result from a full transcript.
+    const cached = peerChatMessageEntries(uid);
+    if (cached.length > CHAT_MESSAGE_CACHE_LIMIT - 3 * CHAT_MESSAGE_RENDER_PAGE) {
+      const older = cached.slice(0, -CHAT_MESSAGE_RENDER_WINDOW);
+      evictChatMessages(new Set(older.filter((entry) => !chatMessageAwaitingDelivery(entry))));
+      S.imMessageRenderLimits.delete(uid);
+    }
+    mergePeerMessages(uid, seedMessages.map((entry) => ({ ...entry, peer: uid })));
   }
   closeProfileDialog();
   if (S.route !== "msg") {
     go("msg", { force: true });
   } else {
-    if (conversationUnreadCount(conversation) > 0 && isVisibleActiveConversation(target)) {
-      markConversationRead(target);
+    const singlePane = window.matchMedia(
+      "(max-width: 640px), (max-height: 560px) and (max-width: 960px) and (any-pointer: coarse)"
+    ).matches;
+    if (singlePane && !hadActivePeer && history.state?.bbwChatSubstate !== "peer") {
+      history.pushState({ ...(history.state || {}), bbwChatSubstate: "peer", peer: uid }, "", location.hash);
     }
-    void loadConversationMessages(target, { force: true });
+    resetMobileChatDocumentScroll();
+    void loadConversationMessages(uid, { force: true });
     refreshMessageConversationRegion({ focusComposer, refreshList });
   }
   return true;
@@ -14311,6 +14798,7 @@ function setConversationBatchMode(enabled) {
   const next = Boolean(enabled) && S.conversations.length > 0;
   clearConversationBatchDeleteConfirmation();
   S.conversationBatchMode = next;
+  if (next) S.unreadOnly = false;
   S.selectedConversationPeers.clear();
   S.conversationSwipeGesture = null;
   document.querySelectorAll("[data-conversation-item].is-delete-revealed").forEach((item) =>
@@ -14477,6 +14965,7 @@ function startConversationDeleteConfirmation(button) {
 }
 
 function closeActiveConversationForRemoval() {
+  S.chatOpenSeq += 1;
   if (!S.activePeer) return;
   const previousPeer = String(S.activePeer || "");
   S.pendingChatScrollUnread.delete(previousPeer);
@@ -15364,13 +15853,16 @@ function refreshMessageConversationRegion({
   document.body.classList.toggle("chat-conversation-open", Boolean(S.activePeer));
   if (refreshList) {
     const nextControlsHtml = conversationListControlsHtml();
-    if (controls.innerHTML !== nextControlsHtml) controls.innerHTML = nextControlsHtml;
+    if (CONVERSATION_CONTROLS_HTML.get(controls) !== nextControlsHtml) {
+      controls.innerHTML = nextControlsHtml;
+      CONVERSATION_CONTROLS_HTML.set(controls, nextControlsHtml);
+    }
     renderConversationList(list);
   } else {
+    CONVERSATION_LIST_RENDER_HTML.delete(list);
     list.querySelectorAll(".conversation-card").forEach((card) => {
       const active = String(card.dataset.uid || "") === String(S.activePeer || "");
       card.classList.toggle("on", active);
-      if (active) card.querySelector(".unread-badge")?.remove();
     });
   }
   if (refreshPane) {
@@ -15637,24 +16129,28 @@ function scheduleSdkMessageReadReceipts(peer, delay = 80) {
   S.sdkMessageReadReceiptTimers.set(target, timer);
 }
 
-function reportConversationRead(peer) {
+function conversationReadSnapshot(peer) {
   const target = String(peer || "").trim();
-  if (!target) return Promise.resolve(false);
   const current = S.conversations.find((item) => conversationPeer(item) === target);
   const readSequence = Math.max(
     Number(S.readConversationSequences?.get?.(target) || 0),
     typeof conversationActivitySequence === "function" ? conversationActivitySequence(current) : 0,
     typeof latestLoadedPeerMessageSequence === "function" ? latestLoadedPeerMessageSequence(target) : 0
   );
+  return {
+    peer: target,
+    ...(readSequence > 0 ? { read_sequence: readSequence } : {}),
+    receipt_messages: conversationReadReceiptReports(target),
+  };
+}
+
+function reportConversationRead(snapshot) {
+  if (!snapshot.peer) return Promise.resolve(false);
   return runCrossTabOperation(
-    `im-read-${archiveHash(target)}`,
+    `im-read-${archiveHash(snapshot.peer)}`,
     () => api("/api/im/read", {
       method: "POST",
-      body: JSON.stringify({
-        peer: target,
-        ...(readSequence > 0 ? { read_sequence: readSequence } : {}),
-        receipt_messages: conversationReadReceiptReports(target),
-      }),
+      body: JSON.stringify(snapshot),
       timeout: 7000,
     }).then((result) => requireApiSuccess(result, "消息已读状态暂时无法保存").data?.ok === true),
     { leaseMs: 3000 }
@@ -15662,6 +16158,7 @@ function reportConversationRead(peer) {
 }
 
 async function reportConversationsRead(peers) {
+  const generation = S.sessionGeneration;
   const targets = [
     ...new Set(
       (Array.isArray(peers) ? peers : [])
@@ -15681,6 +16178,7 @@ async function reportConversationsRead(peers) {
     if (seq > 0) seqByPeer[p] = seq;
   });
   for (let offset = 0; offset < targets.length; offset += 100) {
+    if (generation !== S.sessionGeneration) return false;
     const batch = targets.slice(offset, offset + 100);
     const batchSeqs = {};
     batch.forEach((p) => {
@@ -15713,11 +16211,24 @@ async function reportConversationsRead(peers) {
 
 function isVisibleActiveConversation(peer) {
   const target = String(peer || "").trim();
+  const log = document.getElementById?.("im-log");
   return Boolean(
     target && S.route === "msg" && String(S.activePeer || "") === target &&
     !document.hidden && !S.messageSearchOpen && !document.querySelector?.("dialog[open]") &&
+    (!S.imMessageLoadingPeers?.has(target) || S.imMessageLoadedPeers?.has(target)) &&
+    !S.imHistoryGapPeers?.has(target) &&
+    log?.isConnected && log.clientHeight > 0 && chatLogShouldFollowBottom(log) &&
     (typeof document.hasFocus !== "function" || document.hasFocus())
   );
+}
+
+function acknowledgeVisibleChat() {
+  const peer = S.activePeer;
+  if (!peer || !isVisibleActiveConversation(peer)) return;
+  const current = activeConversation();
+  if (conversationUnreadCount(current) > 0 && peerHistoryCoversSummary(peer, current)) {
+    markConversationRead(peer);
+  }
 }
 
 function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
@@ -15728,16 +16239,22 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
   if (previous) clearTimeout(previous);
   const version = Number(S.conversationReadReportVersions.get(target) || 0) + 1;
   S.conversationReadReportVersions.set(target, version);
+  // Never include a newer summary or a different tab's messages that arrived
+  // during this debounce window after the reader left the conversation.
+  const snapshot = conversationReadSnapshot(target);
+  const seenAt = Number(S.readConversationPeers.get(target) || 0);
   const timer = setTimeout(async () => {
     if (!isCurrentAuthenticatedSession(generation)) return;
     S.conversationReadReportTimers.delete(target);
-    const reported = await reportConversationRead(target).catch(() => false);
-    if (
-      !isCurrentAuthenticatedSession(generation) ||
-      reported === true ||
-      reported === null ||
-      S.conversationReadReportVersions.get(target) !== version
-    ) return;
+    const reported = await reportConversationRead(snapshot).catch((error) => error?.status === 409 ? "stale" : false);
+    if (!isCurrentAuthenticatedSession(generation) || S.conversationReadReportVersions.get(target) !== version) return;
+    if (reported === true) {
+      // Only a confirmed receipt may clear another tab's unread badge.
+      persistReadConversationPeers();
+      persistIncomingNotifiedState();
+      broadcastConversationRead(target, seenAt, Number(snapshot.read_sequence || 0));
+      return;
+    }
     // Do not leave an optimistic zero badge in place after a failed or
     // non-durable report. A later explicit open can retry the read operation.
     S.readConversationPeers.delete(target);
@@ -15751,7 +16268,16 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
       return { ...item, unread_count: unread, unread, unread_observed_at: Date.now() };
     });
     recalculateUnreadTotal();
-    if (isVisibleActiveConversation(target)) toast("已读状态同步失败，请稍后重试", "error", 3600);
+    if (typeof refreshMessageConversationRegion === "function") {
+      refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+    }
+    if (reported === "stale" || reported === null) {
+      // A newer summary or another tab owns the read; reconcile, don't
+      // replay the write or show a spurious transport failure.
+      void refreshConversationSummary();
+    } else if (isVisibleActiveConversation(target)) {
+      toast("已读状态同步失败，请稍后重试", "error", 3600);
+    }
   }, Math.max(0, Number(delay) || 0));
   S.conversationReadReportTimers.set(target, timer);
 }
@@ -15759,6 +16285,7 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
 function markConversationRead(peer) {
   const target = String(peer || "").trim();
   if (!isVisibleActiveConversation(target)) return false;
+  if (S.systemNotice?.peer === target) clearSystemNotice();
   const current = S.conversations.find((item) => conversationPeer(item) === target);
   const fallbackUnread = Math.max(1, conversationUnreadCount(current));
   const readWatermark =
@@ -15779,8 +16306,8 @@ function markConversationRead(peer) {
     advanceConversationReadWatermark(target, {
       timestamp: readWatermark,
       sequence: readSequence,
-      persist: true,
-      broadcast: true,
+      persist: false,
+      broadcast: false,
     });
   } else {
     let seqUpdated = false;
@@ -15814,6 +16341,9 @@ function markConversationRead(peer) {
       : item
   );
   recalculateUnreadTotal();
+  if (conversationUnreadCount(current) && S.route === "msg") {
+    refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+  }
   if (
     S.conversationAuthorityProvider !== "jd-chat" &&
     S.imMode === "sdk" &&
@@ -15875,6 +16405,7 @@ function updateLocalMessage(id, patch) {
       ? String(patch.clientMessageId || patch.client_message_id || "").trim()
       : "";
   const index = S.imMessages.findIndex((entry) => {
+    if (patch?.peer && String(entry.peer || "") !== String(patch.peer)) return false;
     if (requestedId && String(entry.id || "") === requestedId) return true;
     return Boolean(
       requestedClientId &&
@@ -15895,7 +16426,9 @@ function updateLocalMessage(id, patch) {
     ) ||
     findChatMessageByClientMessageId(next.clientMessageId || next.client_message_id, next.peer) ||
     next;
-  if (!refreshChatMessageEntry(merged, { previousEntry: current })) refreshChatLog();
+  if ((!merged.peer || merged.peer === S.activePeer) && !refreshChatMessageEntry(merged, { previousEntry: current })) {
+    refreshChatLog();
+  }
   return merged;
 }
 
@@ -15903,7 +16436,7 @@ function appendLocalMessage(entry) {
   if (entry?.peer) mergePeerMessages(entry.peer, [entry]);
   else {
     S.imMessages.push(entry);
-    trimChatMessages(500);
+    trimChatMessages();
   }
   const merged = entry?.peer
     ? findChatMessageByIdentity(
@@ -15915,7 +16448,9 @@ function appendLocalMessage(entry) {
       findChatMessageByClientMessageId(entry.clientMessageId || entry.client_message_id, entry.peer) ||
       entry
     : entry;
-  if (!refreshChatMessageEntry(merged, { forceBottom: true })) refreshChatLog({ forceBottom: true });
+  if ((!merged.peer || merged.peer === S.activePeer) && !refreshChatMessageEntry(merged, { forceBottom: true })) {
+    refreshChatLog({ forceBottom: true });
+  }
   return merged;
 }
 
@@ -16316,8 +16851,9 @@ function schedulePendingMessageReconciliation(peer, messageId) {
   delays.forEach((delay, index) => {
     setTimeout(async () => {
       if (generation !== S.sessionGeneration || !S.authenticated) return;
-      await loadConversationMessages(peer, { force: true }).catch(() => false);
-      if (index !== delays.length - 1) return;
+      if (findChatMessage(messageId, peer)?.delivery !== "pending") return;
+      await loadConversationMessages(peer, { force: true, automatic: true }).catch(() => false);
+      if (generation !== S.sessionGeneration || index !== delays.length - 1) return;
       const unresolved = findChatMessage(messageId, peer);
       if (!unresolved || unresolved.delivery !== "pending") return;
       updateLocalMessage(messageId, {
@@ -16331,11 +16867,13 @@ function schedulePendingMessageReconciliation(peer, messageId) {
 }
 
 async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "", quote = null } = {}) {
+  const generation = S.sessionGeneration;
   const target = String(peer || "").trim();
   const content = String(text || "").trim();
   if (!(await ensurePrivateChatPermission(target))) {
     throw new Error("该私信入口仅向管理员授权的用户开放");
   }
+  if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
   const policyGeneration = S.messagePolicyGeneration;
   const previous = retryMessageId ? findChatMessage(retryMessageId, target) : null;
   const messageQuote = normalizeMessageQuote(quote || previous?.quote);
@@ -16368,7 +16906,6 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
   updateConversationActivity(target, {
     name: peerName || S.activePeerName || `用户 ${target}`,
     lastMessage: content,
-    unreadCount: 0,
   });
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
 
@@ -16376,6 +16913,7 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
   try {
     let sentEntry;
     let pendingConfirmation = false;
+    let archiveAccepted = false;
     if (
       S.conversationAuthorityProvider !== "jd-chat" &&
       S.imConnected &&
@@ -16396,6 +16934,7 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
       if (cloudCustomData) options.cloudCustomData = cloudCustomData;
       const message = S.chat.createTextMessage(options);
       const result = await S.chat.sendMessage(message);
+      if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
       const sentMessage = result?.data?.message || result?.message || message;
       sentEntry = timMessageEntry(sentMessage, target);
       sentEntry.text = content;
@@ -16405,7 +16944,7 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
     } else if (S.conversationAuthorityProvider === "jd-chat" || S.imMode === "rest" || !S.imConnected) {
       const wasDisconnected = !S.imConnected;
       restSendAttempted = true;
-      const { data, ok } = await api("/api/im/rest/send", {
+      const { data, ok, archiveAccepted: accepted } = await api("/api/im/rest/send", {
         method: "POST",
         body: JSON.stringify({
           to: target,
@@ -16416,6 +16955,7 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
         timeout: 15000,
       });
       restSendAttempted = false;
+      archiveAccepted = accepted === true;
       const response = data && typeof data === "object" ? data : {};
       if (!ok || response.ok === false) {
         const info = errorInfo(response, "发送失败");
@@ -16474,17 +17014,14 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
       preview: content,
       quote: messageQuote,
     };
+    // The optimistic row already moved the conversation. A late send receipt
+    // must not overwrite a newer preview or clear unread replies after leaving.
     updateLocalMessage(pendingID, replacement);
-    updateConversationActivity(target, {
-      name: peerName || S.activePeerName || `用户 ${target}`,
-      lastMessage: content,
-      unreadCount: 0,
-    });
-    refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     if (pendingConfirmation) schedulePendingMessageReconciliation(target, replacement.id);
-    else archiveMessageBestEffort(replacement, "outgoing");
+    else if (!archiveAccepted) archiveMessageBestEffort(replacement, "outgoing");
     return replacement;
   } catch (error) {
+    if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
     if (
       restSendAttempted &&
       error instanceof ApiRequestError &&
@@ -16749,7 +17286,7 @@ async function sendServerChatMediaFile(options = {}) {
   try {
     updateLocalMessage(pendingID, (entry) => ({ ...entry, progress: 0.25 }));
     restSendAttempted = true;
-    const { data, ok } = await api("/api/im/media/send", {
+    const { data, ok, archiveAccepted } = await api("/api/im/media/send", {
       method: "POST",
       body: form,
       timeout: 60000,
@@ -16788,14 +17325,8 @@ async function sendServerChatMediaFile(options = {}) {
     replacement.preview = messagePreview(replacement);
     updateLocalMessage(pendingID, replacement);
     if (!mediaReferencesUrl(replacement.media, localMedia.url)) revokeChatObjectUrl(localMedia.url);
-    updateConversationActivity(peer, {
-      name: S.activePeerName || `用户 ${peer}`,
-      lastMessage: replacement.preview,
-      unreadCount: 0,
-    });
-    refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     if (pendingConfirmation) schedulePendingMessageReconciliation(peer, replacement.id);
-    else archiveMessageBestEffort(replacement, "outgoing");
+    else if (!archiveAccepted) archiveMessageBestEffort(replacement, "outgoing");
     return replacement;
   } catch (error) {
     if (
@@ -16836,7 +17367,7 @@ async function sendServerChatImageFile(options = {}) {
   try {
     updateLocalMessage(pendingID, (entry) => ({ ...entry, progress: 0.2 }));
     restSendAttempted = true;
-    const { data, ok } = await api("/api/im/image/send", {
+    const { data, ok, archiveAccepted } = await api("/api/im/image/send", {
       method: "POST",
       body: form,
       timeout: 90000,
@@ -16902,14 +17433,8 @@ async function sendServerChatImageFile(options = {}) {
     replacement.preview = messagePreview(replacement);
     updateLocalMessage(pendingID, replacement);
     if (!mediaReferencesUrl(replacement.media, localMedia.url)) revokeChatObjectUrl(localMedia.url);
-    updateConversationActivity(peer, {
-      name: S.activePeerName || `用户 ${peer}`,
-      lastMessage: replacement.preview,
-      unreadCount: 0,
-    });
-    refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     if (pendingConfirmation) schedulePendingMessageReconciliation(peer, replacement.id);
-    else archiveMessageBestEffort(replacement, "outgoing");
+    else if (!archiveAccepted) archiveMessageBestEffort(replacement, "outgoing");
     return replacement;
   } catch (error) {
     if (
@@ -16988,9 +17513,8 @@ async function sendTimMediaFile(kind, file, meta = {}) {
   if (previous) updateLocalMessage(pendingID, pending);
   else appendLocalMessage(pending);
   updateConversationActivity(peer, {
-    name: S.activePeerName || `用户 ${peer}`,
+    name: S.activePeer === peer ? S.activePeerName : "",
     lastMessage: pending.preview,
-    unreadCount: 0,
   });
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   try {
@@ -17071,12 +17595,6 @@ async function sendTimMediaFile(kind, file, meta = {}) {
     replacement.preview = messagePreview(replacement);
     updateLocalMessage(pendingID, replacement);
     if (!mediaReferencesUrl(replacement.media, localMedia.url)) revokeChatObjectUrl(localMedia.url);
-    updateConversationActivity(peer, {
-      name: S.activePeerName || `用户 ${peer}`,
-      lastMessage: replacement.preview,
-      unreadCount: 0,
-    });
-    refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     archiveMessageBestEffort(replacement, "outgoing");
     return replacement;
   } catch (error) {
@@ -17300,7 +17818,7 @@ async function sendFlashPhoto(file, { retryMessageId = "", peer: requestedPeer =
   };
   if (previous) updateLocalMessage(pendingID, pending);
   else appendLocalMessage(pending);
-  updateConversationActivity(peer, { name: S.activePeerName || `用户 ${peer}`, lastMessage: "[闪图]", unreadCount: 0 });
+  updateConversationActivity(peer, { name: S.activePeer === peer ? S.activePeerName : "", lastMessage: "[闪图]" });
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   const form = new FormData();
   form.append("peer", peer);
@@ -17407,6 +17925,8 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
   };
   if (previous) updateLocalMessage(pendingID, pending);
   else appendLocalMessage(pending);
+  updateConversationActivity(peer, { name: S.activePeer === peer ? S.activePeerName : "", lastMessage: pending.preview });
+  refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   try {
     if (
       S.conversationAuthorityProvider === "jd-chat" ||
@@ -17421,11 +17941,12 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
       let restStickerAttempted = false;
       let resp = null;
       let ok = false;
+      let archiveAccepted = false;
       try {
         restStickerAttempted = true;
         const apiRes = await api("/api/im/sticker/send", {
           method: "POST",
-          body: {
+          body: JSON.stringify({
             to: peer,
             peer,
             target_id: peer,
@@ -17433,11 +17954,12 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
             url: mediaUrl(faceData),
             index: numericIndex,
             client_message_id: pendingID,
-          },
+          }),
           timeout: 15000,
         });
         resp = apiRes.data;
         ok = apiRes.ok;
+        archiveAccepted = apiRes.archiveAccepted === true;
       } catch (stickerErr) {
         if (
           restStickerAttempted &&
@@ -17484,13 +18006,7 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
       };
       updateLocalMessage(pendingID, archived);
       if (pendingConfirm) schedulePendingMessageReconciliation(peer, archived.id);
-      else archiveMessageBestEffort(archived, "outgoing");
-      updateConversationActivity(peer, {
-        name: S.activePeerName || `用户 ${peer}`,
-        lastMessage: "[表情包]",
-        unreadCount: 0,
-      });
-      refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+      else if (!archiveAccepted) archiveMessageBestEffort(archived, "outgoing");
       return;
     }
     const { chat, TIM } = await ensureTimMediaReady();
@@ -17521,8 +18037,6 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
     };
     updateLocalMessage(pendingID, archived);
     archiveMessageBestEffort(archived, "outgoing");
-    updateConversationActivity(peer, { name: S.activePeerName || `用户 ${peer}`, lastMessage: "[表情包]", unreadCount: 0 });
-    refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   } catch (error) {
     updateLocalMessage(pendingID, {
       ...pending,
@@ -20541,15 +21055,30 @@ function matchHistoryHtml(data) {
     .join("")}</div>${matchHistoryMoreHtml(data)}</div>`;
 }
 
-async function loadMatchHistory(page = 1, { append = false } = {}) {
+const MATCH_HISTORY_PREFETCH = new WeakMap();
+const MATCH_HISTORY_LOADS = new WeakMap();
+
+async function loadMatchHistory(page = 1, { append = false, initial = false } = {}) {
   const panel = $("match-history");
   if (!panel) return;
   const normalizedPage = Number(page);
   if (!Number.isInteger(normalizedPage) || normalizedPage < 1) throw new Error("匹配历史页码无效");
-  if (!append) panel.innerHTML = loadingState("正在读取匹配历史…");
+  const signal = S.routeController?.signal;
+  if (initial && MATCH_HISTORY_LOADS.get(panel)?.signal === signal) return;
+  const token = { signal };
+  MATCH_HISTORY_LOADS.set(panel, token);
+  const current = () => !signal?.aborted && $("match-history") === panel && MATCH_HISTORY_LOADS.get(panel) === token;
+  const prefetched = initial && MATCH_HISTORY_PREFETCH.get(signal);
+  MATCH_HISTORY_PREFETCH.delete(signal);
+  const hadItems = Boolean(panel.querySelector("[data-match-history-items]"));
+  if (!append && !hadItems) panel.innerHTML = loadingState("正在读取匹配历史…");
+  panel.setAttribute("aria-busy", "true");
   try {
-    const { data } = await api(`/api/match/history?page=${encodeURIComponent(String(normalizedPage))}`);
-    if (data?.ok === false) throw new Error(errorInfo(data, "匹配历史加载失败").title);
+    const first = prefetched ? (await prefetched)[0] : null;
+    if (first?.status === "rejected") throw first.reason;
+    const response = first?.value || await api(`/api/match/history?page=${encodeURIComponent(String(normalizedPage))}`, { signal });
+    if (!current()) return;
+    const { data } = requireApiSuccess(response, "匹配历史加载失败");
     rememberMatchMessagePeers(data);
     syncPrivateMessageControls({ refreshChat: false });
     if (!append) {
@@ -20565,8 +21094,15 @@ async function loadMatchHistory(page = 1, { append = false } = {}) {
     if (more) more.outerHTML = matchHistoryMoreHtml(data);
     void refreshVisiblePeerPresence();
   } catch (error) {
-    if (!append && panel.isConnected) panel.innerHTML = errorState(error?.message || "匹配历史加载失败", "match");
-    throw error;
+    if (!current() || error?.name === "AbortError") return;
+    if (!hadItems) panel.innerHTML = '<div class="empty-state" role="status"><div><strong>匹配历史暂时无法加载</strong><span>点击上方刷新重试，不影响继续匹配</span></div></div>';
+    if (!initial) throw error;
+  } finally {
+    if (MATCH_HISTORY_LOADS.get(panel) === token) {
+      if (current()) delete panel.dataset.historyPending;
+      panel.removeAttribute("aria-busy");
+      MATCH_HISTORY_LOADS.delete(panel);
+    }
   }
 }
 
@@ -20622,20 +21158,16 @@ function matchStatusResultHtml(data) {
 }
 
 async function pageMatching(signal) {
-  const [statusResult, historyResult] = await Promise.allSettled([
-    api("/api/match/status", { signal }),
+  // Start both reads in parallel, but only status can block the controls.
+  // Observe rejections immediately, even when the route is abandoned.
+  const status = api("/api/match/status", { signal });
+  MATCH_HISTORY_PREFETCH.set(signal, Promise.allSettled([
     api("/api/match/history?page=1", { signal }),
-  ]);
-  if (statusResult.status !== "fulfilled") throw statusResult.reason;
-  const { data } = requireApiSuccess(statusResult.value, "匹配状态暂时无法加载");
-  const historyData =
-    historyResult.status === "fulfilled"
-      ? historyResult.value.data
-      : { ok: false, error: historyResult.reason?.message || "匹配历史加载失败" };
+  ]));
+  const { data } = requireApiSuccess(await status, "匹配状态暂时无法加载");
+  if (signal.aborted) throw new DOMException("Aborted", "AbortError");
   applyCapabilities(data.capabilities);
   if (data.user) applyUser(data.user);
-  rememberMatchMessagePeers(historyData);
-  const display = data.display || (data.status && data.status.display) || {};
   const filters = data.filters || data.status?.filters || {};
   const gender = MATCH_GENDERS.includes(filters.gender) ? filters.gender : "不限";
   const savedProperties = normalizedMatchProperties(filters.properties || filters.property);
@@ -20645,29 +21177,27 @@ async function pageMatching(signal) {
   const resultHtml = matchStatusResultHtml(data);
   return `<div class="match-page">
     <section class="match-overview">
-      <div class="match-overview-copy"><span class="match-kicker">匹配中心</span><h2>按你的偏好，发现合适的人</h2><p>单项条件按官方客户端的方式保存，多选属性由网页端依次轮换。你可以先设置偏好，再选择在线或同城匹配。</p><div class="match-current-filter"><span>当前条件</span><strong data-match-filter-summary>性别 ${esc(
+      <div class="match-overview-copy"><div class="match-current-filter"><span>当前条件</span><strong data-match-filter-summary>性别 ${esc(
         gender
       )} · 属性 ${esc(properties.join(" / "))}</strong></div></div>
-      <div id="match-stats" class="stats-grid match-stats-grid">${matchStatsHtml(display, data.user)}</div>
+      <div id="match-stats" class="stats-grid match-stats-grid">${matchStatsHtml(data)}</div>
     </section>
 
-    <section class="section match-workbench"><div class="section-head match-section-head"><div><h2>设置匹配条件</h2><p>确认后立即使用当前条件开始匹配</p></div></div>
+    <section class="section match-workbench" aria-label="设置匹配条件">
       <form class="surface-card match-filter-form" data-form="match-filter">
-        <fieldset class="match-filter-group"><legend><strong>匹配性别</strong><span>选择你想认识的人</span></legend><div class="match-filter-options">${MATCH_GENDERS.map((value) =>
+        <fieldset class="match-filter-group"><legend><strong>想认识的人</strong></legend><div class="match-filter-options">${MATCH_GENDERS.map((value) =>
           matchFilterOption("gender", value, gender)
         ).join("")}</div></fieldset>
-        <fieldset class="match-filter-group"><legend><strong>匹配属性</strong><span>支持多选；系统按双、Z、B的顺序轮换，每次只消耗一次匹配机会</span></legend><div class="match-filter-options">${MATCH_PROPERTIES.map((value) =>
+        <fieldset class="match-filter-group"><legend><strong>匹配属性</strong><span>支持多选轮换，每次只消耗一次匹配机会</span></legend><div class="match-filter-options">${MATCH_PROPERTIES.map((value) =>
           matchFilterOption("property", value, properties, "checkbox")
         ).join("")}</div></fieldset>
         <div class="match-filter-actions"><button type="submit" class="match-submit primary" name="intent" value="online"><strong>在线匹配</strong><span>优先使用免费次数</span></button><button type="submit" class="match-submit secondary" name="intent" value="local"><strong>同城匹配</strong><span>发现附近合适的人</span></button></div>
       </form>
     </section>
 
-    <section class="section match-result-section"><div class="section-head match-section-head"><div><h2>匹配结果</h2><p>新的相遇会集中显示在这里</p></div></div><div id="match-result" class="match-result-surface" aria-live="polite">${resultHtml}</div></section>
+    <section class="section match-result-section" aria-label="匹配结果"><div id="match-result" class="match-result-surface" aria-live="polite">${resultHtml}</div></section>
 
-    <section class="section match-history-section"><div class="section-head match-section-head"><div><h2>匹配历史</h2><p>记录在线、同城和语音匹配成功的用户</p></div><button type="button" class="btn secondary small" data-action="match-history-refresh">刷新</button></div><div id="match-history" class="match-history-surface">${matchHistoryHtml(
-      historyData
-    )}</div></section>
+    <section class="section match-history-section"><div class="section-head match-section-head"><h2>匹配历史</h2><button type="button" class="btn secondary small" data-action="match-history-refresh">刷新</button></div><div id="match-history" class="match-history-surface" data-history-pending="true">${loadingState("正在读取匹配历史…")}</div></section>
   </div>`;
 }
 
@@ -20728,7 +21258,7 @@ async function pageBottle(signal) {
 function matchHubHeader(tab) {
   const activeTab = normalizeMatchTab(tab);
   const choiceLabel = VOICE_MATCH_ENABLED ? "选择匹配、语音匹配或漂流瓶" : "选择匹配或漂流瓶";
-  return `<section class="match-hub-header"><div class="match-hub-copy"><span>相遇方式</span><strong>${choiceLabel}</strong><p>切换标签，只更新下方内容。</p></div><nav class="match-hub-tabs${
+  return `<section class="match-hub-header"><div class="match-hub-copy"><strong>${choiceLabel}</strong></div><nav class="match-hub-tabs${
     VOICE_MATCH_ENABLED ? " voice-enabled" : ""
   }" role="tablist" aria-label="相遇方式">${MATCH_HUB_TAB_ITEMS
     .map(
@@ -20755,21 +21285,40 @@ function momentsTabDescription(tab, data = null) {
   return "看看其他用户正在分享的新鲜故事";
 }
 
+function uniqueMomentPosts(posts, feed = null) {
+  const seen = new Set(Array.from(
+    feed?.querySelectorAll("[data-post-card][data-post-id]") || [],
+    (card) => String(card.dataset.postId || "")
+  ));
+  return posts.filter((post) => {
+    const id = String(post?.id || "");
+    if (!id) return !feed;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
 async function loadMomentsTab(tab, signal) {
   const activeTab = normalizeMomentsTab(tab);
   const params = new URLSearchParams(activeTab === "我的" ? { tab: activeTab, page: "1" } : { tab: activeTab, cursor: "1" });
   if (S.momentsSearch && activeTab !== "我的") params.set("search", S.momentsSearch);
-  const { data } = await api(`/api/moments/posts?${params.toString()}`, { signal });
-  const posts = itemsOf(data);
+  const response = await api(`/api/moments/posts?${params.toString()}`, { signal });
+  const { data } = requireApiSuccess(response, "动态暂时无法加载");
+  const posts = uniqueMomentPosts(itemsOf(data));
   const nextCursor = nextMomentsCursor(activeTab, "1", posts, data);
-  return { tab: activeTab, data, posts, nextCursor };
+  return { tab: activeTab, data: { ...data, items: posts }, posts, nextCursor };
 }
 
 function nextMomentsCursor(tab, currentCursor, posts, data = null) {
-  if (tab === "我的") return String(data?.next_page || "");
+  if (data?.has_more === false || !posts.length) return "";
+  if (tab === "我的") {
+    const page = String(data?.next_page || "");
+    return /^\d+$/.test(page) && Number(page) > Number(currentCursor) && Number(page) <= 100000 ? page : "";
+  }
   const serverCursor = String(data?.next_cursor || "").trim();
-  if (serverCursor) return serverCursor;
-  if (!posts.length) return "";
+  if (serverCursor) return serverCursor === currentCursor ? "" : serverCursor;
+  if (Object.hasOwn(data || {}, "next_cursor")) return "";
   if (!MOMENT_PAGE_CURSOR_TABS.has(tab)) return String(posts.at(-1)?.id || "");
   const page = Number.parseInt(String(currentCursor || ""), 10);
   return Number.isSafeInteger(page) && page > 0 ? String(page + 1) : "";
@@ -20781,7 +21330,7 @@ function momentsTabPanelHtml({ tab, data, posts, nextCursor }) {
       ? `<section class="moment-personal-mode"><span>当前正在管理我的动态</span><button type="button" class="btn soft small" data-action="moment-tab" data-tab="推荐">返回推荐</button></section>`
       : ""
   }
-    <form class="moment-search" data-form="moment-search"><input name="query" value="${esc(
+    <form class="moment-search" data-form="moment-search"><input name="query" type="search" aria-label="搜索动态内容" value="${esc(
       S.momentsSearch
     )}" placeholder="搜索动态内容" ${tab === "我的" ? "disabled" : ""} /><button type="submit" class="btn secondary small" ${
     tab === "我的" ? "disabled" : ""
@@ -20812,43 +21361,31 @@ function momentsTabsHtml(tab) {
 }
 
 async function pageMoments(signal, { force = false } = {}) {
+  if (signal.aborted) throw new DOMException("Aborted", "AbortError");
   S.momentsFeedSeq += 1;
-  const cacheKey = routeCacheKey("moments");
-  const cached = reusableCacheEntry(S.panelCache, cacheKey);
-  let view;
-  if (cached && !force) {
-    view = cached.metadata?.view;
-    if (!view) {
-      view = await loadMomentsTab(S.momentsTab, signal);
-    } else if (!cached.fresh) {
-      setTimeout(() => {
-        if (S.route === "moments") void switchMomentsTab(S.momentsTab, { force: true });
-      }, 0);
-    }
-  } else {
-    view = await loadMomentsTab(S.momentsTab, signal);
-  }
-  S.momentsTab = view.tab;
-  const panelHtml = cached && !force && cached.metadata?.view === view ? cached.html : momentsTabPanelHtml(view);
-  rememberPanelSnapshot(cacheKey, panelHtml, { view });
+  const cached = reusableCacheEntry(S.panelCache, routeCacheKey("moments"));
+  const tab = normalizeMomentsTab(S.momentsTab);
+  const panelHtml = cached?.html || loadingState("正在加载动态…");
   return `<div class="moments-page">
     <section class="moments-toolbar">
-      <div><h2>动态</h2><p id="moment-page-subtitle">${esc(momentsTabDescription(view.tab, view.data))}</p></div>
-      <details class="moment-compose"><summary class="btn primary">发布动态</summary><form data-form="moment-publish">
-        <textarea class="ui-scrollbar" name="text" rows="4" maxlength="2000" placeholder="分享此刻的想法" required></textarea>
-        <div class="moment-compose-hint"><span>支持 Ctrl + Enter 快捷发布</span><output data-moment-compose-count>0 / 2000</output></div>
+      <div><h2>动态</h2><p id="moment-page-subtitle">${esc(momentsTabDescription(tab, cached?.metadata?.view?.data))}</p></div>
+      <details class="moment-compose"><summary class="btn primary"><span data-compose-title>发布动态</span><span class="compose-collapse">收起编辑</span></summary><form data-form="moment-publish" autocomplete="off">
+        <textarea class="ui-scrollbar" name="text" rows="4" maxlength="2000" aria-label="动态内容" placeholder="分享此刻的想法" required></textarea>
+        <div class="moment-compose-hint"><span>支持 Ctrl + Enter 快捷发布</span><span>草稿仅保留在当前页面</span><output data-moment-compose-count>0 / 2000</output></div>
         <div class="moment-compose-options"><label>可见范围<select name="visibility_scope"><option>公开</option><option>仅好友可见</option><option>好友及粉丝可见</option><option>仅自己可见</option></select></label><label>话题<input name="topic" maxlength="40" placeholder="可选" /></label></div>
         <div class="moment-compose-switches"><label><input type="checkbox" name="comment_forbid" value="1" />关闭评论</label><label><input type="checkbox" name="hide_comment" value="1" />评论仅双方可见</label></div>
         <div class="moment-compose-submit-row"><button type="button" class="btn soft" data-action="moment-compose-close">收起</button><button type="submit" class="btn primary full">发布</button></div>
       </form></details>
     </section>
-    <nav class="moment-tabs ui-scrollbar ui-scrollbar--compact" role="tablist" aria-label="动态分类">${momentsTabsHtml(view.tab)}</nav>
-    <div id="moments-tab-panel" class="moments-tab-panel" role="tabpanel">${panelHtml}</div>
+    <nav class="moment-tabs ui-scrollbar ui-scrollbar--compact" role="tablist" aria-label="动态分类">${momentsTabsHtml(tab)}</nav>
+    <div id="moments-tab-panel" class="moments-tab-panel" role="tabpanel"${force || !cached?.fresh ? " data-load-feed" : ""}>${panelHtml}</div>
   </div>`;
 }
 
 function syncMomentsTabUI(tab, data = null) {
   const activeTab = normalizeMomentsTab(tab);
+  const query = $("moments-tab-panel")?.querySelector(".moment-search input");
+  if (query && query.value !== S.momentsSearch) query.value = S.momentsSearch;
   root().querySelectorAll('.moment-tabs [data-action="moment-tab"]').forEach((item) => {
     const active = item.dataset.tab === activeTab;
     item.classList.toggle("on", active);
@@ -20858,17 +21395,19 @@ function syncMomentsTabUI(tab, data = null) {
   if (subtitle) subtitle.textContent = momentsTabDescription(activeTab, data);
 }
 
-async function switchMomentsTab(tab, { force = false } = {}) {
+async function switchMomentsTab(tab, { force = false, search = S.momentsSearch } = {}) {
   const activeTab = normalizeMomentsTab(tab);
   const panel = $("moments-tab-panel");
   if (S.route !== "moments" || !panel) {
     S.momentsTab = activeTab;
+    S.momentsSearch = search;
     go("moments", { force: true });
     return;
   }
-  if (S.momentsTab === activeTab && !force) return;
+  if (S.momentsTab === activeTab && S.momentsSearch === search && !force) return;
 
-  const previousTab = tabPanelReady(panel) ? S.momentsTab : null;
+  const previousTab = tabPanelReady(panel) && panel.querySelector("#moment-feed") ? S.momentsTab : null;
+  const previousSearch = S.momentsSearch;
   const previousCacheKey = routeCacheKey("moments");
   suspendMomentVideos(panel, { cancelCompat: true });
   leaveTabPanel(previousCacheKey, panel);
@@ -20879,6 +21418,8 @@ async function switchMomentsTab(tab, { force = false } = {}) {
   S.routeController = controller;
   disconnectMomentViewTracking();
   S.momentsTab = activeTab;
+  S.momentsSearch = search;
+  if (window.scrollY > panel.offsetTop) root().querySelector(".moment-tabs")?.scrollIntoView({ block: "start" });
   syncMomentsTabUI(activeTab);
   const cacheKey = routeCacheKey("moments");
   const cached = reusableCacheEntry(S.panelCache, cacheKey);
@@ -20900,7 +21441,8 @@ async function switchMomentsTab(tab, { force = false } = {}) {
   }
   panel.setAttribute("aria-busy", "true");
   if (cached) panel.classList.add("is-refreshing");
-  else panel.classList.add("is-loading");
+  else if (previousTab) panel.classList.add("is-loading");
+  else panel.innerHTML = loadingState("正在加载动态…");
 
   try {
     const view = await loadMomentsTab(activeTab, controller.signal);
@@ -20930,6 +21472,7 @@ async function switchMomentsTab(tab, { force = false } = {}) {
       return;
     }
     S.momentsTab = previousTab;
+    S.momentsSearch = previousSearch;
     syncMomentsTabUI(previousTab);
     syncVisibleTabs();
     observeMomentCards(panel);
@@ -20968,17 +21511,12 @@ async function loadSocialTab(tab, signal) {
     return `<div data-friend-row data-search-text="${esc(searchText)}">${cardMarkup}</div>`;
   };
   if (activeTab === "friends") {
-    const [friendResult, applyResult] = await Promise.allSettled([
-      api("/api/social/friends", { signal }),
-      api("/api/social/friend-apply?page=1&summary=1", { signal }),
-    ]);
-    if (friendResult.status !== "fulfilled") throw friendResult.reason;
-    const friends = itemsOf(requireApiSuccess(friendResult.value, "通讯录暂时无法加载").data);
+    const friendResult = await api("/api/social/friends", { signal });
+    const friends = itemsOf(requireApiSuccess(friendResult, "通讯录暂时无法加载").data);
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
     seedEntityPresence(friends);
     rememberMessagePolicyAllowedPeers(friends);
     syncPrivateMessageControls({ refreshChat: false });
-    applyCount = applyResult.status === "fulfilled" ? Number(applyResult.value.data?.count || 0) : 0;
-    applyHasMore = applyResult.status === "fulfilled" && applyResult.value.data?.has_more === true;
     const friendPlaceholder = friends.length
       ? `搜索昵称、城市或 UID（共 ${friends.length} 位好友）`
       : "搜索昵称或 UID";
@@ -20995,7 +21533,10 @@ async function loadSocialTab(tab, signal) {
     )}</section>`;
   } else if (activeTab === "visitors") {
     const type = S.visitorTab === "seen_by_me" ? "seen_by_me" : "seen_me";
-    const { data } = await api(`/api/social/visitors?type=${encodeURIComponent(type)}&page=0`, { signal });
+    const { data } = requireApiSuccess(
+      await api(`/api/social/visitors?type=${encodeURIComponent(type)}&page=0`, { signal }),
+      "访客记录暂时无法加载"
+    );
     const visitorItems = itemsOf(data);
     seedEntityPresence(visitorItems);
     const visitorTabs = [
@@ -21156,6 +21697,7 @@ async function switchSocialTab(tab, { visitorTab = S.visitorTab, force = false }
   if (cached) {
     if (!panelDomRestored) panel.innerHTML = cached.html;
     syncFriendApplicationCount(cached.metadata?.applyCount, cached.metadata?.applyHasMore);
+    if (activeTab === "friends" && !force && cached.fresh) void hydrateFriendApplicationCount(controller.signal);
     void refreshVisiblePeerPresence();
     if (!force && cached.fresh) {
       rememberPanelDomSnapshot(cacheKey, panel);
@@ -21181,6 +21723,7 @@ async function switchSocialTab(tab, { visitorTab = S.visitorTab, force = false }
     });
     rememberPanelDomSnapshot(cacheKey, panel);
     syncFriendApplicationCount(view.applyCount, view.applyHasMore);
+    if (activeTab === "friends") void hydrateFriendApplicationCount(controller.signal);
     rememberPanelElementSnapshot(minePanelCacheKey("social"), $("mine-tab-panel"));
     rememberCurrentPageSnapshot(cacheKey);
     void refreshVisiblePeerPresence();
@@ -21374,8 +21917,16 @@ function profileGenderOptions(value) {
     .join("");
 }
 
+function syncProfileSignature() {
+  const signature = $("profile-signature-text");
+  const toggle = $("profile-signature-toggle");
+  if (!signature || !toggle || signature.classList.contains("is-expanded")) return;
+  toggle.hidden = signature.scrollHeight <= signature.clientHeight + 1;
+}
+
 async function pageMe(signal) {
   const { data } = requireApiSuccess(await api("/api/profile/me", { signal }), "个人资料暂时无法加载");
+  if (signal.aborted) throw new DOMException("Aborted", "AbortError");
   const user = { ...(S.user || {}), ...(data.user || {}) };
   if (data.user) applyUser(user);
   const name = user.nickname || "乐园用户";
@@ -21386,18 +21937,17 @@ async function pageMe(signal) {
   return `<section class="profile-summary-card"><div class="profile-head">${avatarHtml(
     user.avatar || user.portrait,
     user.avatar_fallback || user.avatarFallback
-  )}<div><h2>${esc(
+  )}<div><h2 title="${esc(name)}">${esc(
     name
-  )}</h2><p>UID ${esc(user.uid || user.id || "—")} · ${user.is_realname ? "已实名" : "未实名"} · 乐园币 ${esc(
-    user.money ?? "0"
-  )}</p></div><button type="button" class="btn secondary small profile-edit-button" data-action="focus-profile-editor">编辑资料</button></div>
+  )}</h2><p>UID ${esc(user.uid || user.id || "—")} · ${user.is_realname ? "已实名" : "未实名"}${user.city ? ` · ${esc(user.city)}` : ""}</p></div><button type="button" class="btn secondary small profile-edit-button" data-action="focus-profile-editor" aria-controls="profile-editor" aria-expanded="false">编辑资料</button></div>
+    ${user.signature ? `<p id="profile-signature-text" class="profile-signature">${esc(user.signature)}</p><button type="button" class="signature-toggle" id="profile-signature-toggle" data-action="toggle-profile-signature" aria-controls="profile-signature-text" aria-expanded="false" hidden>展开签名</button>` : ""}
     <div class="profile-stats ui-scrollbar ui-scrollbar--compact">
       <button type="button" data-action="social-open-tab" data-tab="friends"><strong data-me-stat="friends">${esc(countAt("friends"))}</strong><span>好友</span></button>
       <button type="button" data-action="social-open-tab" data-tab="follows"><strong data-me-stat="follows">${esc(countAt("follows"))}</strong><span>关注</span></button>
       <button type="button" data-action="social-open-tab" data-tab="fans"><strong data-me-stat="fans">${esc(countAt("fans"))}</strong><span>粉丝</span></button>
       <button type="button" data-action="social-open-tab" data-tab="visitors" data-visitor-tab="seen_me"><strong data-me-stat="visitors">${esc(countAt("visitors"))}</strong><span>谁看过我</span></button>
-    </div></section>
-    <section class="section" id="profile-editor"><div class="form-grid">
+    </div><div id="me-stats-retry" role="status" hidden><span>部分数据未更新</span><button type="button" class="utility-btn" data-action="retry-me-stats">重新获取</button></div></section>
+    <section class="section" id="profile-editor" hidden><div class="form-grid">
       <form class="surface-card profile-details-editor" data-form="profile-details"><div class="section-head"><div><h2>基本资料</h2><p>资料以原账号服务为准，保存结果会直接提交到原 APK 接口</p></div></div><div class="field"><label for="profile-nickname">昵称</label><input id="profile-nickname" name="nickname" value="${esc(
         user.nickname || user.name || ""
       )}" minlength="2" maxlength="32" autocomplete="nickname" required /></div><div class="field"><label for="profile-signature">个性签名</label><textarea id="profile-signature" name="signature" rows="3" maxlength="280" placeholder="可选">${esc(
@@ -21406,7 +21956,7 @@ async function pageMe(signal) {
         user.city || ""
       )}" maxlength="64" autocomplete="address-level2" placeholder="可选" /></div><div class="field"><label for="profile-gender">性别</label><select id="profile-gender" name="gender">${profileGenderOptions(
         user.gender || user.sex
-      )}</select></div><button type="submit" class="btn primary full mt-sm">保存基本资料</button></form>
+      )}</select></div><div class="profile-edit-actions"><button type="button" class="btn secondary" data-action="cancel-profile-editor">取消编辑</button><button type="submit" class="btn primary">保存基本资料</button></div></form>
       <div class="surface-card"><div class="section-head"><div><h2>账户信息</h2><p>仅展示必要的非敏感字段</p></div></div>${keyValueView({
         uid: user.uid || user.id,
         nickname: name,
@@ -21417,11 +21967,18 @@ async function pageMe(signal) {
         user_role: user.user_role,
       })}</div>
     </div></section>
+    <nav class="profile-shortcuts" aria-label="常用服务">
+      <button type="button" data-action="open-own-moments"><strong>我的动态</strong><span>查看与管理</span></button>
+      <button type="button" data-action="mine-tab" data-tab="settings"><strong>消息设置</strong><span>提醒与会话</span></button>
+      <button type="button" data-action="mine-tab" data-tab="wallet"><strong>我的钱包</strong><span>乐园币 ${esc(user.money ?? "—")}</span></button>
+      <button type="button" data-action="mine-tab" data-tab="tasks"><strong>任务奖励</strong><span>查看进度</span></button>
+    </nav>
     <section class="section"><div class="surface-card profile-service-card"><div class="section-head"><div><h2>资料与礼仪</h2><p>查看账号认证、礼仪分和推荐码</p></div></div><div class="button-row profile-query-actions"><button type="button" class="btn secondary" data-action="face-status" aria-controls="me-result" aria-pressed="false">查看实名状态</button><button type="button" class="btn secondary" data-action="etiquette" aria-controls="me-result" aria-pressed="false">查看礼仪分</button><button type="button" class="btn secondary" data-action="referral-get" aria-controls="me-result" aria-pressed="false">查看推荐码</button></div><div id="me-result" class="result-panel profile-query-result-panel" aria-live="polite"></div><form class="inline-form profile-referral-form" data-form="referral-set"><div class="field"><label for="referral-value">设置推荐码</label><input id="referral-value" name="referral" placeholder="输入推荐码" required /></div><button type="submit" class="btn secondary">保存</button></form></div></section>`;
 }
 
 async function pageSettings() {
-  return `<section class="section"><div class="surface-card"><div class="section-head"><div><h2>聊天列表</h2><p>控制联系人会话的加载范围</p></div></div>
+  return `<section class="section"><div class="surface-card" id="message-reminders">${messageReminderHtml()}</div></section>
+  <section class="section"><div class="surface-card"><div class="section-head"><div><h2>聊天列表</h2><p>控制联系人会话的加载范围</p></div></div>
     <label class="check-line"><input type="checkbox" data-setting="show-all-conversations" ${
       S.showAllConversations ? "checked" : ""
     } /><span><strong>显示全部会话</strong><small class="field-help">默认关闭；开启后请求并显示全部会话，关闭时只显示最近一周内发送或接收过消息的会话</small></span></label>
@@ -22254,13 +22811,13 @@ function setPanel(id, html) {
 }
 
 function profileMomentsHtml(data, uid, displayName) {
-  const posts = itemsOf(data);
-  const nextPage = String(data?.next_page || "");
+  const posts = uniqueMomentPosts(itemsOf(data));
+  const nextPage = nextMomentsCursor("我的", "1", posts, data);
   return `<div class="profile-dialog-section-head"><div><h3>动态</h3><p>${esc(
     displayName || `用户 ${uid}`
   )}的公开动态</p></div></div>
     <div id="profile-moment-feed" class="moment-feed profile-moment-feed" aria-live="polite">${envelopeHtml(
-      data,
+      { ...data, items: posts },
       profileMomentCard,
       "还没有可见动态",
       "对方暂未发布动态，或当前没有你可以查看的内容"
@@ -22304,13 +22861,17 @@ async function toggleProfileMoments(button) {
   section.dataset.uid = uid;
   try {
     const params = new URLSearchParams({ uid, page: "1" });
-    const { data } = await api(`/api/moments/posts?${params.toString()}`);
+    const { data } = requireApiSuccess(
+      await api(`/api/moments/posts?${params.toString()}`, { signal: S.profileController?.signal }),
+      "动态暂时无法加载"
+    );
     if (!button.isConnected || section.dataset.uid !== uid) return;
     section.innerHTML = profileMomentsHtml(requireProfileMomentsEnvelope(data, uid), uid, button.dataset.name || "");
     section.dataset.loaded = "1";
     observeMomentCards(section);
     section.scrollIntoView({ behavior: "smooth", block: "nearest" });
   } catch (error) {
+    if (error.name === "AbortError") return;
     if (!button.isConnected || section.dataset.uid !== uid) return;
     section.innerHTML = errorState(error?.message || "动态读取失败");
     button.textContent = "重新加载动态";
@@ -22326,20 +22887,23 @@ async function loadMoreProfileMoments(button) {
   if (!uid || !/^\d+$/.test(page) || !section || !feed || section.dataset.uid !== uid) return;
   const params = new URLSearchParams({ uid, page });
   const { data } = requireApiSuccess(
-    await api(`/api/moments/posts?${params.toString()}`),
+    await api(`/api/moments/posts?${params.toString()}`, { signal: S.profileController?.signal }),
     "更多动态暂时无法加载"
   );
   if (!button.isConnected || section.dataset.uid !== uid) return;
   requireProfileMomentsEnvelope(data, uid);
-  const posts = itemsOf(data);
-  if (!posts.length) {
+  const posts = uniqueMomentPosts(itemsOf(data), feed);
+  if (posts.length) {
+    feed.insertAdjacentHTML("beforeend", posts.map(profileMomentCard).join(""));
+    observeMomentCards(feed);
+  }
+  const nextPage = nextMomentsCursor("我的", page, posts, data);
+  if (!nextPage) {
     button.textContent = "没有更多动态";
     button.dataset.locked = "true";
     return;
   }
-  feed.insertAdjacentHTML("beforeend", posts.map(profileMomentCard).join(""));
-  observeMomentCards(feed);
-  button.dataset.page = String(data?.next_page || Number(page) + 1);
+  button.dataset.page = nextPage;
 }
 
 function closeProfileDialog() {
@@ -22375,15 +22939,10 @@ async function openProfile(uid, { chatOrigin = "" } = {}) {
     dialog.classList.add("is-open");
   }
   const currentUid = String(S.user?.uid || S.user?.id || "");
-  const tasks = [api(`/api/profile/user?uid=${encodeURIComponent(target)}`, { signal: controller.signal })];
-  if (!canStartPrivateChat(target)) tasks.push(refreshMessagePolicy());
-  if (target !== currentUid) {
-    clearRelationshipCache("visitors");
-    tasks.push(api("/api/social/visit", { method: "POST", body: JSON.stringify({ uid: target }), signal: controller.signal }));
-  }
-  const [profileResult] = await Promise.allSettled(tasks);
-  if (controller.signal.aborted || seq !== S.profileSeq) return;
-  S.profileController = null;
+  const current = () => !controller.signal.aborted && seq === S.profileSeq && S.authenticated;
+  // Policy updates already resync the chat button. It stays disabled until
+  // allowed, without delaying the rest of the profile behind a second API.
+  if (!canStartPrivateChat(target) && target !== currentUid) void refreshMessagePolicy();
   const renderProfileRetryError = (reason) => {
     const message = localizedSystemText(reason, "用户资料暂时无法加载");
     body.innerHTML = `<div class="error-state"><div><strong>用户资料暂时没有加载成功</strong><span>${esc(
@@ -22392,15 +22951,13 @@ async function openProfile(uid, { chatOrigin = "" } = {}) {
       target
     )}"${chatOrigin ? ` data-chat-origin="${esc(chatOrigin)}"` : ""}>重新加载</button></div></div>`;
   };
-  if (profileResult.status !== "fulfilled") {
-    if (profileResult.reason instanceof AuthExpiredError || profileResult.reason?.name === "AbortError") return;
-    renderProfileRetryError(profileResult.reason?.message || "资料读取失败");
-    return;
-  }
   let data;
   try {
-    data = requireApiSuccess(profileResult.value, "用户资料暂时无法加载").data;
+    const result = await api(`/api/profile/user?uid=${encodeURIComponent(target)}`, { signal: controller.signal });
+    if (!current()) return;
+    data = requireApiSuccess(result, "用户资料暂时无法加载").data;
   } catch (error) {
+    if (!current() || error instanceof AuthExpiredError || error?.name === "AbortError") return;
     renderProfileRetryError(error?.message || "用户资料暂时无法加载");
     return;
   }
@@ -22411,8 +22968,12 @@ async function openProfile(uid, { chatOrigin = "" } = {}) {
     return;
   }
   const name = user.nickname || user.name || `用户 ${target}`;
-  const profileUid = String(user.id || user.uid || target);
-  if (profileUid === target && rememberConversationProfile(profileUid, user)) {
+  const profileUid = String(user.uid || user.id || target).trim();
+  if (profileUid !== target) {
+    renderProfileRetryError("返回的用户资料不匹配，请重新加载");
+    return;
+  }
+  if (rememberConversationProfile(profileUid, user)) {
     persistConversationProfiles();
     renderHydratedConversationProfiles();
     const rememberedName = String(
@@ -22483,7 +23044,23 @@ async function openProfile(uid, { chatOrigin = "" } = {}) {
       online: onlineDisplay,
     })}</section>
     <section class="profile-dialog-section profile-moments-section" id="profile-moments" data-uid="${esc(profileUid)}" hidden></section>`;
+  if (!isSelf) {
+    // A failed or obsolete profile request is not a visit. This optional
+    // accounting write must not block rendering or race the profile GET.
+    clearRelationshipCache("visitors");
+    void api("/api/social/visit", {
+      method: "POST", body: JSON.stringify({ uid: target }), signal: controller.signal, timeout: 6000,
+    }).catch(() => {});
+  }
   void refreshVisiblePeerPresence();
+}
+
+function syncMatchSubmit() {
+  const locked = Boolean(S.matchPollRequestId || S.matchSubmitting?.generation === S.sessionGeneration);
+  document.querySelectorAll('[data-form="match-filter"] :is(.match-submit, input)').forEach((control) => {
+    control.dataset.locked = String(locked);
+    control.disabled = locked;
+  });
 }
 
 function stopMatchStatusPolling() {
@@ -22492,16 +23069,19 @@ function stopMatchStatusPolling() {
   S.matchPollGeneration += 1;
   S.matchPollRequestId = "";
   S.matchPollExpiresAt = 0;
+  syncMatchSubmit();
 }
 
 function rememberMatchPanelSnapshot() {
-  clearViewCachePrefix("match:");
+  if (S.route !== "match" || !$("match-hub-panel")) return;
   const cacheKey = routeCacheKey("match");
+  clearViewCacheKey(cacheKey);
   rememberPanelElementSnapshot(cacheKey, $("match-hub-panel"));
   rememberCurrentPageSnapshot(cacheKey);
 }
 
 function hydrateMatchStatusPolling() {
+  if ($("match-history")?.dataset.historyPending) void loadMatchHistory(1, { initial: true });
   const waiting = $("match-result")?.querySelector("[data-match-waiting]");
   if (!waiting) {
     stopMatchStatusPolling();
@@ -22532,6 +23112,7 @@ function startMatchStatusPolling(queue) {
   stopMatchStatusPolling();
   S.matchPollRequestId = requestId;
   S.matchPollExpiresAt = expiresAt;
+  syncMatchSubmit();
   const pollGeneration = S.matchPollGeneration;
   const sessionGeneration = S.sessionGeneration;
 
@@ -22571,7 +23152,7 @@ function startMatchStatusPolling(queue) {
       return;
     }
     try {
-      const { data } = await api("/api/match/status", { timeout: 8000 });
+      const { data } = requireApiSuccess(await api("/api/match/status", { timeout: 8000 }), "匹配状态暂时无法更新");
       if (!isCurrent()) return;
       applyCapabilities(data?.capabilities);
       if (data?.user) applyUser(data.user);
@@ -22584,7 +23165,8 @@ function startMatchStatusPolling(queue) {
         setPanel("match-result", matchLatestResultHtml(latest));
         stopMatchStatusPolling();
         toast("匹配成功");
-        await Promise.allSettled([refreshMatchStats(), loadMatchHistory(1)]);
+        setPanel("match-stats", matchStatsHtml(data));
+        void loadMatchHistory(1).catch(reportAsyncError);
         rememberMatchPanelSnapshot();
         return;
       }
@@ -22609,24 +23191,59 @@ function startMatchStatusPolling(queue) {
   schedule();
 }
 
-async function refreshMatchStats() {
+async function refreshMatchStats({ manual = false } = {}) {
+  const panel = $("match-stats");
+  if (!panel) return;
+  const revision = S.matchResultRevision;
+  const current = () => $("match-stats") === panel && revision === S.matchResultRevision;
   try {
-    const { data } = await api("/api/match/status", { timeout: 8000 });
-    const display = data.display || data.status?.display || {};
-    setPanel(
-      "match-stats",
-      matchStatsHtml(display, data.user)
-    );
+    const { data } = requireApiSuccess(await api("/api/match/status", { timeout: 8000 }));
+    if (!current()) return;
+    setPanel("match-stats", matchStatsHtml(data));
+    rememberMatchPanelSnapshot();
   } catch {
-    // The primary operation result is more important than a soft counter refresh.
+    if (current() && manual) toast("暂时无法刷新匹配次数，请稍后再试", "error");
   }
 }
 
 async function runMatch(path, body = {}) {
   const isBottle = path.includes("bottle");
-  if (!isBottle) S.matchResultRevision += 1;
+  const generation = S.sessionGeneration;
+  const tab = isBottle ? "bottle" : "match";
+  const current = () => isCurrentAuthenticatedSession(generation) && S.route === "match" && S.matchTab === tab;
+  if (!current()) return;
+  if (!isBottle) {
+    if (S.matchSubmitting?.generation === generation || S.matchPollRequestId) return;
+    S.matchResultRevision += 1;
+    S.matchSubmitting = { generation };
+    syncMatchSubmit();
+  }
   setPanel("match-result", loadingState(isBottle ? "正在捡漂流瓶…" : "正在寻找合适的人…"));
-  const { data } = await api(path, { method: "POST", body: JSON.stringify(body) });
+  $("match-result")?.scrollIntoView({ block: "nearest" });
+  let data;
+  try {
+    const submit = () => current() ? api(path, { method: "POST", body: JSON.stringify(body) }) : null;
+    const result = isBottle ? await submit()
+      : await runCrossTabOperation("match-start", submit, { leaseMs: 16000 });
+    if (!result) {
+      if (current()) setPanel("match-result", emptyState("另一个页面正在匹配", "请等待结果，或稍后刷新匹配历史核对"));
+      return;
+    }
+    if (!result.ok) requireApiSuccess(result, "请求未成功");
+    data = result.data;
+  } catch (error) {
+    if (!current()) return;
+    // Never replay a chargeable action after a timeout: offer a read only.
+    setPanel("match-result", errorState(error.message || "暂未收到匹配结果，请先核对匹配记录", "match"));
+    throw error;
+  } finally {
+    if (!isBottle && S.matchSubmitting?.generation === generation) {
+      S.matchSubmitting = null;
+      syncMatchSubmit();
+    }
+    if (!current() && isCurrentAuthenticatedSession(generation)) clearViewCacheKey(`match:${tab}`);
+  }
+  if (!current()) return;
   if (!isBottle) rememberMatchMessagePeers(data);
   const success = data.active_property && Array.isArray(data.filters?.properties) && data.filters.properties.length > 1
     ? `本次按属性 ${data.active_property} 匹配`
@@ -22655,10 +23272,16 @@ async function runMatch(path, body = {}) {
   );
   if (waiting) startMatchStatusPolling(waiting);
   else if (!isBottle) stopMatchStatusPolling();
-  if (!isBottle) {
-    await Promise.allSettled([refreshMatchStats(), loadMatchHistory(1)]);
+  if (!isBottle && !waiting) {
+    void refreshMatchStats();
+    if (data.matched || itemsOf(data).length) void loadMatchHistory(1).catch(reportAsyncError);
   }
-  rememberMatchPanelSnapshot();
+  void refreshVisiblePeerPresence();
+  requestAnimationFrame(() => {
+    if (!current()) return;
+    $("match-result")?.scrollIntoView({ block: "nearest" });
+    rememberMatchPanelSnapshot();
+  });
 }
 
 function voiceMatchPeerId(peer = S.voiceMatchPeer) {
@@ -23673,7 +24296,7 @@ function attachTimHandlers(chat, TIM, credential) {
             preview,
             timestamp: messageTimestampMs(entry),
             messageId: String(entry.id || ""),
-          })) {
+          }) && !$("message-notice")) {
             toast(`收到 ${notificationName} 的新消息`);
           }
         }
@@ -24351,6 +24974,99 @@ function updatePresence(active) {
   S.presenceTimer = setInterval(once, 45000);
 }
 
+function resetMessageSession() {
+  S.momentDraft = null;
+  S.momentPublishing = false;
+  S.momentsSearch = "";
+  S.momentsTab = "推荐";
+  resetJdLiveMessages();
+  S.imMessages = [];
+  S.imPendingRevocations.clear();
+  S.imMessageLoadingPeers.clear();
+  S.imMessageLoadingPromises.clear();
+  S.imSubmittingDrafts.clear();
+  S.imMessagePendingForcePeers.clear();
+  S.imHistoryRetryAt.clear();
+  S.messageLastResumeAt = 0;
+  S.unreadOnly = false;
+  clearSystemNotice();
+  S.imMessageLoadedPeers.clear();
+  S.imMessageUnavailablePeers.clear();
+  S.imArchiveLoadedPeers.clear();
+  S.imArchiveLoadedAt?.clear?.();
+  S.imMessageOlderLoadingPeers.clear();
+  S.imMessageHistoryExhaustedPeers.clear();
+  S.imMessageArchiveCursors.clear();
+  S.imMessageRenderLimits.clear();
+  resetMessageSearchState();
+  S.imComposerPanel = "";
+  setChatComposerDraft("");
+  S.imComposerDrafts.clear();
+  S.imComposerDraftRevisions.clear();
+  S.imQuote = null;
+  S.imQuoteDrafts.clear();
+  S.imVoiceMode = false;
+  S.imStickers = [];
+  S.imStickerGroups = [];
+  S.imStickerActiveGroup = "";
+  S.imStickersLoading = false;
+  S.imStickersLoaded = false;
+  S.imRecordingState = null;
+  S.imMediaRetryState.clear();
+  S.imAudioSourceRefreshes.clear();
+  S.imVoiceTranscriptLoading.clear();
+  S.imConnecting = false;
+  S._imConnecting = null;
+  S.imConnectingGeneration = -1;
+  S.imNextReconnectAt = 0;
+  S.imLastError = "";
+  S.presenceByUid.clear();
+  S.presenceLoadingUids.clear();
+  S.presenceRetryAt.clear();
+  S.subscribedPresenceUids.clear();
+  clearTimeout(S.presenceScrollTimer);
+  S.conversations = [];
+  S.conversationRefreshPromise = null;
+  S.conversationLastRefreshAt = 0;
+  S.conversationNextRefreshAt = 0;
+  S.conversationArchivePromise = null;
+  S.conversationArchiveLoadedAt = 0;
+  S.conversationProfileCacheAccount = "";
+  S.conversationProfilesByUid.clear();
+  S.conversationProfileFetchedAt.clear();
+  S.conversationProfileLoadingUids.clear();
+  resetConversationAvatarFailures();
+  S.conversationPreviewFetchedAt.clear();
+  S.conversationPreviewLoadingPeers.clear();
+  S.conversationPreviewHydrationPromise = null;
+  S.readConversationAccount = "";
+  S.incomingNotifiedAccount = "";
+  S.conversationAuthorityProvider = "";
+  S.readConversationPeers.clear();
+  S.readConversationSequences?.clear?.();
+  S.incomingNotifiedWatermarks?.clear?.();
+  S.incomingNotifiedSequences?.clear?.();
+  S.incomingNotifiedMessageIds?.clear?.();
+  S.conversationReadReportTimers.forEach((timer) => clearTimeout(timer));
+  S.conversationReadReportTimers.clear();
+  S.conversationReadReportVersions.clear();
+  S.sdkMessageReadReceiptTimers.forEach((timer) => clearTimeout(timer));
+  S.sdkMessageReadReceiptTimers.clear();
+  S.sdkMessageReadReceiptPending.clear();
+  S.sdkMessageReadReceiptReported.clear();
+  S.unreadTotal = 0;
+  S.pendingChatScrollUnread.clear();
+  dismissIncomingMessageNotice();
+  updateDocumentUnreadTitle();
+  S.messageLastPolicySyncAt = 0;
+  S.messageLastSummarySyncAt = 0;
+  S.messageLastPeerSyncAt = 0;
+  S.messageLastPeerSyncPeer = "";
+  S.activePeer = "";
+  S.activePeerName = "";
+  S.conversationListCollapsed = false;
+}
+
 async function logout({ notifyServer = true } = {}) {
   try {
     if (VOICE_MATCH_ENABLED) await cleanupVoiceMatch({ cancelQueue: true, disconnect: true });
@@ -24383,7 +25099,6 @@ async function logout({ notifyServer = true } = {}) {
     closeMessageSyncChannel();
     clearTimeout(S.authenticatedServicesTimer);
     S.authenticatedServicesTimer = null;
-    S.authenticatedServicesPending = false;
     S.messagePolicyRefreshPromise = null;
     clearPeerMediaReconcile();
     clearMessageArchiveDeliveryState();
@@ -24407,8 +25122,6 @@ async function logout({ notifyServer = true } = {}) {
     S.friendAppliedPeers.clear();
     S.nearbyCustomCityEnabled = false;
     S.localPasswordChangeEnabled = false;
-    S.momentsTab = "推荐";
-    S.momentsSearch = "";
     S.momentsFeedSeq = 0;
     resetMomentViewTaskAssist();
     S.socialTab = "friends";
@@ -24416,85 +25129,7 @@ async function logout({ notifyServer = true } = {}) {
     clearAllViewCaches();
     S.meStats = null;
     S.meStatsAt = 0;
-    resetJdLiveMessages();
-    S.imMessages = [];
-    S.imPendingRevocations.clear();
-    S.imMessageLoadingPeers.clear();
-    S.imMessageLoadingPromises.clear();
-    S.imMessagePendingForcePeers.clear();
-    S.imMessageLoadedPeers.clear();
-    S.imMessageUnavailablePeers.clear();
-    S.imArchiveLoadedPeers.clear();
-    S.imArchiveLoadedAt?.clear?.();
-    S.imMessageOlderLoadingPeers.clear();
-    S.imMessageHistoryExhaustedPeers.clear();
-    S.imMessageArchiveCursors.clear();
-    S.imMessageRenderLimits.clear();
-    resetMessageSearchState();
-    S.imComposerPanel = "";
-    setChatComposerDraft("");
-    S.imComposerDrafts.clear();
-    S.imComposerDraftRevisions.clear();
-    S.imQuote = null;
-    S.imQuoteDrafts.clear();
-    S.imVoiceMode = false;
-    S.imStickers = [];
-    S.imStickerGroups = [];
-    S.imStickerActiveGroup = "";
-    S.imStickersLoading = false;
-    S.imStickersLoaded = false;
-    S.imRecordingState = null;
-    S.imMediaRetryState.clear();
-    S.imAudioSourceRefreshes.clear();
-    S.imVoiceTranscriptLoading.clear();
-    S.imConnecting = false;
-    S._imConnecting = null;
-    S.imConnectingGeneration = -1;
-    S.imNextReconnectAt = 0;
-    S.imLastError = "";
-    S.presenceByUid.clear();
-    S.presenceLoadingUids.clear();
-    S.subscribedPresenceUids.clear();
-    S.presenceWarningShown = false;
-    S.conversations = [];
-    S.conversationRefreshPromise = null;
-    S.conversationLastRefreshAt = 0;
-    S.conversationNextRefreshAt = 0;
-    S.conversationArchivePromise = null;
-    S.conversationArchiveLoadedAt = 0;
-    S.conversationProfilesByUid.clear();
-    S.conversationProfileFetchedAt.clear();
-    S.conversationProfileLoadingUids.clear();
-    resetConversationAvatarFailures();
-    S.conversationPreviewFetchedAt.clear();
-    S.conversationPreviewLoadingPeers.clear();
-    S.conversationPreviewHydrationPromise = null;
-    S.readConversationAccount = "";
-    S.incomingNotifiedAccount = "";
-    S.conversationAuthorityProvider = "";
-    S.readConversationPeers.clear();
-    S.readConversationSequences?.clear?.();
-    S.incomingNotifiedWatermarks?.clear?.();
-    S.incomingNotifiedSequences?.clear?.();
-    S.incomingNotifiedMessageIds?.clear?.();
-    S.conversationReadReportTimers.forEach((timer) => clearTimeout(timer));
-    S.conversationReadReportTimers.clear();
-    S.conversationReadReportVersions.clear();
-    S.sdkMessageReadReceiptTimers.forEach((timer) => clearTimeout(timer));
-    S.sdkMessageReadReceiptTimers.clear();
-    S.sdkMessageReadReceiptPending.clear();
-    S.sdkMessageReadReceiptReported.clear();
-    S.unreadTotal = 0;
-    S.pendingChatScrollUnread.clear();
-    dismissIncomingMessageNotice();
-    updateDocumentUnreadTitle();
-    S.messageLastPolicySyncAt = 0;
-    S.messageLastSummarySyncAt = 0;
-    S.messageLastPeerSyncAt = 0;
-    S.messageLastPeerSyncPeer = "";
-    S.activePeer = "";
-    S.activePeerName = "";
-    S.conversationListCollapsed = false;
+    resetMessageSession();
     S.serverHeartbeat = false;
     disconnectMomentViewTracking();
     closeProfileDialog();
@@ -24569,6 +25204,38 @@ function syncMomentComposeCounter(textarea) {
   const length = String(textarea.value || "").length;
   counter.textContent = `${length} / 2000`;
   counter.classList.toggle("is-near-limit", length >= 1800);
+}
+
+function rememberMomentDraft(event) {
+  const form = event.target?.form;
+  if (form?.dataset?.form !== "moment-publish" || !S.authenticated || S.momentPublishing) return;
+  // Keep text and its visibility together, in this signed-in tab's memory only.
+  S.momentDraft = formValues(form);
+  if (event.target.name === "text") syncMomentComposeCounter(event.target);
+}
+
+function hydrateMomentComposer() {
+  const form = root().querySelector('form[data-form="moment-publish"]');
+  if (!form) return;
+  const draft = S.momentDraft;
+  const pending = S.momentPublishing;
+  if (draft) {
+    for (const name of ["text", "visibility_scope", "topic"]) {
+      const field = form.elements.namedItem(name);
+      if (field && field.value !== draft[name]) field.value = draft[name] ?? "";
+    }
+    for (const name of ["comment_forbid", "hide_comment"]) {
+      form.elements.namedItem(name).checked = draft[name] === "1";
+    }
+  } else {
+    form.reset();
+  }
+  form.setAttribute("aria-busy", String(pending));
+  form.querySelectorAll('input, textarea, select, button[type="submit"]').forEach((field) => {
+    field.disabled = pending;
+  });
+  form.querySelector('button[type="submit"]').textContent = pending ? "发布中…" : "发布";
+  syncMomentComposeCounter(form.elements.namedItem("text"));
 }
 
 async function toggleMomentPostLike(button) {
@@ -24792,6 +25459,7 @@ function requestFriendMessage() {
 
 async function handleAction(action, button) {
   if (action === "refresh-route") {
+    if (S.route === "moments" && $("moments-tab-panel")) return switchMomentsTab(S.momentsTab, { force: true });
     return isMineRoute(S.route) ? switchMineTab(S.route, { force: true }) : go(S.route, { force: true });
   }
   if (action === "mine-tab") return switchMineTab(button.dataset.tab);
@@ -24897,13 +25565,12 @@ async function handleAction(action, button) {
   }
   if (action === "moment-tab") {
     const tab = normalizeMomentsTab(button.dataset.tab);
-    const hadSearch = Boolean(S.momentsSearch);
-    S.momentsSearch = "";
-    return switchMomentsTab(tab, { force: hadSearch });
+    const reselect = tab === S.momentsTab && !S.momentsSearch;
+    if (reselect && window.scrollY > 60) return window.scrollTo({ top: 0, behavior: "smooth" });
+    return switchMomentsTab(tab, { search: "", force: reselect });
   }
   if (action === "moment-clear-search") {
-    S.momentsSearch = "";
-    return switchMomentsTab(S.momentsTab, { force: true });
+    return switchMomentsTab(S.momentsTab, { search: "" });
   }
   if (action === "play-moment-video") {
     const video = button.closest?.("[data-playback-wrap]")?.querySelector?.('video[data-moment-video="true"]');
@@ -24942,9 +25609,8 @@ async function handleAction(action, button) {
   if (action === "moment-topic-search") {
     const topic = String(button.dataset.topic || "").trim();
     if (!topic) return;
-    S.momentsSearch = topic;
     const targetTab = S.momentsTab === "我的" ? "推荐" : S.momentsTab;
-    return switchMomentsTab(targetTab, { force: true });
+    return switchMomentsTab(targetTab, { search: topic, force: true });
   }
   if (action === "retry-moment-image") {
     const image = button.closest("[data-moment-media-item]")?.querySelector("img[data-moment-image-source]");
@@ -24961,6 +25627,12 @@ async function handleAction(action, button) {
     const tab = button.dataset.tab || S.momentsTab;
     const cursor = button.dataset.cursor || "";
     if (!cursor || button.dataset.locked === "true" || button.dataset.loadingMore === "1") return;
+    const feed = $("moment-feed");
+    const seq = S.momentsFeedSeq;
+    const signal = S.routeController?.signal;
+    const current = () => !signal?.aborted && S.route === "moments" && seq === S.momentsFeedSeq &&
+      tab === S.momentsTab && button.isConnected && feed === $("moment-feed");
+    if (!feed || !current()) return;
     button.dataset.loadingMore = "1";
     const prevText = button.textContent || "加载更多";
     button.textContent = "正在加载更多…";
@@ -24968,44 +25640,42 @@ async function handleAction(action, button) {
     if (S.momentsSearch && tab !== "我的") params.set("search", S.momentsSearch);
     try {
       const { data } = requireApiSuccess(
-        await api(`/api/moments/posts?${params.toString()}`),
+        await api(`/api/moments/posts?${params.toString()}`, { signal }),
         "更多动态暂时无法加载"
       );
+      if (!current()) return;
       delete button.dataset.autoLoadFailedCursor;
       const fetchedPosts = itemsOf(data);
-      const feed = $("moment-feed");
       if (!fetchedPosts.length) {
         button.textContent = "没有更多动态";
         button.dataset.locked = "true";
         disconnectMomentLoadMoreObserver();
         return;
       }
-      const existingIds = new Set(
-        [...(feed?.querySelectorAll("[data-post-card][data-post-id]") || [])].map((card) => String(card.dataset.postId || ""))
-      );
-      const posts = fetchedPosts.filter((post) => {
-        const id = String(post?.id || "");
-        if (!id || existingIds.has(id)) return false;
-        existingIds.add(id);
-        return true;
-      });
+      const posts = uniqueMomentPosts(fetchedPosts, feed);
       feed?.insertAdjacentHTML("beforeend", posts.map(momentCard).join(""));
       button.dataset.cursor = nextMomentsCursor(tab, cursor, fetchedPosts, data);
-      if (!button.dataset.cursor) {
+      if (!button.dataset.cursor || button.dataset.cursor === cursor) {
         button.textContent = "没有更多动态";
         button.dataset.locked = "true";
         disconnectMomentLoadMoreObserver();
+      } else if (!posts.length) {
+        // A feed can repeat a whole page. Allow explicit continuation,
+        // but never loop the intersection observer on an empty delta.
+        button.dataset.autoLoadFailedCursor = button.dataset.cursor;
+        button.textContent = "本页没有新内容，继续加载";
       } else {
         button.textContent = "加载更多";
       }
       observeMomentCards(feed);
     } catch (error) {
-      if (button.isConnected && button.dataset.locked !== "true") {
+      if (current() && button.dataset.locked !== "true") {
         button.textContent = prevText === "正在加载更多…" ? "加载更多" : prevText;
         if (auto) button.dataset.autoLoadFailedCursor = cursor;
       }
-      if (!auto) throw error;
+      if (current() && !auto) throw error;
     } finally {
+      if (!current() && button.dataset.locked !== "true") button.textContent = prevText;
       delete button.dataset.loadingMore;
     }
     return;
@@ -25226,9 +25896,7 @@ async function handleAction(action, button) {
     S.messageLastPeerSyncAt = 0;
     updateImConnectionStatus();
     await runMessageSyncCycle({ force: true });
-    if (peer && (S.imHistoryGapPeers?.has?.(peer) || !S.imMessageLoadedPeers.has(peer))) {
-      await loadConversationMessages(peer, { force: true });
-    }
+    if (peer !== String(S.activePeer || "") || S.route !== "msg") return;
     updateImConnectionStatus();
     const historyOk = !peer || (!S.imHistoryGapPeers?.has?.(peer) && !S.imMessageUnavailablePeers.has(peer));
     if (historyOk && (S.imConnected || S.jdLiveConnected)) {
@@ -25245,10 +25913,20 @@ async function handleAction(action, button) {
     if (peer) S.pendingChatScrollUnread.delete(peer);
     scrollChatLogToBottom($("im-log"));
     syncChatJumpLatestUi($("im-log"));
+    acknowledgeVisibleChat();
     return;
   }
   if (action === "dismiss-message-notice") {
     dismissIncomingMessageNotice();
+    return;
+  }
+  if (action === "toggle-message-reminders") return toggleSystemNotice();
+  if (action === "toggle-unread-only") {
+    S.unreadOnly = !S.unreadOnly;
+    refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+    const list = $("conversation-list");
+    if (list) list.scrollTop = 0;
+    document.querySelector(".unread-filter")?.focus({ preventScroll: true });
     return;
   }
   if (action === "retry-chat-message") {
@@ -25519,61 +26197,17 @@ async function handleAction(action, button) {
       toggleConversationSelection(uid);
       return;
     }
-    if (!(await ensurePrivateChatEntryPermission(uid, button.dataset.chatOrigin))) {
-      toast("当前无法打开与该用户的私聊", "error", 4200);
-      return;
-    }
-    const hadActivePeer = Boolean(S.activePeer);
-    if (uid !== S.activePeer) {
-      S.imComposerPanel = "";
-      setChatComposerDraft($("im-text")?.value ?? S.imComposerDraft);
-      S.imVoiceMode = false;
-      finishVoiceRecording(null, true);
-      closeFlashViewer();
-    }
-    dismissIncomingMessageNotice({ peer: uid });
-    S.pendingChatScrollUnread.delete(uid);
-    const existedInList = S.conversations.some((item) => conversationPeer(item) === uid);
-    S.activePeer = uid;
-    restoreChatComposerDraft(uid);
-    restoreChatMessageQuote(uid);
-    if (!existedInList && typeof reportConversationRestoredRemote === "function") {
-      reportConversationRestoredRemote(uid);
-    }
-    const requestedName = String(button.dataset.name || "").trim();
-    const conversation = ensureConversationForPeer(uid, {
-      name: requestedName,
+    const name = String(button.dataset.name || "").trim();
+    return openPrivateConversation(uid, {
+      name,
       avatar: button.dataset.avatar || "",
       avatarFallback: button.dataset.avatarFallback || "",
-      replaceName:
-        action === "open-chat" && !conversationNameIsPlaceholder(requestedName, uid),
+      chatOrigin: button.dataset.chatOrigin,
+      replaceName: action === "open-chat" && !conversationNameIsPlaceholder(name, uid),
+      focusComposer: action === "select-conversation" && !usesCoarsePointer(),
+      // Retain the original cards, images and scroll when selecting from the list.
+      refreshList: action !== "select-conversation",
     });
-    S.activePeerName = conversationEntryDisplayName(conversation, requestedName, uid);
-    void loadChatAssistStatus(uid);
-    closeProfileDialog();
-    if (S.route !== "msg") {
-      go("msg", { force: true });
-    } else {
-      const usesMobileSinglePane = window.matchMedia(
-        "(max-width: 640px), (max-height: 560px) and (max-width: 960px) and (any-pointer: coarse)"
-      ).matches;
-      if (usesMobileSinglePane && !hadActivePeer && history.state?.bbwChatSubstate !== "peer") {
-        history.pushState({ ...(history.state || {}), bbwChatSubstate: "peer", peer: uid }, "", location.hash);
-      }
-      resetMobileChatDocumentScroll();
-      if (conversationUnreadCount(conversation) > 0 && isVisibleActiveConversation(uid)) {
-        markConversationRead(uid);
-      }
-      void loadConversationMessages(uid, { force: true });
-      refreshMessageConversationRegion({
-        focusComposer: action === "select-conversation" && !usesCoarsePointer(),
-        // Selecting an existing card only changes its active/read state. Keep
-        // the list nodes (and loaded avatars/scroll position) to avoid a full
-        // list reflow on every click; open-chat may still add a new card.
-        refreshList: action !== "select-conversation",
-      });
-    }
-    return;
   }
   if (action === "close-conversation") {
     closeActiveMessageConversation();
@@ -25712,35 +26346,46 @@ async function handleAction(action, button) {
     return switchSocialTab(normalizeSocialTab(button.dataset.tab));
   }
   if (action === "mark-all-read") {
+    const generation = S.sessionGeneration;
     const sdkCanSyncRead =
       S.conversationAuthorityProvider !== "jd-chat" &&
       S.imMode === "sdk" &&
       S.chat &&
       typeof S.chat.setMessageRead === "function";
-    const unreadPeers = S.conversations
-      .filter((item) => conversationUnreadCount(item) > 0)
-      .map(conversationPeer)
-      .filter(Boolean);
+    const snapshot = new Map();
+    S.conversations.forEach((item) => {
+      const peer = conversationPeer(item);
+      const count = conversationUnreadCount(item);
+      if (peer && count > 0) snapshot.set(peer, { revision: conversationMessageRevision(item), count });
+    });
+    const unreadPeers = [...snapshot.keys()];
+    if (!unreadPeers.length) return;
+    // Freeze the read sequences before any asynchronous SDK receipts. Messages
+    // arriving while the request is in flight must remain unread.
+    const readTask = reportConversationsRead(unreadPeers).catch(() => false);
     if (sdkCanSyncRead) {
-      await Promise.all(
-        S.conversations.map((item) => {
+      await Promise.allSettled(
+        S.conversations.map(async (item) => {
           const peer = conversationPeer(item);
-          if (!peer) return Promise.resolve();
-          return S.chat.setMessageRead({ conversationID: item.conversation_id || `C2C${peer}` }).catch(() => {});
+          if (!snapshot.has(peer)) return;
+          return S.chat.setMessageRead({ conversationID: item.conversation_id || `C2C${peer}` });
         })
       );
     }
-    const syncedRead =
-      unreadPeers.length === 0 || (await reportConversationsRead(unreadPeers).catch(() => false));
+    const syncedRead = await readTask;
+    if (!isCurrentAuthenticatedSession(generation)) return;
     if (!syncedRead) {
       toast("部分消息已读状态同步失败，请稍后重试", "error", 3600);
       void refreshConversationSummary({ force: true });
       return;
     }
     const readObservedAt = Date.now();
-    S.conversations.forEach((item) => {
+    S.conversations = S.conversations.map((item) => {
       const peer = conversationPeer(item);
-      if (!peer) return;
+      const seen = snapshot.get(peer);
+      if (!seen || seen.revision !== conversationMessageRevision(item) || conversationUnreadCount(item) > seen.count) {
+        return item;
+      }
       const itemTs = conversationTimestamp(item) || readObservedAt;
       const itemSeq =
         typeof conversationActivitySequence === "function" ? conversationActivitySequence(item) : 0;
@@ -25754,26 +26399,40 @@ async function handleAction(action, button) {
       } else {
         rememberConversationReadThrough(peer, itemTs);
       }
+      dismissIncomingMessageNotice({ peer });
+      if (S.systemNotice?.peer === peer) clearSystemNotice();
+      return { ...item, unread_count: 0, unread: 0, unread_observed_at: readObservedAt, unread_authoritative: true };
     });
     if (typeof persistReadConversationPeers === "function") persistReadConversationPeers();
     if (typeof persistIncomingNotifiedState === "function") persistIncomingNotifiedState();
-    if (typeof dismissIncomingMessageNotice === "function") dismissIncomingMessageNotice();
-    S.conversations = S.conversations.map((item) => ({
-      ...item,
-      unread_count: 0,
-      unread: 0,
-      unread_observed_at: readObservedAt,
-      unread_authoritative: true,
-    }));
-    S.unreadTotal = 0;
-    updateUnreadBadges();
-    toast("全部消息已标为已读");
+    recalculateUnreadTotal();
+    toast(S.unreadTotal ? "已读状态已更新，仍有新消息" : "全部消息已标为已读");
     refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+    return;
+  }
+  if (action === "open-own-moments") return switchMomentsTab("我的", { search: "" });
+  if (action === "retry-me-stats") return hydrateMeStats(S.routeController.signal, { force: true });
+  if (action === "toggle-profile-signature") {
+    const expanded = $("profile-signature-text")?.classList.toggle("is-expanded");
+    button.setAttribute("aria-expanded", String(Boolean(expanded)));
+    button.textContent = expanded ? "收起签名" : "展开签名";
+    syncProfileSignature();
+    return;
+  }
+  if (action === "cancel-profile-editor") {
+    const editor = $("profile-editor");
+    editor?.querySelector("form")?.reset();
+    if (editor) editor.hidden = true;
+    const trigger = root().querySelector(".profile-edit-button");
+    trigger?.setAttribute("aria-expanded", "false");
+    trigger?.focus();
     return;
   }
   if (action === "focus-profile-editor") {
     const editor = $("profile-editor");
     if (editor) {
+      editor.hidden = false;
+      button.setAttribute("aria-expanded", "true");
       editor.scrollIntoView({ behavior: "smooth", block: "start" });
       $("profile-nickname")?.focus({ preventScroll: true });
     }
@@ -25783,6 +26442,7 @@ async function handleAction(action, button) {
   if (action === "match-local") return runMatch("/api/match/local");
   if (action === "match-pick") return runMatch("/api/match/bottle-pick");
   if (action === "match-history-refresh") return loadMatchHistory(1);
+  if (action === "match-stats-refresh") return refreshMatchStats({ manual: true });
   if (action === "match-history-load-more") {
     return loadMatchHistory(button.dataset.page, { append: true });
   }
@@ -26144,35 +26804,60 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     return runMessageSearch();
   }
   if (kind === "moment-search") {
-    S.momentsSearch = String(values.query || "").trim();
-    return switchMomentsTab(S.momentsTab, { force: true });
+    return switchMomentsTab(S.momentsTab, { force: true, search: String(values.query || "").trim() });
   }
   if (kind === "moment-publish") {
+    if (S.momentPublishing || !S.authenticated) return;
     const text = String(values.text || "").trim();
     if (!text) throw new Error("请输入动态内容");
-    const { data, ok } = await api("/api/moments/publish", {
-      method: "POST",
-      body: JSON.stringify({
-        text,
-        visibility_scope: values.visibility_scope || "公开",
-        topic: String(values.topic || "").trim(),
-        plate: "动态",
-        comment_forbid: values.comment_forbid === "1",
-        hide_comment: values.hide_comment === "1",
-      }),
-      timeout: 20000,
-    });
-    if (!ok || data?.ok === false) {
-      toastEnv(data, "动态发布失败");
-      return;
-    }
-    if (toastEnv(data, "动态已发布")) {
+    if (!values.visibility_scope) throw new Error("请确认动态的可见范围");
+    const generation = S.sessionGeneration;
+    const routeSeq = S.routeSeq;
+    const feedSeq = S.momentsFeedSeq;
+    const unconfirmed = "暂未确认发布结果，请先查看我的动态，避免重复发布";
+    S.momentDraft = values;
+    S.momentPublishing = true;
+    hydrateMomentComposer();
+    try {
+      const { data, ok, status } = await api("/api/moments/publish", {
+        method: "POST",
+        body: JSON.stringify({
+          text,
+          visibility_scope: values.visibility_scope,
+          topic: String(values.topic || "").trim(),
+          plate: "动态",
+          comment_forbid: values.comment_forbid === "1",
+          hide_comment: values.hide_comment === "1",
+        }),
+        timeout: 20000,
+      });
+      if (!isCurrentAuthenticatedSession(generation)) return;
+      if (status >= 500 || data?.outcome === "unknown" || (ok && typeof data?.ok !== "boolean")) {
+        toast(unconfirmed, "info", 5000);
+        return;
+      }
+      if (!ok || !data?.ok) {
+        toastEnv({ ...data, ok: false }, "动态发布失败");
+        return;
+      }
+      toastEnv(data, "动态已发布");
+      S.momentDraft = null;
       form.reset();
-      syncMomentComposeCounter(form.querySelector('textarea[name="text"]'));
       form.closest("details")?.removeAttribute("open");
       clearMomentCache();
-      S.momentsSearch = "";
-      await switchMomentsTab("我的", { force: true });
+    } catch (error) {
+      if (!isCurrentAuthenticatedSession(generation) || error?.name === "AbortError") return;
+      if (!(error instanceof ApiRequestError)) throw error;
+      toast(unconfirmed, "info", 5000);
+      return;
+    } finally {
+      if (isCurrentAuthenticatedSession(generation)) {
+        S.momentPublishing = false;
+        hydrateMomentComposer();
+      }
+    }
+    if (S.route === "moments" && S.routeSeq === routeSeq && S.momentsFeedSeq === feedSeq && form.isConnected) {
+      await switchMomentsTab("我的", { force: true, search: "" });
     }
     return;
   }
@@ -26210,7 +26895,7 @@ async function handleProductForm(form, submitter, submittedValues = null) {
       const count = card?.querySelector("[data-comment-count]");
       if (count) count.textContent = String(Number(count.textContent || 0) + 1);
       clearMomentCache();
-      await loadMomentComments(card, { force: true });
+      if (card?.isConnected) await loadMomentComments(card, { force: true });
     }
     return;
   }
@@ -26363,8 +27048,9 @@ async function handleProductForm(form, submitter, submittedValues = null) {
       throw error;
     }
     clearMomentCache();
+    clearViewCacheKey("me");
     toast("基本资料已保存");
-    go("me", { force: true });
+    if (S.route === "me" && form.isConnected) go("me", { force: true });
     return;
   }
   if (kind === "referral-set") {
@@ -26402,7 +27088,19 @@ async function handleProductForm(form, submitter, submittedValues = null) {
       submittedConversation.peer_name ||
       submittedConversation.user?.nickname ||
       `用户 ${peer}`;
-    if (!(await ensurePrivateChatPermission(peer))) throw new Error("该私信入口仅向管理员授权的用户开放");
+    // Lock only the submitted revision while permission is pending. Do not
+    // disable the editor or block a genuinely new message behind a slow send.
+    const generation = S.sessionGeneration;
+    const submission = `${generation}:${peer}:${submittedPeerDraftRevision}`;
+    if (S.imSubmittingDrafts.has(submission)) return;
+    S.imSubmittingDrafts.add(submission);
+    try {
+      const allowed = await ensurePrivateChatPermission(peer);
+      if (!isCurrentAuthenticatedSession(generation)) return;
+      if (!allowed) throw new Error("当前无法向这位用户发送消息");
+    } finally {
+      S.imSubmittingDrafts.delete(submission);
+    }
 
     const suggestion = chatAssistSuggestion(peer);
     const sendTask = sendTextMessage(peer, text, { peerName: submittedPeerName, quote: submittedQuote });
@@ -26528,6 +27226,21 @@ $("send-sms").addEventListener("click", (event) => {
   });
 });
 
+async function openAuthenticatedRoute(desired, generation) {
+  // Neither a slow discovery feed nor optional assistant access should hold
+  // back IM. Only a direct link to the assistant requires its access first.
+  scheduleAuthenticatedServices(1000);
+  if (desired === "agent") {
+    const routeSeq = S.routeSeq;
+    await refreshAiAgentAccess({ redirect: false });
+    if (!isCurrentAuthenticatedSession(generation) || S.routeSeq !== routeSeq) return;
+  } else {
+    void refreshAiAgentAccess({ redirect: false });
+  }
+  const allowed = isRouteAllowed(desired);
+  go(allowed ? desired : "nearby", { replace: !allowed, force: true });
+}
+
 async function completeBrowserLogin(data) {
   resetTurnstileChallenge({ hide: true });
   S.sessionGeneration += 1;
@@ -26540,47 +27253,19 @@ async function completeBrowserLogin(data) {
   clearAllViewCaches();
   resetMomentViewTaskAssist();
   closeMessageSyncChannel();
-  resetJdLiveMessages();
-  S.imMessages = [];
-  S.imPendingRevocations.clear();
-  S.imMessageLoadingPeers.clear();
-  S.imMessageLoadedPeers.clear();
-  S.imMessageUnavailablePeers.clear();
-  S.imArchiveLoadedPeers.clear();
-  S.imMessageOlderLoadingPeers.clear();
-  S.imMessageHistoryExhaustedPeers.clear();
-  S.imMessageArchiveCursors.clear();
-  S.pendingChatScrollUnread.clear();
-  dismissIncomingMessageNotice();
-  resetMessageSearchState();
-  S.imAudioSourceRefreshes.clear();
-  S.imVoiceTranscriptLoading.clear();
-  S.conversations = [];
-  S.conversationRefreshPromise = null;
-  S.conversationLastRefreshAt = 0;
-  S.conversationNextRefreshAt = 0;
-  S.conversationArchivePromise = null;
-  S.conversationArchiveLoadedAt = 0;
-  S.conversationProfilesByUid.clear();
-  S.conversationProfileFetchedAt.clear();
-  resetConversationAvatarFailures();
-  S.presenceByUid.clear();
-  S.presenceWarningShown = false;
+  resetMessageSession();
   S.meStats = null;
   S.meStatsAt = 0;
   applyDependencyMode(data);
   applyCapabilities(data.capabilities);
   applyUser(data.user);
-  await loadConversationPreference();
+  await loadConversationPreference(data);
   if (!isCurrentAuthenticatedSession(sessionGeneration)) return;
   if (!VOICE_MATCH_ENABLED) void cleanupDisabledVoiceMatchQueue();
   showLogin(false, true);
-  await refreshAiAgentAccess({ redirect: false });
   buildNav();
-  S.authenticatedServicesPending = true;
-  const desired = hashRoute();
-  go(isRouteAllowed(desired) ? desired : "nearby", { replace: !isRouteAllowed(desired), force: true });
-  toast("登录成功");
+  await openAuthenticatedRoute(hashRoute(), sessionGeneration);
+  if (isCurrentAuthenticatedSession(sessionGeneration)) toast("登录成功");
 }
 
 function clearPendingCredentialInputs() {
@@ -26776,6 +27461,7 @@ document.addEventListener(
     } else if (chatLogIsNearBottom(log)) {
       CHAT_LOG_BOTTOM_FOLLOW.set(log, true);
       CHAT_LOG_USER_SCROLL_INTENT_UNTIL.delete(log);
+      acknowledgeVisibleChat();
     } else if (hasUserIntent || (movedUp && Date.now() > (CHAT_LOG_KEYBOARD_SETTLING_UNTIL.get(log) || 0))) {
       cancelChatLogAutoScroll(log, { preserveUserIntent: hasUserIntent });
     } else if (movedUp) {
@@ -27205,14 +27891,15 @@ document.addEventListener("submit", (event) => {
   if (!form) return;
   event.preventDefault();
   const submitter = event.submitter || form.querySelector('button[type="submit"]');
-  if (form.dataset.form === "agent-connection") {
+  if (form.dataset.form === "agent-connection" || form.dataset.form === "profile-details" ||
+      form.dataset.form === "moment-comment") {
     const submittedValues = formValues(form);
     void withFormPending(form, submitter, () =>
       handleProductForm(form, submitter, submittedValues)
     );
     return;
   }
-  if (form.dataset.form === "im-send") {
+  if (form.dataset.form === "im-send" || form.dataset.form === "moment-publish") {
     void handleProductForm(form, submitter).catch((error) => reportAsyncError(error));
     return;
   }
@@ -27249,13 +27936,8 @@ document.addEventListener("keydown", (event) => {
   commentForm.requestSubmit(commentSubmit);
 });
 
-document.addEventListener("input", (event) => {
-  const publishTextarea =
-    event.target?.matches?.('form[data-form="moment-publish"] textarea[name="text"]')
-      ? event.target
-      : null;
-  if (publishTextarea) syncMomentComposeCounter(publishTextarea);
-});
+document.addEventListener("input", rememberMomentDraft);
+document.addEventListener("change", rememberMomentDraft);
 
 document.addEventListener(
   "toggle",
@@ -27267,7 +27949,12 @@ document.addEventListener(
       const textarea = target.querySelector('textarea[name="text"]');
       syncMomentComposeCounter(textarea);
       requestAnimationFrame(() => {
-        if (target.open) textarea?.focus({ preventScroll: true });
+        // A quick tap on the topic or privacy controls can beat this frame.
+        // Only move focus if the user is still on the disclosure itself.
+        if (!target.open || !target.isConnected) return;
+        if (document.activeElement === document.body || document.activeElement === target.querySelector("summary")) {
+          textarea?.focus({ preventScroll: true });
+        }
       });
     }
   },
@@ -27466,6 +28153,11 @@ document.addEventListener(
 document.addEventListener(
   "scroll",
   (event) => {
+    if (event.target?.id === "conversation-list" ||
+        (event.target === document && ["match", "social", "nearby"].includes(S.route))) {
+      clearTimeout(S.presenceScrollTimer);
+      S.presenceScrollTimer = setTimeout(() => void refreshVisiblePeerPresence(), 300);
+    }
     if (event.target === document || event.target === document.documentElement) return;
     if (event.target?.matches?.("#profile-dialog-body, #im-log")) {
       scheduleOffscreenMediaPause();
@@ -27491,6 +28183,10 @@ $("logout-side").addEventListener("click", (event) => {
   void withPending(event.currentTarget, logout);
 });
 $("close-profile").addEventListener("click", closeProfileDialog);
+document.addEventListener("close", (event) => {
+  if (event.target?.matches?.("dialog") && S.route === "msg") acknowledgeVisibleChat();
+}, true);
+
 $("profile-dialog").addEventListener("cancel", (event) => {
   event.preventDefault();
   closeProfileDialog();
@@ -27540,6 +28236,9 @@ window.addEventListener("hashchange", () => {
 
 window.addEventListener("resize", syncVisualViewport, { passive: true });
 window.addEventListener("resize", syncNavigationMode, { passive: true });
+window.addEventListener("resize", () => {
+  if (S.route === "me") syncProfileSignature();
+}, { passive: true });
 window.addEventListener("resize", () => scheduleMomentViewScan(), { passive: true });
 window.addEventListener(
   "scroll",
@@ -27587,6 +28286,12 @@ window.addEventListener("online", () => {
 
 window.addEventListener("storage", (event) => {
   if (!S.authenticated || !event.key) return;
+  if (event.key === noticePreferenceKey()) {
+    if (!systemNoticeEnabled()) clearSystemNotice();
+    if (S.route === "settings") refreshMessageReminderSetting();
+    if (document.hidden) startBackgroundMessageKeepaliveTimer();
+    return;
+  }
   const preferenceKey = conversationPreferenceStorageKey();
   if (preferenceKey && event.key === preferenceKey) {
     const enabled = event.newValue === "true";
@@ -27638,7 +28343,8 @@ document.addEventListener("visibilitychange", () => {
       if (error?.name !== "AbortError") console.info("[agent-access]", error?.message || error);
     });
     startMessageSyncTimer();
-    void runMessageSyncCycle({ force: true });
+    resumeVisibleMessages();
+    acknowledgeVisibleChat();
     scanVisibleMomentCards(root(), { force: true });
   } else {
     scanVisibleMomentCards(root(), { force: true });
@@ -27654,10 +28360,9 @@ window.addEventListener("blur", () => {
 
 window.addEventListener("focus", () => {
   if (!S.authenticated || document.hidden) return;
-  if (S.activePeer && isVisibleActiveConversation(S.activePeer) && conversationUnreadCount(activeConversation()) > 0) {
-    markConversationRead(S.activePeer);
-  }
-  void runMessageSyncCycle({ force: true });
+  if (S.route === "settings") refreshMessageReminderSetting();
+  acknowledgeVisibleChat();
+  resumeVisibleMessages();
 });
 
 window.addEventListener("pageshow", (event) => {
@@ -27878,22 +28583,15 @@ async function completeRestoredSession(data) {
   const sessionGeneration = S.sessionGeneration;
   S.authenticated = true;
   S.messagePolicyRefreshPromise = null;
-  S.conversations = [];
-  S.conversationRefreshPromise = null;
-  S.conversationLastRefreshAt = 0;
-  S.conversationNextRefreshAt = 0;
-  S.conversationArchivePromise = null;
-  S.conversationArchiveLoadedAt = 0;
+  resetMessageSession();
   applyFeatureEnvelope(data);
   applyUser(data.user);
-  await loadConversationPreference();
+  await loadConversationPreference(data);
   if (!isCurrentAuthenticatedSession(sessionGeneration)) return;
   if (!VOICE_MATCH_ENABLED) void cleanupDisabledVoiceMatchQueue();
   showLogin(false);
-  await refreshAiAgentAccess({ redirect: false });
-  S.authenticatedServicesPending = true;
   const desired = hashRoute();
-  go(isRouteAllowed(desired) ? desired : "nearby", { replace: !isRouteAllowed(desired), force: true });
+  await openAuthenticatedRoute(desired, sessionGeneration);
 }
 
 async function restoreSessionAtBoot() {

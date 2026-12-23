@@ -67,24 +67,26 @@ def close_web_runtime(app: Any, native: Any = None) -> None:
 class _RequestGateLease:
     """One idempotent reader/writer gate lease held by an HTTP request."""
 
-    def __init__(self, gate: "RequestGate", *, write: bool) -> None:
+    def __init__(self, gate: "RequestGate", *, write: bool, send: bool = False) -> None:
         self._gate = gate
         self._write = write
+        self._send = send
         self._released = False
 
     def release(self) -> None:
         if self._released:
             return
         self._released = True
-        self._gate._release(write=self._write)
+        self._gate._release(write=self._write, send=self._send)
 
 
 class RequestGate:
-    """Allow concurrent reads while keeping account mutations exclusive."""
+    """Reads and one text sender can overlap; account mutations stay exclusive."""
 
     def __init__(self) -> None:
         self._condition = threading.Condition(threading.Lock())
         self._readers = 0
+        self._sending = False
         self._writer = False
         self._waiting_writers = 0
 
@@ -95,21 +97,33 @@ class RequestGate:
             self._readers += 1
         return _RequestGateLease(self, write=False)
 
+    def acquire_send(self) -> _RequestGateLease:
+        # Keep sends serialized, even to different peers: the JD socket uses
+        # a shared device id. Do not let slow GETs hold up the sender or vice
+        # versa. A queued account mutation has priority over every new send.
+        with self._condition:
+            while self._writer or self._waiting_writers or self._sending:
+                self._condition.wait()
+            self._sending = True
+        return _RequestGateLease(self, write=False, send=True)
+
     def acquire_write(self) -> _RequestGateLease:
         with self._condition:
             self._waiting_writers += 1
             try:
-                while self._writer or self._readers:
+                while self._writer or self._readers or self._sending:
                     self._condition.wait()
                 self._writer = True
             finally:
                 self._waiting_writers -= 1
         return _RequestGateLease(self, write=True)
 
-    def _release(self, *, write: bool) -> None:
+    def _release(self, *, write: bool, send: bool = False) -> None:
         with self._condition:
             if write:
                 self._writer = False
+            elif send:
+                self._sending = False
             else:
                 self._readers = max(0, self._readers - 1)
             self._condition.notify_all()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -466,7 +467,7 @@ function ensureConversationForPeer(peer) {{
   }}
   return c;
 }}
-function addImMessage(text, type, peer, entry) {{ S.imMessages.push({{ ...entry, text, type, peer }}); }}
+function mergeJdLiveBatch(peer, entries) {{ S.imMessages.push(...entries); return new Set(entries); }}
 function updateConversationPreviewFromMessages(peer) {{}}
 function invalidateChatAssistSuggestion() {{}}
 function scheduleChatAssistRefresh() {{}}
@@ -595,6 +596,72 @@ console.log('FRONTEND_REGRESSION_TESTS_OK');
         self.assertIn("FRONTEND_REGRESSION_TESTS_OK", proc.stdout)
 
 class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
+    def test_im_summary_does_not_wait_for_brief_profiles_or_pollute_the_cache(self):
+        from bbw_protocol.adapters.jd_chat import JdChatResult
+        from bbw_web import bff_server
+
+        cache = {}
+        app = SimpleNamespace(session=SimpleNamespace(uid="42"))
+        row = {
+            "fromUserId": 42, "toUserId": 501, "type": "TEXT", "content": "发出的消息",
+            "messageId": "m-1", "sequence": 42, "unreadCount": 0, "timestamp": 1797498000000,
+        }
+        batch = Mock(return_value=JdChatResult(True, 200, {"data": [
+            {"id": 501, "nickname": "好友", "avatar": "", "hideOnlineStatus": True, "isOnline": True},
+            {"id": 777, "nickname": "未请求的用户"},
+        ]}))
+        jd = SimpleNamespace(conversations=Mock(return_value=JdChatResult(True, 200, [row])), users_batch=batch)
+        user = SimpleNamespace(
+            native=SimpleNamespace(jd_chat=jd), app=app, profile_cache=cache,
+            conversation_message_peers={"501"},
+        )
+
+        class Harness:
+            path = "/api/profile/users?uids=501&brief=1"
+
+            def _check_api_origin(self):
+                return True
+
+            def sid(self):
+                return "sid"
+
+            def user(self, _sid):
+                return user
+
+            def ok(self, payload, *_args, **_kwargs):
+                return payload
+
+        def snapshot():
+            return bff_server._jd_recent_conversation_envelope(
+                app, jd, "42", profile_cache=cache, fetch_profiles=False,
+            )["items"][0]
+
+        self.assertEqual(snapshot()["activity_sequence"], "42")
+        batch.assert_not_called()
+        with patch.object(bff_server, "STORE", SimpleNamespace()):
+            profile = bff_server.Handler.do_GET(Harness())
+            self.assertEqual(profile["items"][0]["nickname"], "好友")
+            self.assertEqual(snapshot()["nickname"], "好友")
+            self.assertEqual(snapshot()["user"]["hide_online"], "1")
+            self.assertNotIn("isOnline", snapshot()["user"])
+            bff_server.Handler.do_GET(Harness())
+        batch.assert_called_once()
+        self.assertEqual(batch.call_args[0][0], ["501"])
+        self.assertNotIn("777", cache)
+        cache.clear()
+        batch.side_effect = TimeoutError()
+        with patch.object(bff_server, "STORE", SimpleNamespace()), patch.object(
+            bff_server, "_fetch_social_profile"
+        ) as fallback:
+            harness = Harness()
+            harness.path = "/api/profile/users?uids=501,777&brief=1"
+            degraded = bff_server.Handler.do_GET(harness)
+        fallback.assert_not_called()
+        self.assertEqual(batch.call_args[0][0], ["501"])
+        self.assertTrue(degraded["partial"])
+        self.assertEqual(degraded["items"], [])
+        self.assertEqual(degraded["pending_uids"], [])
+
     def test_outgoing_last_message_does_not_leak_own_avatar_and_hydrates_via_users_batch(self):
         from bbw_protocol.adapters.jd_chat import JdChatResult
         from bbw_web import bff_server
@@ -786,7 +853,7 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         from bbw_web import bff_server
 
         backend = SimpleNamespace(
-            read_web_presence=lambda _uids: set(),
+            read_web_presence=lambda _uids: {"14"},
             presence_rest_retry_after=lambda: 300,
             mark_presence_rest_unavailable=lambda _code: None,
         )
@@ -794,6 +861,8 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
             "10": {"userId": 10, "nickname": "U10", "isOnline": True, "hideOnlineStatus": False},
             "11": {"userId": 11, "nickname": "U11", "isOnline": False, "hideOnlineStatus": False},
             "12": {"userId": 12, "nickname": "U12", "isOnline": True, "hideOnlineStatus": True},
+            "13": {"userId": 99, "nickname": "different", "isOnline": True},
+            "14": {"userId": 14, "isOnline": True},
         }
         jd_client = SimpleNamespace(
             user_profile=lambda uid, **_kw: JdChatResult(
@@ -805,11 +874,16 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         web_user = SimpleNamespace(
             app=SimpleNamespace(session=SimpleNamespace(uid="42")),
             native=SimpleNamespace(tim_rest=SimpleNamespace(), jd_chat=jd_client),
-            profile_cache={},
+            profile_cache={
+                "10": ("bad timestamp", {}),
+                "11": ("bad shape",),
+                "12": (time.monotonic() - 180, {"online": "在线", "last_seen_at": "old", "is_online": True}),
+                "14": (time.monotonic() - 180, {"hide_online": "1"}),
+            },
         )
 
         class Harness:
-            path = "/api/im/presence?uids=10,11,12"
+            path = "/api/im/presence?uids=10,11,12,13,14"
 
             def __init__(self):
                 self.result = None
@@ -847,6 +921,12 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         self.assertEqual(by_uid["11"]["status"], "offline")
         self.assertFalse(by_uid["11"]["is_online"])
         self.assertEqual(by_uid["12"]["status"], "unknown")
+        self.assertTrue(by_uid["12"]["hide_online"])
+        self.assertFalse({"is_online", "online", "last_seen_at"} & web_user.profile_cache["12"][1].keys())
+        self.assertEqual(by_uid["13"]["status"], "unknown")
+        self.assertNotIn("13", web_user.profile_cache)
+        self.assertEqual(by_uid["14"]["status"], "unknown")
+        self.assertEqual(web_user.profile_cache["14"][1], {"hide_online": "1"})
         self.assertEqual(body["retry_after"], 0)
 
     def test_bff_revoke_uses_jd_recall_message(self):
@@ -1849,7 +1929,7 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         )
 
         # 1) Confirmed 200 JD send -> immediately enqueued for durable PostgreSQL archive
-        RuntimePersistence.capture_product_response(
+        queued = RuntimePersistence.capture_product_response(
             dummy,
             sid="sid-1",
             identity=identity,
@@ -1871,6 +1951,7 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
             status=200,
             client_ip="127.0.0.1",
         )
+        self.assertIs(queued, True)
         self.assertEqual(len(enqueued), 1)
         archived_payload = enqueued[0]["payload"]
         self.assertEqual(archived_payload["direction"], "outgoing")
@@ -1880,7 +1961,7 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         self.assertEqual(archived_payload["message_sequence"], "36475100")
 
         # 2) Indeterminate 202 delivery_uncertain send -> NOT prematurely archived
-        RuntimePersistence.capture_product_response(
+        queued = RuntimePersistence.capture_product_response(
             dummy,
             sid="sid-1",
             identity=identity,
@@ -1898,6 +1979,7 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
             status=202,
             client_ip="127.0.0.1",
         )
+        self.assertIs(queued, False)
         self.assertEqual(len(enqueued), 1)
 
 

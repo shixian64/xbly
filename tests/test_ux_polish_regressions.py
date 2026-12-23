@@ -111,6 +111,12 @@ seedEntityPresence([{ id: "200", nickname: "A" }], { assumeOnline: true });
 assert(S.presenceByUid.get("200").status === "online", "online list did not seed online presence");
 rememberPeerPresence([{ uid: "200", status: "unknown" }], "rest", 300000);
 assert(S.presenceByUid.get("200").status === "online", "unknown REST overwrote fresh entity presence");
+rememberPeerPresence([{ uid: "200", status: "unknown", hide_online: true }]);
+assert(S.presenceByUid.get("200").status === "hidden", "hidden preference lost to older online status");
+rememberPeerPresence([{ uid: "200", statusType: 1 }], "tim-event");
+seedEntityPresence([{ id: "200", nickname: "A" }], { assumeOnline: true });
+assert(peerPresence("200", {online: "在线"}).status === "hidden", "SDK or presence seed exposed a hidden status");
+assert(presenceFromEntity({hideOnlineStatus:true, is_online:true}).status === "hidden", "JD hide preference lost");
 """
         )
         res = subprocess.run([node, "-"], input=script, text=True, encoding="utf-8", capture_output=True, timeout=10)

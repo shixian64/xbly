@@ -36,7 +36,8 @@ function appContext(fetch) {
   };
   for (const name of [
     'stopMatchStatusPolling', 'setAiAgentAccess', 'rememberVisiblePresenceTab', 'clearAllViewCaches',
-    'resetMessageSearchState', 'stopPresenceTimer', 'stopMessageSyncTimer', 'closeMessageSyncChannel',
+    'finishVoiceRecording', 'resetMessageSession', 'revokeAllChatObjectUrls',
+    'stopPresenceTimer', 'stopMessageSyncTimer', 'closeMessageSyncChannel',
     'disconnectMomentViewTracking', 'clearPeerMediaReconcile', 'clearMessageArchiveDeliveryState',
     'persistPendingFlashAcknowledgements', 'clearFlashAckDeliveryState', 'scrubAuthenticatedDom',
     'applyUser', 'showLogin', 'toast',
@@ -225,7 +226,7 @@ for (const switchSession of [false, true]) {
     };
     const context = {
       S: state, setTimeout: (callback) => { timerCallback = callback; return 1; }, clearTimeout: () => {},
-      reportConversationRead: () => report.promise,
+      conversationReadSnapshot: peer => ({ peer }), reportConversationRead: () => report.promise,
       conversationPeer: (value) => value.peer, conversationUnreadCount: (value) => value.unread_count,
       recalculateUnreadTotal: () => { recalculated++; }, isVisibleActiveConversation: () => false,
     };
@@ -361,7 +362,8 @@ function flashStorageContext() {
   };
   vm.createContext(context);
   const functions = [
-    'archiveHash', 'messageSyncAccountId', 'conversationPreferenceStorageKey', 'flashAckStorageKey',
+    'archiveHash', 'messageSyncAccountId', 'conversationPreferenceStorageKey', 'noticePreferenceKey',
+    'systemNoticeEnabled', 'clearSystemNotice', 'flashAckStorageKey',
     'normalizeStoredFlashAcknowledgements', 'persistPendingFlashAcknowledgements', 'syncFlashAckAccount',
   ].map((name) => fn(app, name));
   const start = app.indexOf('window.addEventListener("storage",');
@@ -419,6 +421,25 @@ test('flash storage event: account switch ignores prior account then restores on
   assert.equal(drains(), 1);
 });
 
+test('storage event: switching off reminders in another tab clears only the current account notice', () => {
+  const { context, emit, preferences, drains } = flashStorageContext();
+  let closed = 0, refreshes = 0, rescheduled = 0;
+  context.document = { hidden: true };
+  context.S.route = "settings";
+  context.S.systemNotice = { popup: {close: () => { closed++; }} };
+  context.refreshMessageReminderSetting = () => { refreshes++; };
+  context.startBackgroundMessageKeepaliveTimer = () => { rescheduled++; };
+  emit({key: context.noticePreferenceKey() + "-other", newValue: "false"});
+  assert.equal(closed, 0);
+  emit({key: context.noticePreferenceKey(), newValue: "false"});
+  assert.equal(closed, 1);
+  assert.equal(context.S.systemNotice, null);
+  assert.equal(refreshes, 1);
+  assert.equal(rescheduled, 1);
+  assert.equal(preferences.length, 0);
+  assert.equal(drains(), 0);
+});
+
 test('storage event: conversation preference uses its separate account key without flashing an ACK', () => {
   const { context, preferences, emit, drains } = flashStorageContext();
   emit({ key: context.conversationPreferenceStorageKey(), newValue: 'true' });
@@ -455,10 +476,17 @@ function jdLiveContext(call) {
       if (!conversation) { conversation = { peer_id: peer, unread_count: 0 }; state.conversations.push(conversation); }
       return conversation;
     },
-    addImMessage: (_text, _type, peer, entry) => {
-      const index = state.imMessages.findIndex(item => item.peer === peer && context.messagesReferToSameMessage(item, entry));
-      if (index < 0) state.imMessages.push(entry); else state.imMessages[index] = entry;
-      if (peer === state.activePeer) rendered.set(entry.id, entry.text);
+    mergeJdLiveBatch: (peer, entries) => {
+      const inserted = new Set();
+      for (const entry of entries) {
+        const index = state.imMessages.findIndex(item => item.peer === peer && context.messagesReferToSameMessage(item, entry));
+        if (index < 0) {
+          state.imMessages.push(entry);
+          inserted.add(entry);
+        } else state.imMessages[index] = entry;
+        if (peer === state.activePeer) rendered.set(entry.id, entry.text);
+      }
+      return inserted;
     },
     conversationUnreadCount: conversation => Number(conversation.unread_count || 0),
     updateConversationPreviewFromMessages: peer => {
@@ -1393,6 +1421,7 @@ test("sendTimMediaFile routes audio, video, and file through /api/im/media/send 
         };
       }
       if (url === "/api/im/sticker/send") {
+        const sticker = JSON.parse(opts.body);
         return {
           ok: true,
           status: 200,
@@ -1403,14 +1432,14 @@ test("sendTimMediaFile routes audio, video, and file through /api/im/media/send 
             message_id: "jd-stk-uuid-1",
             msg_key: "jd-stk-uuid-1",
             canonical_message_id: "jd-stk-uuid-1",
-            client_message_id: opts.body.client_message_id,
+            client_message_id: sticker.client_message_id,
             source: "jd_chat",
             provider: "jd-chat",
             timestamp: 1797498005000,
             media: {
-              url: opts.body.url,
-              thumbnail: opts.body.url,
-              data: opts.body.data,
+              url: sticker.url,
+              thumbnail: sticker.url,
+              data: sticker.data,
             },
           },
         };
@@ -1522,7 +1551,7 @@ test("sendTimMediaFile routes audio, video, and file through /api/im/media/send 
 
   await ctx.sendChatSticker(3, "https://oss.banghua.xin/stickers/cat_wave.webp");
   assert.equal(requests[3].url, "/api/im/sticker/send");
-  assert.equal(requests[3].opts.body.url, "https://oss.banghua.xin/stickers/cat_wave.webp");
+  assert.equal(JSON.parse(requests[3].opts.body).url, "https://oss.banghua.xin/stickers/cat_wave.webp");
   assert.equal(state.imMessages[3].id, "jd-stk-uuid-1");
   assert.equal(state.imMessages[3].delivery, "sent");
   assert.equal(ensureTimMediaCalled, 0);
@@ -1687,6 +1716,106 @@ test("setConversationAuthorityProvider strips stale TIM unread red dots and bloc
   assert.equal(cleanups, 1);
   assert.equal(recalcs, 1);
   assert.equal(refreshes, 1);
+});
+
+test("notification worker only displays generic content and routes clicks back to the originating tab", async () => {
+  const handlers = {};
+  const events = [];
+  let displayed;
+  const self = {
+    addEventListener: (name, handler) => { handlers[name] = handler; },
+    registration: {
+      showNotification: async (title, options) => { displayed = { title, ...options }; },
+      getNotifications: async ({ tag }) => {
+        assert.equal(tag, "xbly-message");
+        return [{ ...displayed, close: () => events.push("closed") }];
+      },
+    },
+    clients: {
+      get: async (id) => id !== "original" ? undefined : {
+        type: "window", focus: async () => { events.push("focused"); },
+        postMessage: (data) => events.push(JSON.parse(JSON.stringify(data))),
+      },
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(root, "bbw_web/static/notify/worker.js"), "utf8"), { self });
+  assert.deepEqual(Object.keys(handlers).sort(), ["message", "notificationclick"]);
+  async function fire(event, payload) {
+    let done;
+    handlers[event]({ ...payload, waitUntil: (promise) => { done = promise; } });
+    await done;
+  }
+  const original = { id: "original" };
+  const key = "opaque-key";
+  await fire("message", { source: original, data: { type: "show-message", key: "x".repeat(65) } });
+  assert.equal(displayed, undefined);
+  await fire("message", { source: original, data: { type: "show-message", key, peer: "private", body: "private" } });
+  assert.deepEqual(JSON.parse(JSON.stringify(displayed)), {
+    title: "XBLY 收到新消息", body: "点击查看聊天", tag: "xbly-message", data: { key, clientId: "original" },
+  });
+  await fire("message", { source: { id: "other" }, data: { type: "close-message", key } });
+  await fire("message", { source: original, data: { type: "close-message", key: "old" } });
+  assert.deepEqual(events, []);
+  await fire("message", { source: original, data: { type: "close-message", key } });
+  await fire("notificationclick", { notification: { ...displayed, close: () => events.push("click") } });
+  assert.deepEqual(events, ["closed", "click", "focused", { type: "open-message", key }]);
+});
+
+test("only opted-in hidden windows increase live cadence without duplicating a visible receiver", async () => {
+  let enabled = false, otherVisible = false, interval, tick, probes = 0, now = 100000;
+  const context = {
+    S: { authenticated: true, sessionGeneration: 5 },
+    document: { hidden: true },
+    Date: { now: () => now },
+    isCurrentAuthenticatedSession: (g) => g === 5,
+    clearInterval: () => { tick = null; },
+    setInterval: (callback, ms) => { tick = callback; interval = ms; return 1; },
+    hasOtherVisiblePresenceTab: () => otherVisible,
+    systemNoticeEnabled: () => enabled,
+    runCrossTabOperation: async (_scope, action) => action(),
+    pollJdLiveMessages: ({ allowHidden }) => { assert.equal(allowHidden, true); probes++; },
+  };
+  vm.runInNewContext(app.slice(app.indexOf("const BACKGROUND_JD_LIVE_KEEPALIVE_MS"), app.indexOf("function stopMessageSyncTimer")), context);
+  context.startBackgroundMessageKeepaliveTimer();
+  assert.equal(interval, 25000);
+  enabled = true;
+  context.startBackgroundMessageKeepaliveTimer();
+  assert.equal(interval, 8000);
+  now += 8000;
+  tick();
+  assert.equal(probes, 1);
+  otherVisible = true;
+  now += 8000;
+  tick();
+  assert.equal(probes, 1);
+  now += 25000;
+  tick();
+  assert.equal(probes, 2);
+  context.document.hidden = false;
+  tick();
+  assert.equal(tick, null);
+  assert.equal(probes, 2);
+});
+
+test("stale notification callbacks never switch the new account to an old chat", () => {
+  const opened = [];
+  const context = {
+    S: { systemNotice: { generation: 7, key: "test-key", peer: "test-peer" } },
+    isCurrentAuthenticatedSession: (generation) => generation === 8,
+    systemNoticeEnabled: () => true, window: { focus() {} },
+    clearSystemNotice: () => { context.S.systemNotice = null; },
+    dismissIncomingMessageNotice() {}, reportAsyncError() {},
+    openPrivateConversation: async (peer) => opened.push(peer),
+  };
+  vm.runInNewContext(fn(app, "openSystemNotice"), context);
+  context.openSystemNotice("test-key");
+  assert.deepEqual(opened, []);
+  context.S.systemNotice.generation = 8;
+  context.openSystemNotice("wrong-key");
+  assert.deepEqual(opened, []);
+  context.openSystemNotice("test-key");
+  context.openSystemNotice("test-key");
+  assert.deepEqual(opened, ["test-peer"]);
 });
 
 test("notifyIncomingMessage deduplicates by messageId, sequence, and read watermark and persists across reload", () => {
@@ -2051,8 +2180,9 @@ function dismissalRuntimeHarness({ storage = new Map(), apiCalls = [], channelHu
     }),
     messagesReferToSameMessage: (a, b) => Boolean(a.id && a.id === b.id),
     isVisibleActiveConversation: (peer) => peer === state.activePeer,
-    addImMessage: (_t, _ty, peer, entry) => {
-      state.imMessages.push({ ...entry, peer });
+    mergeJdLiveBatch: (peer, entries) => {
+      state.imMessages.push(...entries.map(entry => ({ ...entry, peer })));
+      return new Set(entries);
     },
     updateConversationPreviewFromMessages: (peer) => {
       const conv = state.conversations.find((c) => String(c.peer_id || "") === peer);
@@ -2351,6 +2481,8 @@ test("clicking into conversation after cold live replay: holds partial peer-only
       if (url.startsWith("/api/archive/messages?")) return fastArchive.promise;
       throw new Error(`Unexpected url: ${url}`);
     },
+    acknowledgeVisibleChat: () => {},
+    document: { querySelector: () => null },
     itemsOf: (d) => (Array.isArray(d?.items) ? d.items : []),
     conversationPeer: (item) => String(item?.peer_id || ""),
     conversationUnreadCount: (item) => Number(item?.unread_count || 0),
@@ -2405,7 +2537,7 @@ test("clicking into conversation after cold live replay: holds partial peer-only
   };
 
   vm.createContext(context);
-  vm.runInContext([fn(app, "chatLogHtml"), fn(app, "loadConversationMessages")].join("\n"), context);
+  vm.runInContext([fn(app, "requireApiSuccess"), fn(app, "chatLogHtml"), fn(app, "loadConversationMessages")].join("\n"), context);
 
   const loadTask = context.loadConversationMessages("9", { force: true });
 

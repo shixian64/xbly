@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from bbw_prod.telemetry import measure_upstream_call, record_gate_wait  # noqa: E402
+from bbw_prod.telemetry import measure_upstream_call, measured_pool_map, record_gate_wait  # noqa: E402
 from bbw_web import normalize as N  # noqa: E402
 from bbw_web import flash_photo as F  # noqa: E402
 from bbw_web.dependency_health import (  # noqa: E402
@@ -107,6 +107,10 @@ def _request_lock_mode(method: str, path: str) -> str:
         return "none"
     if normalized_path in PEER_SCOPED_MUTATION_PATHS:
         return "peer"
+    if normalized_method == "POST" and normalized_path == "/api/im/rest/send":
+        # One send socket per account/device, compatible with simultaneous
+        # history/list reads. Account mutations (including blocks) stay exclusive.
+        return "send"
     if normalized_method in {"GET", "HEAD"}:
         return "read"
     # Unknown mutations stay account-exclusive during the gradual lock split.
@@ -257,6 +261,8 @@ CORS_ALLOW_ORIGINS: Set[str] = set()
 MAX_JSON_BODY_BYTES = 256 * 1024
 COOKIE_SECURE = False
 PROFILE_CACHE_TTL_SEC = 15 * 60.0
+# A display name can remain cached much longer than a live status.
+PRESENCE_CACHE_TTL_SEC = 120.0
 PROFILE_CACHE_ERROR_TTL_SEC = 30.0
 PROFILE_CACHE_REFRESH_MIN_AGE_SEC = 60.0
 MESSAGE_BLOCK_SNAPSHOT_TTL_SEC = 60.0
@@ -567,7 +573,7 @@ def _enrich_social_profiles(
     if missing_uids:
         workers = min(4, len(missing_uids))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bbw-profile") as pool:
-            profiles = list(pool.map(lambda uid: _fetch_social_profile(app, uid), missing_uids))
+            profiles = measured_pool_map(pool, lambda uid: _fetch_social_profile(app, uid), missing_uids)
         cached_at = time.monotonic()
         for uid, profile in zip(missing_uids, profiles):
             resolved[uid] = profile
@@ -647,7 +653,7 @@ def _friend_applications(
         with ThreadPoolExecutor(
             max_workers=min(4, len(pages)), thread_name_prefix="bbw-friend-apply"
         ) as pool:
-            results = list(pool.map(lambda page: app.social.friend_apply_list(str(page)), pages))
+            results = measured_pool_map(pool, lambda page: app.social.friend_apply_list(str(page)), pages)
         page_results.extend(zip(pages, results))
 
     normalized: List[Dict[str, Any]] = []
@@ -1654,6 +1660,21 @@ def _is_html_protocol_result(result: Any) -> bool:
     return "text/html" in content_type or prefix.startswith(("<!doctype html", "<html"))
 
 
+def _profile_cache_hit(entry: Any, now: float, ttl: float) -> Optional[Mapping[str, Any]]:
+    if not isinstance(entry, tuple) or len(entry) != 2:
+        return None
+    timestamp, profile = entry
+    if not isinstance(timestamp, (int, float)) or not 0 <= now - timestamp < ttl:
+        return None
+    return profile if isinstance(profile, Mapping) else None
+
+
+def _profile_hides_presence(profile: Optional[Mapping[str, Any]]) -> bool:
+    return bool(profile and any(_as_bool(profile.get(key)) for key in (
+        "hideOnlineStatus", "hide_online", "hideOnline",
+    )))
+
+
 def _cached_profile(
     app: Any,
     uid: str,
@@ -1667,10 +1688,12 @@ def _cached_profile(
         return None
     now = time.monotonic()
     cached = cache.get(target)
-    if cached:
+    if (isinstance(cached, tuple) and len(cached) == 2
+            and isinstance(cached[0], (int, float))
+            and (cached[1] is None or isinstance(cached[1], Mapping))):
         cached_at, profile = cached
         ttl = PROFILE_CACHE_TTL_SEC if profile else PROFILE_CACHE_ERROR_TTL_SEC
-        if now - cached_at < ttl:
+        if 0 <= now - cached_at < ttl:
             return dict(profile) if profile else None
     if not fetch_on_miss:
         return None
@@ -1746,7 +1769,12 @@ def _attach_cached_conversation_profiles(
         elif not current_name or current_name in {"用户", "游客", peer, f"用户 {peer}"}:
             item["nickname"] = peer
         existing_user = item.get("user") if isinstance(item.get("user"), dict) else {}
-        item["user"] = {**existing_user, **profile}
+        user = {**existing_user, **profile}
+        if _profile_hides_presence(user):
+            user["hide_online"] = "1"
+            for field in ("is_online", "isOnline", "online", "last_seen_at", "lastSeenAt"):
+                user.pop(field, None)
+        item["user"] = user
         item["profile_resolved"] = bool(
             (avatar or avatar_fallback) and profile_name_resolved
         )
@@ -2235,6 +2263,91 @@ def _jd_message_object_name(message_type: Any) -> str:
     return raw or "TIMTextElem"
 
 
+def _warm_jd_conversation_profiles(
+    client: Any,
+    peers: List[str],
+    cache: Dict[str, tuple[float, Optional[Dict[str, Any]]]],
+    *,
+    call_timeout: Optional[float],
+    deadline: Any,
+    breakers: Any,
+    request_id: str,
+) -> None:
+    """One optional display-only call, scoped to already known conversation peers."""
+    batch_method = getattr(client, "users_batch", None)
+    if not callable(batch_method) or not peers or getattr(deadline, "expired", False):
+        return
+    started = time.monotonic()
+    missing: List[str] = []
+    for uid in dict.fromkeys(peers):
+        if not uid.isdigit():
+            continue
+        previous = cache.get(uid)
+        if _profile_cache_hit(previous, started, PROFILE_CACHE_TTL_SEC):
+            continue
+        if (isinstance(previous, tuple) and len(previous) == 2 and previous[1] is None
+                and isinstance(previous[0], (int, float))
+                and 0 <= started - previous[0] < PROFILE_CACHE_ERROR_TTL_SEC):
+            continue
+        missing.append(uid)
+        if len(missing) >= 60:
+            break
+    if not missing:
+        return
+    try:
+        timeout = min(float(call_timeout or 2.5), 2.5)
+        if isinstance(deadline, RequestDeadline):
+            timeout = deadline.remaining(timeout)
+            if timeout <= 0:
+                return
+        result = _jd_dependency_call(
+            batch_method,
+            missing,
+            provider="jd-chat",
+            domain="profile",
+            breakers=breakers,
+            timeout=timeout,
+            deadline=deadline,
+            request_id=request_id,
+        )
+        if not _jd_result_ok(result):
+            return
+        raw = _jd_result_data(result)
+        if isinstance(raw, Mapping):
+            raw = raw.get("data") or raw.get("items") or raw.get("list") or raw
+        rows = raw if isinstance(raw, (list, tuple)) else _jd_collection_rows(raw)
+        received: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            uid = _jd_uid(_jd_first(row, ("id", "userId", "user_id", "uid")))
+            if uid not in missing:
+                continue
+            nickname = _jd_message_text(_jd_first(row, ("nickname", "name", "userName"), ""))
+            avatar = str(_jd_first(row, ("avatar", "portrait", "faceUrl"), "") or "").strip()
+            hidden = _profile_hides_presence(row)
+            if nickname or avatar or hidden:
+                received[uid] = {"uid": uid, "id": uid, "nickname": nickname, "avatar": avatar}
+                if hidden:
+                    received[uid]["hide_online"] = "1"
+        fetched = time.monotonic()
+        for uid in missing:
+            previous = cache.get(uid)
+            if (isinstance(previous, tuple) and len(previous) == 2
+                    and isinstance(previous[0], (int, float)) and previous[0] > started):
+                continue  # A parallel profile/presence read supplied a newer row.
+            profile = received.get(uid)
+            cache[uid] = (fetched, profile)
+        if len(cache) > 200:
+            snapshots = list(cache.items())
+            for key, value in sorted(snapshots, key=lambda pair: pair[1][0])[:len(snapshots) - 200]:
+                if cache.get(key) is value:
+                    cache.pop(key, None)
+    except Exception:
+        # Display data must never turn a successful IM snapshot into a failure.
+        return
+
+
 def _jd_recent_conversation_envelope(
     app: Any,
     client: Any,
@@ -2248,6 +2361,7 @@ def _jd_recent_conversation_envelope(
     breakers: Any = None,
     request_id: str = "",
     activity_since: Optional[float] = None,
+    fetch_profiles: bool = True,
 ) -> Dict[str, Any]:
     """Normalize the APK v162 ``/api/messages/conversations`` response.
 
@@ -2439,78 +2553,20 @@ def _jd_recent_conversation_envelope(
     )
     cache = profile_cache if profile_cache is not None else {}
     _attach_cached_conversation_profiles(app, items, cache)
-    batch_method = getattr(client, "users_batch", None)
-    if callable(batch_method) and items and not (deadline is not None and getattr(deadline, "expired", False)):
-        now_mono = time.monotonic()
-        missing_peers: List[str] = []
-        for conv_item in items[:60]:
-            p_uid = str(conv_item.get("peer_id") or "").strip()
-            if not p_uid or not p_uid.isdigit():
-                continue
-            p_nick = str(conv_item.get("nickname") or "").strip()
-            p_ava = str(conv_item.get("avatar") or "").strip()
-            nick_placeholder = not p_nick or p_nick in {p_uid, f"用户 {p_uid}", "用户", "游客"}
-            if not p_ava or nick_placeholder:
-                cached_entry = cache.get(p_uid)
-                if isinstance(cached_entry, tuple) and len(cached_entry) == 2:
-                    entry_ttl = (
-                        PROFILE_CACHE_TTL_SEC
-                        if isinstance(cached_entry[1], Mapping)
-                        else PROFILE_CACHE_ERROR_TTL_SEC
-                    )
-                    if now_mono - float(cached_entry[0] or 0.0) < entry_ttl:
-                        continue
-                missing_peers.append(p_uid)
-        if missing_peers:
-            try:
-                batch_timeout = min(float(call_timeout or 2.5), 2.5) if call_timeout else 2.5
-                batch_res = _jd_dependency_call(
-                    batch_method,
-                    missing_peers[:60],
-                    provider="jd-chat",
-                    domain="im-read",
-                    breakers=breakers,
-                    timeout=batch_timeout,
-                    deadline=deadline,
-                    request_id=request_id,
-                )
-                if _jd_result_ok(batch_res):
-                    fetched_at = time.monotonic()
-                    user_rows: List[Dict[str, Any]] = []
-                    raw_batch_data = _jd_result_data(batch_res)
-                    if isinstance(raw_batch_data, Mapping):
-                        inner = raw_batch_data.get("data") or raw_batch_data.get("items") or raw_batch_data.get("list")
-                        if isinstance(inner, (list, tuple)):
-                            user_rows = [dict(r) for r in inner if isinstance(r, Mapping)]
-                    elif isinstance(raw_batch_data, (list, tuple)):
-                        user_rows = [dict(r) for r in raw_batch_data if isinstance(r, Mapping)]
-                    if not user_rows:
-                        user_rows = _jd_collection_rows(raw_batch_data)
-                    seen_batch: Set[str] = set()
-                    for u_row in user_rows:
-                        u_id = _jd_uid(_jd_first(u_row, ("id", "userId", "user_id", "uid")))
-                        if not u_id:
-                            continue
-                        seen_batch.add(u_id)
-                        u_nick = _jd_message_text(_jd_first(u_row, ("nickname", "name", "userName"), ""))
-                        u_ava = str(_jd_first(u_row, ("avatar", "portrait", "faceUrl"), "") or "").strip()
-                        prev_entry = cache.get(u_id)
-                        merged_prof: Dict[str, Any] = (
-                            dict(prev_entry[1])
-                            if isinstance(prev_entry, tuple) and len(prev_entry) == 2 and isinstance(prev_entry[1], Mapping)
-                            else {"id": u_id, "uid": u_id}
-                        )
-                        if u_nick:
-                            merged_prof["nickname"] = u_nick
-                        if u_ava:
-                            merged_prof["avatar"] = u_ava
-                        cache[u_id] = (fetched_at, merged_prof)
-                    for miss_uid in missing_peers[:60]:
-                        if miss_uid not in seen_batch and miss_uid not in cache:
-                            cache[miss_uid] = (fetched_at, None)
-                    _attach_cached_conversation_profiles(app, items, cache)
-            except Exception:
-                pass
+    if fetch_profiles:
+        missing = [
+            str(item.get("peer_id") or "")
+            for item in items[:60]
+            if not item.get("avatar") or str(item.get("nickname") or "").strip() in {
+                "", "用户", "游客", item.get("peer_id"), f"用户 {item.get('peer_id')}"
+            }
+        ]
+        if missing:
+            _warm_jd_conversation_profiles(
+                client, missing, cache, call_timeout=call_timeout, deadline=deadline,
+                breakers=breakers, request_id=request_id,
+            )
+            _attach_cached_conversation_profiles(app, items, cache)
     return {
         "ok": True,
         "items": items,
@@ -3637,9 +3693,7 @@ def _batch_cached_profiles(
                 max_workers=min(4, len(admitted)),
                 thread_name_prefix="bbw-profile-batch",
             ) as pool:
-                profiles = list(
-                    pool.map(lambda uid: _fetch_social_profile(app, uid), admitted)
-                )
+                profiles = measured_pool_map(pool, lambda uid: _fetch_social_profile(app, uid), admitted)
             cached_at = time.monotonic()
             for uid, profile in zip(admitted, profiles):
                 resolved[uid] = profile
@@ -4060,10 +4114,12 @@ class Handler(BaseHTTPRequestHandler):
                 started_at = time.monotonic()
                 if mode == "read":
                     self._held_user_lock = user.request_gate.acquire_read()
+                elif mode == "send":
+                    self._held_user_lock = user.request_gate.acquire_send()
                 elif mode == "write":
                     self._held_user_lock = user.request_gate.acquire_write()
                 wait_ms = (time.monotonic() - started_at) * 1000
-                if mode in {"read", "write"}:
+                if mode in {"read", "send", "write"}:
                     record_gate_wait(wait_ms)
                     log = LOGGER.warning if wait_ms >= 500 else LOGGER.info
                     log(
@@ -4738,6 +4794,44 @@ class Handler(BaseHTTPRequestHandler):
                 getattr(self, "_request_budget_config", None) or {}
             )
             lookup_details: Dict[str, Any] = {}
+            profile_budget = float(budget_config.get("profile_budget_seconds") or 0)
+            profile_limit = int(budget_config.get("profile_sync_limit") or 12)
+            force_refresh = _as_bool(q("refresh", "0"))
+            if q("brief", "") == "1" and not force_refresh:
+                # Keep the initial IM snapshot off the optional profile round
+                # trip. Do not turn a display hint into a new directory lookup.
+                peers = getattr(u, "conversation_message_peers", None) or set()
+                known = [uid for uid in requested[:24] if uid in peers]
+                deadline = RequestDeadline(profile_budget) if profile_budget > 0 else None
+                _warm_jd_conversation_profiles(
+                    getattr(getattr(u, "native", None), "jd_chat", None),
+                    known, u.profile_cache,
+                    call_timeout=budget_config.get("profile_timeout_seconds"),
+                    deadline=deadline,
+                    breakers=getattr(self, "_request_dependency_breakers", None),
+                    request_id=str(getattr(self, "_request_id", "") or ""),
+                )
+                # Brief is deliberately cache + one JD batch only. A breaker,
+                # partial response or timeout must not fan out to 12 separate
+                # profile requests or arm a tight pending_uids retry loop.
+                items = []
+                now = time.monotonic()
+                for uid in known:
+                    profile = _profile_cache_hit(u.profile_cache.get(uid), now, PROFILE_CACHE_TTL_SEC)
+                    if not profile:
+                        continue
+                    items.append({
+                        "uid": uid, "id": uid,
+                        "nickname": str(profile.get("nickname") or profile.get("name") or ""),
+                        "avatar": str(profile.get("avatar") or profile.get("portrait") or ""),
+                        "avatar_fallback": str(profile.get("avatar_fallback") or profile.get("avatarFallback") or ""),
+                    })
+                return self.ok({
+                    "ok": True, "partial": len(items) < len(requested),
+                    "items": items, "list": items, "count": len(items),
+                    "requested_count": len(requested), "refresh_requested": False,
+                    "pending_uids": [], "retry_after": 0,
+                })
             items = _batch_cached_profiles(
                 app,
                 requested,
@@ -4748,16 +4842,14 @@ class Handler(BaseHTTPRequestHandler):
                     None,
                 ),
                 account_key=str(app.session.uid or ""),
-                budget_seconds=float(
-                    budget_config.get("profile_budget_seconds") or 0
-                ),
+                budget_seconds=profile_budget,
                 call_timeout=(
                     float(budget_config.get("profile_timeout_seconds"))
                     if budget_config.get("profile_timeout_seconds")
                     else None
                 ),
-                max_sync=int(budget_config.get("profile_sync_limit") or 12),
-                force_refresh=_as_bool(q("refresh", "0")),
+                max_sync=profile_limit,
+                force_refresh=force_refresh,
                 breakers=getattr(
                     self,
                     "_request_dependency_breakers",
@@ -4986,10 +5078,9 @@ class Handler(BaseHTTPRequestHandler):
                 )
         if path == "/api/match/status":
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="bbw-match") as pool:
-                cards_future = pool.submit(app.call, "getMyCard", uid=app.session.uid)
-                nums_future = pool.submit(app.call, "getMatchNum", uid=app.session.uid)
-                cards = cards_future.result()
-                nums = nums_future.result()
+                cards, nums = measured_pool_map(
+                    pool, lambda call: app.call(call, uid=app.session.uid), ("getMyCard", "getMatchNum")
+                )
             who = N.session_user_dto(app.whoami())
             status = N.normalize_match_status(cards.data, nums.data, who)
             raw_user = getattr(app.session, "raw_user", {}) or {}
@@ -5145,10 +5236,7 @@ class Handler(BaseHTTPRequestHandler):
         # ---- wallet ----
         if path == "/api/wallet":
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="bbw-wallet") as pool:
-                me_future = pool.submit(app.profile.get_me)
-                myg_future = pool.submit(app.economy.my_gifts)
-                me = me_future.result()
-                myg = myg_future.result()
+                me, myg = measured_pool_map(pool, lambda read: read(), (app.profile.get_me, app.economy.my_gifts))
             u.persist()
             user = N.session_user_dto(app.whoami())
             return self.ok(
@@ -5368,7 +5456,18 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     web_online = set()
                     retry_after = 0
-            unresolved = [uid for uid in requested if uid not in web_online]
+            profile_cache = getattr(u, "profile_cache", None)
+            hidden_presence_uids: Set[str] = set()
+            if isinstance(profile_cache, dict):
+                now_mono = time.monotonic()
+                for uid in requested:
+                    cached = _profile_cache_hit(profile_cache.get(uid), now_mono, PROFILE_CACHE_TTL_SEC)
+                    if _profile_hides_presence(cached):
+                        hidden_presence_uids.add(uid)
+            # An explicit hide preference must also suppress a web heartbeat
+            # and take precedence over a positive TIM fallback.
+            web_online.difference_update(hidden_presence_uids)
+            unresolved = [uid for uid in requested if uid not in web_online and uid not in hidden_presence_uids]
             normalized: Dict[str, Any] = {
                 "ok": False,
                 "items": [],
@@ -5439,23 +5538,15 @@ class Handler(BaseHTTPRequestHandler):
                 for item in normalized.get("items", [])
                 if isinstance(item, dict) and item.get("uid")
             }
-            profile_cache = getattr(u, "profile_cache", None)
-            hidden_presence_uids: Set[str] = set()
             if isinstance(profile_cache, dict):
                 now_mono = time.monotonic()
                 for uid in requested:
-                    if uid in by_uid or uid in web_online:
+                    if uid in by_uid or uid in web_online or uid in hidden_presence_uids:
                         continue
-                    cached_entry = profile_cache.get(uid)
-                    if not isinstance(cached_entry, tuple) or len(cached_entry) != 2:
+                    cached_profile = _profile_cache_hit(profile_cache.get(uid), now_mono, PRESENCE_CACHE_TTL_SEC)
+                    if not cached_profile:
                         continue
-                    cached_at, cached_profile = cached_entry
-                    if (
-                        not isinstance(cached_profile, dict)
-                        or now_mono - float(cached_at or 0.0) >= PROFILE_CACHE_TTL_SEC
-                    ):
-                        continue
-                    if str(cached_profile.get("hide_online") or "").strip().lower() in {"1", "true", "yes", "on"}:
+                    if _profile_hides_presence(cached_profile):
                         hidden_presence_uids.add(uid)
                         continue
                     raw_cached_online = (
@@ -5522,18 +5613,17 @@ class Handler(BaseHTTPRequestHandler):
                     max_workers=min(4, len(jd_presence_targets)),
                     thread_name_prefix="bbw-jd-presence",
                 ) as pool:
-                    jd_profiles = list(pool.map(_fetch_jd_presence, jd_presence_targets))
+                    jd_profiles = measured_pool_map(pool, _fetch_jd_presence, jd_presence_targets)
 
                 fetched_mono = time.monotonic()
                 jd_resolved_any = False
                 for target_uid, p_data in jd_profiles:
                     if not isinstance(p_data, dict):
                         continue
-                    hide_flag = str(
-                        p_data.get("hideOnlineStatus")
-                        if p_data.get("hideOnlineStatus") is not None
-                        else p_data.get("hide_online") or ""
-                    ).strip().lower() in {"1", "true", "yes", "on"}
+                    returned_uid = _jd_uid(_jd_first(p_data, ("userId", "user_id", "uid", "id")))
+                    if returned_uid and returned_uid != target_uid:
+                        continue
+                    hide_flag = _profile_hides_presence(p_data)
                     raw_is_online = (
                         p_data.get("isOnline")
                         if "isOnline" in p_data
@@ -5541,6 +5631,9 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     if isinstance(profile_cache, dict):
                         prev_cached = profile_cache.get(target_uid)
+                        hide_flag = hide_flag or _profile_hides_presence(
+                            _profile_cache_hit(prev_cached, fetched_mono, PROFILE_CACHE_TTL_SEC)
+                        )
                         merged_p: Dict[str, Any] = (
                             dict(prev_cached[1])
                             if isinstance(prev_cached, tuple) and len(prev_cached) == 2 and isinstance(prev_cached[1], Mapping)
@@ -5550,12 +5643,17 @@ class Handler(BaseHTTPRequestHandler):
                             merged_p["nickname"] = str(p_data["nickname"]).strip()
                         if p_data.get("avatar"):
                             merged_p["avatar"] = str(p_data["avatar"]).strip()
-                        if p_data.get("lastSeenAt"):
-                            merged_p["last_seen_at"] = str(p_data["lastSeenAt"]).strip()
+                        merged_p.pop("hideOnlineStatus", None)
+                        merged_p.pop("hideOnline", None)
                         merged_p["hide_online"] = "1" if hide_flag else "0"
-                        if isinstance(raw_is_online, bool):
+                        if hide_flag:
+                            for key in ("online", "is_online", "isOnline", "last_seen_at", "lastSeenAt"):
+                                merged_p.pop(key, None)
+                        elif isinstance(raw_is_online, bool):
                             merged_p["is_online"] = raw_is_online
                             merged_p["online"] = "在线" if raw_is_online else "离线"
+                            if p_data.get("lastSeenAt"):
+                                merged_p["last_seen_at"] = str(p_data["lastSeenAt"]).strip()
                         profile_cache[target_uid] = (fetched_mono, merged_p)
                     if hide_flag:
                         hidden_presence_uids.add(target_uid)
@@ -5574,6 +5672,16 @@ class Handler(BaseHTTPRequestHandler):
                     retry_after = 0
             if callable(jd_user_profile) and by_uid:
                 retry_after = 0
+            # A concurrent brief profile lookup may have completed while
+            # presence was being fetched. Never replace that opt-out with a heartbeat.
+            if isinstance(profile_cache, dict):
+                now_mono = time.monotonic()
+                hidden_presence_uids.update(
+                    uid for uid in requested if _profile_hides_presence(
+                        _profile_cache_hit(profile_cache.get(uid), now_mono, PROFILE_CACHE_TTL_SEC)
+                    )
+                )
+                web_online.difference_update(hidden_presence_uids)
             for uid in web_online:
                 by_uid[uid] = {
                     "uid": uid,
@@ -5582,6 +5690,8 @@ class Handler(BaseHTTPRequestHandler):
                     "is_online": True,
                     "source": "web",
                 }
+            for uid in hidden_presence_uids:
+                by_uid.pop(uid, None)
             items = [
                 by_uid.get(
                     uid,
@@ -5590,6 +5700,7 @@ class Handler(BaseHTTPRequestHandler):
                         "status": "unknown",
                         "label": "状态未知",
                         "is_online": None,
+                        **({"hide_online": True} if uid in hidden_presence_uids else {}),
                     },
                 )
                 for uid in requested
@@ -5712,6 +5823,7 @@ class Handler(BaseHTTPRequestHandler):
                         breakers=breakers,
                         request_id=request_id,
                         activity_since=activity_since,
+                        fetch_profiles=q("profiles", "") != "cached",
                     )
                 except Exception as exc:
                     # Do not turn a transient JD outage into a blank list when
@@ -6535,6 +6647,31 @@ class Handler(BaseHTTPRequestHandler):
                     if not Handler.can_view_message_peer(self, u, peer_uid):
                         return Handler.deny_private_message(self, capabilities)
                 Handler.acquire_peer_request_gate(self, u, peer_uids)
+                raw_sequences = data.get("read_sequences")
+                supplied_read_sequences: Dict[str, int] = {}
+                latest = getattr(u, "jd_latest_peer_sequences", None)
+                supports_jd = callable(getattr(getattr(u.native, "jd_chat", None), "mark_conversation_read", None))
+                for peer_uid in peer_uids:
+                    seen = _conversation_sequence_value(
+                        raw_sequences.get(peer_uid) if isinstance(raw_sequences, Mapping) else None
+                    )
+                    if len(peer_uids) == 1:
+                        seen = max(seen, _conversation_sequence_value(data.get("read_sequence")))
+                    cached = _conversation_sequence_value(latest.get(peer_uid)) if isinstance(latest, Mapping) else 0
+                    # The provider clears the whole peer, not a specific
+                    # sequence. Reject a known-stale snapshot before writing
+                    # either the local marker or a remote receipt.
+                    if supports_jd and 0 < seen < cached:
+                        return self.ok(
+                            {
+                                "ok": False, "code": "IM_READ_SNAPSHOT_STALE",
+                                "error": "会话已有新消息，请同步记录后再标为已读",
+                                "retryable": True,
+                            },
+                            409,
+                        )
+                    if seen or cached:
+                        supplied_read_sequences[peer_uid] = seen or cached
                 supplied_receipts = data.get("receipt_messages")
                 receipt_messages = (
                     [
@@ -6627,30 +6764,6 @@ class Handler(BaseHTTPRequestHandler):
                 # JD owns the unread counters returned by the current
                 # conversation endpoint.  TIM read reports are compatibility
                 # work and cannot clear JD's authoritative badge.
-                supplied_read_sequences: Dict[str, int] = {}
-                raw_read_sequences = data.get("read_sequences")
-                if isinstance(raw_read_sequences, Mapping):
-                    for k_peer, v_seq in list(raw_read_sequences.items())[:100]:
-                        p_key = str(k_peer or "").strip()
-                        s_val = _conversation_sequence_value(v_seq)
-                        if p_key and s_val > 0:
-                            supplied_read_sequences[p_key] = max(
-                                supplied_read_sequences.get(p_key, 0), s_val
-                            )
-                if len(peer_uids) == 1:
-                    single_seq_val = _conversation_sequence_value(data.get("read_sequence"))
-                    if single_seq_val > 0:
-                        supplied_read_sequences[peer_uids[0]] = max(
-                            supplied_read_sequences.get(peer_uids[0], 0), single_seq_val
-                        )
-                latest_seq_cache = getattr(u, "jd_latest_peer_sequences", None)
-                if isinstance(latest_seq_cache, Mapping):
-                    for p_uid in peer_uids:
-                        cached_seq = _conversation_sequence_value(latest_seq_cache.get(p_uid))
-                        if cached_seq > 0:
-                            supplied_read_sequences[p_uid] = max(
-                                supplied_read_sequences.get(p_uid, 0), cached_seq
-                            )
                 session_read_seqs = getattr(u, "jd_read_sequences", None)
                 if not isinstance(session_read_seqs, dict):
                     session_read_seqs = {}
@@ -6710,7 +6823,7 @@ class Handler(BaseHTTPRequestHandler):
                         jd_results = [mark_jd_peer(remote_read_peers[0])]
                     else:
                         with ThreadPoolExecutor(max_workers=min(5, len(remote_read_peers))) as executor:
-                            jd_results = list(executor.map(mark_jd_peer, remote_read_peers))
+                            jd_results = measured_pool_map(executor, mark_jd_peer, remote_read_peers)
                     jd_read_peers = [peer_uid for peer_uid, ok in jd_results if ok]
                     jd_failed_peers = [peer_uid for peer_uid, ok in jd_results if not ok]
                     for failed_uid in jd_failed_peers:
@@ -6889,9 +7002,7 @@ class Handler(BaseHTTPRequestHandler):
                     with ThreadPoolExecutor(
                         max_workers=min(5, len(remote_read_peers))
                     ) as executor:
-                        read_results = list(
-                            executor.map(mark_peer_read, remote_read_peers)
-                        )
+                        read_results = measured_pool_map(executor, mark_peer_read, remote_read_peers)
                 read_peers.extend(skipped_compatibility_peers)
                 for peer_uid, conversation_result, receipt_result in read_results:
                     conversation_ok = bool(getattr(conversation_result, "ok", False))
@@ -7308,8 +7419,8 @@ class Handler(BaseHTTPRequestHandler):
                             if msg_key:
                                 payload["msg_key"] = msg_key
                                 payload["message_id"] = msg_key
-                        # The browser archives the authoritative JD message
-                        # asynchronously through /api/archive/messages/batch.
+                        # capture_product_response queues the authoritative JD
+                        # message. The browser can fall back when that fails.
                         # Writing an additional legacy ``insertTencentHistory``
                         # row here creates a second projection which is then
                         # rendered as a duplicate on the next history load.
@@ -9088,22 +9199,30 @@ class Handler(BaseHTTPRequestHandler):
                 if properties != saved_properties:
                     cursor = 0
                 active_property = properties[cursor % len(properties)]
-                raw_user["_web_match_properties_cursor"] = (cursor + 1) % len(
-                    properties
-                )
 
                 # The APK persists each radio selection through resetMatch(value),
                 # then starts matching with the account's own gender/property. Web
                 # multi-select therefore rotates one selected native value per click,
                 # in 双 -> Z -> B order, without issuing extra match requests.
-                if gender != current_filters["gender"]:
-                    app.match.set_filter(gender)
-                if active_property != current_filters["property"]:
-                    app.match.set_filter(active_property)
-
-                raw_user["match_gender"] = gender
-                raw_user["match_property"] = active_property
+                for field, preference in (("gender", gender), ("property", active_property)):
+                    if preference != current_filters[field]:
+                        try:
+                            saved = app.match.set_filter(preference)
+                        except Exception:
+                            saved = None
+                        if not _match_preference_saved(saved):
+                            # Never spend a match on a filter that was not saved.
+                            return self.ok(
+                                {
+                                    "ok": False,
+                                    "code": "MATCH_FILTER_NOT_SAVED",
+                                    "error": "匹配条件未能保存，本次未发起匹配。请核对条件后重试。",
+                                },
+                                502,
+                            )
+                    raw_user["match_" + field] = preference
                 raw_user["_web_match_properties"] = properties
+                raw_user["_web_match_properties_cursor"] = (cursor + 1) % len(properties)
                 profile = N.normalize_user(raw_user) or {}
                 params = {
                     "id": app.session.uid,
@@ -9489,6 +9608,18 @@ def _params(data: Dict[str, Any]) -> Dict[str, Any]:
 def _match_property_values(value: Any) -> List[str]:
     values = value if isinstance(value, (list, tuple, set)) else [value]
     return [str(item or "").strip() for item in values]
+
+
+def _match_preference_saved(result: Any) -> bool:
+    # resetMatch historically returns an empty HTTP 200 on success. A transport
+    # error, explicit negative result, or other business failure is different.
+    status = int(getattr(result, "status", 0) or 0)
+    if not 200 <= status < 300 or _is_false_response(result, "false", "no"):
+        return False
+    return bool(getattr(result, "ok", False)) or (
+        getattr(result, "code", "") == "EMPTY_RESPONSE"
+        and not str(getattr(result, "raw", "") or "").strip()
+    )
 
 
 def _saved_match_properties(raw_user: Dict[str, Any], fallback: str) -> List[str]:

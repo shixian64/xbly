@@ -1078,7 +1078,8 @@ class ConversationVisibilityWebContractTests(unittest.TestCase):
         )
         self.assertIn("默认关闭；开启后请求并显示全部会话", app_js)
         self.assertIn("if (account && account === S.conversationPreferenceAccount) return;", app_js)
-        self.assertGreaterEqual(app_js.count("await loadConversationPreference();"), 2)
+        self.assertGreaterEqual(app_js.count("await loadConversationPreference(data);"), 2)
+        self.assertIn('typeof session?.show_all_conversations === "boolean"', app_js)
         self.assertIn('api("/api/preferences/conversations"', app_js)
         self.assertIn('method: "PUT"', app_js)
         self.assertIn(
@@ -2485,7 +2486,7 @@ class MatchRoutingContractTests(unittest.TestCase):
             {"9", "10", "11"},
         )
 
-    def _run_match(self, path: str, payload: dict, raw_user=None):
+    def _run_match(self, path: str, payload: dict, raw_user=None, filter_results=None):
         calls = []
         result = ApiResult(
             True,
@@ -2497,6 +2498,8 @@ class MatchRoutingContractTests(unittest.TestCase):
         class Match:
             def set_filter(self, value):
                 calls.append(("filter", value))
+                if filter_results is not None:
+                    return filter_results.pop(0)
                 return ApiResult(False, 200, "", code="EMPTY_RESPONSE", kind="empty")
 
             def online_one(self, **params):
@@ -2803,6 +2806,20 @@ class MatchRoutingContractTests(unittest.TestCase):
         self.assertEqual(response[0], 400)
         self.assertFalse(response[1]["ok"])
 
+    def test_rejected_or_unavailable_filter_does_not_consume_a_match(self) -> None:
+        for failure in (ApiResult(False, 503, ""), ApiResult(True, 200, "false", data=False)):
+            with self.subTest(status=failure.status):
+                calls, session, response = self._run_match(
+                    "/api/match/online", {"gender": "女", "properties": ["B"]},
+                    filter_results=[ApiResult(True, 200, "true", data=True), failure],
+                )
+                self.assertEqual(calls, [("filter", "女"), ("filter", "B")])
+                self.assertEqual(session.raw_user["match_gender"], "女")
+                self.assertNotEqual(session.raw_user.get("match_property"), "B")
+                self.assertNotIn("_web_match_properties_cursor", session.raw_user)
+                self.assertEqual(response[0], 502)
+                self.assertEqual(response[1]["code"], "MATCH_FILTER_NOT_SAVED")
+
     def test_multi_properties_rotate_without_double_match_charge(self) -> None:
         calls, session, response = self._run_match(
             "/api/match/online", {"gender": "不限", "properties": ["B", "双", "Z"]}
@@ -3103,6 +3120,8 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
         jd_read=None,
         jd_read_all=None,
         mark_all=False,
+        latest=None,
+        seen=None,
     ):
         conversation_calls = []
         receipt_calls = []
@@ -3114,6 +3133,7 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
         )
         allowed_peers = set(peers or ["9"]) if authorized else set()
         web_user = SimpleNamespace(
+            jd_latest_peer_sequences=latest or {},
             app=SimpleNamespace(session=SimpleNamespace(uid="42")),
             native=SimpleNamespace(
                 tim_rest=SimpleNamespace(
@@ -3161,10 +3181,11 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
 
             def body(self):
                 return (
-                    {"peers": peers, "all": mark_all}
+                    {"peers": peers, "all": mark_all, "read_sequences": seen}
                     if peers is not None
                     else {
                         "peer": "9",
+                        "read_sequence": seen,
                         "receipt_messages": [
                             {
                                 "from": "9",
@@ -3427,6 +3448,19 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
         self.assertEqual(receipt_calls, [])
         self.assertEqual(response[0], 202)
         self.assertEqual(response[1]["jd_read_peers"], ["9"])
+
+    def test_stale_read_does_not_clear_a_newer_jd_sequence(self) -> None:
+        for peers, seen in [(None, 7), (["9", "10"], {"9": 7, "10": 14})]:
+            with self.subTest(peers=peers):
+                calls, receipts, response = self._run_mark_read(
+                    peers=peers, mark_all=bool(peers), latest={"9": 8}, seen=seen,
+                    jd_read=lambda **_kw: self.fail("unexpected JD read"),
+                    jd_read_all=lambda **_kw: self.fail("unexpected JD read all"),
+                    local_marker=lambda *_args: self.fail("unexpected local read"),
+                )
+                self.assertEqual((calls, receipts), ([], []))
+                self.assertEqual(response[0], 409)
+                self.assertEqual(response[1]["code"], "IM_READ_SNAPSHOT_STALE")
 
     def test_jd_read_failure_does_not_claim_read_success(self) -> None:
         calls, receipt_calls, response = self._run_mark_read(
@@ -4863,7 +4897,8 @@ class SocialFrontendContractTests(unittest.TestCase):
             "rong/VERSION.txt",
         ):
             self.assertTrue((root / "bbw_web" / "static" / "vendor" / vendor).is_file())
-        self.assertIn('url("/static/match-hub-bg.png")', app_css)
+        # Do not refetch a 1.47 MB decorative image on first visit.
+        self.assertNotIn('url("/static/match-hub-bg.png")', app_css)
         self.assertTrue(match_hub_background.is_file())
         self.assertNotIn('statCard(display.online ?? "—", "在线免费")', app_js)
         switch_match = app_js.split("async function switchMatchHubTab", 1)[1].split(
@@ -5015,7 +5050,8 @@ class SocialFrontendContractTests(unittest.TestCase):
         self.assertIn('${chatAllowed ? "" : " hidden"}>聊天</button>', user_card)
         self.assertIn("button.hidden = !allowed", app_js)
         self.assertIn("button.dataset.chatOrigin", app_js)
-        self.assertIn("ensurePrivateChatEntryPermission(uid, button.dataset.chatOrigin)", app_js)
+        self.assertIn("chatOrigin: button.dataset.chatOrigin", app_js)
+        self.assertIn("await ensurePrivateChatEntryPermission(uid, chatOrigin)", app_js)
         self.assertIn("button.disabled = !S.conversationBatchMode && !allowed", app_js)
         self.assertIn(
             "const chatAllowed = !isSelf && canOpenPrivateChatEntry(profileUid, normalizedChatOrigin)",
@@ -5136,6 +5172,7 @@ class SocialFrontendContractTests(unittest.TestCase):
             + r"""
 const cleanupResolvers = [];
 let reconnectAttempts = 0;
+function pollJdLiveMessages() { return Promise.resolve(true); }
 const S = {
   proactivePrivateMessageEnabled: false,
   directImCredentialsEnabled: true,
@@ -5299,8 +5336,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
         load_more = app_js.split('if (action === "moment-load-more")', 1)[1].split(
             'if (action === "moment-delete")', 1
         )[0]
-        self.assertIn("existingIds", load_more)
-        self.assertIn("fetchedPosts.filter", load_more)
+        self.assertIn("uniqueMomentPosts(fetchedPosts, feed)", load_more)
         self.assertIn("nextMomentsCursor(tab, cursor, fetchedPosts, data)", load_more)
         self.assertIn(".moments-tab-panel.is-loading", app_css)
 
@@ -5349,7 +5385,8 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
             'new URLSearchParams({ uid, page })',
             'data?.feed_type !== "user"',
             'String(data?.target_uid || "") !== String(uid || "")',
-            'button.dataset.page = String(data?.next_page || Number(page) + 1)',
+            'nextMomentsCursor("我的", page, posts, data)',
+            'button.dataset.page = nextPage',
             "function renderMomentCard(item, { showAuthor = true } = {})",
             "function profileMomentCard(item)",
             "return renderMomentCard(item, { showAuthor: false });",
@@ -5479,7 +5516,8 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
         self.assertIn('"user_info"', app_js)
         self.assertIn("scheduleConversationAvatarRetry(target, retryAt)", app_js)
         self.assertIn("rememberFailedAvatarUrl(nextSrc)", swap_loader)
-        self.assertIn('forceRefresh ? "&refresh=1" : ""', hydration)
+        self.assertIn('forceRefresh ? "&refresh=1" :', hydration)
+        self.assertIn('S.conversationAuthorityProvider === "jd-chat" ? "&brief=1"', hydration)
         self.assertNotIn("thumbnail_album", failure_handler)
         self.assertNotIn("album", failure_handler)
 
@@ -5699,7 +5737,9 @@ if (avatarFailureSource(displayed) !== avatarFailureSource(oldAvatar)) {
         self.assertIn('data-action="friend-apply-load-more"', app_js)
         self.assertIn("function syncFriendApplicationCount", app_js)
         self.assertIn("markFriendApplicationAccepted(button)", app_js)
-        self.assertIn("applyResult.value.data?.has_more === true", app_js)
+        badge = app_js.split("async function hydrateFriendApplicationCount", 1)[1].split("function giftCard", 1)[0]
+        self.assertIn("data.has_more === true", badge)
+        self.assertIn("syncFriendApplicationCount(count, hasMore)", badge)
         self.assertIn("clearRelationshipCache", app_js)
         self.assertIn('data-action="social-tab"', app_js)
         self.assertNotIn("<strong>访客足迹</strong><span>谁看过我、我看过谁</span>", app_js)
@@ -5813,7 +5853,7 @@ if (avatarFailureSource(displayed) !== avatarFailureSource(oldAvatar)) {
         self.assertIn("conversationProfileFetchedAt: new Map()", app_js)
         self.assertIn("CONVERSATION_PROFILE_TTL_MS", app_js)
         self.assertIn(
-            "const ttl = conversationPeerNeedsHydration(peer)",
+            "const ttl = S.conversationProfilesByUid.get(peer)?._noAvatar",
             app_js,
         )
         self.assertIn("function conversationProfileStorageKey", app_js)
@@ -6003,7 +6043,7 @@ if (merged.profile_resolved !== false) throw new Error("partial merged profile m
         self.assertIn("const shouldStickToBottom = forceBottom || chatLogShouldFollowBottom(log)", app_js)
         self.assertIn("function conversationMessageRevision", app_js)
         self.assertIn("nextRevision !== previousRevision", app_js)
-        self.assertIn("void loadConversationMessages(activePeer, { force: true })", app_js)
+        self.assertIn("void loadConversationMessages(activePeer, { force: true, automatic: true })", app_js)
         self.assertIn('typeof S.chat.isReady === "function"', app_js)
         self.assertIn('window.addEventListener("online"', app_js)
         self.assertIn('["archive", "http", "history"]', app_js)
@@ -6211,7 +6251,8 @@ if (merged.profile_resolved !== false) throw new Error("partial merged profile m
         self.assertIn("function chatMessageReadTimeInfo", app_js)
         self.assertIn('return { label: "已发送", className: "is-sent", indicator: false };', app_js)
         self.assertIn('api("/api/im/read"', app_js)
-        self.assertIn("function reportConversationRead(peer)", app_js)
+        self.assertIn("function reportConversationRead(snapshot)", app_js)
+        self.assertIn("const snapshot = conversationReadSnapshot(target);", app_js)
         self.assertIn("function reportConversationsRead(peers)", app_js)
         self.assertIn("function scheduleConversationReadReport(peer", app_js)
         self.assertIn("function reportSdkMessageReadReceipts(peer)", app_js)
@@ -6422,11 +6463,10 @@ function assert(condition, message) {
         self.assertIn("updateLocalMessage(pendingID, replacement)", send_text)
         self.assertIn('delivery: "failed"', send_text)
         self.assertIn("consumeSubmittedChatDraft", send_form)
-        self.assertIn('if (form.dataset.form === "im-send")', submit_listener)
-        self.assertIn("handleProductForm(form, submitter).catch", submit_listener)
-        optimistic_branch = submit_listener.split('if (form.dataset.form === "im-send")', 1)[
-            1
-        ].split("return;", 1)[0]
+        own_pending = 'if (form.dataset.form === "im-send" || form.dataset.form === "moment-publish")'
+        self.assertIn(own_pending, submit_listener)
+        optimistic_branch = submit_listener.split(own_pending, 1)[1].split("return;", 1)[0]
+        self.assertIn("handleProductForm(form, submitter).catch", optimistic_branch)
         self.assertNotIn("withPending", optimistic_branch)
         self.assertIn('entry.delivery === "sending" && entry.kind !== "text"', app_js)
         self.assertIn('if (entry.kind === "text") return Boolean', app_js)
@@ -6580,14 +6620,18 @@ class RichMessageFrontendContractTests(unittest.TestCase):
         self.assertGreaterEqual(tim_handlers.count("if (deferReplayedMessageRevocation(entry)) return;"), 2)
         self.assertIn("function deferReplayedMessageRevocation", app_js)
         self.assertIn("mergePendingMessageRevocations(", message_loader)
-        self.assertIn('if (!ok || data?.ok === false) throw new Error("服务器聊天记录暂时不可用")', message_loader)
+        self.assertIn('requireApiSuccess(result, "服务器聊天记录暂时不可用")', message_loader)
+        self.assertIn("results[0]?.reason?.retryAfterMs", message_loader)
         self.assertIn('if (!ok || data?.ok === false) throw new Error("归档聊天记录暂时不可用")', message_loader)
         self.assertIn("if (!fulfilled.length) return false;", message_loader)
         self.assertLess(
             message_loader.index("if (!fulfilled.length) return false;"),
             message_loader.index("mergePendingMessageRevocations("),
         )
-        self.assertIn("if (!wasLoaded && S.activePeer === target) refreshChatLog();", message_loader)
+        self.assertIn(
+            'if (!wasLoaded && S.activePeer === target && document.querySelector("#im-log .chat-line.system.is-loading")) {',
+            message_loader,
+        )
         self.assertIn("peerChatMessageEntries(activePeer)", chat_log)
         self.assertIn("allEntries.every((entry) => entry.revoked)", chat_log)
         self.assertIn('String(entry.peer || "") === target', peer_entries)
@@ -6602,10 +6646,16 @@ class RichMessageFrontendContractTests(unittest.TestCase):
             'if (target === "msg") {',
             "if (!force && cached?.fresh) return;",
         )
-        open_chat = self._app_fragment(
+        select_chat = self._app_fragment(
             app_js,
             'if (action === "open-chat" || action === "select-conversation") {',
             'if (action === "close-conversation") {',
+        )
+        self.assertIn("return openPrivateConversation(uid,", select_chat)
+        open_chat = self._app_fragment(
+            app_js,
+            "async function openPrivateConversation(",
+            "function chatMessageRowByIdentity(",
         )
 
         self.assertLess(
@@ -7565,8 +7615,16 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
             "return S.aiAgentAccessEnabled ? [...MINE_NAV, AI_AGENT_NAV] : MINE_NAV",
             app_js,
         )
-        self.assertIn("await refreshAiAgentAccess({ redirect: false })", login)
-        self.assertIn("await refreshAiAgentAccess({ redirect: false })", restored)
+        opening = self._app_fragment(
+            app_js,
+            "async function openAuthenticatedRoute",
+            "async function completeBrowserLogin",
+        )
+        self.assertIn("await openAuthenticatedRoute(", login)
+        self.assertIn("await openAuthenticatedRoute(", restored)
+        self.assertIn('if (desired === "agent")', opening)
+        self.assertIn("await refreshAiAgentAccess({ redirect: false })", opening)
+        self.assertIn("void refreshAiAgentAccess({ redirect: false })", opening)
         self.assertIn("refreshAiAgentAccess({ redirect: true })", visibility)
 
     def test_byok_api_key_and_view_state_are_cleared_at_session_boundaries(self) -> None:

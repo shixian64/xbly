@@ -19,6 +19,7 @@
 9. Z 属性关系优先聊天 Agent 设计：[19](./19_Z_RELATIONSHIP_AGENT_DESIGN.md)
 10. 专题：实名 [08](./08_RP_VERIFY_BYPASS_ANALYSIS.md) / 游客 [09](./09_GUEST_CAPABILITY_MATRIX.md) / 覆盖 [11](./11_FEATURE_REALNAME_AND_COVERAGE.md) / 原生 [12](./12_NATIVE_INTEGRATION.md) / v154 [13](./13_APK_V154_DIFF.md)
 11. v162 更新：[20](./20_APK_V162_DIFF.md)
+12. Web 消息、提醒、匹配、动态与入口验收：[21](./21_WEB_EXPERIENCE.md)
 
 ---
 
@@ -41,6 +42,7 @@
 | [12_NATIVE_INTEGRATION.md](./12_NATIVE_INTEGRATION.md) | IM / 刷脸 / RoomKit 与只读会员权益 |
 | [13_APK_V154_DIFF.md](./13_APK_V154_DIFF.md) | 148→154 差异 |
 | [20_APK_V162_DIFF.md](./20_APK_V162_DIFF.md) | 162 导出与举报适配 |
+| [21_WEB_EXPERIENCE.md](./21_WEB_EXPERIENCE.md) | 现网日志、交互修复、浏览器与网关复验、阿里云候选入口 |
 | [14_PRODUCTION_DEPLOYMENT.md](./14_PRODUCTION_DEPLOYMENT.md) | Docker、PostgreSQL、Redis、R2、管理端、安全与运维 |
 | [15_APK_SECURITY_AUDIT.md](./15_APK_SECURITY_AUDIT.md) | APK 安全审计补充记录 |
 | [16_PERFORMANCE_OPTIMIZATION.md](./16_PERFORMANCE_OPTIMIZATION.md) | Web 首屏、数据链路、后台任务与流畅度优化 |

@@ -15,6 +15,7 @@ from bbw_prod.models import (
     MediaFlashClaim,
     Message,
     MessageDelivery,
+    Relationship,
     User,
     UserCredential,
 )
@@ -23,6 +24,7 @@ from bbw_web.media_native import (
     FlashAlreadyClaimed,
     MediaNativeService,
     MediaPrincipal,
+    MediaThreadForbidden,
     PresignedMediaRead,
     StagedMediaInspection,
     StagingUploadTarget,
@@ -172,6 +174,24 @@ class MediaNativePostgresIntegrationTests(unittest.TestCase):
                 principal=principal,
                 intent_id=upload.intent.id,
             )
+            # Fresh accounts are not allowed to message strangers. Exercise
+            # the real policy before establishing the relationship under test.
+            with self.assertRaises(MediaThreadForbidden):
+                service.send_attachment(
+                    principal=principal,
+                    peer_upstream_uid=recipient_uid,
+                    client_message_id=f"media:{uuid.uuid4()}",
+                    asset_id=asset.id,
+                )
+            for owner, peer in ((sender_id, recipient_uid), (recipient_id, sender_uid)):
+                db.add(Relationship(
+                    owner_user_id=owner,
+                    subject_upstream_uid=peer,
+                    provider="web-local",
+                    kind="friend",
+                    status="active",
+                ))
+            db.flush()
             delivered = service.send_attachment(
                 principal=principal,
                 peer_upstream_uid=recipient_uid,

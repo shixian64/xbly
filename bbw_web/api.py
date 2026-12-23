@@ -40,6 +40,7 @@ from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 
 from bbw_prod.telemetry import request_telemetry_scope, snapshot_request_metrics
+from bbw_web.experience_metrics import ExperienceWindow
 from bbw_web import bff_server as legacy
 from bbw_web.store import SessionStore, close_web_runtime
 
@@ -47,6 +48,7 @@ from bbw_web.store import SessionStore, close_web_runtime
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 LOGGER = logging.getLogger(__name__)
 SLOW_HTTP_REQUEST_MS = 1000.0
+EXPERIENCE_WINDOW = ExperienceWindow()
 LOGIN_START_PATHS = frozenset(
     {
         "/api/auth/login",
@@ -745,6 +747,12 @@ def _captured_json(payload: Mapping[str, Any]) -> tuple[list[tuple[str, str]], b
         ],
         body,
     )
+
+
+def _session_preferences(identity: Any) -> dict[str, bool]:
+    """Inline a verified account setting, without an extra identity/DB read."""
+    value = getattr(identity, "show_all_conversations", None)
+    return {"show_all_conversations": value} if isinstance(value, bool) else {}
 
 
 def _replace_captured_json(
@@ -2390,8 +2398,17 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
         if sid:
             persistence.revoke_session(sid)
 
+    if status == 200 and response_data.get("ok") and (
+        (request.method == "GET" and path == "/api/me") or (is_login_path and new_sid)
+    ):
+        preferences = _session_preferences(identity)
+        if preferences:
+            response_headers, response_body = _replace_captured_json(
+                response_headers, {**response_data, **preferences}
+            )
+
     try:
-        persistence.capture_product_response(
+        archive_accepted = persistence.capture_product_response(
             sid=new_sid or sid,
             identity=identity,
             method=request.method,
@@ -2402,6 +2419,8 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
             status=status,
             client_ip=client_ip,
         )
+        if archive_accepted is True:
+            response_headers = [*response_headers, ("x-xbly-archive", "accepted")]
     except Exception:
         LOGGER.exception("product event capture failed")
 
@@ -2652,6 +2671,12 @@ async def security_headers(request: Request, call_next: Any) -> Response:
     status_code = int(response.status_code)
     duration_ms = round((time.monotonic() - started_at) * 1000, 2)
     response.headers["Server-Timing"] = f"app;dur={duration_ms:.2f}"
+    window = EXPERIENCE_WINDOW.observe(
+        request.method, request.url.path, status_code, duration_ms, req_metrics_state,
+    )
+    if window:
+        # Uvicorn's configured INFO logger stays enabled with --no-access-log.
+        logging.getLogger("uvicorn.error").info(json.dumps(window, separators=(",", ":")))
     if request.url.path not in {"/livez", "/readyz", "/healthz"} or status_code >= 400:
         http_log = LOGGER.warning if status_code >= 500 else LOGGER.info
         http_log(
@@ -2973,7 +2998,7 @@ def _finish_pending_invite_sync(
         )
     try:
         with web_user.lock:
-            persistence.finish_pending_login(
+            identity = persistence.finish_pending_login(
                 raw_sid=pending_sid,
                 web_user=web_user,
                 invite_code=invite_code,
@@ -3056,7 +3081,7 @@ def _finish_pending_invite_sync(
         )
     return _pending_login_response(
         request,
-        {"ok": True, **web_user.public()},
+        {"ok": True, **web_user.public(), **_session_preferences(identity)},
         status_code=200,
         clear_pending=True,
         set_session_sid=pending_sid,
