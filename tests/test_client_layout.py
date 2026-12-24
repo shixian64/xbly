@@ -1026,7 +1026,7 @@ class ClientLayoutTests(unittest.TestCase):
                 page.locator(".chat-details summary").click()
                 self.assertTrue(export.is_visible())
                 self.assertEqual(export.inner_text(), "导出聊天记录")
-                self.assertIn("访客记录", page.locator(".chat-profile").inner_text())
+                self.assertEqual(page.locator(".chat-profile").inner_text(), "查看资料")
                 page.keyboard.press("Escape")
                 self.assertTrue(export.is_hidden())
                 if 641 <= width <= 960:
@@ -2317,6 +2317,276 @@ class ClientLayoutTests(unittest.TestCase):
         page.go_back()
         page.wait_for_function("() => location.hash === '#/moments' && S.route === 'moments'")
         self.assertEqual(page.evaluate("screenLayers.length"), 0)
+
+    def test_application_review_decline_cancel_and_accept_are_distinct(self):
+        pending = [
+            {"id": "11", "apply_id": "91", "direction": "incoming", "status": "pending",
+             "nickname": "小川", "leave_words": "你好，认识一下", "source_page": "2"},
+            {"id": "12", "apply_id": "92", "direction": "incoming", "status": "pending",
+             "nickname": "阿云", "leave_words": "你好"},
+        ]
+        records = [
+            {"id": "13", "apply_id": "93", "direction": "outgoing", "status": "pending",
+             "nickname": "发出的申请"},
+            {"id": "14", "apply_id": "94", "direction": "incoming", "status": "accepted",
+             "nickname": "已同意的申请"},
+            {"id": "15", "apply_id": "95", "direction": "incoming", "status": "rejected",
+             "nickname": "已拒绝的申请"},
+        ]
+        held = []
+
+        def intercept(r, url):
+            if url.path == "/api/social/friend-apply":
+                r.fulfill(json={"ok": True, "items": records + pending,
+                                "pending_incoming_count": len(pending)})
+                return True
+            if url.path.startswith("/api/social/") and r.request.method == "POST":
+                held.append(r)
+                return True
+
+        page = self.open_page(390, 675, route="social?tab=apply", intercept=intercept)
+        page.locator(".application-count").get_by_text("2", exact=True).wait_for()
+        self.assertEqual(page.locator('[data-action="agree-friend"]').count(), 2)
+        self.assertEqual(page.locator('[data-action="reject-friend"]').count(), 2)
+        self.assertIn("小川", page.locator(".friend-application-card").first.inner_text())
+        page.get_by_role("tab", name="已发出").tap()
+        page.get_by_text("发出的申请", exact=True).wait_for()
+        self.assertEqual(page.locator('[data-action="reject-friend"]:visible').count(), 0)
+        page.get_by_role("tab", name="收到的").tap()
+        reject = page.locator('[data-action="reject-friend"][data-id="91"]')
+        dialog = page.locator("#friend-decision-dialog")
+        reject.tap()
+        dialog.wait_for()
+        self.assertIn("小川", dialog.inner_text())
+        dialog.get_by_role("button", name="取消").tap()
+        page.wait_for_function("!pendingLayerReturns.length && !screenLayers.length")
+        reject.tap()
+        page.go_back()
+        dialog.wait_for(state="hidden")
+        self.assertEqual(held, [])
+        self.assertTrue(reject.is_enabled())
+        reject.tap()
+        dialog.get_by_role("button", name="确认拒绝").tap()
+        self.wait_for_held(page, held)
+        request = held[0].request
+        self.assertEqual(urlsplit(request.url).path, "/api/social/reject-friend")
+        self.assertEqual(request.post_data_json, {"uid": "11", "apply_id": "91", "page": "2"})
+        self.assertTrue(reject.is_disabled())
+        agree = page.locator('[data-action="agree-friend"][data-id="91"]')
+        self.assertTrue(agree.is_disabled())
+        agree.evaluate("button => button.click()")
+        pending.pop(0)
+        held[0].fulfill(json={"ok": True, "verified": True, "application_removed": True,
+                              "application_status": "rejected"})
+        reject.wait_for(state="detached")
+        self.assertEqual(page.locator(".application-count").inner_text(), "1")
+        self.assertFalse(page.evaluate("S.privateMessagePeers.has('11')"))
+        page.locator('[data-action="agree-friend"][data-id="92"]').tap()
+        self.wait_for_held(page, held, 2)
+        self.assertEqual(urlsplit(held[1].request.url).path, "/api/social/agree-friend")
+        self.assertEqual(held[1].request.post_data_json["uid"], "12")
+        held[1].fulfill(json={"ok": True, "verified": True, "application_status": "accepted"})
+        page.locator('[data-friend-application-key="92"] .friend-application-status--accepted').wait_for()
+        self.assertTrue(page.evaluate("S.privateMessagePeers.has('12')"))
+        self.assertEqual(page.locator(".application-count, [data-action=reject-friend]").count(), 0)
+        self.assertEqual(len(held), 2)
+
+    def test_application_paging_deduplicates_and_uncertain_writes_do_not_look_successful(self):
+        held = []
+        one = {"id": "81", "apply_id": "11", "direction": "incoming", "status": "pending",
+               "nickname": "先到的申请"}
+        two = {**one, "id": "82", "apply_id": "12", "nickname": "第二页申请", "source_page": "6"}
+
+        def intercept(r, url):
+            if url.path == "/api/social/friend-apply":
+                more = "page=6" in url.query
+                r.fulfill(json={"ok": True, "items": [one, two] if more else [one],
+                                "has_more": not more, "next_page": "" if more else "6"})
+                return True
+            if url.path == "/api/social/reject-friend":
+                held.append(r)
+                return True
+
+        page = self.open_page(1280, 800, route="social?tab=apply", mobile=False, intercept=intercept)
+        page.get_by_text("1+", exact=True).wait_for()
+        page.get_by_role("button", name="加载更多申请").click()
+        page.get_by_text("第二页申请", exact=True).wait_for()
+        self.assertEqual(page.locator(".application-count").inner_text(), "2")
+        self.assertEqual(page.locator("[data-action=agree-friend]").count(), 2)
+        reject = page.locator('[data-action="reject-friend"][data-id="12"]')
+        reject.click()
+        page.keyboard.press("Escape")
+        page.locator("#friend-decision-dialog").wait_for(state="hidden")
+        page.wait_for_function("!screenLayers.length && !pendingLayerReturns.length")
+        self.assertFalse(held)
+        reject.click()
+        page.get_by_role("button", name="确认拒绝").click()
+        self.wait_for_held(page, held)
+        self.assertEqual(held[0].request.post_data_json["page"], "6")
+        held[0].fulfill(status=409, json={"ok": False, "error": "请刷新列表"})
+        page.locator('[data-action="reject-friend"][data-id="12"]:enabled').wait_for()
+        self.assertEqual(page.locator(".application-count").inner_text(), "2")
+        self.assertEqual(page.locator("[data-action=agree-friend]:enabled").count(), 2)
+        self.assertFalse(page.evaluate("S.privateMessagePeers.has('82')"))
+
+    def test_relationship_tools_do_not_move_the_list_and_restore_the_current_tab(self):
+        visits = []
+
+        def intercept(r, url):
+            if url.path == "/api/social/visitors":
+                r.fulfill(json={"ok": True, "items": [
+                    {"id": "88002", "nickname": NAME, "visit_time": 1732512030},
+                ]})
+                return True
+            if url.path == "/api/social/visit":
+                visits.append(r.request.post_data_json)
+                r.fulfill(json={"ok": True})
+                return True
+
+        page = self.open_page(375, 667, route="social?tab=visitors", intercept=intercept)
+        person = page.locator("#social-tab-panel .user-card").first
+        person.wait_for()
+        top = person.bounding_box()["y"]
+        self.assertLess(top, 325)
+        page.locator("[data-action=relationship-find]").tap()
+        self.assertAlmostEqual(top, person.bounding_box()["y"], delta=2)
+        page.locator("#social-uid").fill("88002")
+        self.assertEqual(visits, [])
+        page.locator('#relationship-dialog [value="view"]').click()
+        page.locator("#profile-dialog .profile-hero-title").wait_for()
+        self.wait_for_held(page, visits)
+        self.assertEqual(visits[0]["uid"], "88002")
+        page.go_back()
+        page.locator("#profile-dialog").wait_for(state="hidden")
+        self.assertTrue(page.locator("#relationship-dialog").is_hidden())
+        page.locator(".relationship-tools summary").tap()
+        page.locator("[data-action=relationship-report]").tap()
+        page.locator("#report-id").wait_for()
+        page.locator("[data-action=relationship-close]").tap()
+        page.wait_for_function("!pendingLayerReturns.length && !screenLayers.length")
+        self.assertIn("tab=visitors", page.url)
+        self.assertAlmostEqual(top, person.bounding_box()["y"], delta=2)
+
+    def test_relationship_lookup_status_and_late_report_are_bound_to_the_original_form(self):
+        held = []
+        def intercept(r, url):
+            if url.path in {"/api/social/follow", "/api/social/report"}:
+                held.append(r)
+                return True
+
+        page = self.open_page(320, 568, route="social?tab=friends", intercept=intercept)
+        page.locator(".relationship-tools summary").tap()
+        page.locator("[data-action=relationship-report]").tap()
+        page.locator("#report-id").fill("88002")
+        page.locator("#report-reason").fill("仅供测试")
+        page.locator('[data-form=social-report] button').tap()
+        self.wait_for_held(page, held)
+        page.locator("[data-action=relationship-close]").tap()
+        page.wait_for_function("!pendingLayerReturns.length && !screenLayers.length")
+        page.locator("[data-action=relationship-find]").tap()
+        page.locator("#social-uid").fill("88003")
+        held[0].fulfill(json={"ok": True})
+        page.wait_for_function("document.querySelector('[data-form=social-report]').dataset.pending === 'false'")
+        self.assertTrue(page.locator("#relationship-dialog").is_visible())
+        self.assertEqual(page.locator("#social-uid").input_value(), "88003")
+        follow = page.locator('#relationship-dialog [value=follow]')
+        unfollow = page.locator('#relationship-dialog [value=unfollow]')
+        follow.tap()
+        self.wait_for_held(page, held, 2)
+        self.assertEqual(held[1].request.post_data_json, {"uid": "88003"})
+        held[1].fulfill(json={"ok": True})
+        follow.wait_for(state="hidden")
+        self.assertTrue(unfollow.is_visible())
+        page.locator("#social-uid").fill("88004")
+        self.assertTrue(follow.is_visible())
+        self.assertEqual(page.locator("#social-user-result").inner_text(), "")
+        self.assertEqual(len(held), 2)
+
+    def test_chat_task_reentry_claim_and_ambiguous_results(self):
+        visits, writes = [], []
+        task = {"id": "115", "title": "聊天30句", "progress": 19, "total": 30,
+                "progress_text": "19/30", "reward": "匹配卡一张", "is_chat_task": True}
+
+        def intercept(r, url):
+            if url.path == "/api/tasks":
+                visits.append(url.query)
+                r.fulfill(json={"ok": True, "items": [task]})
+                return True
+            if url.path == "/api/tasks/receive":
+                writes.append(r)
+                return True
+
+        page = self.open_page(375, 667, route="tasks", intercept=intercept)
+        page.get_by_text("19/30", exact=True).wait_for()
+        self.assertEqual(page.locator("[data-action=receive-task]").count(), 0)
+        page.locator('[data-action="mine-return"]').click()
+        page.locator("#mine-tab-tasks").wait_for()
+        task.update(chat_sent_today=32, can_check_chat_reward=True)
+        page.locator("#mine-tab-tasks").tap()
+        claim = page.get_by_role("button", name="核对并领取")
+        claim.wait_for()
+        self.assertEqual(len(visits), 2)
+        self.assertEqual(len(writes), 0)
+        self.assertIn("今日已发 32 条", page.locator(".task-card").inner_text())
+        self.assertIn("任务记录 19/30", page.locator(".task-card").inner_text())
+        claim.tap()
+        self.wait_for_held(page, writes)
+        self.assertEqual(writes[0].request.post_data_json, {"id": "115"})
+        self.assertTrue(claim.is_disabled())
+        writes[0].fulfill(json={"ok": False, "outcome": "unknown",
+                                "error": {"detail": "任务进度尚未同步"}})
+        page.get_by_text("任务进度尚未同步").wait_for()
+        self.assertTrue(page.get_by_role("button", name="待确认").is_disabled())
+        self.assertFalse(page.locator(".task-card.done").count())
+        self.assertEqual(len(writes), 1)
+        task.update(progress=30, progress_text="30/30", can_receive=True)
+        page.get_by_role("button", name="更新进度").tap()
+        page.get_by_role("button", name="领取奖励").tap()
+        self.wait_for_held(page, writes, 2)
+        writes[1].fulfill(json={"ok": True, "outcome": "claimed", "task": {
+            **task, "progress": 0, "progress_text": "0/30", "is_claimed": True,
+        }})
+        page.locator(".task-card.done").get_by_text("已领取", exact=True).wait_for()
+        self.assertNotIn("0/30", page.locator(".task-card").inner_text())
+        self.assertEqual(page.locator("[data-action=receive-task]").count(), 0)
+
+    def test_presence_dots_and_compact_composer_have_no_repeated_explanations(self):
+        page = self.open_page(390, 655)
+        row = page.locator(".conversation-card").first
+        row.wait_for()
+        page.evaluate("() => rememberPeerPresence([{uid:'88002',status:'online'}])")
+        dot = row.locator("[data-presence-uid]")
+        dot.wait_for()
+        self.assertEqual(dot.inner_text(), "")
+        self.assertEqual(dot.get_attribute("aria-label"), "在线状态：在线")
+        self.assertEqual(row.get_attribute("aria-description"), "在线状态：在线")
+        self.assertNotEqual(dot.evaluate("b => getComputedStyle(b).backgroundColor"), "rgba(0, 0, 0, 0)")
+        row.tap()
+        page.locator("#im-text").wait_for()
+        page.evaluate("() => rememberPeerPresence([{uid:'88002',status:'offline'}])")
+        chat_dot = page.locator(".chat-head .presence-badge")
+        chat_dot.wait_for()
+        self.assertEqual(chat_dot.get_attribute("aria-label"), "在线状态：离线")
+        self.assertEqual(chat_dot.evaluate("b => getComputedStyle(b).backgroundColor"), "rgba(0, 0, 0, 0)")
+        self.assertEqual(chat_dot.evaluate("b => getComputedStyle(b).borderTopStyle"), "solid")
+        page.locator(".chat-details summary").tap()
+        self.assertEqual(page.locator(".chat-details button").all_inner_texts(), ["查看资料", "导出聊天记录"])
+        page.locator(".chat-details summary").tap()
+        page.evaluate("S.directImCredentialsEnabled = true")
+        page.locator(".chat-more-toggle").tap()
+        panel = page.locator(".chat-more-panel")
+        panel.wait_for()
+        expected = ["图片", "视频", "文件", "闪图", "表情包"]
+        if page.evaluate("voiceRecordingAvailability().available"):
+            expected.append("录音")
+        self.assertEqual(panel.locator("button").all_inner_texts(), expected)
+        self.assertEqual(panel.locator(".chat-panel-head, span").count(), 0)
+        self.assertTrue(panel.evaluate("p => p.clientHeight >= p.scrollHeight && p.getBoundingClientRect().bottom <= innerHeight + 1"))
+        page.evaluate("() => rememberPeerPresence([{uid:'88002',hide_online:true}])")
+        chat_dot.wait_for(state="hidden")
+        self.assertIsNone(chat_dot.get_attribute("aria-label"))
+        self.assertIsNone(chat_dot.get_attribute("title"))
+        self.assertIsNone(row.get_attribute("aria-description"))
 
 if __name__ == "__main__":
     unittest.main()

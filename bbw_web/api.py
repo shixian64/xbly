@@ -85,6 +85,7 @@ APK_SOCIAL_ROUTE_PATHS = frozenset(
         "/api/social/unfollow",
         "/api/social/add-friend",
         "/api/social/agree-friend",
+        "/api/social/reject-friend",
         "/api/social/delete-friend",
         "/api/social/blacklist-add",
         "/api/social/blacklist-del",
@@ -175,6 +176,34 @@ def _native_profile_avatar_reset(
         or ""
     ).strip()
     return field in {"", "avatar", "头像", "头像设置"}
+
+
+@contextmanager
+def _decision_slot(persistence: Any, identity: Any, path: str, data: Mapping[str, Any]) -> Iterator[bool]:
+    """Do not dispatch two competing decisions from different tabs or devices."""
+    if identity is None or path not in {
+        "/api/social/agree-friend", "/api/social/reject-friend", "/api/tasks/receive",
+    }:
+        yield True
+        return
+    if path == "/api/tasks/receive":
+        key = "reward:" + str(data.get("id") or data.get("task_id") or "").strip()[:128]
+    else:
+        key = "application:" + str(data.get("uid") or "").strip()[:128]
+    lock = persistence.redis.lock(
+        f"{persistence.settings.redis_prefix}:decision:{identity.user_id}:{key}",
+        timeout=90, thread_local=False,
+    )
+    if not lock.acquire(blocking=False):
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            lock.release()
+        except Exception:
+            LOGGER.warning("decision lock release failed", exc_info=True)
 
 
 def _use_native_social_route(
@@ -379,6 +408,7 @@ class CapturingHandler(legacy.Handler):
         presence_coordinator: Any = None,
         read_sync_enqueuer: Optional[Callable[..., Mapping[str, Any]]] = None,
         moment_view_task_enabled: Optional[bool] = None,
+        sent_messages_today: Optional[Callable[[], int]] = None,
     ) -> None:
         # BaseHTTPRequestHandler.__init__ immediately starts reading a socket;
         # intentionally do not call it here.
@@ -416,6 +446,7 @@ class CapturingHandler(legacy.Handler):
         self._request_presence_coordinator = presence_coordinator
         self._request_read_sync_enqueuer = read_sync_enqueuer
         self._request_moment_view_task_enabled = moment_view_task_enabled
+        self._request_sent_messages_today = sent_messages_today
         self.request_version = "HTTP/1.1"
         self.close_connection = True
         self._held_user_lock = None
@@ -1909,12 +1940,24 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 if identity is not None
                 else None
             ),
+            sent_messages_today=(
+                (lambda: persistence.sent_messages_today(identity))
+                if identity is not None and path in {"/api/tasks", "/api/tasks/receive"}
+                else None
+            ),
         )
         try:
             if request.method == "GET":
                 handler.do_GET()
             elif request.method == "POST":
-                handler.do_POST()
+                with _decision_slot(persistence, identity, path, request_json) as available:
+                    if available:
+                        handler.do_POST()
+                    else:
+                        handler.ok({
+                            "ok": False, "code": "DECISION_IN_PROGRESS",
+                            "error": "正在处理，请稍后刷新查看结果",
+                        }, 409)
             elif request.method == "OPTIONS":
                 handler.do_OPTIONS()
             elif request.method == "HEAD":

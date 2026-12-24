@@ -25,7 +25,7 @@ from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -640,7 +640,7 @@ def _friend_applications(
     """Return a bounded window of friend-application history across upstream pages."""
     first_page = max(1, int(start_page))
     page_limit = max(1, min(int(scan_pages), FRIEND_APPLICATION_SCAN_PAGES))
-    primary = result or app.social.friend_apply_list(str(first_page))
+    primary = result if result is not None else app.social.friend_apply_list(str(first_page))
     page_results: List[Tuple[int, Any]] = [(first_page, primary)]
     first_raw = N.extract_list(getattr(primary, "data", None))
     if len(first_raw) >= FRIEND_APPLICATION_PAGE_SIZE and page_limit > 1:
@@ -673,6 +673,7 @@ def _friend_applications(
             seen.add(key)
             if not item.get("request_status_known"):
                 status_unknown = True
+            item["source_page"] = str(page)
             normalized.append(item)
         if len(raw_items) < FRIEND_APPLICATION_PAGE_SIZE:
             next_page = ""
@@ -693,6 +694,7 @@ def _friend_applications(
                     status="accepted",
                     status_label="已成为好友",
                     can_accept=False,
+                    can_reject=False,
                     is_friend=True,
                 )
     metadata = {
@@ -706,11 +708,122 @@ def _friend_applications(
     return primary, normalized, metadata
 
 
+def _decision_page(app: Any, owner: str, page: int) -> Optional[List[Dict[str, Any]]]:
+    """A failed or unrecognizable list is never evidence of removal."""
+    try:
+        result = app.social.friend_apply_list(str(page))
+    except Exception:
+        LOGGER.warning("friend application list unavailable", exc_info=True)
+        return None
+    if _is_false_response(result, "false"):
+        return []  # Friendsapply0's explicit end-of-list sentinel
+    if not result.ok:
+        return None
+    data = result.data
+    raw = N.extract_list(data)
+    if not raw and data != [] and not (
+        isinstance(data, dict)
+        and any(data.get(key) == [] for key in ("list", "data", "items", "rows", "applyList", "json_obj"))
+    ):
+        return None
+    rows = N.normalize_friend_applications(raw, owner)
+    return rows if len(rows) == len(raw) else None
+
+
+def _decide_friend_request(
+    app: Any, data: Dict[str, Any], *, reject: bool
+) -> Tuple[Dict[str, Any], int]:
+    """Resolve exactly one current incoming request; never retry under a different id."""
+    owner = str(app.session.uid or "").strip()
+    peer = str(data.get("uid") or "").strip()
+    request_id = str(data.get("apply_id") or data.get("id") or "").strip()
+    page_text = str(data.get("page", "1")).strip()
+
+    def failure(code: str, message: str, status: int = 409) -> Tuple[Dict[str, Any], int]:
+        return {
+            "ok": False, "verified": False, "code": code, "message": message, "error": message,
+        }, status
+
+    if (
+        not owner or peer == owner or not peer or len(peer) > 128
+        or not request_id or len(request_id) > 128
+        or (data.get("id") and str(data["id"]).strip() != request_id)
+        or not re.fullmatch(r"[0-9]{1,6}", page_text) or not 1 <= int(page_text) <= 100000
+    ):
+        return failure("INVALID_FRIEND_REQUEST", "好友申请信息不完整，请刷新列表", 400)
+
+    page = int(page_text)
+    rows = _decision_page(app, owner, page)
+    if rows is None:
+        return failure("FRIEND_REQUEST_UNAVAILABLE", "暂时无法核对申请，尚未提交，请稍后刷新", 503)
+    matches = [row for row in rows if row["apply_id"] == request_id]
+    capability = "can_reject" if reject else "can_accept"
+    if (
+        len(matches) != 1 or matches[0]["id"] != peer or not matches[0][capability]
+        or any(
+            row["id"] == peer and row["direction"] == "incoming"
+            and row["apply_id"] != request_id and row["is_pending"]
+            for row in rows
+        )
+    ):
+        return failure("FRIEND_REQUEST_CHANGED", "申请信息已变更，请刷新列表后确认")
+
+    try:
+        result = app.social.reject_friend(peer) if reject else app.social.agree_friend(peer)
+    except Exception:
+        # A timed-out write can still have taken effect. Only check by reading.
+        LOGGER.warning("friend application decision unconfirmed", exc_info=True)
+        result = None
+    # Becoming a friend is a positive assertion. A vanished application
+    # alone cannot authorize private messages (it may have been withdrawn).
+    removed = False
+    verified = not reject and peer in _accepted_friend_ids(app, owner)
+    if not verified:
+        remaining = _decision_page(app, owner, page)
+        if remaining is not None:
+            current = [row for row in remaining if row["apply_id"] == request_id]
+            expected = "rejected" if reject else "accepted"
+            if current:
+                verified = (
+                    len(current) == 1 and current[0]["id"] == peer
+                    and current[0]["direction"] == "incoming" and current[0]["status"] == expected
+                )
+            elif reject and result is not None and 200 <= result.status < 300 and (
+                result.ok or getattr(result, "kind", "") == "empty"
+            ):
+                removed = True
+                # Deletion may shift the page boundary. Check both possible
+                # neighbours before interpreting absence as a deletion.
+                neighbours = [page - 1] if page > 1 else []
+                if len(remaining) >= FRIEND_APPLICATION_PAGE_SIZE:
+                    neighbours.append(page + 1)
+                verified = not any(row["id"] == peer and row["is_pending"] for row in remaining)
+                for adjacent in neighbours:
+                    nearby = _decision_page(app, owner, adjacent)
+                    if nearby is None or any(
+                        row["apply_id"] == request_id or (row["id"] == peer and row["is_pending"])
+                        for row in nearby
+                    ):
+                        verified = False
+                        break
+    if not verified:
+        return failure("FRIEND_REQUEST_UNCONFIRMED", "暂未确认处理结果，请刷新申请列表后再试")
+    return {
+        "ok": True, "verified": True,
+        "application_status": "rejected" if reject else "accepted",
+        "application_removed": removed,
+        "message": "已拒绝好友申请" if reject else "已同意好友申请",
+    }, 200
+
+
 def _friend_application_counts(items: List[Dict[str, Any]]) -> Dict[str, int]:
     incoming = [item for item in items if item.get("direction") == "incoming"]
     outgoing = [item for item in items if item.get("direction") == "outgoing"]
     pending = [item for item in items if item.get("status") == "pending"]
-    pending_incoming = [item for item in incoming if item.get("status") == "pending"]
+    pending_incoming = [
+        item for item in incoming
+        if item.get("status") == "pending" and item.get("can_accept") is not False
+    ]
     accepted = [item for item in items if item.get("status") == "accepted"]
     return {
         "incoming_count": len(incoming),
@@ -864,10 +977,34 @@ def _load_tasks(app: Any) -> Tuple[List[Dict[str, Any]], Any, Any]:
         )
         create = create_future.result()
         have = have_future.result()
-    items = N.normalize_tasks(getattr(create, "data", None))
-    if not items:
-        items = N.normalize_tasks(getattr(have, "data", None))
+    items = N.normalize_tasks(create.data) if create.ok else []
+    if not items and have.ok:
+        items = N.normalize_tasks(have.data)
     return items, create, have
+
+
+def _attach_chat_progress(
+    items: List[Dict[str, Any]], load_sent: Optional[Callable[[], int]]
+) -> None:
+    """Keep the service counter separate from today's observed outbound messages."""
+    candidates = [
+        item for item in items
+        if item.get("is_chat_task") and item.get("id") and item.get("total", 0) > 0
+        and not (item.get("is_claimed") or item.get("is_inactive") or item.get("can_receive"))
+    ]
+    if not candidates or not callable(load_sent):
+        return
+    try:
+        sent = load_sent()
+    except Exception:
+        LOGGER.warning("daily sent count unavailable", exc_info=True)
+        return
+    if type(sent) is not int or sent < 0:
+        return
+    for item in candidates:
+        item["chat_sent_today"] = sent
+        # This offers an explicit check, not a local award or progress override.
+        item["can_check_chat_reward"] = sent >= item["total"]
 
 
 def _moment_view_task_status(
@@ -920,7 +1057,8 @@ def _attach_task_snapshot(
     refreshed_items: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     items = list(refreshed_items or [])
-    task = next((item for item in items if str(item.get("id") or "") == str(task_id)), None)
+    matches = [item for item in items if str(item.get("id") or "") == str(task_id)]
+    task = matches[0] if len(matches) == 1 else None
     payload.update(
         items=items,
         list=items,
@@ -936,44 +1074,76 @@ def task_receive_envelope(
     task_id: str,
     refreshed_items: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Resolve an empty receive response from the refreshed server-side task state."""
+    """A transport success, failed read or missing row is not a reward receipt."""
     payload = R(result)
-    status = int(getattr(result, "status", 0) or 0)
-    kind = str(getattr(result, "kind", "") or "")
-    if kind != "empty" or not 200 <= status < 300:
-        return payload
-
     task = _attach_task_snapshot(payload, task_id, refreshed_items)
-    payload["outcome"] = "unknown"
-    if task and task.get("is_claimed"):
+    raw = str(getattr(result, "raw", "") or "").strip().lower()
+    message = str(getattr(result, "message", "") or "").strip()
+    # A generic acknowledgement is not proof of credit when the authoritative
+    # list still shows the same task as unclaimed.
+    confirmations = {"领取成功", "奖励领取成功", "已领取"}
+    receipt = payload["ok"] and (
+        raw in confirmations or message in confirmations
+        or (not refreshed_items and raw in {"t", "true", "ok", "success"})
+    )
+    if (task and task.get("is_claimed")) or receipt:
         payload.update(
-            ok=True,
-            code="",
-            message="领取成功，任务状态已更新",
-            error=None,
-            outcome="claimed",
+            ok=True, code="", message="奖励已领取", error=None, outcome="claimed",
         )
         return payload
 
-    if task and task.get("can_receive"):
-        detail = "服务端返回空响应，刷新后任务仍显示可领取，暂不能确认奖励已经发放。请稍后更新进度再确认，避免连续点击。"
-    elif task:
-        detail = "服务端返回空响应，刷新后的任务也未显示“已领取”，暂不能确认奖励是否发放。请稍后更新进度再确认。"
-    else:
-        detail = "服务端返回空响应，刷新后未找到该任务，暂不能确认奖励是否发放。请稍后更新进度再确认。"
+    detail = "请稍后更新进度，确认是否已领取。"
+    if task and task.get("can_check_chat_reward"):
+        detail = "发送记录已达标，任务进度尚未同步。请稍后更新进度。"
     payload.update(
-        ok=False,
-        code="TASK_CLAIM_UNCONFIRMED",
-        message="领取结果待确认",
-        error={
-            "title": "领取结果待确认",
-            "detail": detail,
-            "action": "none",
-            "code": "TASK_CLAIM_UNCONFIRMED",
-            "message": "服务端返回空响应",
-        },
+        ok=False, outcome="unknown", code="TASK_CLAIM_UNCONFIRMED", message="领取结果待确认",
+        error={"title": "领取结果待确认", "detail": detail, "action": "none"},
     )
     return payload
+
+
+def _receive_task(
+    app: Any, task_id: str, load_sent: Optional[Callable[[], int]]
+) -> Dict[str, Any]:
+    """Recheck the requested id. One explicit click can submit at most one claim."""
+    def fresh_items() -> List[Dict[str, Any]]:
+        result = app.call("createHotActivityList", uid=app.session.uid)
+        return N.normalize_tasks(result.data) if result.ok else []
+
+    payload: Dict[str, Any] = {"ok": False}
+    try:
+        current = fresh_items()
+    except Exception:
+        LOGGER.warning("pre-claim task list unavailable", exc_info=True)
+        payload.update(code="TASK_UNAVAILABLE", error="暂时无法核对进度，尚未提交领取")
+        return payload
+    task = _attach_task_snapshot(payload, task_id, current)
+    if not task or task["is_inactive"]:
+        payload.update(code="TASK_CHANGED", error="任务已变化，请更新进度")
+        return payload
+    if task["is_claimed"]:
+        payload.update(ok=True, message="该奖励已领取", outcome="claimed")
+        return payload
+    _attach_chat_progress([task], load_sent)
+    if not (task["can_receive"] or task.get("can_check_chat_reward")):
+        payload.update(code="TASK_NOT_READY", error="任务尚未达标，请更新进度")
+        return payload
+
+    # The provider alone decides and issues rewards. Never submit a count,
+    # synthesize chat events or retry a write after an ambiguous response.
+    try:
+        result = app.call("receiveHotActivityList", id=task_id)
+    except Exception:
+        LOGGER.warning("task claim unconfirmed", exc_info=True)
+        result = None
+    try:
+        refreshed = fresh_items()
+    except Exception:
+        LOGGER.warning("post-claim task list unavailable", exc_info=True)
+        refreshed = []
+    if task.get("chat_sent_today") is not None:
+        _attach_chat_progress(refreshed, lambda: task["chat_sent_today"])
+    return task_receive_envelope(result, task_id, refreshed)
 
 
 def _enrich_session_profile(web_user: Any, result: Any = None) -> Optional[Dict[str, Any]]:
@@ -4896,6 +5066,10 @@ class Handler(BaseHTTPRequestHandler):
                 create = app.call("createHotActivityList", uid=app.session.uid)
             else:
                 items, create, have = _load_tasks(app)
+                if not items and not create.ok and not _is_false_response(create, "false"):
+                    return self.ok({"ok": False, "error": "任务进度暂时无法更新"}, 503)
+                if create.ok and N.extract_list(create.data):
+                    _attach_chat_progress(items, getattr(self, "_request_sent_messages_today", None))
             # Only a successful task list establishes eligibility. The red-dot
             # fallback can still supply ordinary cards, but never task checks.
             eligible = []
@@ -6266,50 +6440,11 @@ class Handler(BaseHTTPRequestHandler):
                         empty_ok=True,
                     )
                 )
-            if path == "/api/social/agree-friend":
-                current_uid = str(app.session.uid or "")
-                applicant_uid = str(data.get("uid") or "").strip()
-                apply_id = str(data.get("apply_id") or data.get("id") or "").strip()
-                candidates = list(dict.fromkeys(value for value in (applicant_uid, apply_id) if value))
-                if not candidates:
-                    return self.ok({"ok": False, "error": "缺少好友申请编号"}, 400)
-                result = None
-                verified = False
-                pending = True
-                for candidate in candidates:
-                    result = app.social.agree_friend(candidate)
-                    accepted = _accepted_friend_ids(app, current_uid)
-                    if applicant_uid and applicant_uid in accepted:
-                        verified = True
-                        pending = False
-                        break
-                    _, remaining, _metadata = _friend_applications(
-                        app, current_uid
-                    )
-                    pending = any(
-                        (
-                            str(item.get("id") or "") == applicant_uid
-                            or str(item.get("apply_id") or "") == apply_id
-                        )
-                        and item.get("direction") == "incoming"
-                        and item.get("status") == "pending"
-                        for item in remaining
-                    )
-                    if not pending:
-                        verified = True
-                        break
-                payload = R(result)
-                payload["verified"] = verified
-                payload["application_status"] = "accepted" if verified else "pending"
-                if verified:
-                    payload.update(ok=True, message="已同意好友申请", error=None)
-                elif getattr(result, "ok", False):
-                    payload.update(
-                        ok=False,
-                        message="好友申请状态未更新，请刷新后重试",
-                        error={"title": "好友申请状态未更新", "detail": "服务端仍返回这条申请"},
-                    )
-                return self.ok(payload)
+            if path in {"/api/social/agree-friend", "/api/social/reject-friend"}:
+                payload, status = _decide_friend_request(
+                    app, data, reject=path == "/api/social/reject-friend"
+                )
+                return self.ok(payload, status)
             if path == "/api/social/delete-friend":
                 return self.ok(R(app.social.delete_friend(**_params(data))))
             if path == "/api/social/visit":
@@ -8986,21 +9121,12 @@ class Handler(BaseHTTPRequestHandler):
 
             # tasks
             if path == "/api/tasks/receive":
-                tid = str(data.get("id") or data.get("task_id") or "")
-                if not tid:
-                    return self.ok({"ok": False, "error": "缺少任务编号"}, 400)
-                r = app.call("receiveHotActivityList", id=tid)
-                if str(getattr(r, "kind", "") or "") == "empty" and 200 <= int(
-                    getattr(r, "status", 0) or 0
-                ) < 300:
-                    items, _, _ = _load_tasks(app)
-                    return self.ok(task_receive_envelope(r, tid, items))
-                payload = R(r)
-                if payload.get("ok"):
-                    items, create, have = _load_tasks(app)
-                    if items or getattr(create, "ok", False) or getattr(have, "ok", False):
-                        _attach_task_snapshot(payload, tid, items)
-                return self.ok(payload)
+                tid = str(data.get("id") or data.get("task_id") or "").strip()
+                if not tid or tid == "0" or len(tid) > 128:
+                    return self.ok({"ok": False, "error": "缺少有效任务编号"}, 400)
+                return self.ok(_receive_task(
+                    app, tid, getattr(self, "_request_sent_messages_today", None)
+                ))
 
             # room
             if path == "/api/room/native-list":

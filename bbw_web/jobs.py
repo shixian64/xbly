@@ -2848,6 +2848,12 @@ def ingest_social_snapshot(
         relation_repo = RelationshipRepository(db)
         event_repo = ActivityEventRepository(db)
         for item in items:
+            # Friendsapply0 mixes received, sent and historical rows. Neither
+            # history nor our own applications are new incoming requests.
+            if relation_kind == "friend_request" and (
+                item.get("direction") != "incoming" or item.get("status") != "pending"
+            ):
+                continue
             subject_uid = _social_uid(item)
             if not subject_uid or subject_uid == str(account.upstream_uid or ""):
                 continue
@@ -2859,6 +2865,13 @@ def ingest_social_snapshot(
                     Relationship.kind == relation_kind,
                 )
             )
+            if (
+                relation_kind == "friend_request" and existing
+                and item.get("apply_id")
+                and (existing.extra_data or {}).get("resolved_apply_id") == item["apply_id"]
+            ):
+                # An earlier GET can reach the worker after the decision.
+                continue
             raw_observed_at = (
                 item.get("timestamp")
                 or item.get("time")
@@ -3019,6 +3032,7 @@ PRODUCT_RELATIONSHIP_MAP = {
     "/api/social/unfollow": ("follow", "inactive"),
     "/api/social/add-friend": ("friend_request", "active"),
     "/api/social/agree-friend": ("friend", "active"),
+    "/api/social/reject-friend": ("friend_request", "inactive"),
     "/api/social/delete-friend": ("friend", "inactive"),
     "/api/social/visit": ("profile_view", "active"),
     "/api/social/blacklist-add": ("blacklist", "active"),
@@ -3040,6 +3054,8 @@ def _record_product_event_in_session(
     event_type = ("api." + path.strip("/").replace("/", "."))[:64]
     request_payload = event_payload.get("request")
     subject_uid = _subject_uid(request_payload) or _subject_uid(event_payload.get("query"))
+    if not isinstance(request_payload, Mapping):
+        request_payload = {}
     now = utcnow()
     explicit_event_id = _bounded(event_payload.get("idempotency_key"), 256) or None
     event = event_repo.insert_idempotent(
@@ -3077,9 +3093,23 @@ def _record_product_event_in_session(
 
     relationship_id: uuid.UUID | None = None
     relation = PRODUCT_RELATIONSHIP_MAP.get(path)
+    if path == "/api/social/reject-friend":
+        response = event_payload.get("response")
+        if not (
+            isinstance(response, Mapping) and response.get("verified") is True
+            and response.get("application_status") == "rejected"
+        ):
+            relation = None
     if relation and subject_uid and _successful_product_event(event_payload):
         kind, relation_status = relation
         existing = current_relationship(kind)
+        change = {"last_event_type": event_type, "last_event_at": now.isoformat()}
+        if path == "/api/social/reject-friend":
+            change.update(
+                resolved_as="rejected",
+                resolved_at=now.isoformat(),
+                resolved_apply_id=_bounded(request_payload.get("apply_id") or request_payload.get("id"), 128),
+            )
         relationship = relationship_repo.upsert(
             owner_user_id=owner_id,
             provider=SYNC_SOURCE,
@@ -3090,32 +3120,34 @@ def _record_product_event_in_session(
             ended_at=now if relation_status == "inactive" else None,
             extra_data=_merge_dict(
                 existing.extra_data if existing else {},
-                {"last_event_type": event_type, "last_event_at": now.isoformat()},
+                change,
             ),
         )
         relationship_cache[(subject_uid, kind)] = relationship
         relationship_id = relationship.id
         if path == "/api/social/agree-friend":
             request_relation = current_relationship("friend_request")
-            if request_relation is not None:
-                request_relation = relationship_repo.upsert(
-                    owner_user_id=owner_id,
-                    provider=SYNC_SOURCE,
-                    subject_upstream_uid=subject_uid,
-                    kind="friend_request",
-                    status="inactive",
-                    started_at=request_relation.started_at,
-                    ended_at=now,
-                    extra_data=_merge_dict(
-                        request_relation.extra_data,
-                        {
-                            "resolved_as": "accepted",
-                            "resolved_at": now.isoformat(),
-                            "last_event_type": event_type,
-                        },
-                    ),
-                )
-                relationship_cache[(subject_uid, "friend_request")] = request_relation
+            request_relation = relationship_repo.upsert(
+                owner_user_id=owner_id,
+                provider=SYNC_SOURCE,
+                subject_upstream_uid=subject_uid,
+                kind="friend_request",
+                status="inactive",
+                started_at=request_relation.started_at if request_relation else now,
+                ended_at=now,
+                extra_data=_merge_dict(
+                    request_relation.extra_data if request_relation else {},
+                    {
+                        "resolved_as": "accepted",
+                        "resolved_at": now.isoformat(),
+                        "resolved_apply_id": _bounded(
+                            request_payload.get("apply_id") or request_payload.get("id"), 128
+                        ),
+                        "last_event_type": event_type,
+                    },
+                ),
+            )
+            relationship_cache[(subject_uid, "friend_request")] = request_relation
     return {
         "ok": True,
         "event_id": str(event.id),

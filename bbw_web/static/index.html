@@ -7,9 +7,9 @@
   <meta name="color-scheme" content="light" />
   <title>XBLY</title>
   <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/theme.css?v=da4c5e661750d633" />
-  <link rel="stylesheet" href="/static/app.css?v=27bdad2a2688efc6" />
-  <script defer src="/static/app.js?v=0a3fd61b8d9c7a30"></script>
+  <link rel="stylesheet" href="/static/theme.css?v=be0bce2af26656a4" />
+  <link rel="stylesheet" href="/static/app.css?v=0773819c43f7d7c3" />
+  <script defer src="/static/app.js?v=023dc7827ff3f6cb"></script>
 </head>
 <body>
   <div id="toast" class="toast hide" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -130,21 +130,55 @@
     <div class="profile-dialog-bar">
       <div>
         <strong id="profile-dialog-title">用户资料</strong>
-        <span>查看资料会记入双方的访客足迹</span>
       </div>
       <button type="button" class="utility-btn" id="close-profile">关闭</button>
     </div>
     <div id="profile-dialog-body" class="profile-dialog-body ui-scrollbar"></div>
   </dialog>
 
-  <dialog id="friend-request-dialog" class="friend-request-dialog" aria-labelledby="friend-request-title" aria-describedby="friend-request-description">
+  <dialog id="relationship-dialog" class="friend-request-dialog" aria-labelledby="relationship-dialog-title">
+    <div class="relationship-tool-panel">
+      <div class="relationship-dialog-head">
+        <h2 id="relationship-dialog-title">查找用户</h2>
+        <button type="button" class="utility-btn" data-action="relationship-close">关闭</button>
+      </div>
+      <form class="relationship-tool-form" data-form="social-user">
+        <label for="social-uid">用户编号</label>
+        <input id="social-uid" name="uid" inputmode="numeric" maxlength="128" autocomplete="off" required />
+        <div class="relationship-tool-actions">
+          <button type="submit" class="btn primary" name="intent" value="view">查看资料</button>
+          <button type="submit" class="btn secondary" name="intent" value="follow">关注</button>
+          <button type="submit" class="btn secondary" name="intent" value="unfollow">取消关注</button>
+        </div>
+        <div id="social-user-result" role="status"></div>
+      </form>
+      <form class="relationship-tool-form" data-form="social-report" hidden>
+        <label for="report-id">用户编号</label>
+        <input id="report-id" name="itemid" inputmode="numeric" maxlength="128" autocomplete="off" required />
+        <label for="report-reason">举报原因</label>
+        <textarea id="report-reason" name="reason" rows="3" maxlength="120" required></textarea>
+        <button type="submit" class="btn danger">提交举报</button>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="friend-decision-dialog" class="friend-request-dialog" aria-labelledby="friend-decision-title" aria-describedby="friend-decision-peer">
+    <form class="friend-request-form" method="dialog">
+      <h2 id="friend-decision-title">拒绝好友申请？</h2>
+      <p id="friend-decision-peer"></p>
+      <div class="friend-request-actions">
+        <button type="submit" class="btn secondary" value="cancel" autofocus>取消</button>
+        <button type="submit" class="btn danger" value="reject">确认拒绝</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="friend-request-dialog" class="friend-request-dialog" aria-labelledby="friend-request-title">
     <form id="friend-request-form" class="friend-request-form">
-      <span class="friend-request-kicker">建立联系</span>
       <h2 id="friend-request-title">发送好友申请</h2>
-      <p id="friend-request-description">写一句介绍，让对方更容易认识你。</p>
       <label for="friend-request-message">申请留言</label>
       <textarea id="friend-request-message" name="leave_word" maxlength="100" rows="4" placeholder="你好，想和你成为好友"></textarea>
-      <div class="friend-request-hint"><span>最多 100 个字符</span><output id="friend-request-count" for="friend-request-message">0 / 100</output></div>
+      <div class="friend-request-hint"><output id="friend-request-count" for="friend-request-message">0 / 100</output></div>
       <div class="friend-request-actions">
         <button type="button" class="btn secondary" id="friend-request-cancel">取消</button>
         <button type="submit" class="btn primary">发送申请</button>

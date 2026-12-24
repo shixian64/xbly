@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 from bbw_protocol.client import ApiResult  # noqa: E402
 from bbw_protocol.modules.social import SocialAPI  # noqa: E402
 from bbw_web import bff_server as BFF  # noqa: E402
-from bbw_web.jobs import record_product_events_batch  # noqa: E402
+from bbw_web.jobs import ingest_social_snapshot, record_product_events_batch  # noqa: E402
 
 
 class FriendRequestProtocolContractTests(unittest.TestCase):
@@ -55,6 +55,131 @@ class FriendRequestProtocolContractTests(unittest.TestCase):
                 )
             ],
         )
+
+
+    def test_decline_addresses_the_incoming_request_not_the_friendship(self) -> None:
+        client = Mock(session=SimpleNamespace(uid="42"))
+        SocialAPI(client).reject_friend("9")
+        client.call.assert_called_once_with("DeleteFriendsapply", myid="42", yourid="9")
+
+
+class FriendDecisionTests(unittest.TestCase):
+    incoming = {"id": "req-1", "myid": "42", "yourid": "9", "agree": "0"}
+    body = {"uid": "9", "apply_id": "req-1", "page": "1"}
+
+    def setUp(self):
+        self.app = Mock(session=SimpleNamespace(uid="42"))
+        self.social = self.app.social
+        self.social.reject_friend.return_value = ApiResult(True, 200, "T", data=True)
+        self.social.friends.return_value = self.page([])
+
+    @staticmethod
+    def page(rows):
+        return ApiResult(True, 200, "[]", data=rows)
+
+    def run_decision(self, *reads, reject=True, **changes):
+        self.social.friend_apply_list.side_effect = [
+            self.page(rows) if isinstance(rows, list) else rows for rows in reads
+        ]
+        return BFF._decide_friend_request(self.app, {**self.body, **changes}, reject=reject)
+
+    def test_request_path_rechecks_then_removes_only_the_selected_application(self):
+        self.social.friend_apply_list.side_effect = [self.page([self.incoming]), self.page([])]
+        handler = Mock(path="/api/social/reject-friend")
+        handler.user.return_value = SimpleNamespace(app=self.app)
+        handler.body.return_value = {**self.body, "myid": "ignore", "yourid": "ignore"}
+        with patch.object(BFF, "STORE", SimpleNamespace()):
+            BFF.Handler.do_POST(handler)
+        result, status = handler.ok.call_args.args
+        self.assertEqual(status, 200)
+        self.assertTrue(result["ok"] and result["verified"])
+        self.assertEqual(result["application_status"], "rejected")
+        self.social.reject_friend.assert_called_once_with("9")
+        self.social.delete_friend.assert_not_called()
+        self.social.agree_friend.assert_not_called()
+        self.social.friends.assert_not_called()
+
+    def test_legacy_recipient_alias_still_needs_a_known_pending_state(self):
+        legacy = {"id": "req-1", "uid": "42", "yourid": "9"}
+        for invalid in (legacy, dict(legacy, uid="77", agree="0"),
+                        dict(legacy, friendid="99", agree="0")):
+            self.assertEqual(self.run_decision([invalid])[1], 409)
+        self.social.reject_friend.assert_not_called()
+        result, status = self.run_decision([dict(legacy, agree="0")], [])
+        self.assertEqual(status, 200)
+        self.assertTrue(result["verified"])
+        self.social.reject_friend.assert_called_once_with("9")
+
+    def test_missing_stale_ambiguous_and_foreign_requests_are_not_submitted(self):
+        row = self.incoming
+        for rows in (
+            [], [dict(row, myid="9", yourid="42")], [dict(row, myid="19")],
+            [dict(row, yourid="8")], [dict(row, id="new")], [dict(row, id="")],
+            [dict(row, agree="1")], [dict(row, agree="2")], [dict(row, agree=None)],
+            [dict(row, status="rejected")], [dict(row, status="accepted")],
+            [dict(row, status="2")], [dict(row, status="unsupported")],
+            [row, row], [row, dict(row, id="new")],
+            [dict(row, myid="77", direction="incoming")],
+        ):
+            for reject in (True, False):
+                with self.subTest(rows=rows, reject=reject):
+                    result, code = self.run_decision(rows, reject=reject)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(code, 409)
+        self.social.reject_friend.assert_not_called()
+        self.social.agree_friend.assert_not_called()
+
+    def test_missing_and_conflicting_identifiers_do_not_even_fetch(self):
+        for invalid in ({"uid": ""}, {"uid": "42"}, {"apply_id": ""}, {"id": "another"},
+                        {"page": "0"}, {"page": "0x1"}, {"page": "100001"}):
+            result, status = self.run_decision(**invalid)
+            self.assertFalse(result["ok"])
+            self.assertEqual(status, 400)
+        self.social.friend_apply_list.assert_not_called()
+
+    def test_failed_partial_and_unchanged_list_are_not_confirmation(self):
+        failed = ApiResult(False, 503, "false", data=False)
+        result, status = self.run_decision(failed)
+        self.assertEqual(status, 503)
+        self.social.reject_friend.assert_not_called()
+        for after in (failed, ApiResult(True, 200, "OK", data="OK"), [self.incoming], [{}],
+                      [dict(self.incoming, agree="1")], [dict(self.incoming, id="new")]):
+            result, status = self.run_decision([self.incoming], after)
+            self.assertEqual(status, 409)
+            self.assertFalse(result["verified"])
+        self.social.reject_friend.return_value = ApiResult(False, 500, "failed")
+        self.assertFalse(self.run_decision([self.incoming], [])[0]["ok"])
+
+    def test_page_boundaries_and_explicit_rejections(self):
+        for after in ([dict(self.incoming, status="rejected")],
+                      ApiResult(False, 200, "false", data=False)):
+            result, _ = self.run_decision([self.incoming], after)
+            self.assertTrue(result["verified"])
+        result, _ = self.run_decision([self.incoming], [], [self.incoming], page="6")
+        self.assertFalse(result["ok"])
+        self.assertEqual([c.args[0] for c in self.social.friend_apply_list.call_args_list[-3:]],
+                         ["6", "6", "5"])
+        self.social.reject_friend.return_value = ApiResult(False, 200, "", kind="empty")
+        self.assertTrue(self.run_decision([self.incoming], [])[0]["ok"])
+
+    def test_transport_timeouts_never_resubmit_a_decision(self):
+        with self.assertLogs(BFF.LOGGER, level="WARNING"):
+            self.assertEqual(self.run_decision(TimeoutError())[1], 503)
+            self.social.reject_friend.assert_not_called()
+            self.social.reject_friend.side_effect = TimeoutError()
+            result, _ = self.run_decision([self.incoming], [])
+            self.assertFalse(result["verified"])
+            self.social.reject_friend.assert_called_once_with("9")
+            result, _ = self.run_decision([self.incoming], [dict(self.incoming, status="rejected")])
+            self.assertTrue(result["verified"])
+            self.assertEqual(self.social.reject_friend.call_count, 2)
+
+    def test_disappearance_cannot_authorize_a_conversation(self):
+        result, code = self.run_decision([self.incoming], [], reject=False)
+        self.assertFalse(result["ok"])
+        self.assertEqual(code, 409)
+        self.social.agree_friend.assert_called_once_with("9")
+        self.social.reject_friend.assert_not_called()
 
 
 class FriendRequestBffContractTests(unittest.TestCase):
@@ -159,6 +284,57 @@ class FriendRequestPersistenceContractTests(unittest.TestCase):
             relationship_map["/api/social/add-friend"],
             ("friend_request", "active"),
         )
+
+    def test_rejection_only_resolves_the_exact_incoming_request_and_survives_late_snapshots(self):
+        owner = uuid.uuid4()
+        account = SimpleNamespace(id=uuid.uuid4(), upstream_uid="42")
+        db, events, relations = Mock(), Mock(), Mock()
+        db.scalar.return_value = None
+        events.insert_idempotent.return_value = SimpleNamespace(id=uuid.uuid4())
+        relations.upsert.side_effect = lambda **kw: SimpleNamespace(id=uuid.uuid4(), **kw)
+        decision = {
+            "path": "/api/social/reject-friend", "status": 200,
+            "request": {"uid": "9", "apply_id": "req-1"},
+            "response": {"ok": True, "verified": True, "application_status": "rejected"},
+        }
+        snapshot = dict(id="9", apply_id="req-1", direction="incoming", status="pending")
+
+        @contextmanager
+        def scope():
+            yield db
+
+        def ingest(*items):
+            return ingest_social_snapshot(
+                str(owner), str(account.id), "/api/social/friend-apply", {}, {"items": list(items)}
+            )
+
+        with (
+            patch("bbw_web.jobs.session_scope", new=scope),
+            patch("bbw_web.jobs._load_owner_binding", return_value=(SimpleNamespace(id=owner), account)),
+            patch("bbw_web.jobs.ActivityEventRepository", return_value=events),
+            patch("bbw_web.jobs.RelationshipRepository", return_value=relations),
+        ):
+            record_product_events_batch(str(owner), [
+                dict(decision, response={"ok": False}),
+                dict(decision, response={"ok": True, "verified": False}),
+                dict(decision, status=409),
+                decision,
+            ])
+            relations.upsert.assert_called_once()
+            change = relations.upsert.call_args.kwargs
+            self.assertEqual(change["kind"], "friend_request")
+            self.assertEqual(change["status"], "inactive")
+            self.assertEqual(change["subject_upstream_uid"], "9")
+            self.assertEqual(change["extra_data"]["resolved_apply_id"], "req-1")
+            db.scalar.return_value = SimpleNamespace(**change)
+            late = ingest(
+                snapshot, dict(snapshot, apply_id="req-2", status="rejected"),
+                dict(snapshot, apply_id="req-3", direction="outgoing"),
+            )
+            self.assertEqual((late["relationships"], late["events"]), (0, 0))
+            relations.upsert.assert_called_once()
+            self.assertEqual(ingest(dict(snapshot, apply_id="req-4"))["relationships"], 1)
+            self.assertEqual(relations.upsert.call_args.kwargs["status"], "active")
 
     def test_product_event_batch_reuses_owner_binding_and_transaction(self) -> None:
         owner_id = uuid.uuid4()

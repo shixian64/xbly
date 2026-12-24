@@ -15,6 +15,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Iterable, Mapping, Optional
+from zoneinfo import ZoneInfo
 
 from redis import Redis
 from rq import Queue, Retry
@@ -29,6 +30,7 @@ from bbw_prod.db import session_scope
 from bbw_prod.models import (
     Conversation,
     ExternalAccount,
+    Message,
     Relationship,
     SyncCursor,
     User,
@@ -3111,6 +3113,49 @@ return 1
                     type(exc).__name__,
                 )
         return result
+
+    @staticmethod
+    def sent_messages_today(identity: UserIdentity) -> int:
+        """Supplement the daily task UI without reading bodies or awarding credits.
+
+        The list, live delivery and send acknowledgement can report the same
+        message. Count its provider identity only once for this owner and peer.
+        """
+        now = utcnow().astimezone(ZoneInfo("Asia/Shanghai"))
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        uid = str(identity.upstream_uid or "").strip()
+        if not uid:
+            return 0
+        message_id = func.coalesce(
+            func.nullif(Message.extra_data["canonical_message_id"].astext, ""),
+            func.nullif(Message.extra_data["raw_upstream_message_id"].astext, ""),
+            Message.upstream_message_id,
+        )
+        sent = (
+            select(Message.recipient_upstream_uid, message_id.label("message_id"))
+            .where(
+                Message.owner_user_id == identity.user_id,
+                Message.sender_upstream_uid == uid,
+                Message.recipient_upstream_uid.not_in(("", "0", "1", uid)),
+                Message.occurred_at >= start,
+                Message.occurred_at <= now,
+                Message.direction == "outgoing",
+                # Web-to-Web sends are durable before their optional TIM mirror;
+                # the mirror and JD history share the same canonical id.
+                Message.provider.in_(("web-local", "tim")),
+                Message.status.in_(("sent", "delivered", "read", "unread")),
+                Message.message_type.in_(("text", "image", "audio", "video", "file", "face", "sticker", "flash")),
+                func.lower(func.coalesce(Message.extra_data["revoked"].astext, "false")).not_in(("true", "1")),
+                message_id != "",
+                ~message_id.like("local-%"),
+                ~message_id.like("pending-%"),
+                ~message_id.like("legacy-web-%"),
+            )
+            .distinct()
+            .subquery()
+        )
+        with session_scope() as db:
+            return int(db.scalar(select(func.count()).select_from(sent)) or 0)
 
     @staticmethod
     def can_message_peer(identity: UserIdentity, peer: Any) -> bool:

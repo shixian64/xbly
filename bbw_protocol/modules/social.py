@@ -80,6 +80,16 @@ class SocialAPI:
     def agree_friend(self, id_: str) -> ApiResult:
         return self.c.call("agreefriend0", id=id_)
 
+    def reject_friend(self, applicant_uid: str) -> ApiResult:
+        """Remove the incoming request, never the friendship (Deletefriend0).
+
+        The v162 single-argument deleteFriendNumber action addresses the
+        recipient and applicant, not the application row id used by the UI.
+        """
+        return self.c.call(
+            "DeleteFriendsapply", myid=self.c.session.uid, yourid=applicant_uid
+        )
+
     def add_friend(self, target_uid: str, leave_word: str = "") -> ApiResult:
         """Send the standard v154 profile-page friend request.
 

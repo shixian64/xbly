@@ -1621,6 +1621,7 @@ class SocialBffRoutingTests(unittest.TestCase):
             "id": "apply-1",
             "uid": "42",
             "yourid": "9",
+            "agree": "0",
             "yournickname": "申请人",
         }
 
@@ -2253,7 +2254,7 @@ class SocialBffRoutingTests(unittest.TestCase):
     def test_agree_friend_uses_applicant_uid_and_verifies_friend_state(self) -> None:
         calls, response = self._run_agree_post({"uid": "9", "apply_id": "apply-1"})
 
-        self.assertEqual(calls[:2], [("agree", "9"), ("friends", None)])
+        self.assertEqual(calls, [("friend_apply", "1"), ("agree", "9"), ("friends", None)])
         self.assertTrue(response[1]["ok"])
         self.assertTrue(response[1]["verified"])
         self.assertEqual(response[1]["application_status"], "accepted")
@@ -4330,7 +4331,7 @@ class SocialFrontendContractTests(unittest.TestCase):
         self.assertIn("date.getMinutes()", formatter)
         self.assertIn('visitType === "seen_by_me" ? "访问时间" : "来访时间"', visitor_card)
         self.assertIn("user.custom_time", visitor_card)
-        self.assertIn("(item) => visitorCard(item, type)", visitor_panel)
+        self.assertIn("wrapFilterRow(item, visitorCard(item, type))", visitor_panel)
 
     def test_boot_retries_transient_session_restore_failures_before_showing_login(self) -> None:
         root = Path(__file__).resolve().parents[1]
@@ -5507,7 +5508,10 @@ if (avatarFailureSource(displayed) !== avatarFailureSource(oldAvatar)) {
         self.assertIn('avatar.appendChild(image)', app_js)
         self.assertIn('readConversationPeers: new Map()', app_js)
         self.assertIn('refreshList: false', app_js)
-        self.assertIn('data-action="agree-friend" data-id=', app_js)
+        self.assertIn('data-action="agree-friend" ${target}', app_js)
+        self.assertIn('data-action="reject-friend" ${target}', app_js)
+        self.assertIn('id="friend-decision-dialog"', index_html)
+        self.assertIn('data.verified !== true', app_js)
         self.assertIn("function appendFriendApplicationItems(container, items)", app_js)
         self.assertNotIn("function friendApplicationHtml(data)", app_js)
         self.assertIn('data-action="friend-apply-load-more"', app_js)
@@ -6014,8 +6018,8 @@ if (merged.profile_resolved !== false) throw new Error("partial merged profile m
         self.assertIn('"successUserList"', app_js)
         self.assertIn('Object.prototype.hasOwnProperty.call(item || {}, "statusType")', app_js)
         self.assertIn("statusType === 2 || statusType === 3", app_js)
-        self.assertIn('element.dataset.presenceUnknownVisible !== "true"', app_js)
-        self.assertIn('"presence-compact", true', app_js)
+        self.assertIn('presence.status === "hidden" || presence.status === "unknown"', app_js)
+        self.assertIn('role="img" data-presence-uid=', app_js)
         self.assertIn('const resolvedUids = rememberPeerPresence(rows, "tim")', app_js)
         self.assertIn("MESSAGE_READ_BY_PEER", app_js)
         self.assertIn("USER_STATUS_UPDATED", app_js)
@@ -6046,11 +6050,11 @@ if (merged.profile_resolved !== false) throw new Error("partial merged profile m
         chat_pane = app_js.split("function chatPaneHtml", 1)[1].split(
             "function renderConversationList", 1
         )[0]
-        self.assertIn('<div class="card-actions">${actionHint}${presence}${actions.join("")}</div>', user_card)
-        self.assertIn('presenceBadgeHtml(id, user, "", true)', user_card)
-        self.assertIn('"presence-compact",\n    true', chat_pane)
-        self.assertNotIn('<strong>${esc(name)}</strong>${presence}', user_card)
-        self.assertIn(".card-actions > .presence-badge", app_css)
+        self.assertIn('<strong>${esc(name)}</strong>${presence}', user_card)
+        self.assertIn('presenceBadgeHtml(id, user)', user_card)
+        self.assertIn('</h2>${presenceBadgeHtml(', chat_pane)
+        self.assertNotIn('${actionHint}${presence}', user_card)
+        self.assertIn(".presence-badge:is(.presence-online, .presence-away)", app_css)
 
     def test_presence_tab_lease_uses_the_authenticated_account_until_cleanup(self) -> None:
         root = Path(__file__).resolve().parents[1]
@@ -6141,9 +6145,14 @@ function assert(condition, message) {
   assert(presenceFromEntity({ is_online: "false" }).status === "offline", "string false became online");
   assert(presenceFromRow({ uid: "5", is_online: "0" }).status === "offline", "row string zero became online");
   assert(presenceFromRow({ uid: "6", is_online: "false" }).status === "offline", "row string false became online");
-  const unknownBadge = presenceBadgeHtml("4", {}, "presence-compact", true);
-  assert(unknownBadge.includes("状态未知"), "visible unknown badge lost its label");
-  assert(unknownBadge.includes('data-presence-unknown-visible="true"'), "unknown badge was not marked visible");
+  const unknownBadge = presenceBadgeHtml("4", {});
+  assert(unknownBadge.includes("hidden"), "unknown presence should be invisible");
+  const offline = presenceBadgeHtml("7", {online: "0"});
+  assert(offline.includes("presence-offline") && offline.includes('aria-label="在线状态：离线"'), "offline dot lacks an accessible label");
+  assert(!offline.includes(">离线<"), "visible text should not repeat the dot");
+  const online = presenceBadgeHtml("8", {online: "1"});
+  assert(online.includes("presence-online") && online.includes('title="在线"'), "online dot lacks a tooltip");
+  assert(!presenceBadgeHtml("9", {online: "1", hide_online: true}), "a concealed status must not leave a dot");
 
   handlePeerPresenceEvent({ data: { successUserList: [{ userID: "4", statusType: 0 }] } });
   assert(S.presenceByUid.get("4").updatedAt === 0, "unknown event did not expire cache immediately");
@@ -6686,7 +6695,9 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertIn('name: "内置表情"', app_js)
         self.assertIn('data-action="insert-chat-tui-emoji"', app_js)
         self.assertIn('emoji?.url', app_js)
-        self.assertIn('内置表情与收藏表情', app_js)
+        self.assertIn('data-panel="sticker">表情包</button>', app_js)
+        self.assertNotIn('选择要发送的内容', app_js)
+        self.assertNotIn('会留下访客记录', app_js)
         self.assertNotIn('data-panel="emoji"', app_js)
         self.assertNotIn('const CHAT_TEXT_EMOTICONS', app_js)
         self.assertIn('first.groupName ||', app_js)

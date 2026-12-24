@@ -338,6 +338,7 @@ h3 {
 .admin-button-primary {
   background: var(--action-fill);
   color: var(--action-ink);
+  border-color: var(--action-border);
 }
 
 .admin-button-primary:hover:not(:disabled) {
@@ -351,8 +352,8 @@ h3 {
 }
 
 .admin-button-secondary:hover:not(:disabled) {
-  border-color: #8fa0b5;
-  background: var(--admin-surface-muted);
+  border-color: var(--action-border);
+  background: var(--control-hover);
 }
 
 .admin-button-danger {
@@ -1079,6 +1080,7 @@ h3 {
 
   .admin-button {
     width: 100%;
+    box-shadow: var(--control-shadow);
   }
 
   .admin-table-actions .admin-button,
@@ -1667,14 +1669,14 @@ h3 {
 }
 
 .admin-button-quiet {
-  border-color: transparent;
-  background: transparent;
-  color: var(--admin-muted);
+  border-color: var(--control-border);
+  background: var(--control-fill);
+  color: var(--control-ink);
 }
 
 .admin-button-quiet:hover:not(:disabled) {
-  border-color: var(--admin-border);
-  background: var(--admin-surface-muted);
+  border-color: var(--action-border);
+  background: var(--control-hover);
   color: var(--admin-text);
 }
 
@@ -1788,13 +1790,13 @@ h3 {
 
 .admin-tabs button {
   border-color: var(--admin-border);
-  background: rgba(255, 255, 255, 0.72);
+  background: var(--admin-surface);
   padding: 0.58rem 0.72rem;
 }
 
 .admin-tabs button[aria-current="page"] {
   border-color: #c4d9ea;
-  background: #ffffff;
+  background: var(--admin-primary-soft);
   box-shadow: 0 4px 12px rgba(35, 53, 86, 0.06);
 }
 
@@ -1907,14 +1909,39 @@ h3 {
 }
 
 .admin-detail-section > summary {
-  color: var(--admin-primary-dark);
-  font-size: 0.82rem;
-  font-weight: 750;
+  color: var(--control-ink);
+  font-size: 0.875rem;
+  font-weight: 600;
   cursor: pointer;
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  justify-content: space-between;
+  list-style: none;
+  gap: 0.5rem;
+}
+
+.admin-detail-section > summary::-webkit-details-marker {
+  display: none;
+}
+
+.admin-detail-section > summary::after {
+  content: "展开";
+  border-radius: 8px;
+  border: 1px solid var(--control-border);
+  background: var(--admin-surface);
+  padding: 0.375rem 0.75rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.admin-detail-section[open] > summary::after {
+  content: "收起";
 }
 
 .admin-detail-advanced {
-  margin-top: 0.75rem;
+  margin-top: 0.5rem;
+  padding-bottom: 0.5rem;
 }
 
 .admin-permission-section .admin-feature-panel:first-of-type,
@@ -2441,13 +2468,14 @@ h3 {
 }
 
 .admin-button-secondary {
-  border-color: var(--admin-border);
+  border-color: var(--control-border);
   background: var(--admin-surface);
+  color: var(--control-ink);
 }
 
 .admin-button-danger {
-  border-color: #e4c5ca;
-  background: #fffafa;
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
 }
 
 .admin-field label,
@@ -2955,16 +2983,17 @@ h3 {
 }
 
 .admin-tabs button {
-  border: 0;
+  border: 1px solid var(--control-border);
   border-radius: 7px;
-  background: transparent;
+  background: var(--admin-surface);
   padding: 0.48rem 0.68rem;
   font-size: 0.78rem;
+  color: var(--control-ink);
 }
 
 .admin-tabs button[aria-current="page"] {
-  border: 0;
-  background: var(--admin-primary-soft);
+  border: 1px solid var(--action-border);
+  background: var(--control-hover);
   box-shadow: none;
 }
 
@@ -3497,9 +3526,6 @@ body {
 
 #admin-user-login-open {
   width: auto;
-  color: var(--admin-muted);
-  border-color: transparent;
-  background: transparent;
 }
 
 #admin-user-login-open:hover {
@@ -3585,17 +3611,6 @@ body {
     --content-gutter: clamp(1.15rem, 2.4vw, 2rem);
     padding-top: 1rem;
   }
-}
-
-.admin-button-quiet {
-  border-color: transparent;
-  background: transparent;
-  color: var(--admin-muted);
-}
-
-.admin-button-quiet:hover:not(:disabled) {
-  background: var(--admin-surface-soft);
-  color: var(--admin-text);
 }
 
 /* 页面标题与更新时间紧凑对齐 */
@@ -3988,7 +4003,7 @@ body {
   border: 1px solid var(--admin-border);
   border-radius: 9px;
   background: var(--admin-surface-muted);
-  padding: 0.68rem 0.95rem;
+  padding: 0.375rem 0.95rem;
 }
 
 .admin-detail-section.admin-account-action-section {

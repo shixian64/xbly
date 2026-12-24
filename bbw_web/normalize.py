@@ -762,9 +762,7 @@ def normalize_social_users(data: Any, current_uid: str = "") -> List[Dict[str, A
 def _friend_application_status(agree: Any, state: Any = "") -> str:
     raw_agree = str(agree or "").strip().lower()
     raw_state = str(state or "").strip().lower()
-    if raw_agree in {
-        "1",
-        "true",
+    if raw_agree in {"1", "true"} or {raw_agree, raw_state} & {
         "accepted",
         "agreed",
         "已同意",
@@ -780,10 +778,17 @@ def _friend_application_status(agree: Any, state: Any = "") -> str:
         return "cancelled"
     if any(value in combined for value in ("expired", "invalid", "已失效", "已过期")):
         return "expired"
-    return "pending"
+    values = {raw_agree, raw_state} - {""}
+    if values and values <= {
+        "0", "false", "pending", "waiting", "待同意", "待处理", "未同意", "等待确认",
+    }:
+        return "pending"
+    return "unknown"
 
 
 def _friend_application_status_label(status: str, direction: str) -> str:
+    if status == "unknown":
+        return "状态待确认"
     if status == "accepted":
         return "已成为好友"
     if status == "rejected":
@@ -836,6 +841,13 @@ def normalize_friend_application(item: Any, current_uid: str = "") -> Optional[D
     legacy_friend_id = str(
         _first(d, ["friendid", "friendId", "friendsid", "youid", "fromid", "from_id"], "")
     ).strip()
+
+    # Some legacy lists use uid/yourid rather than myid/yourid. Do not
+    # infer an addressee from the logged-in user alone.
+    if not recipient_id and applicant_id and legacy_uid and (
+        not legacy_friend_id or legacy_friend_id == applicant_id
+    ):
+        recipient_id = legacy_uid
 
     direction = "unknown"
     peer_id = ""
@@ -984,9 +996,14 @@ def normalize_friend_application(item: Any, current_uid: str = "") -> Optional[D
     agree = str(_first(d, ["agree", "accepted", "is_agree", "apply_status"], ""))
     state = str(_first(d, ["state", "status", "request_state"], ""))
     status = _friend_application_status(agree, state)
-    request_status_known = any(
-        str(value or "").strip().lower() not in {"", "none", "null", "undefined"}
-        for value in (agree, state)
+    request_status_known = status != "unknown"
+    # Never offer a mutation on an inferred direction, a missing request id
+    # or a row that belongs to a different recipient.
+    actionable = bool(
+        apply_id.strip() and direction == "incoming" and status == "pending"
+        and current and to_uid == current and from_uid == peer_id != current
+        and (not recipient_id or recipient_id == current)
+        and (not applicant_id or applicant_id == peer_id)
     )
     leave_words = str(
         _first(
@@ -1013,7 +1030,7 @@ def normalize_friend_application(item: Any, current_uid: str = "") -> Optional[D
             )
             if part
         ),
-        "apply_id": apply_id or peer_id,
+        "apply_id": apply_id.strip() or peer_id,
         "request_status": status,
         "request_status_known": request_status_known,
         "is_pending": status == "pending",
@@ -1025,7 +1042,8 @@ def normalize_friend_application(item: Any, current_uid: str = "") -> Optional[D
         }.get(direction, "申请方向待确认"),
         "status": status,
         "status_label": _friend_application_status_label(status, direction),
-        "can_accept": direction == "incoming" and status == "pending",
+        "can_accept": actionable,
+        "can_reject": actionable,
         "is_friend": status == "accepted",
         "from_uid": from_uid,
         "to_uid": to_uid,
@@ -2392,18 +2410,43 @@ def normalize_gifts(data: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def _daily_chat_messages(title: str, period: str) -> bool:
+    """Only a daily count of sent messages, not people, replies or calls."""
+    name = re.sub(r"\s+", "", title)
+    name = re.sub(r"(?:和|与|跟)(?:他人|别人|对方)", "", name)
+    if period and period not in {"每日任务", "每日", "日任务", "daily", "day"}:
+        return False
+    if re.search(r"每周|本周|每月|人|好友|用户|不同|群聊|语音|视频|通话|回复|收到|接收|互发|互动|双方|连续|轮|分钟", name):
+        return False
+    return bool(
+        re.search(r"聊天(?:消息)?(?:达到|满|累计)?[0-9]*(?:句|条)", name)
+        or re.search(r"(?:发送|发出)[0-9]*条?(?:聊天|私聊|文字|文本)?(?:消息|私信)", name)
+        or name in {"每日聊天", "聊天任务", "每日聊天任务", "聊天"}
+    )
+
+
 def normalize_task(item: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(item, dict):
         return None
-    tid = str(_first(item, ["id", "task_id", "taskId", "activity_id"], ""))
+    tid = str(_first(item, ["id", "task_id", "taskId", "activity_id"], "")).strip()
     title = str(
         _first(item, ["title", "name", "activity_name", "task_name", "content"], "任务")
     )
-    raw_progress = _num(_first(item, ["progress", "now", "current", "finish"]), -1)
+    period = str(_first(item, ["period", "task_type", "type"], "")).strip().lower()
+    chat_task = _daily_chat_messages(title, period)
+    value = _first(item, ["progress", "now", "current", "finish"])
+    raw_progress = _num(value, -1)
+    total = _num(_first(item, ["num", "total", "target", "need", "max"], 0))
+    # A formatted count is still a count. Never parse percentages, a
+    # conflicting denominator or an arbitrary digit from a task title.
+    if chat_task and raw_progress < 0:
+        match = re.fullmatch(r"\s*([0-9]{1,9})\s*(?:条|句)?(?:\s*[/／]\s*([0-9]{1,9})(?:条|句)?)?\s*", str(value))
+        if match and (not match[2] or not total or int(match[2]) == total):
+            raw_progress = int(match[1])
+            total = total or int(match[2] or 0)
     # Missing or unreadable progress is not evidence of a new task at zero.
     progress_known = raw_progress >= 0
     progress = max(0, raw_progress)
-    total = _num(_first(item, ["num", "total", "target", "need", "max"], 0))
     available = str(_first(item, ["available", "status", "state", "receive"], ""))
     av_l = available.strip().lower()
     # A task may still carry yesterday's progress or a stale reward label after
@@ -2421,14 +2464,13 @@ def normalize_task(item: Any) -> Optional[Dict[str, Any]]:
             break
     # Match explicit English states, not substrings of "unclaimed" or "unavailable".
     is_claimed = _bool(item.get("is_claimed")) or any(
-        state in {"claimed", "received"} or any(text in state for text in ("已领", "完成领取", "领取成功"))
+        state in {"claimed", "received", "完成领取", "领取成功", "奖励领取成功"}
+        or state.startswith(("已领", "奖励已领", "今日已领", "今天已领", "已完成领取"))
         for state in states
     )
-    explicitly_blocked = av_l == "unavailable" or any(
-        x in av_l for x in ("不可领取", "不能领取", "无法领取", "未完成")
-    )
-    explicitly_ready = not explicitly_blocked and (
-        av_l in {"available", "ready"} or any(x in av_l for x in ("可领取", "待领取", "未领取", "领取奖励"))
+    explicitly_ready = any(
+        state in {"available", "ready", "claimable", "completed", "可领取", "待领取", "领取奖励", "已完成", "已完成，待领取"}
+        for state in states
     )
     completed = total > 0 and progress >= total
     can_receive = not is_claimed and not inactive_label and (completed or explicitly_ready)
@@ -2441,7 +2483,9 @@ def normalize_task(item: Any) -> Optional[Dict[str, Any]]:
         # “不可领取/未完成”的旧状态，不能让它覆盖已经完成的进度。
         status_text = "可领取"
     else:
-        status_text = {"unavailable": "未完成", "unclaimed": "进行中"}.get(av_l, available or "进行中")
+        status_text = "进行中" if av_l in {
+            "", "0", "1", "unavailable", "unclaimed", "pending", "未领取", "不可领取", "未完成"
+        } else available
     reward = str(_first(item, ["reward", "prize", "gift", "card"], "")).strip()
     if not reward:
         raw_content = str(item.get("content") or "").strip()
@@ -2453,6 +2497,7 @@ def normalize_task(item: Any) -> Optional[Dict[str, Any]]:
         "progress": progress,
         "total": total,
         "progress_known": progress_known,
+        "is_chat_task": chat_task,
         "progress_text": (f"{progress}/{total}" if total else str(progress)) if progress_known else "进度未知",
         "status_text": status_text,
         "is_claimed": is_claimed,

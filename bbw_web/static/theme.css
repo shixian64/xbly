@@ -22,6 +22,15 @@
   --action-fill: #a9dfff;
   --action-hover: #91d5ff;
   --action-ink: #344550;
+
+  /* Action edges are deliberately stronger than content dividers. */
+  --control-fill: #f2f9ff;
+  --control-ink: #375a70;
+  --control-border: #bdd5e5;
+  --control-hover: #dff1ff;
+  --action-border: #85caf4;
+  --danger-border: #efbdc4;
+  --control-shadow: 0 1px 2px rgba(55, 93, 119, 0.06);
   --bubble-own: #e3f4ff;
   --bubble-text: #38434c;
 
@@ -45,4 +54,23 @@ textarea::placeholder {
 /* Native dialogs otherwise fall back to the system's black CanvasText. */
 dialog {
   color: var(--text);
+}
+
+/* Tap feedback must not depend on hover, including touch laptops. */
+:where(button, summary, label.btn) {
+  touch-action: manipulation;
+}
+
+:where(button:enabled, summary, label.btn):active {
+  filter: brightness(0.95);
+}
+
+@media (forced-colors: active) {
+  :is(button, summary, label.btn):focus-visible {
+    outline: 2px solid Highlight;
+  }
+
+  :is(.btn, .utility-btn, .admin-button, [role="tab"]) {
+    border: 1px solid ButtonText;
+  }
 }

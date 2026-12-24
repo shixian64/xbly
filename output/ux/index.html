@@ -22,7 +22,7 @@
       position: sticky; top: 0; z-index: 1; border-block: 1px solid #e6edf2;
       background: #fff;
     }
-    nav div { display:flex; align-items:center; gap: clamp(12px,3vw,42px); }
+    nav div { display:flex; align-items:center; gap: clamp(12px,3vw,42px); overflow-x:auto; white-space:nowrap; }
     a { color: #35749b; text-underline-offset: 4px; }
     nav a { color: #445867; text-decoration: none; padding-block: 13px; font-weight: 600; }
     nav a:hover { color: #35749b; text-decoration: underline; text-decoration-color: #6abcf3; }
@@ -70,7 +70,7 @@
     <p>瓷白底、浅天蓝按钮、淡蓝气泡。以下为手机和电脑界面的本地截图，使用模拟数据。点击可看原图，手机上可左右滑动浏览同组页面。</p>
   </header>
   <nav aria-label="切换预览板块"><div>
-    <a href="#messages">消息</a><a href="#people">身边</a><a href="#community">社区</a>
+    <a href="#messages">消息</a><a href="#people">身边</a><a href="#relationships">关系</a><a href="#community">社区</a>
     <a href="#account">我的</a><a href="#admin">管理端</a>
   </div></nav>
   <main>
@@ -90,15 +90,15 @@
       <div class="block phones">
         <figure>
           <a href="mobile-messages.png" aria-label="查看最近会话原图"><img loading="lazy" width="780" height="1688" src="mobile-messages.png" alt="最近会话界面"></a>
-          <figcaption><strong>最近会话</strong>通讯录、管理和未读筛选都在列表上方。</figcaption>
+          <figcaption><strong>最近会话</strong>亮点表示在线，空心暗点表示离线。未知或隐藏时不显示。</figcaption>
         </figure>
         <figure>
           <a href="mobile-search.png" aria-label="查看查找记录原图"><img loading="lazy" width="780" height="1688" src="mobile-search.png" alt="查找记录界面"></a>
           <figcaption><strong>查找记录</strong>支持关键词、消息类型和日期。</figcaption>
         </figure>
         <figure>
-          <a href="mobile-more.png" aria-label="查看更多功能原图"><img loading="lazy" width="780" height="1688" src="mobile-more.png" alt="更多功能界面"></a>
-          <figcaption><strong>更多功能</strong>没有文字时可选附件或点按录制。</figcaption>
+          <a href="mobile-more.png" aria-label="查看发送面板原图"><img loading="lazy" width="780" height="1688" src="mobile-more.png" alt="发送面板界面"></a>
+          <figcaption><strong>发送面板</strong>每个选项只显示名称，支持录音时六项分两排。</figcaption>
         </figure>
         <figure>
           <a href="mobile-voice.png" aria-label="查看语音试听原图"><img loading="lazy" width="780" height="1688" src="mobile-voice.png" alt="语音试听界面"></a>
@@ -107,7 +107,7 @@
       </div>
     </section>
     <section id="people">
-      <h2>身边与关系</h2>
+      <h2>身边与资料</h2>
       <p>在线、附近和匹配放在一起。浏览名单、查看资料与发起匹配是不同的操作。</p>
       <div class="block phones">
         <figure>
@@ -119,8 +119,8 @@
           <figcaption><strong>匹配</strong>按钮标明免费机会或消耗，再决定是否匹配。</figcaption>
         </figure>
         <figure>
-          <a href="mobile-contacts.png" aria-label="查看通讯录原图"><img loading="lazy" width="780" height="1688" src="mobile-contacts.png" alt="通讯录界面"></a>
-          <figcaption><strong>通讯录</strong>查找好友和按编号查找用户分开。</figcaption>
+          <a href="mobile-detail.png" aria-label="查看聊天详情原图"><img loading="lazy" width="780" height="1688" src="mobile-detail.png" alt="聊天详情界面"></a>
+          <figcaption><strong>聊天详情</strong>只放查看资料和导出聊天记录两个操作。</figcaption>
         </figure>
         <figure>
           <a href="mobile-profile.png" aria-label="查看用户资料原图"><img loading="lazy" width="780" height="1688" src="mobile-profile.png" alt="用户资料界面"></a>
@@ -131,6 +131,38 @@
         <figure>
           <a href="desktop-nearby.png" aria-label="查看电脑名单原图"><img loading="lazy" width="2049" height="1260" src="desktop-nearby.png" alt="电脑名单界面"></a>
           <figcaption><strong>电脑名单</strong>统一人物信息与操作的位置，不生成文字头像。</figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="relationships">
+      <h2>关系中心</h2>
+      <p>先看人和申请。按编号找人、举报和刷新不再占用列表空间。</p>
+      <div class="block phones">
+        <figure>
+          <a href="mobile-requests.png" aria-label="查看好友申请原图"><img loading="lazy" width="780" height="1688" src="mobile-requests.png" alt="好友申请界面"></a>
+          <figcaption><strong>好友申请</strong>收到和发出分开，待处理的申请在前。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-visitors.png" aria-label="查看访客原图"><img loading="lazy" width="780" height="1688" src="mobile-visitors.png" alt="访客界面"></a>
+          <figcaption><strong>访客</strong>直接查看访客，保留访问方向和时间。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-contacts.png" aria-label="查看通讯录原图"><img loading="lazy" width="780" height="1688" src="mobile-contacts.png" alt="通讯录界面"></a>
+          <figcaption><strong>通讯录</strong>查找好友和按编号查找用户分开。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-lookup.png" aria-label="查看按编号找人原图"><img loading="lazy" width="780" height="1688" src="mobile-lookup.png" alt="按编号找人界面"></a>
+          <figcaption><strong>按编号找人</strong>打开工具再输入编号，关闭后回到原列表。</figcaption>
+        </figure>
+      </div>
+      <div class="block pair">
+        <figure>
+          <a href="desktop-requests.png" aria-label="查看电脑好友申请原图"><img loading="lazy" width="2049" height="1260" src="desktop-requests.png" alt="电脑好友申请界面"></a>
+          <figcaption><strong>电脑好友申请</strong>申请留言靠左，资料、拒绝和同意在右侧对齐。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-decline.png" aria-label="查看拒绝确认原图"><img loading="lazy" width="780" height="1688" src="mobile-decline.png" alt="拒绝确认界面"></a>
+          <figcaption><strong>拒绝确认</strong>先确认对方昵称与编号，可取消或返回。</figcaption>
         </figure>
       </div>
     </section>
@@ -182,7 +214,7 @@
       <div class="block trio">
         <figure>
           <a href="mobile-tasks.png" aria-label="查看任务奖励原图"><img loading="lazy" width="780" height="1688" src="mobile-tasks.png" alt="任务奖励界面"></a>
-          <figcaption><strong>任务奖励</strong>查看动态只是打开社区，领取由本人确认。</figcaption>
+          <figcaption><strong>任务奖励</strong>发送条数与任务进度不一致时，两组数字分开显示。</figcaption>
         </figure>
         <figure>
           <a href="mobile-wallet.png" aria-label="查看我的钱包原图"><img loading="lazy" width="780" height="1688" src="mobile-wallet.png" alt="我的钱包界面"></a>
@@ -197,10 +229,14 @@
     <section id="admin">
       <h2>管理工作台</h2>
       <p>浏览任务进度同步默认关闭。仅管理员可以为指定用户开启；有未完成的任务时，复用实际浏览核对进度。</p>
-      <div class="block wide">
+      <div class="block pair">
         <figure>
           <a href="desktop-admin-permissions.png" aria-label="查看账号授权原图"><img loading="lazy" width="2049" height="1260" src="desktop-admin-permissions.png" alt="账号授权界面"></a>
           <figcaption><strong>账号授权</strong>用户管理 → 查看详情 → 用户概况 → 功能授权。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-admin-permissions.png" aria-label="查看手机授权原图"><img loading="lazy" width="780" height="1688" src="mobile-admin-permissions.png" alt="手机授权界面"></a>
+          <figcaption><strong>手机授权</strong>逐个账号检查开关状态和适用范围。</figcaption>
         </figure>
       </div>
       <div class="block phones">
