@@ -1197,7 +1197,7 @@ class ByokAutonomousAgentSourceContractTests(unittest.TestCase):
         self.assertIn("source.visible !== true", normalized)
         self.assertIn("background_enabled: source.background_enabled === true", normalized)
         self.assertIn('if (!autonomy?.visible) return "";', section)
-        self.assertIn("自动社交 Agent 正在运行", presentation)
+        self.assertIn("自动社交助手正在运行", presentation)
         self.assertIn('? "已自动停机"', presentation)
         self.assertLess(
             presentation.index('? "已自动停机"'),
@@ -1365,7 +1365,7 @@ class ByokAutonomousAgentSourceContractTests(unittest.TestCase):
             "function aiAgentExecutionActionLabel(action)",
         )
 
-        self.assertIn("formatBottleTime(profile.generated_at)", style)
+        self.assertIn("formatRecordTime(profile.generated_at)", style)
         self.assertNotIn("formatDate(", app)
 
 

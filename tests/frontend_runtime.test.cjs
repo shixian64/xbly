@@ -2718,6 +2718,7 @@ test("discovery nearby UI: human-first tag hierarchy, semantic meta kinds, and c
   const applyButtons = [
     {
       dataset: { action: "add-friend", uid: "7001", pending: "true" },
+      closest: () => null,
       textContent: "申请好友",
       disabled: true,
       classList: {
@@ -2772,7 +2773,7 @@ test("discovery nearby UI: human-first tag hierarchy, semantic meta kinds, and c
     context
   );
 
-  // Nearby card orders distance -> city -> gender -> age -> property -> UID last, with semantic data-meta-kind
+  // Nearby card prioritizes distance and city. The ID belongs in the profile, not in this summary.
   const nearbyCardHtml = context.discoveryUserCard(
     {
       uid: "7001",
@@ -2796,7 +2797,8 @@ test("discovery nearby UI: human-first tag hierarchy, semantic meta kinds, and c
   const idxAge = nearbyCardHtml.indexOf('data-meta-kind="trait">28 岁<');
   const idxProp = nearbyCardHtml.indexOf('data-meta-kind="trait">双<');
   const idxUid = nearbyCardHtml.indexOf('data-meta-kind="uid">UID 7001<');
-  assert.ok(idxDistance > 0 && idxDistance < idxCity && idxCity < idxGender && idxGender < idxAge && idxAge < idxProp && idxProp < idxUid);
+  assert.ok(idxDistance > 0 && idxDistance < idxCity && idxCity < idxGender && idxGender < idxAge && idxAge < idxProp);
+  assert.equal(idxUid, -1);
   assert.match(nearbyCardHtml, /data-action="add-friend"/);
 
   // Applying friend marks live button locked/disabled without transient pending state, invalidates stale nearby caches, and persists across tabs
@@ -2814,7 +2816,7 @@ test("discovery nearby UI: human-first tag hierarchy, semantic meta kinds, and c
 
   const onlineCardAfterApply = context.discoveryUserCard({ uid: "7001", nickname: "海风旅人" }, "online");
   assert.doesNotMatch(onlineCardAfterApply, /data-action="add-friend"/);
-  assert.match(onlineCardAfterApply, /disabled>已申请<\/button>/);
+  assert.match(onlineCardAfterApply, /class="relationship-label"[^>]*>已申请<\/span>/);
 });
 
 test("discovery nearby UI: active filter highlights, reset action, actionable location state, and deduplicated load-more pagination", async () => {
@@ -2929,13 +2931,14 @@ test("discovery nearby UI: active filter highlights, reset action, actionable lo
   const page1Items = Array.from({ length: 10 }, (_, idx) => ({ uid: String(100 + idx), nickname: `用户${idx}` }));
   const defaultHtml = context.discoveryPanelHtml({ ok: true, items: page1Items, source_count: 10, count: 10 }, "online");
   assert.doesNotMatch(defaultHtml, /nearby-reset-filters/);
-  assert.match(defaultHtml, /全部条件 · 实时活跃用户/);
+  assert.match(defaultHtml, /<details class="discovery-filters">/);
+  assert.doesNotMatch(defaultHtml, /class="filter-summary"/);
   assert.match(defaultHtml, /data-action="nearby-load-more" data-tab="online" data-page="2"/);
 
   // Applying non-default filters highlights active fields, exposes reset button, and empty result provides quick reset
   context.applyDiscoveryFilterValues("online", { gender: "女", property: "不限", age: "25-34" });
   const filteredEmptyHtml = context.discoveryPanelHtml({ ok: true, items: [], source_count: 0, count: 0 }, "online");
-  assert.match(filteredEmptyHtml, /has-active-filters/);
+  assert.match(filteredEmptyHtml, /class="filter-summary"/);
   assert.match(filteredEmptyHtml, /性别 女 · 年龄 25-34/);
   assert.match(filteredEmptyHtml, /重置筛选条件/);
 
@@ -3035,7 +3038,7 @@ test("moments UI: collapsible long content, interactive topics, active visibilit
   });
   assert.doesNotMatch(shortHtml, /data-moment-content-wrap/);
   assert.match(shortHtml, /class="is-active-scope" aria-checked="true" data-action="moment-visibility" data-id="p-short" data-scope="仅好友可见"/);
-  assert.match(shortHtml, /data-action="moment-topic-search" data-topic="周末出游">话题 周末出游<\/span>/);
+  assert.match(shortHtml, /data-action="moment-topic-search" data-topic="周末出游">话题 周末出游<\/button>/);
 
   // Long post (>6 lines) renders collapsed wrapper with 展开全文 button
   const longText = Array.from({ length: 8 }, (_, i) => `第 ${i + 1} 行动态长文内容分享`).join("\n");
@@ -3486,346 +3489,142 @@ test("moment image loading & gallery viewer: progressive skeleton, orientation t
   assert.equal(viewerImg.style.transform, "");
 });
 
-test("discovery nearby UI: custom popover dropdown toggles cleanly, syncs backing select, and triggers filter load", () => {
-  let loadedTab = "";
-  const state = {
-    route: "nearby",
-    nearbyTab: "online",
-    nearbyCustomCityEnabled: false,
-    nearbyFilters: {
-      online: { gender: "不限", property: "不限", age: "不限", city: "" },
-      nearby: { gender: "不限", property: "不限", age: "不限", city: "" },
-    },
-  };
-
-  function makeOption(val, selected) {
-    const classes = new Set(["discovery-select-option", ...(selected ? ["is-selected"] : [])]);
-    const attrs = new Map([["aria-selected", String(selected)]]);
-    return {
-      dataset: { value: val },
-      classList: {
-        contains: (c) => classes.has(c),
-        toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
-      },
-      setAttribute: (k, v) => attrs.set(k, String(v)),
-      getAttribute: (k) => attrs.get(k),
-      focus() {},
-      closest: (sel) => {
-        if (sel === ".discovery-filter-field[data-discovery-select]") return genderField;
-        return null;
-      },
-    };
-  }
-
-  const selectEl = { value: "不限" };
-  const valueEl = { textContent: "不限" };
-  const triggerAttrs = new Map([["aria-expanded", "false"]]);
-  const triggerEl = {
-    setAttribute: (k, v) => triggerAttrs.set(k, String(v)),
-    getAttribute: (k) => triggerAttrs.get(k),
-    focus() {},
-    closest: (sel) => (sel === ".discovery-filter-field[data-discovery-select]" ? genderField : null),
-  };
-  const options = [makeOption("不限", true), makeOption("男", false), makeOption("女", false)];
-  const menuEl = {
-    hidden: true,
-    querySelector: (sel) =>
-      sel === ".discovery-select-option.is-selected"
-        ? options.find((o) => o.classList.contains("is-selected"))
-        : options[0],
-  };
-  const fieldClasses = new Set(["discovery-filter-field"]);
-  const formEl = { dataset: { tab: "online" } };
-  var genderField = {
-    classList: {
-      contains: (c) => fieldClasses.has(c),
-      remove: (c) => fieldClasses.delete(c),
-      toggle: (c, on) => (on ? fieldClasses.add(c) : fieldClasses.delete(c)),
-    },
-    querySelector: (sel) => {
-      if (sel === ".discovery-select-trigger") return triggerEl;
-      if (sel === ".discovery-select-menu") return menuEl;
-      if (sel === "select") return selectEl;
-      if (sel === ".discovery-select-value") return valueEl;
-      return null;
-    },
-    querySelectorAll: (sel) => (sel === ".discovery-select-option" ? options : []),
-    closest: (sel) => {
-      if (sel === ".discovery-filter-field[data-discovery-select]") return genderField;
-      if (sel === "form.discovery-filter-form") return formEl;
-      return null;
-    },
-  };
-
-  const context = {
-    S: state,
-    MATCH_GENDERS: ["不限", "男", "女"],
-    MATCH_PROPERTIES: ["双", "Z", "B"],
-    DISCOVERY_TABS: ["online", "nearby"],
-    DISCOVERY_AGES: ["不限", "18-24", "25-34", "35-44", "45+"],
-    document: {
-      querySelectorAll: (sel) =>
-        sel === ".discovery-filter-field.is-open" && fieldClasses.has("is-open") ? [genderField] : [],
-    },
-    esc: (v) => String(v ?? ""),
-    formValues: () => ({ gender: selectEl.value, property: "不限", age: "不限", city: "" }),
-    toast: () => {},
-  };
-  vm.createContext(context);
-  vm.runInContext(
-    [
-      fn(app, "normalizeDiscoveryTab"),
-      fn(app, "hasActiveDiscoveryFilters"),
-      fn(app, "applyDiscoveryFilterValues"),
-      fn(app, "discoverySelectOptions"),
-      fn(app, "discoveryDropdownFieldHtml"),
-      fn(app, "closeAllDiscoveryDropdowns"),
-      fn(app, "toggleDiscoveryDropdown"),
-      fn(app, "syncDiscoveryDropdownFieldUi"),
-      fn(app, "chooseDiscoveryDropdownOption"),
-      fn(app, "discoveryFilterFormHtml"),
-    ].join("\n"),
-    context
-  );
-  context.loadDiscoveryPanel = async (tab) => {
-    loadedTab = tab;
-  };
-
-  // Rendered HTML includes both backing <select name="gender"> and custom listbox popover menu
-  const formHtml = context.discoveryFilterFormHtml("online", {
-    gender: "不限",
-    property: "不限",
-    age: "不限",
-    city: "",
+test("native discovery filters commit together, preserve other tabs and enforce city permissions", () => {
+  const state = { nearbyTab: "online", nearbyCustomCityEnabled: false, nearbyFilters: {} };
+  const c = vm.createContext({
+    S: state, esc: String, DISCOVERY_TABS: ["online", "nearby"],
+    MATCH_GENDERS: ["不限", "男", "女"], MATCH_PROPERTIES: ["双"], DISCOVERY_AGES: ["不限", "25-34"],
   });
-  assert.match(formHtml, /data-discovery-select="gender"/);
-  assert.match(formHtml, /<select name="gender" tabindex="-1" aria-hidden="true">/);
-  assert.match(formHtml, /class="discovery-select-menu" role="listbox"/);
-
-  // Toggle open -> aria-expanded=true, menu.hidden=false
-  context.toggleDiscoveryDropdown(triggerEl);
-  assert.equal(fieldClasses.has("is-open"), true);
-  assert.equal(triggerEl.getAttribute("aria-expanded"), "true");
-  assert.equal(menuEl.hidden, false);
-
-  // Choosing option "女" updates backing <select>, visible trigger text, active highlight, closes popover, and triggers load
-  context.chooseDiscoveryDropdownOption(options[2]);
-  assert.equal(selectEl.value, "女");
-  assert.equal(valueEl.textContent, "女");
-  assert.equal(fieldClasses.has("is-active"), true);
-  assert.equal(fieldClasses.has("is-open"), false);
-  assert.equal(menuEl.hidden, true);
-  assert.equal(options[2].classList.contains("is-selected"), true);
-  assert.equal(options[0].classList.contains("is-selected"), false);
-  assert.equal(state.nearbyFilters.online.gender, "女");
-  assert.equal(loadedTab, "online");
+  vm.runInContext(app.slice(app.indexOf("function normalizeDiscoveryTab(value)"), app.indexOf("async function pageMessages")), c);
+  const filters = c.applyDiscoveryFilterValues("online", { gender: "女", property: "双", age: "25-34" });
+  const form = c.discoveryFilterFormHtml("online", filters);
+  assert.equal((form.match(/<select name=/g) || []).length, 3);
+  assert.match(form, /<option value="女" selected>/);
+  assert.match(form, /性别 女 · 属性 双 · 年龄 25-34/);
+  assert.match(form, /type="submit" class="btn primary">应用筛选/);
+  assert.doesNotMatch(form, /name="city"|nearby-select-option/);
+  assert.throws(() => c.applyDiscoveryFilterValues("nearby", { city: "上海" }), /管理员授权/);
+  assert.throws(() => c.applyDiscoveryFilterValues("online", { age: "bad" }), /年龄/);
+  state.nearbyCustomCityEnabled = true;
+  const nearby = c.applyDiscoveryFilterValues("nearby", { city: " 上海 " });
+  assert.match(c.discoveryFilterFormHtml("nearby", nearby), /name="city" value="上海"/);
+  assert.equal(c.discoveryFilterState("online").age, "25-34");
+  assert.equal(c.resetDiscoveryFilters("nearby").city, "");
 });
 
-test("moments task assist: profile moments tracking, zero-queue retry recovery, cached visibility re-trigger, and tasks-page direct assist", async () => {
-  const app = fs.readFileSync(path.join(__dirname, "..", "bbw_web", "static", "app.js"), "utf8");
-  const scheduledTimers = [];
-  const apiCalls = [];
-  const toasts = [];
-  let clearedCacheKey = "";
-  let activatedRoute = null;
-
-  const profileCard = {
-    isConnected: true,
-    dataset: { postId: "8801", momentViewVisible: "1", momentViewQueuedEntries: "0" },
-    getBoundingClientRect: () => ({ top: 40, bottom: 260, left: 20, right: 320 }),
-    closest: (sel) => {
-      if (sel === "#profile-moment-feed") return profileFeed;
-      return null;
-    },
-  };
-  const profileDialog = {
-    open: true,
-    classList: { contains: () => true },
-    contains: (node) => node === profileFeed || node === profileCard,
-    querySelectorAll: (sel) =>
-      sel === "#profile-moment-feed"
-        ? [profileFeed]
-        : sel === "[data-post-card][data-post-id]"
-        ? [profileCard]
-        : [],
-  };
-  const profileFeed = {
-    matches: (sel) => String(sel).includes("#profile-moment-feed"),
-    closest: (sel) => (sel === "[hidden]" ? null : sel === "dialog" ? profileDialog : null),
-    querySelectorAll: (sel) => (sel === "[data-post-card][data-post-id]" ? [profileCard] : []),
-  };
-  const rootEl = {
-    matches: () => false,
-    contains: () => false,
-    querySelectorAll: () => [],
-  };
-
-  let viewAttempt = 0;
+function momentViewContext({ enabled = false, task, view } = {}) {
+  const calls = [], messages = [], timers = new Set(), invalidations = [];
   const state = {
-    route: "nearby",
-    momentsTab: "推荐",
-    momentViewObserver: null,
-    momentViewRetryTimers: new Set(),
-    momentViewScanScheduled: false,
-    momentViewTaskAssistState: "idle",
-    momentViewTaskAssistSeq: 0,
-    momentViewTaskAssistRetries: 2,
-    sessionGeneration: 1,
+    route: "moments", momentsTab: "推荐", sessionGeneration: 1,
+    momentViewTaskEnabled: enabled, momentViewPending: null,
+    momentViewedIds: new Set(), momentViewTaskChecks: new Set(),
   };
-
-  const context = {
-    S: state,
-    MOMENT_VIEW_TASK_ASSIST_MAX_RETRIES: 5,
-    URLSearchParams,
-    document: { hidden: false, documentElement: { clientHeight: 800, clientWidth: 400 } },
+  const card = (id, profile = false) => ({
+    isConnected: true, dataset: { postId: id },
+    closest: (selector) => selector === (profile ? "#profile-moment-feed" : "#moment-feed") ? {} : null,
+    contains: (target) => target === "visible",
+    getBoundingClientRect: () => ({ top: 40, bottom: 260, height: 220, left: 20, right: 320 }),
+  });
+  const c = vm.createContext({
+    S: state, MOMENT_VIEW_DWELL_MS: 650, esc: String, console: { info() {} },
+    document: { hidden: false, elementFromPoint: () => "visible" },
     window: { innerHeight: 800, innerWidth: 400 },
-    $: (id) => (id === "profile-dialog" ? profileDialog : null),
-    root: () => rootEl,
-    esc: (v) => String(v ?? ""),
-    itemsOf: (d) => (Array.isArray(d?.items) ? d.items : []),
-    suspendMomentVideos: () => {},
-    clearViewCacheKey: (k) => {
-      clearedCacheKey = k;
+    isCurrentAuthenticatedSession: (generation) => generation === state.sessionGeneration,
+    clearViewCacheKey: (key) => invalidations.push(key), suspendMomentVideos: () => {},
+    toast: (msg) => messages.push(msg),
+    setTimeout: (run) => { timers.add(run); return run; }, clearTimeout: (run) => timers.delete(run),
+    api: async (url, options) => {
+      calls.push([url, options.body && JSON.parse(options.body)]);
+      if (url === "/api/moments/view") return view ? view() : { ok: true, data: { ok: true } };
+      const status = url.includes("task_id=") ? { id: "v", state: "completed" } : await task;
+      return { ok: true, data: { ok: true, moment_view_task: status } };
     },
-    toast: (msg, kind) => {
-      toasts.push({ msg, kind });
-    },
-    go: () => {},
-    activateRoute: async (id, opts) => {
-      activatedRoute = { id, opts };
-    },
-    setTimeout: (cb, ms) => {
-      const token = { cb, ms };
-      scheduledTimers.push(token);
-      return token;
-    },
-    clearTimeout: () => {},
-    console: { info: () => {} },
-    api: async (url, opts = {}) => {
-      apiCalls.push({ url, opts });
-      if (url.startsWith("/api/moments/posts?")) {
-        return { ok: true, data: { ok: true, items: [{ id: "9902" }] } };
-      }
-      if (url === "/api/moments/view") {
-        viewAttempt += 1;
-        const body = JSON.parse(opts.body || "{}");
-        if (viewAttempt === 1) {
-          return {
-            ok: true,
-            data: {
-              ok: true,
-              task_assist: {
-                checked: true,
-                task_found: true,
-                completed: false,
-                retryable: true,
-                progress_delta: 45,
-                state: "partial",
-              },
-            },
-          };
-        }
-        return {
-          ok: true,
-          data: {
-            ok: true,
-            task_assist: {
-              checked: true,
-              task_found: true,
-              completed: true,
-              retryable: false,
-              progress_delta: 55,
-              state: "completed",
-               post_id: body.post_id,
-            },
-          },
-        };
-      }
-      throw new Error(`unexpected url ${url}`);
-    },
-  };
-
-  vm.createContext(context);
-  vm.runInContext(
-    [
-      fn(app, "validMomentTrackPostId"),
-      fn(app, "momentCardInTrackableFeed"),
-      fn(app, "trackableMomentCards"),
-      fn(app, "ensureMomentViewTaskAssistQueued"),
-      fn(app, "momentCardIsVisible"),
-      fn(app, "retryMomentViewReport"),
-      fn(app, "retryMomentViewTaskAssist"),
-      fn(app, "queuedMomentViewEntries"),
-      fn(app, "drainMomentViewReports"),
-      fn(app, "drainQueuedMomentViews"),
-      fn(app, "updateMomentCardVisibility"),
-      fn(app, "reportMomentView"),
-      fn(app, "isBrowseMomentsTaskTitle"),
-      fn(app, "taskCard"),
-      fn(app, "resolveAssistableMomentPostId"),
-      fn(app, "completeMomentViewTaskFromTasksPage"),
-    ].join("\n"),
-    context
-  );
-
-  // 1. Even on S.route === "nearby" with an already-visible card (momentViewVisible === "1", queued === "0"),
-  //    updateMomentCardVisibility queues task assist inside #profile-moment-feed.
-  assert.equal(context.momentCardIsVisible(profileCard), true);
-  context.updateMomentCardVisibility(profileCard, true);
-  await new Promise((r) => setImmediate(r));
-  assert.equal(apiCalls.length, 1);
-  assert.deepEqual(JSON.parse(apiCalls[0].opts.body), { post_id: "8801", assist_task: true });
-  // progress_delta > 0 reset prior retry count (2 -> 0) before scheduling retry attempt #1
-  assert.equal(state.momentViewTaskAssistRetries, 1);
-  assert.equal(scheduledTimers.length, 1);
-  assert.equal(profileCard.dataset.momentViewQueuedEntries, "0");
-
-  // 2. Firing the retry timer recovers even when queuedEntries === 0 and finishes completion
-  scheduledTimers.shift().cb();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(apiCalls.length, 2);
-  assert.deepEqual(JSON.parse(apiCalls[1].opts.body), { post_id: "8801", assist_task: true });
-  assert.equal(state.momentViewTaskAssistState, "done");
-  assert.equal(state.momentViewTaskAssistRetries, 0);
-  assert.equal(clearedCacheKey, "tasks");
-  assert.equal(toasts.some((t) => t.msg.includes("已完成浏览动态任务")), true);
-
-  // 3. taskCard renders reward and shows "刷动态完成" only on uncompleted browse-moments tasks
-  const browseCardHtml = context.taskCard({
-    id: "t-view",
-    title: "观看动态100条",
-    progress: 0,
-    total: 100,
-    progress_text: "0/100",
-    status_text: "未完成",
-    reward: "匹配卡一张",
-    is_claimed: false,
-    can_receive: false,
   });
-  assert.match(browseCardHtml, /奖励 匹配卡一张/);
-  assert.match(browseCardHtml, /data-action="assist-moment-task"/);
+  const parts = [
+    "resetMomentViewSession", "eligibleMomentTask", "rememberMomentTaskStatus", "checkViewedTask",
+    "validMomentTrackPostId", "momentCardInTrackableFeed", "momentCardIsVisible", "resetMomentCardViewTracking",
+    "scanVisibleMomentCards", "reportMomentView", "isBrowseMomentsTaskTitle", "taskCard",
+  ];
+  vm.runInContext(parts.map((name) => fn(app, name)).join("\n"), c);
+  return { c, card, state, calls, messages, timers, invalidations };
+}
 
-  const chatCardHtml = context.taskCard({
-    id: "t-chat",
-    title: "聊天30句",
-    progress: 0,
-    total: 30,
-    progress_text: "0/30",
-    status_text: "未完成",
-    reward: "匹配卡一张",
-    is_claimed: false,
-    can_receive: false,
-  });
-  assert.match(chatCardHtml, /奖励 匹配卡一张/);
-  assert.doesNotMatch(chatCardHtml, /data-action="assist-moment-task"/);
+test("short, covered and personal views do not start a task or send a view", async () => {
+  const h = momentViewContext({ enabled: true });
+  const item = h.card("8801");
+  h.c.momentAtReadingPoint = () => item;
+  h.c.scanVisibleMomentCards();
+  h.c.scanVisibleMomentCards();
+  assert.equal(h.timers.size, 1);
+  h.c.momentAtReadingPoint = () => null;
+  h.c.scanVisibleMomentCards();
+  assert.equal(h.timers.size, 0);
+  h.c.document.elementFromPoint = () => "dialog";
+  await h.c.reportMomentView(item);
+  h.c.document.elementFromPoint = () => "visible";
+  h.state.momentsTab = "我的";
+  await h.c.reportMomentView(item);
+  await h.c.reportMomentView(h.card("0", true));
+  assert.deepEqual(h.calls, []);
+});
 
-  // 4. Direct completion from Tasks page resolves post ID and triggers /api/moments/view assist
-  await context.completeMomentViewTaskFromTasksPage();
-  assert.equal(apiCalls.some((c) => c.url.startsWith("/api/moments/posts?")), true);
-  assert.equal(
-    apiCalls.some((c) => c.url === "/api/moments/view" && c.opts.body.includes('"post_id":"9902"')),
-    true
-  );
-  assert.equal(activatedRoute?.id, "tasks");
-  assert.equal(activatedRoute?.opts?.force, true);
+test("one view per post even when profile and cached feed overlap or the response is lost", async () => {
+  for (const view of [undefined, () => { throw new Error("lost reply"); }, () => ({ ok: true, data: { ok: true, counted: false } })]) {
+    const h = momentViewContext({ view });
+    h.state.route = "nearby";
+    const request = h.c.reportMomentView(h.card("8801", true));
+    h.state.route = "moments";
+    await h.c.reportMomentView(h.card("8801"));
+    await request;
+    h.c.momentAtReadingPoint = () => h.card("8801");
+    h.c.scanVisibleMomentCards();
+    assert.equal(h.timers.size, 0);
+    assert.deepEqual(h.calls, [["/api/moments/view", { post_id: "8801" }]]);
+    assert.deepEqual(h.invalidations, view ? [] : ["tasks"]);
+  }
+});
+
+test("task progress is checked once, only after an eligible confirmed view; old sessions cannot notify", async () => {
+  const eligible = { id: "v", remaining: 1, state: "active" };
+  for (const task of [null, { state: "inactive" }, { ...eligible, remaining: 0 }, eligible]) {
+    const h = momentViewContext({ enabled: true, task });
+    await Promise.all(["8801", "8802", "8801"].map(id => h.c.reportMomentView(h.card(id))));
+    await new Promise(setImmediate);
+    assert.equal(h.calls.filter(([url]) => url === "/api/tasks?moment_view=1").length, 1);
+    assert.equal(h.calls.filter(([url]) => url === "/api/tasks?moment_view=1&task_id=v").length, task === eligible ? 1 : 0);
+    assert.equal(h.calls.filter(([url]) => url === "/api/moments/view").length, 2);
+    assert.equal(h.messages.length, task === eligible ? 1 : 0);
+  }
+  for (const revoke of [false, true]) {
+    const pending = deferred();
+    const h = momentViewContext({ enabled: true, task: pending.promise });
+    await h.c.reportMomentView(h.card("8801"));
+    if (revoke) h.state.momentViewTaskEnabled = false;
+    else h.state.sessionGeneration++;
+    pending.resolve(eligible);
+    await new Promise(setImmediate);
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.messages.length, 0);
+  }
+  const failed = momentViewContext({ enabled: true, view: () => ({ ok: false }) });
+  failed.c.rememberMomentTaskStatus(eligible);
+  await failed.c.reportMomentView(failed.card("8803"));
+  assert.deepEqual(failed.calls, [["/api/moments/view", { post_id: "8803" }]]);
+});
+
+test("task cards only link to the feed or explicitly claim a reward; no automated browsing", () => {
+  const { c } = momentViewContext();
+  const task = { id: "v", title: "浏览动态", progress: 5, total: 10, reward: "匹配卡一张" };
+  assert.match(c.taskCard(task), /data-route="moments">查看动态/);
+  assert.doesNotMatch(c.taskCard(task), /receive-task|assist-moment-task/);
+  assert.match(c.taskCard({ ...task, progress: 10 }), /data-action="receive-task"/);
+  assert.doesNotMatch(c.taskCard({ ...task, is_claimed: true }), /<button/);
+  assert.match(c.taskCard({ ...task, status_text: "unclaimed" }), /data-route="moments"/);
+  for (const progress of [5, 10]) {
+    const expired = c.taskCard({ ...task, progress, is_inactive: true, status_text: "已过期" });
+    assert.match(expired, /已过期/);
+    assert.doesNotMatch(expired, /<button|待领取/);
+  }
+  assert.doesNotMatch(c.taskCard({ ...task, title: "发布动态" }), /<button/);
+  assert.match(c.taskCard({ ...task, title: "每日聊天" }), /奖励 匹配卡一张/);
 });

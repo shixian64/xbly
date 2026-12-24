@@ -231,6 +231,7 @@ class WebUser:
     persist_sessions: bool = False
     match_pool_online_list_enabled: bool = False
     nearby_custom_city_enabled: bool = False
+    moment_view_task_enabled: bool = False
     friend_message_peers: set[str] = field(default_factory=set, repr=False)
     match_message_peers: set[str] = field(default_factory=set, repr=False)
     match_history: list[Dict[str, Any]] = field(default_factory=list, repr=False)
@@ -394,6 +395,7 @@ class WebUser:
             "proactive_private_message": enabled,
             "direct_im_credentials": enabled and not local_session,
             "nearby_custom_city": bool(self.nearby_custom_city_enabled),
+            "moment_view_task": bool(self.moment_view_task_enabled),
         }
 
 

@@ -2399,51 +2399,49 @@ def normalize_task(item: Any) -> Optional[Dict[str, Any]]:
     title = str(
         _first(item, ["title", "name", "activity_name", "task_name", "content"], "任务")
     )
-    progress = _num(_first(item, ["progress", "now", "current", "finish"], 0))
+    raw_progress = _num(_first(item, ["progress", "now", "current", "finish"]), -1)
+    # Missing or unreadable progress is not evidence of a new task at zero.
+    progress_known = raw_progress >= 0
+    progress = max(0, raw_progress)
     total = _num(_first(item, ["num", "total", "target", "need", "max"], 0))
     available = str(_first(item, ["available", "status", "state", "receive"], ""))
     av_l = available.strip().lower()
-    claimed_states = (
-        "已领取",
-        "已领",
-        "完成领取",
-        "领取成功",
-        "claimed",
-        "received",
+    # A task may still carry yesterday's progress or a stale reward label after
+    # the activity has ended. A closed activity is not an incomplete task.
+    states = [str(item.get(k) or "").strip().lower() for k in ("available", "status", "state", "receive")]
+    inactive_label = ""
+    for state in states:
+        if state == "expired" or "已过期" in state or "已失效" in state:
+            inactive_label = "已过期"
+        elif state in {"cancelled", "canceled", "ended", "closed"} or "已取消" in state or "已结束" in state:
+            inactive_label = "已结束"
+        elif state in {"disabled", "inactive", "停用", "已停用", "已禁用"}:
+            inactive_label = "已停用"
+        if inactive_label:
+            break
+    # Match explicit English states, not substrings of "unclaimed" or "unavailable".
+    is_claimed = _bool(item.get("is_claimed")) or any(
+        state in {"claimed", "received"} or any(text in state for text in ("已领", "完成领取", "领取成功"))
+        for state in states
     )
-    negative_states = (
-        "不可领取",
-        "不能领取",
-        "无法领取",
-        "未完成",
-        "disabled",
+    explicitly_blocked = av_l == "unavailable" or any(
+        x in av_l for x in ("不可领取", "不能领取", "无法领取", "未完成")
     )
-    positive_states = (
-        "可领取",
-        "待领取",
-        "未领取",
-        "领取奖励",
-        "available",
-        "ready",
+    explicitly_ready = not explicitly_blocked and (
+        av_l in {"available", "ready"} or any(x in av_l for x in ("可领取", "待领取", "未领取", "领取奖励"))
     )
-    is_claimed = any(x in av_l for x in claimed_states)
-    explicitly_blocked = any(x in av_l for x in negative_states)
-    explicitly_ready = not explicitly_blocked and any(x in av_l for x in positive_states)
     completed = total > 0 and progress >= total
-    if is_claimed:
-        can_receive = False
-    elif completed or explicitly_ready:
-        can_receive = True
-    else:
-        can_receive = False
+    can_receive = not is_claimed and not inactive_label and (completed or explicitly_ready)
     if is_claimed:
         status_text = "已领取"
+    elif inactive_label:
+        status_text = inactive_label
     elif can_receive:
         # APK 的领取按钮以任务进度达到 num 为本地门禁。服务端偶尔仍返回
         # “不可领取/未完成”的旧状态，不能让它覆盖已经完成的进度。
         status_text = "可领取"
     else:
-        status_text = available or ("未完成" if explicitly_blocked else "进行中")
+        status_text = {"unavailable": "未完成", "unclaimed": "进行中"}.get(av_l, available or "进行中")
     reward = str(_first(item, ["reward", "prize", "gift", "card"], "")).strip()
     if not reward:
         raw_content = str(item.get("content") or "").strip()
@@ -2454,9 +2452,11 @@ def normalize_task(item: Any) -> Optional[Dict[str, Any]]:
         "title": title,
         "progress": progress,
         "total": total,
-        "progress_text": f"{progress}/{total}" if total else str(progress or "—"),
+        "progress_known": progress_known,
+        "progress_text": (f"{progress}/{total}" if total else str(progress)) if progress_known else "进度未知",
         "status_text": status_text,
         "is_claimed": is_claimed,
+        "is_inactive": bool(inactive_label),
         "can_receive": can_receive,
         "reward": reward,
     }

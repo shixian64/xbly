@@ -63,7 +63,7 @@ class OfflineAdmin:
             return route.abort()
         if path == "/admin":
             return route.fulfill(path=STATIC / "admin.html", headers={"Cache-Control": "no-store"})
-        if path in {"/static/admin.css", "/static/admin.js", "/static/favicon.svg"}:
+        if path in {"/static/theme.css", "/static/admin.css", "/static/admin.js", "/static/favicon.svg"}:
             return route.fulfill(path=STATIC / path.split("/")[-1])
         if not path.startswith("/api/admin/"):
             self.errors.append("Unexpected request: " + path)
@@ -219,12 +219,49 @@ class AdminLayoutTests(unittest.TestCase):
                 p.locator("#admin-user-table button").click()
                 p.locator(".admin-user-profile-header").wait_for()
                 self.assert_fits(p)
+                sections = p.locator("#admin-user-section")
+                tabs = p.locator("#admin-user-tabs")
+                self.assertNotEqual(sections.is_visible(), tabs.is_visible())
+                self.assertEqual(sections.locator("option").count(), 8)
+                if width < 981:
+                    self.assertTrue(sections.is_visible())
+                    self.assertGreaterEqual(sections.bounding_box()["height"], 44)
+                    self.assertIn("12,345", sections.locator('[value="messages"]').inner_text())
+                if width == 1440:
+                    self.assertTrue(tabs.is_visible())
                 for tab in ("media", "agent", "credentials"):
-                    p.locator("#admin-user-tab-" + tab).click()
+                    if sections.is_visible():
+                        sections.select_option(tab)
+                    else:
+                        p.locator("#admin-user-tab-" + tab).click()
+                    self.assertEqual(sections.input_value(), tab)
+                    self.assertEqual(tabs.locator('[aria-selected="true"]').get_attribute("data-user-tab"), tab)
                     p.locator("#admin-user-detail-content .admin-loading").wait_for(state="hidden")
                     self.assert_fits(p)
                 p.locator("#admin-user-detail-close").click()
                 self.assert_fits(p)
+
+    def test_selected_user_section_follows_resizing_and_keyboard_without_reloading(self):
+        f = self.fixture(1440, 900, False)
+        p = f.open("users")
+        p.locator("#admin-user-table button").click()
+        p.locator(".admin-user-profile-header").wait_for()
+        tabs = p.locator("#admin-user-tabs")
+        tabs.locator('[data-user-tab="profile"]').press("ArrowRight")
+        p.get_by_text("查看消息", exact=True).wait_for()
+        requests = len(f.requests)
+        p.set_viewport_size({"width": 390, "height": 844})
+        sections = p.locator("#admin-user-section")
+        sections.wait_for()
+        self.assertEqual(sections.input_value(), "messages")
+        self.assertFalse(tabs.is_visible())
+        self.assertEqual(len(f.requests), requests)
+        sections.select_option("media")
+        p.set_viewport_size({"width": 1440, "height": 900})
+        tabs.wait_for()
+        self.assertEqual(tabs.locator('[aria-selected="true"]').get_attribute("data-user-tab"), "media")
+        self.assertEqual(tabs.locator('[tabindex="0"]').count(), 1)
+        self.assertFalse(sections.is_visible())
 
     def test_modal_feedback_pending_guard_and_cancel_cleanup(self):
         f = self.fixture()
@@ -313,7 +350,8 @@ class AdminLayoutTests(unittest.TestCase):
     def test_late_response_preserves_new_query_and_focus(self):
         f = self.fixture()
         p = f.open("users")
-        field = p.locator("#admin-global-search")
+        self.assertTrue(p.locator("#admin-global-search").is_hidden())
+        field = p.locator("#admin-user-query")
         field.fill("旧条件")
         f.paused.add("users")
         with p.expect_request("**/api/admin/users?**"):
@@ -329,7 +367,7 @@ class AdminLayoutTests(unittest.TestCase):
         f = self.fixture()
         p = f.open("users")
         p.locator("#admin-user-table button").click()
-        p.locator("#admin-user-tab-messages").click()
+        p.locator("#admin-user-section").select_option("messages")
         p.locator("#admin-user-detail-pagination").get_by_text("下一页").click()
         p.get_by_text("查看消息", exact=True).click()
         p.get_by_text("返回会话列表", exact=True).click()
@@ -396,6 +434,62 @@ class AdminLayoutTests(unittest.TestCase):
         self.assertFalse(switch.locator("input").is_checked())
         self.assertTrue(all(method == "GET" for method, *_ in f.requests))
 
+    def test_per_user_moment_task_toggle_confirms_target_and_waits_for_server(self):
+        f = self.fixture(320, 640)
+        p = f.open("users")
+        p.locator("#admin-user-table button").click()
+        toggle = p.get_by_role("switch", name="浏览动态任务进度同步")
+        label = toggle.locator("..")
+        city = p.get_by_role("switch", name="附近的人自定义城市")
+        dialog = p.locator("#admin-user-feature-dialog")
+        submit = dialog.locator("#admin-user-feature-submit")
+        label.click()
+        self.assertFalse(toggle.is_checked())
+        self.assertIn("不重复上报", dialog.inner_text())
+        self.assertIn(USER["id"], dialog.inner_text())
+        p.locator("#admin-user-feature-cancel").click()
+        self.assertTrue(all(method == "GET" for method, *_ in f.requests))
+        self.assertFalse(toggle.is_checked())
+        endpoint = ORIGIN + "/api/admin/users/" + USER["id"] + "/moment-view-task"
+
+        for enabled in (True, False):
+            label.click()
+            self.assertEqual(submit.inner_text(), "确认开启" if enabled else "确认关闭")
+            f.paused.add("moment-view-task")
+            with p.expect_request(endpoint) as captured:
+                submit.click()
+            self.assertEqual(captured.value.method, "POST")
+            self.assertEqual(captured.value.post_data_json, {"enabled": enabled})
+            self.assertTrue(submit.is_disabled())
+            self.assertTrue(p.locator("#admin-user-feature-cancel").is_disabled())
+            p.keyboard.press("Escape")
+            self.assertTrue(dialog.is_visible())
+            self.assertNotEqual(toggle.is_checked(), enabled)
+            self.assertEqual(len(f.waiting), 1)
+            f.user["moment_view_task_enabled"] = enabled
+            f.waiting.pop().fulfill(json={"ok": True, "changed": True, "user": f.user})
+            dialog.wait_for(state="hidden")
+            self.assertEqual(toggle.is_checked(), enabled)
+            self.assertFalse(city.is_checked())
+            self.assertTrue(toggle.evaluate("el => el === document.activeElement"))
+        self.assertEqual([key for method, key, _ in f.requests if method == "POST"], ["moment-view-task"] * 2)
+        self.assert_fits(p)
+
+    def test_mismatched_feature_confirmation_never_changes_the_open_user(self):
+        f = self.fixture()
+        p = f.open("users")
+        p.locator("#admin-user-table button").click()
+        toggle = p.get_by_role("switch", name="浏览动态任务进度同步")
+        p.route("**/api/admin/users/*/moment-view-task", lambda route: route.fulfill(
+            json={"ok": True, "user": {"id": "another-user", "display_name": "其他用户", "moment_view_task_enabled": True}}
+        ))
+        toggle.locator("..").click()
+        p.locator("#admin-user-feature-submit").click()
+        p.get_by_text("未确认授权结果，请取消并刷新用户详情后核对。", exact=True).first.wait_for()
+        p.locator("#admin-user-feature-cancel").click()
+        self.assertFalse(toggle.is_checked())
+        self.assertNotIn("其他用户", p.locator("#admin-user-detail").inner_text())
+
     def test_older_overview_cannot_overwrite_refresh(self):
         f = self.fixture()
         f.paused.add("overview")
@@ -416,13 +510,14 @@ class AdminLayoutTests(unittest.TestCase):
     def test_expiry_clears_search_and_old_user_identity(self):
         f = self.fixture()
         p = f.open("users")
-        p.locator("#admin-global-search").fill("本地草稿")
+        p.locator("#admin-user-query").fill("本地草稿")
         p.locator("#admin-user-table button").click()
         p.locator(".admin-user-profile-header").wait_for()
         f.authenticated = False
         p.locator("#admin-refresh").click()
         p.locator("#admin-login-form").wait_for()
         self.assertEqual(p.locator("#admin-global-search").input_value(), "")
+        self.assertEqual(p.locator("#admin-user-query").input_value(), "")
         self.assertNotIn(USER["display_name"], p.locator("#admin-shell").text_content())
         self.assertNotIn(USER["id"], p.locator("#admin-shell").text_content())
 

@@ -5,11 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="referrer" content="no-referrer" />
   <meta name="robots" content="noindex, nofollow, noarchive" />
+  <meta name="theme-color" content="#f9fbfd" />
   <meta name="color-scheme" content="light" />
   <meta http-equiv="Cache-Control" content="no-store" />
   <title>XBLY 管理工作台</title>
-  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/admin.css?v=36b2fa3bb4d80223" />
+  <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
+  <link rel="stylesheet" href="/static/theme.css?v=da4c5e661750d633" />
+  <link rel="stylesheet" href="/static/admin.css?v=e810e54a1cb98148" />
 </head>
 <body>
   <a class="admin-skip-link" href="#admin-content">跳到主要内容</a>
@@ -17,37 +19,24 @@
   <div id="admin-toast" class="admin-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
 
   <main id="admin-login-screen" class="admin-login-screen">
-    <div class="admin-login-frame">
-      <section class="admin-login-intro" aria-labelledby="admin-login-intro-title">
-        <p class="admin-eyebrow">XBLY ADMIN</p>
-        <h1 id="admin-login-intro-title">管理工作台</h1>
-        <p>用户治理、准入控制与安全审计。</p>
-        <div class="admin-login-capabilities" aria-label="管理能力">
-          <span>用户治理</span>
-          <span>准入开关</span>
-          <span>操作审计</span>
-          <span>安全门禁</span>
+    <section class="admin-login-card" aria-labelledby="admin-login-title">
+      <header>
+        <p class="admin-eyebrow">XBLY 管理工作台</p>
+        <h1 id="admin-login-title">管理员登录</h1>
+      </header>
+      <form id="admin-login-form" class="admin-form" method="post" action="/admin" novalidate>
+        <div class="admin-field">
+          <label for="admin-username">管理员账号</label>
+          <input id="admin-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" enterkeyhint="next" minlength="3" maxlength="80" required />
         </div>
-      </section>
-      <section class="admin-login-card" aria-labelledby="admin-login-title">
-        <header>
-          <p class="admin-eyebrow">管理员验证</p>
-          <h2 id="admin-login-title">登录工作台</h2>
-        </header>
-        <form id="admin-login-form" class="admin-form" method="post" action="/admin" novalidate>
-          <div class="admin-field">
-            <label for="admin-username">管理员账号</label>
-            <input id="admin-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" enterkeyhint="next" minlength="3" maxlength="80" required />
-          </div>
-          <div class="admin-field">
-            <label for="admin-password">管理员密码</label>
-            <input id="admin-password" name="password" type="password" autocomplete="current-password" enterkeyhint="go" maxlength="1024" required />
-          </div>
-          <button id="admin-login-submit" class="admin-button admin-button-primary admin-button-full" type="submit">登录管理工作台</button>
-          <p id="admin-login-message" class="admin-form-message" role="alert"></p>
-        </form>
-      </section>
-    </div>
+        <div class="admin-field">
+          <label for="admin-password">管理员密码</label>
+          <input id="admin-password" name="password" type="password" autocomplete="current-password" enterkeyhint="go" maxlength="1024" required />
+        </div>
+        <button id="admin-login-submit" class="admin-button admin-button-primary admin-button-full" type="submit">登录</button>
+        <p id="admin-login-message" class="admin-form-message" role="alert"></p>
+      </form>
+    </section>
   </main>
 
   <div id="admin-shell" class="admin-shell" hidden>
@@ -61,7 +50,7 @@
       </div>
       <form id="admin-global-search-form" class="admin-global-search" role="search" method="get" action="/admin">
         <label class="admin-visually-hidden" for="admin-global-search">全局搜索用户</label>
-        <input id="admin-global-search" name="search" type="search" maxlength="160" enterkeyhint="search" placeholder="快速搜索用户（昵称 / UID / 内部编号）" />
+        <input id="admin-global-search" name="search" type="search" maxlength="160" enterkeyhint="search" placeholder="搜用户昵称、UID 或编号" />
         <button class="admin-button admin-button-primary" type="submit">搜索</button>
       </form>
       <div class="admin-topbar-session">
@@ -222,7 +211,7 @@
             <div>
               <h2 id="admin-users-title">用户管理</h2>
             </div>
-            <button id="admin-user-login-open" class="admin-button admin-button-primary" type="button">手机号登录用户端</button>
+            <button id="admin-user-login-open" class="admin-button admin-button-secondary" type="button">手机号登录用户端</button>
           </header>
           <section id="admin-user-list-panel" class="admin-panel" aria-labelledby="admin-user-list-title">
             <div class="admin-panel-heading">
@@ -230,10 +219,10 @@
                 <h3 id="admin-user-list-title">用户列表</h3>
                 <p id="admin-user-summary" class="admin-result-summary" aria-live="polite">加载中</p>
               </div>
-              <form id="admin-user-filter-form" class="admin-filter-form" method="post" action="/admin">
+              <form id="admin-user-filter-form" class="admin-filter-form" role="search" method="post" action="/admin">
                 <div class="admin-field admin-field-compact">
                   <label class="admin-visually-hidden" for="admin-user-query">搜索用户</label>
-                  <input id="admin-user-query" name="q" type="search" maxlength="160" placeholder="昵称 / UID / 内部编号" />
+                  <input id="admin-user-query" enterkeyhint="search" name="q" type="search" maxlength="160" placeholder="昵称 / UID / 内部编号" />
                 </div>
                 <div class="admin-field admin-field-compact">
                   <label class="admin-visually-hidden" for="admin-user-status">用户状态</label>
@@ -243,7 +232,7 @@
                     <option value="disabled">已停用</option>
                   </select>
                 </div>
-                <button class="admin-button admin-button-secondary" type="submit">筛选</button>
+                <button class="admin-button admin-button-primary" type="submit">筛选</button>
                 <button id="admin-user-filter-reset" class="admin-button admin-button-quiet" type="button">重置</button>
               </form>
             </div>
@@ -259,6 +248,10 @@
               </div>
               <button id="admin-user-detail-close" class="admin-button admin-button-secondary" type="button">返回用户列表</button>
             </header>
+            <div class="admin-field admin-user-section">
+              <label for="admin-user-section">查看内容</label>
+              <select id="admin-user-section" aria-controls="admin-user-detail-content"></select>
+            </div>
             <nav id="admin-user-tabs" class="admin-tabs" role="tablist" aria-label="用户数据分类">
               <span class="admin-tab-group-label" role="presentation">基本信息</span>
               <button id="admin-user-tab-profile" type="button" role="tab" aria-controls="admin-user-detail-content" aria-selected="true" data-user-tab="profile" aria-current="page">用户概况</button>
@@ -293,7 +286,7 @@
               <form id="admin-audit-filter-form" class="admin-filter-form admin-filter-form-audit" method="post" action="/admin">
                 <div class="admin-field admin-field-compact">
                   <label class="admin-visually-hidden" for="admin-audit-action">操作类型</label>
-                  <input id="admin-audit-action" name="action" type="search" maxlength="96" placeholder="操作类型（如 invite.policy_changed）" list="admin-audit-action-options" />
+                  <input id="admin-audit-action" name="action" type="search" maxlength="96" placeholder="输入或选择操作类型" list="admin-audit-action-options" />
                   <datalist id="admin-audit-action-options"></datalist>
                 </div>
                 <div class="admin-field admin-field-compact">
@@ -597,15 +590,15 @@
     </form>
   </dialog>
 
-  <dialog id="admin-nearby-custom-city-dialog" class="admin-dialog" aria-labelledby="admin-nearby-custom-city-title">
-    <form id="admin-nearby-custom-city-form" class="admin-dialog-card" method="post" action="/admin" novalidate>
+  <dialog id="admin-user-feature-dialog" class="admin-dialog" aria-labelledby="admin-user-feature-title">
+    <form id="admin-user-feature-form" class="admin-dialog-card" method="post" action="/admin" novalidate>
       <header>
-        <h2 id="admin-nearby-custom-city-title">修改自定义城市筛选授权</h2>
-        <p id="admin-nearby-custom-city-description"></p>
+        <h2 id="admin-user-feature-title">修改用户权限</h2>
+        <p id="admin-user-feature-description"></p>
       </header>
       <div class="admin-dialog-actions">
-        <button id="admin-nearby-custom-city-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
-        <button id="admin-nearby-custom-city-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
+        <button id="admin-user-feature-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
+        <button id="admin-user-feature-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>
@@ -662,6 +655,6 @@
     </form>
   </dialog>
 
-  <script src="/static/admin.js?v=cb6cae36e55e39a6"></script>
+  <script src="/static/admin.js?v=483566ece27f793b"></script>
 </body>
 </html>

@@ -1076,7 +1076,7 @@ class ConversationVisibilityWebContractTests(unittest.TestCase):
             'localStorage.setItem(key, S.showAllConversations ? "true" : "false")',
             app_js,
         )
-        self.assertIn("默认关闭；开启后请求并显示全部会话", app_js)
+        self.assertIn("关闭时只显示最近 7 天有消息的会话，不会删除聊天记录", app_js)
         self.assertIn("if (account && account === S.conversationPreferenceAccount) return;", app_js)
         self.assertGreaterEqual(app_js.count("await loadConversationPreference(data);"), 2)
         self.assertIn('typeof session?.show_all_conversations === "boolean"', app_js)
@@ -1577,7 +1577,7 @@ class SocialBffRoutingTests(unittest.TestCase):
         bff_server.Handler.do_POST(harness)
         return calls, harness.response
 
-    def _run_moment_view_post(self, payload: dict, app=None, *, runtime_factory=None, lease=None):
+    def _run_moment_view_post(self, payload: dict, app=None):
         calls = []
         if app is None:
             result = ApiResult(True, 200, "", data=None, kind="empty")
@@ -1593,8 +1593,6 @@ class SocialBffRoutingTests(unittest.TestCase):
 
             def __init__(self):
                 self.response = None
-                self._request_moment_assist_runtime_factory = runtime_factory
-                self._held_user_lock = lease
 
             def _check_api_origin(self):
                 return True
@@ -1724,312 +1722,118 @@ class SocialBffRoutingTests(unittest.TestCase):
         self.assertEqual(response[0], 400)
         self.assertFalse(response[1]["ok"])
 
-    def test_moment_view_route_completes_an_active_view_task_after_probe(self) -> None:
-        progress = 94
-        lock = threading.Lock()
-        view_calls = []
-
-        def record_post_view(postid):
-            nonlocal progress
-            with lock:
-                progress = min(100, progress + 1)
-                view_calls.append(postid)
-            return ApiResult(False, 200, "", data=None, kind="empty")
-
-        def call(action, **_kwargs):
-            with lock:
-                current = progress
-            data = (
-                [
-                    {
-                        "id": "view-task",
-                        "name": "观看动态100条",
-                        "progress": current,
-                        "num": 100,
-                        "available": "可领取" if current >= 100 else "未完成",
-                    }
-                ]
-                if action == "createHotActivityList"
-                else []
+    def test_moment_view_never_repeats_even_for_legacy_assist_payload(self) -> None:
+        for enabled in (True, False):
+            calls, (status, result) = self._run_moment_view_post(
+                {"post_id": "123", "assist_task": True, "moment_view_task_enabled": enabled}
             )
-            return ApiResult(True, 200, "[]", data=data)
+            self.assertEqual(status, 200)
+            self.assertTrue(result["ok"])
+            self.assertEqual(calls, [("view", "123")])
+            self.assertEqual(result["task_assist"]["state"], "single_view_only")
+            self.assertFalse(result["task_assist"]["retryable"])
+            self.assertEqual(result["task_assist"]["requested_repeat_views"], 0)
+            self.assertEqual(result["task_assist"]["successful_repeat_views"], 0)
 
-        app = SimpleNamespace(
-            session=SimpleNamespace(uid="42"),
-            social=SimpleNamespace(record_post_view=record_post_view),
-            call=call,
-        )
-        _, response = self._run_moment_view_post(
-            {"post_id": "123", "assist_task": True},
-            app=app,
-        )
-
-        assist = response[1]["task_assist"]
-        self.assertEqual(response[0], 200)
-        self.assertEqual(view_calls, ["123"] * 6)
-        self.assertTrue(assist["task_found"])
-        self.assertTrue(assist["completed"])
-        self.assertEqual(assist["remaining_before"], 5)
-        self.assertEqual(assist["remaining_after"], 0)
-        self.assertEqual(assist["successful_repeat_views"], 5)
-
-    def test_moment_view_task_assist_releases_account_gate_and_closes_clone(self) -> None:
-        events = []
-        result = ApiResult(True, 200, "", data=None, kind="empty")
-        app = SimpleNamespace(
-            session=SimpleNamespace(uid="42"),
-            social=SimpleNamespace(record_post_view=lambda postid: events.append(("view", postid)) or result),
-        )
-        clone = SimpleNamespace(
-            app=SimpleNamespace(
-                session=SimpleNamespace(uid="42"),
-                client=SimpleNamespace(close=lambda: events.append(("close", "clone"))),
-            ),
-            native=SimpleNamespace(),
-        )
-
-        class Lease:
-            released = False
-
-            def release(self):
-                self.released = True
-                events.append(("release", "gate"))
-
-        lease = Lease()
-
-        def factory():
-            self.assertTrue(lease.released)
-            events.append(("restore", "clone"))
-            return clone
-
-        def assist(runtime_app, postid, *, deadline):
-            self.assertIs(runtime_app, clone.app)
-            self.assertTrue(lease.released)
-            events.append(("assist", postid))
-            return {"checked": True, "task_found": False, "completed": False, "retryable": False}
-
-        with patch.object(bff_server, "_assist_moment_view_task", side_effect=assist):
-            _, response = self._run_moment_view_post(
-                {"post_id": "123", "assist_task": True},
-                app=app,
-                runtime_factory=factory,
-                lease=lease,
-            )
-        self.assertEqual(response[0], 200)
-        self.assertTrue(response[1]["task_assist"]["checked"])
-        self.assertEqual(events, [
-            ("view", "123"),
-            ("release", "gate"),
-            ("restore", "clone"),
-            ("assist", "123"),
-            ("close", "clone"),
-        ])
-
-    def test_moment_view_task_assist_retries_when_progress_verification_is_delayed(self) -> None:
-        view_calls = []
-
-        def record_post_view(postid):
-            view_calls.append(postid)
-            return ApiResult(False, 200, "", data=None, kind="empty")
-
-        task = {
-            "id": "view-task",
-            "name": "观看动态100条",
-            "progress": 10,
-            "num": 100,
-            "available": "未完成",
-        }
-
-        def call(action, **_kwargs):
-            return ApiResult(
-                True,
-                200,
-                "[]",
-                data=[task] if action == "createHotActivityList" else [],
-            )
-
-        app = SimpleNamespace(
-            session=SimpleNamespace(uid="42"),
-            social=SimpleNamespace(record_post_view=record_post_view),
-            call=call,
-        )
-        with patch.object(bff_server.time, "sleep", return_value=None):
-            _, response = self._run_moment_view_post(
-                {"post_id": "123", "assist_task": True},
-                app=app,
-            )
-
-        assist = response[1]["task_assist"]
-        self.assertEqual(view_calls, ["123", "123"])
-        self.assertFalse(assist["completed"])
-        self.assertTrue(assist["retryable"])
-        self.assertEqual(assist["state"], "verification_pending")
-        self.assertEqual(assist["remaining_after"], 90)
-
-    def test_moment_view_task_assist_does_not_batch_when_longest_task_stalls(self) -> None:
-        view_calls = []
-        short_progress = 0
-
-        def record_post_view(postid):
-            nonlocal short_progress
-            view_calls.append(postid)
-            if len(view_calls) >= 2:
-                short_progress = 1
-            return ApiResult(False, 200, "", data=None, kind="empty")
-
-        def call(action, **_kwargs):
-            data = []
-            if action == "createHotActivityList":
-                data = [
-                    {
-                        "id": "long-view-task",
-                        "name": "观看动态100条",
-                        "progress": 0,
-                        "num": 100,
-                        "available": "未完成",
-                    },
-                    {
-                        "id": "short-view-task",
-                        "name": "浏览动态1条",
-                        "progress": short_progress,
-                        "num": 1,
-                        "available": "可领取" if short_progress else "未完成",
-                    },
-                ]
-            return ApiResult(True, 200, "[]", data=data)
-
-        app = SimpleNamespace(
-            session=SimpleNamespace(uid="42"),
-            social=SimpleNamespace(record_post_view=record_post_view),
-            call=call,
-        )
-        with patch.object(bff_server.time, "sleep", return_value=None):
-            _, response = self._run_moment_view_post(
-                {"post_id": "123", "assist_task": True},
-                app=app,
-            )
-
-        assist = response[1]["task_assist"]
-        self.assertEqual(view_calls, ["123", "123"])
-        self.assertEqual(assist["successful_repeat_views"], 1)
-        self.assertEqual(assist["progress_delta"], 0)
-        self.assertEqual(assist["state"], "verification_pending")
-        self.assertTrue(assist["retryable"])
-
-    def test_moment_view_task_assist_failure_does_not_lose_the_initial_view(self) -> None:
-        with patch.object(
-            bff_server,
-            "_assist_moment_view_task",
-            side_effect=RuntimeError("assist unavailable"),
-        ):
-            calls, response = self._run_moment_view_post(
-                {"post_id": "123", "assist_task": True}
-            )
-
-        self.assertEqual(calls, [("view", "123")])
-        self.assertEqual(response[0], 200)
-        self.assertTrue(response[1]["ok"])
-        self.assertEqual(response[1]["task_assist"]["state"], "unavailable")
-        self.assertTrue(response[1]["task_assist"]["retryable"])
-
-    def test_moment_view_task_assist_does_not_start_after_its_deadline(self) -> None:
+    def test_moment_view_timeout_never_replays_the_write(self) -> None:
         calls = []
-        app = SimpleNamespace(
-            session=SimpleNamespace(uid="42"),
-            call=lambda action, **_kwargs: calls.append(action),
-        )
+        app = SimpleNamespace(social=SimpleNamespace(
+            record_post_view=lambda postid: calls.append(postid) or ApiResult(False, 504, "timeout")
+        ))
+        _, (_, result) = self._run_moment_view_post({"post_id": "123", "assist_task": True}, app=app)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["task_assist"]["retryable"])
+        self.assertEqual(calls, ["123"])
 
-        assist = bff_server._assist_moment_view_task(app, "123", deadline=0.0)
+    def test_moment_view_task_status_requires_real_incomplete_task(self) -> None:
+        status = bff_server._moment_view_task_status
+        item = {"id": "a", "title": "观看 动态 100 条", "progress": 94, "total": 100}
+        self.assertEqual(status([item], enabled=False), {"state": "disabled"})
+        self.assertEqual(status([item], enabled=True), {"state": "active", "id": "a", "remaining": 6})
+        self.assertEqual(status([item], enabled=True, task_id="b"), {"state": "inactive"})
+        for items in ([], [item, item], [{**item, "title": "发布动态"}], [{**item, "id": ""}],
+                      [{**item, "total": 0}], [{**item, "progress": "nan"}], [{**item, "total": "inf"}],
+                      [{**item, "can_receive": True}], [{**item, "is_claimed": True}], [{**item, "progress": 100}]):
+            with self.subTest(items=items):
+                self.assertEqual(status(items, enabled=True), {"state": "inactive"})
+        self.assertEqual(status([{**item, "title": "浏览动态", "progress": 100}], enabled=True, task_id="a"),
+                         {"state": "completed", "id": "a", "remaining": 0})
 
-        self.assertEqual(calls, [])
-        self.assertEqual(assist["state"], "deadline_reached")
-        self.assertTrue(assist["retryable"])
-
-    def test_moment_view_task_assist_accepts_successful_empty_fallback(self) -> None:
+    def test_moment_view_task_read_checks_request_permission_and_never_writes(self) -> None:
         calls = []
+        raw = {"id": 7, "title": "浏览动态", "progress": 9, "num": 10}
 
         def call(action, **_kwargs):
             calls.append(action)
-            if action == "createHotActivityList":
-                return ApiResult(False, 503, "unavailable", data=None)
-            return ApiResult(True, 200, "[]", data=[])
+            if action == "haveHotActivityList":
+                return ApiResult(True, 200, "[]", data=[dict(raw, id="red-dot")])
+            return ApiResult(True, 200, "[]", data=[raw] if raw else [])
 
-        app = SimpleNamespace(
-            session=SimpleNamespace(uid="42"),
-            call=call,
-        )
+        # The session snapshot can be stale. The current request wins.
+        app = SimpleNamespace(session=SimpleNamespace(uid="42"), call=call)
+        user = SimpleNamespace(app=app, moment_view_task_enabled=True)
 
-        assist = bff_server._assist_moment_view_task(app, "123")
+        class Harness:
+            path = "/api/tasks?moment_view=1&moment_view_task_enabled=1"
+            _request_moment_view_task_enabled = False
 
-        self.assertCountEqual(
-            calls,
-            ["createHotActivityList", "haveHotActivityList"],
-        )
-        self.assertTrue(assist["checked"])
-        self.assertFalse(assist["task_found"])
-        self.assertFalse(assist["retryable"])
-        self.assertEqual(assist["state"], "not_found")
+            def _check_api_origin(self):
+                return True
 
-    def test_moment_view_task_assist_continues_across_partial_batch_commit_and_concurrent_pv(
-        self,
-    ) -> None:
-        view_calls = []
-        progress = 78
+            def sid(self):
+                return "sid"
 
-        def record_post_view(postid):
-            nonlocal progress
-            view_calls.append(postid)
-            count = len(view_calls)
-            if count == 2:
-                # Probe batch (1 repeat PV) advances 78 -> 79
-                progress = 79
-            elif count == 12:
-                # First 10-PV batch partially commits 8 PVs before poll (79 -> 87)
-                progress = 87
-            elif count == 22:
-                # Next 10-PV batch commits its 10 PVs plus 2 delayed/concurrent PVs (87 -> 99)
-                progress = 99
-            elif count == 23:
-                # Final 1-PV batch completes 99 -> 100
-                progress = 100
-            return ApiResult(False, 200, "", data=None, kind="empty")
+            def user(self, _sid):
+                return user
 
-        def call(action, **_kwargs):
-            data = (
-                [
-                    {
-                        "id": "view-task",
-                        "name": "观看动态100条",
-                        "content": "匹配卡一张",
-                        "progress": progress,
-                        "num": 100,
-                        "available": "可领取" if progress >= 100 else "未完成",
-                    }
-                ]
-                if action == "createHotActivityList"
-                else []
-            )
-            return ApiResult(True, 200, "[]", data=data)
+            def ok(self, obj, status=200, **_kwargs):
+                self.response = (status, obj)
+                return self.response
 
-        app = SimpleNamespace(
-            session=SimpleNamespace(uid="42"),
-            social=SimpleNamespace(record_post_view=record_post_view),
-            call=call,
-        )
-        with patch.object(bff_server.time, "sleep", return_value=None):
-            _, response = self._run_moment_view_post(
-                {"post_id": "123", "assist_task": True},
-                app=app,
-            )
-
-        assist = response[1]["task_assist"]
-        self.assertTrue(assist["task_found"])
-        self.assertTrue(assist["completed"])
-        self.assertFalse(assist["retryable"])
-        self.assertEqual(assist["state"], "completed")
-        self.assertEqual(assist["remaining_before"], 22)
-        self.assertEqual(assist["remaining_after"], 0)
-        self.assertEqual(assist["progress_delta"], 22)
+        harness = Harness()
+        bff_server.Handler.do_GET(harness)
+        self.assertEqual(harness.response[1]["moment_view_task"], {"state": "disabled"})
+        self.assertEqual(calls, [])
+        harness._request_moment_view_task_enabled = True
+        user.moment_view_task_enabled = False
+        bff_server.Handler.do_GET(harness)
+        self.assertEqual(harness.response[1]["moment_view_task"],
+                         {"state": "active", "id": "7", "remaining": 1})
+        self.assertEqual(calls, ["createHotActivityList"])
+        calls.clear()
+        raw["progress"] = 10
+        harness.path = "/api/tasks?moment_view=1&task_id=7"
+        bff_server.Handler.do_GET(harness)
+        self.assertEqual(harness.response[1]["moment_view_task"]["state"], "completed")
+        self.assertEqual(calls, ["createHotActivityList"])
+        raw["progress"] = 9
+        for state in ("expired", "已过期", "disabled", "cancelled", "已停用", "已结束"):
+            with self.subTest(state=state):
+                raw.update(status=state, available="不可领取")
+                bff_server.Handler.do_GET(harness)
+                self.assertEqual(harness.response[1]["moment_view_task"], {"state": "inactive"})
+        raw.update(status="未完成")
+        bff_server.Handler.do_GET(harness)
+        self.assertEqual(harness.response[1]["moment_view_task"]["state"], "active")
+        for invalid in (None, "", "unreadable", -1):
+            raw["progress"] = invalid
+            bff_server.Handler.do_GET(harness)
+            self.assertEqual(harness.response[1]["moment_view_task"]["state"], "inactive")
+        raw.clear()
+        harness.path = "/api/tasks"
+        bff_server.Handler.do_GET(harness)
+        self.assertEqual(harness.response[1]["items"][0]["id"], "red-dot")
+        self.assertEqual(harness.response[1]["moment_view_task"]["state"], "inactive")
+        harness.path = "/api/tasks?moment_view=1"
+        calls.clear()
+        harness._request_moment_view_task_enabled = False
+        bff_server.Handler.do_GET(harness)
+        self.assertEqual(harness.response[1]["moment_view_task"]["state"], "disabled")
+        self.assertEqual(calls, [])
+        harness.path = "/api/tasks"
+        bff_server.Handler.do_GET(harness)
+        self.assertEqual(harness.response[1]["items"][0]["id"], "red-dot")
+        self.assertEqual(harness.response[1]["moment_view_task"]["state"], "disabled")
 
     def test_friend_applications_scan_past_accepted_first_page(self) -> None:
         calls = []
@@ -4511,7 +4315,7 @@ class SocialFrontendContractTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         app_js = (root / "bbw_web" / "static" / "app.js").read_text(encoding="utf-8")
         formatter = app_js.split("function formatVisitorTime(value)", 1)[1].split(
-            "function formatBottleTime", 1
+            "function formatRecordTime", 1
         )[0]
         visitor_card = app_js.split("function visitorCard(item, visitType", 1)[1].split(
             "function friendListHtml", 1
@@ -4624,7 +4428,7 @@ class SocialFrontendContractTests(unittest.TestCase):
             2,
         )
 
-    def test_moment_cards_report_apk_pv_when_they_enter_the_viewport(self) -> None:
+    def test_moment_cards_report_once_after_settling_at_the_reading_point(self) -> None:
         root = Path(__file__).resolve().parents[1]
         app_js = (root / "bbw_web" / "static" / "app.js").read_text(encoding="utf-8")
         server_py = (root / "bbw_web" / "bff_server.py").read_text(encoding="utf-8")
@@ -4632,62 +4436,45 @@ class SocialFrontendContractTests(unittest.TestCase):
         for marker in (
             "function observeMomentCards",
             "new IntersectionObserver",
-            '{ threshold: 0.01 }',
             "function reportMomentView",
-            "function updateMomentCardVisibility",
-            "momentViewQueuedEntries",
-            "drainMomentViewReports",
-            "drainQueuedMomentViews",
-            "momentViewTaskAssistSeq",
-            "resetMomentViewTaskAssist",
-            "momentViewRequestSeq",
-            "retryMomentViewTaskAssist",
-            "momentViewTaskAssistRetries",
-            "MOMENT_VIEW_TASK_ASSIST_MAX_RETRIES",
-            'card.dataset.momentViewVisible = "0"',
-            "updateMomentCardVisibility(entry.target, momentCardIsVisible(entry.target))",
-            "scanVisibleMomentCards(root(), { force: true })",
+            "function momentAtReadingPoint",
+            "MOMENT_VIEW_DWELL_MS",
+            "S.momentViewPending?.card === card",
+            "S.momentViewedIds.has(postId)",
+            "S.momentViewedIds.add(postId)",
+            "resetMomentViewSession()",
+            "S.momentViewTaskChecks.has(key)",
+            "if (card === momentAtReadingPoint()) void reportMomentView(card);",
+            "scanVisibleMomentCards();",
             'api("/api/moments/view"',
-            "body: JSON.stringify({ post_id: postId, assist_task: assistTask })",
-            'S.momentViewTaskAssistState = "pending"',
-            "taskAssist?.completed",
-            "if (!result.ok || !result.data?.ok)",
+            "body: JSON.stringify({ post_id: postId })",
+            "void checkViewedTask(status, generation)",
             'clearViewCacheKey("tasks")',
             "observeMomentCards(feed)",
             "disconnectMomentViewTracking()",
         ):
             self.assertIn(marker, app_js)
-        visibility_handler = app_js.split("function updateMomentCardVisibility", 1)[1].split(
-            "async function reportMomentView", 1
+        observer = app_js.split("function observeMomentCards", 1)[1].split(
+            "function clearRelationshipCache", 1
         )[0]
-        self.assertIn(
-            "suspendMomentVideos(card, { cancelCompat: true });",
-            visibility_handler,
-        )
+        self.assertIn("suspendMomentVideos(entry.target, { cancelCompat: true });", observer)
+        self.assertNotIn("reportMomentView(", observer)
         self.assertIn('if path == "/api/moments/view":', server_py)
         self.assertIn("app.social.record_post_view(postid)", server_py)
-        self.assertIn('payload["task_assist"] = _assist_moment_view_task_for_request(', server_py)
-        self.assertIn("deadline=assist_deadline", server_py)
-        self.assertIn("MOMENT_VIEW_TASK_BATCH_SIZE", server_py)
+        self.assertNotIn("MOMENT_VIEW_TASK_BATCH_SIZE", server_py)
+        self.assertNotIn("retryMomentViewTaskAssist", app_js)
+        self.assertNotIn("assist_task:", app_js)
+        self.assertNotIn("刷动态完成", app_js)
 
-    def test_moment_view_task_assist_does_not_block_other_pv_reports(self) -> None:
-        root = Path(__file__).resolve().parents[1]
-        app_js = (root / "bbw_web" / "static" / "app.js").read_text(encoding="utf-8")
-        drain_report = app_js.split("function drainMomentViewReports", 1)[1].split(
-            "function drainQueuedMomentViews", 1
+    def test_moment_view_task_check_does_not_block_normal_views(self) -> None:
+        app_js = (Path(__file__).resolve().parents[1] / "bbw_web/static/app.js").read_text(encoding="utf-8")
+        report = app_js.split("async function reportMomentView", 1)[1].split(
+            "function scheduleMomentViewScan", 1
         )[0]
-        report_view = app_js.split("async function reportMomentView", 1)[1].split(
-            "function scanVisibleMomentCards", 1
-        )[0]
-
-        self.assertNotIn('S.momentViewTaskAssistState === "pending"', drain_report)
-        self.assertIn('if (card.dataset.momentViewState === "pending") return;', report_view)
-        self.assertNotIn(
-            'card.dataset.momentViewState === "pending" || S.momentViewTaskAssistState === "pending"',
-            report_view,
-        )
-        self.assertIn('const assistTask = S.momentViewTaskAssistState === "idle";', report_view)
-        self.assertIn("body: JSON.stringify({ post_id: postId, assist_task: assistTask })", report_view)
+        self.assertNotIn("await checkViewedTask", report)
+        self.assertLess(report.index("S.momentViewedIds.add(postId)"), report.index('api("/api/moments/view"'))
+        self.assertNotIn("retry", report.lower())
+        self.assertEqual(app_js.count('api("/api/moments/view"'), 1)
 
     def test_me_page_renders_profile_before_loading_relationship_counts(self) -> None:
         root = Path(__file__).resolve().parents[1]
@@ -4838,9 +4625,9 @@ class SocialFrontendContractTests(unittest.TestCase):
         match_header = app_js.split("function matchHubHeader", 1)[1].split(
             "function normalizeMomentsTab", 1
         )[0]
-        self.assertIn("MATCH_HUB_TAB_ITEMS", match_header)
-        self.assertIn('VOICE_MATCH_ENABLED ? " voice-enabled" : ""', match_header)
-        self.assertIn('VOICE_MATCH_ENABLED ? "选择匹配、语音匹配或漂流瓶"', match_header)
+        self.assertIn("discoveryTabsHtml(normalizeMatchTab(tab))", match_header)
+        self.assertIn('...(VOICE_MATCH_ENABLED ? [["voice", "语音匹配"]] : [])', app_js)
+        self.assertNotIn("漂流瓶", match_header)
         self.assertNotIn("/static/vendor/rong/", index_html)
 
     def test_match_page_uses_responsive_preference_workbench(self) -> None:
@@ -4852,36 +4639,33 @@ class SocialFrontendContractTests(unittest.TestCase):
         match_hub_background = root / "bbw_web" / "static" / "match-hub-bg.png"
 
         for marker in (
-            'class="match-hub-header"',
-            'data-action="match-tab"',
+            'class="discovery-tabs" role="tablist" aria-label="身边"',
+            'data-action="${match ? "match-tab" : "nearby-tab"}"',
             "async function switchMatchHubTab(tab)",
             'history.pushState(null, "", matchRouteHash(activeTab))',
             'return switchMatchHubTab(tab);',
             '["match", "匹配"]',
-            '["bottle", "漂流瓶"]',
             "async function pageVoiceMatch(signal)",
-            "async function pageBottle(signal)",
             'class="match-overview"',
             'data-form="match-filter"',
-            'data-form="bottle-throw"',
-            "data-match-filter-summary",
             'const MATCH_PROPERTIES = ["双", "Z", "B"]',
             'matchFilterOption("property", value, properties, "checkbox")',
-            "支持多选",
-            "每次只消耗一次匹配机会",
+            'matchSubmitHtml(data, "online")',
+            'matchSubmitHtml(data, "local")',
+            "可多选，每次按一种属性轮换",
+            'data-known="${known}"',
+            'cost?.dataset.known !== "true"',
+            "使用 1 次免费机会",
         ):
             self.assertIn(marker, app_js)
         match_header = app_js.split("function matchHubHeader", 1)[1].split(
             "function normalizeMomentsTab", 1
         )[0]
-        self.assertIn("MATCH_HUB_TAB_ITEMS", match_header)
+        self.assertIn("discoveryTabsHtml", match_header)
         self.assertIn(".match-stats-grid", app_css)
         self.assertIn(".match-submit", app_css)
-        self.assertIn(".match-hub-tabs", app_css)
-        match_tabs_css = app_css.split(".match-hub-tabs {", 1)[1].split("}", 1)[0]
-        self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", match_tabs_css)
-        voice_match_tabs_css = app_css.split(".match-hub-tabs.voice-enabled {", 1)[1].split("}", 1)[0]
-        self.assertIn("grid-template-columns: repeat(3, minmax(0, 1fr))", voice_match_tabs_css)
+        self.assertIn(".discovery-tabs", app_css)
+        self.assertNotIn(".match-hub-tabs", app_css)
         self.assertIn(".match-panel-loading", app_css)
         self.assertIn(".voice-match-control-card", app_css)
         self.assertIn(".voice-call-dialog", app_css)
@@ -4920,14 +4704,12 @@ class SocialFrontendContractTests(unittest.TestCase):
             "async function pageMessages", 1
         )[0]
         matching = app_js.split("async function pageMatching", 1)[1].split(
-            "async function pageBottle", 1
+            "async function pageVoiceMatch", 1
         )[0]
         user_card = app_js.split("function userCard(item, options = {})", 1)[1].split(
             "function formatSocialTime", 1
         )[0]
-        discovery_card_css = app_css.split(".discovery-user-card .card-meta-list > .card-meta-item", 1)[
-            1
-        ].split("}", 1)[0]
+        discovery_card_css = app_css.split(".discovery-user-card .card-meta-item {", 1)[1].split("}", 1)[0]
         discovery_desktop_css = app_css.split(".discovery-user-card.has-avatar", 1)[1].split("}", 1)[0]
 
         self.assertIn("proactivePrivateMessageEnabled: false", app_js)
@@ -4935,12 +4717,11 @@ class SocialFrontendContractTests(unittest.TestCase):
         self.assertIn("messagePolicyReady: false", app_js)
         self.assertIn('messagePolicyFingerprint: ""', app_js)
         self.assertIn("messagePolicyCleanupGeneration: 0", app_js)
-        self.assertIn('["online", "在线列表"]', nearby)
-        self.assertIn('["nearby", "附近的人"]', nearby)
+        self.assertIn('["online", "在线"], ["nearby", "附近"], ...MATCH_HUB_TAB_ITEMS', nearby)
         self.assertIn('data-form="nearby-filter"', nearby)
-        self.assertIn('name="gender"', nearby)
-        self.assertIn('name="property"', nearby)
-        self.assertIn('name="age"', nearby)
+        self.assertIn('field("gender",', nearby)
+        self.assertIn('field("property",', nearby)
+        self.assertIn('field("age",', nearby)
         self.assertIn('"/api/match/online-users"', nearby)
         self.assertIn('"/api/match/nearby-users"', nearby)
         self.assertIn("async function loadDiscoveryPanel", nearby)
@@ -4975,19 +4756,20 @@ class SocialFrontendContractTests(unittest.TestCase):
         self.assertIn(".discovery-user-card.has-avatar", app_css)
         self.assertIn("grid-template-columns: 56px minmax(0, 1fr)", discovery_desktop_css)
         self.assertIn(".discovery-user-card .card-meta-list", app_css)
-        self.assertIn("white-space: nowrap", discovery_card_css)
+        self.assertIn("overflow-wrap: anywhere", discovery_card_css)
         self.assertNotIn("MATCH_POOL_ONLINE_LIST_FORBIDDEN", bff_server_py)
         self.assertIn('data-action="nearby-reset-filters"', nearby)
         self.assertIn('data-action="nearby-load-more"', nearby)
         self.assertIn("function discoveryLoadingPanelHtml", nearby)
         self.assertIn("function markFriendAppliedInDiscoveryDom", nearby)
-        self.assertIn(".discovery-filter-form select", app_js)
-        self.assertIn(".discovery-user-card[data-uid] > .avatar, .discovery-user-card[data-uid] > .card-copy", app_js)
-        self.assertIn('.discovery-user-card .card-meta-list > .card-meta-item[data-meta-kind="distance"]', app_css)
+        self.assertIn('<select name="${name}">', nearby)
+        self.assertIn("应用筛选", nearby)
+        self.assertIn('data-action="nearby-clear-draft"', nearby)
+        self.assertIn('data-meta-kind="${classifyMetaKind(value)}"', user_card)
         self.assertIn(".discovery-skeleton-card", app_css)
-        self.assertIn('data-action="nearby-select-toggle"', nearby)
-        self.assertIn('data-action="nearby-select-option"', nearby)
-        self.assertIn(".discovery-select-menu", app_css)
+        self.assertNotIn('data-action="nearby-select-toggle"', nearby)
+        self.assertNotIn(".discovery-select-menu", app_css)
+        self.assertNotIn(".discovery-user-card[data-uid] > .card-copy", app_js)
         self.assertNotIn(".discovery-panel.is-loading::before", app_css)
         self.assertNotIn(".discovery-panel.is-refreshing::before", app_css)
 
@@ -5326,7 +5108,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
         self.assertIn("seq !== S.momentsFeedSeq", moments_switch)
         self.assertNotIn('start: "1"', moments_loader)
         self.assertIn('activeTab === "我的" ? { tab: activeTab, page: "1" }', moments_loader)
-        self.assertIn('nextMomentsCursor(activeTab, "1", posts, data)', moments_loader)
+        self.assertIn('nextMomentsCursor(activeTab, "1", fetchedPosts, data)', moments_loader)
         self.assertIn("function nextMomentsCursor", moments_loader)
         self.assertIn("data?.next_cursor", moments_loader)
         self.assertIn('String(data?.next_page || "")', moments_loader)
@@ -5336,7 +5118,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
         load_more = app_js.split('if (action === "moment-load-more")', 1)[1].split(
             'if (action === "moment-delete")', 1
         )[0]
-        self.assertIn("uniqueMomentPosts(fetchedPosts, feed)", load_more)
+        self.assertIn("uniqueMomentPosts(fetchedPosts, feed, { personal: tab === \"我的\" })", load_more)
         self.assertIn("nextMomentsCursor(tab, cursor, fetchedPosts, data)", load_more)
         self.assertIn(".moments-tab-panel.is-loading", app_css)
 
@@ -5364,7 +5146,10 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
         visibility_action = app_js.split('if (action === "moment-visibility")', 1)[1].split(
             'if (action === "moment-pin")', 1
         )[0]
-        self.assertIn('plate && plate !== "动态"', moment_card)
+        self.assertNotIn("post.plate", moment_card)
+        self.assertNotIn("招募令", moment_card)
+        self.assertIn('post?.category, post?.plate, post?.plate_name, post?.platename', app_js)
+        self.assertIn('["招募令", "recruitment"].includes', app_js)
         self.assertIn('visibilityScope && visibilityScope !== "公开"', moment_card)
         self.assertIn('if (scope === "公开")', visibility_action)
         self.assertIn("badge?.remove()", visibility_action)
@@ -5385,12 +5170,13 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
             'new URLSearchParams({ uid, page })',
             'data?.feed_type !== "user"',
             'String(data?.target_uid || "") !== String(uid || "")',
-            'nextMomentsCursor("我的", page, posts, data)',
+            'nextMomentsCursor("我的", page, itemsOf(data), data)',
             'button.dataset.page = nextPage',
             "function renderMomentCard(item, { showAuthor = true } = {})",
             "function profileMomentCard(item)",
             "return renderMomentCard(item, { showAuthor: false });",
-            "posts.map(profileMomentCard).join(\"\")",
+            "const posts = uniqueMomentPosts(itemsOf(data))",
+            "appendMomentPosts(feed, posts, profileMomentCard)",
         ):
             self.assertIn(marker, app_js)
         self.assertIn(".profile-moment-feed", app_css)
@@ -5405,24 +5191,14 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
             index_html,
         )
 
-    def test_bottle_card_uses_apk_content_and_readable_visual_hierarchy(self) -> None:
-        root = Path(__file__).resolve().parents[1]
-        app_js = (root / "bbw_web" / "static" / "app.js").read_text(encoding="utf-8")
-        app_css = (root / "bbw_web" / "static" / "app.css").read_text(encoding="utf-8")
-        bff_server_py = (root / "bbw_web" / "bff_server.py").read_text(encoding="utf-8")
-
-        for marker in (
-            "function formatBottleTime",
-            'class="bottle-card-head"',
-            'class="bottle-message',
-            'class="bottle-meta"',
-            '<textarea class="ui-scrollbar" id="bottle-text"',
-            'body: JSON.stringify({ leave_word: text })',
-        ):
-            self.assertIn(marker, app_js)
-        for marker in (".bottle-card::before", ".bottle-message", ".bottle-meta-item"):
-            self.assertIn(marker, app_css)
-        self.assertIn("app.match.bottle_leave_word(leave_word=text)", bff_server_py)
+    def test_retired_bottle_has_no_client_entry_or_requests(self) -> None:
+        static = Path(__file__).resolve().parents[1] / "bbw_web" / "static"
+        app_js = (static / "app.js").read_text(encoding="utf-8")
+        app_css = (static / "app.css").read_text(encoding="utf-8")
+        for marker in ("漂流瓶", "pageBottle(", "/api/match/bottle", "bottle-throw", "bottle-text"):
+            self.assertNotIn(marker, app_js)
+        self.assertNotIn(".bottle-", app_css)
+        self.assertIn('return MATCH_HUB_TABS.includes(tab) ? tab : "match"', app_js)
 
     def test_decorative_text_placeholders_are_not_used_as_icons(self) -> None:
         root = Path(__file__).resolve().parents[1]
@@ -5700,8 +5476,8 @@ if (avatarFailureSource(displayed) !== avatarFailureSource(oldAvatar)) {
         self.assertNotIn("LEGACY_MATCH_ROUTES", app_js)
         self.assertNotIn('["room", "语音房"]', app_js)
         self.assertNotIn("function pageRoom", app_js)
-        self.assertIn('name: "资产与权益"', app_js)
-        self.assertIn('name: "任务与奖励"', app_js)
+        self.assertIn('name: "我的钱包"', app_js)
+        self.assertIn('name: "任务奖励"', app_js)
         self.assertIn('const LEGACY_RELATION_ROUTES = { friends: "friends", visitors: "visitors" }', app_js)
         self.assertIn("function socialRouteHash", app_js)
         self.assertIn(".nav-children", app_css)
@@ -5774,7 +5550,9 @@ if (avatarFailureSource(displayed) !== avatarFailureSource(oldAvatar)) {
             self.assertNotIn(removed, bff_server_py)
         self.assertFalse(pay_adapter.exists())
         self.assertIn("const membership = data.membership || user", app_js)
-        self.assertIn("会员状态由服务端资料下发并自动刷新", app_js)
+        self.assertIn('const membership = data.membership || user', app_js)
+        self.assertIn('membershipText(membership.vip)', app_js)
+        self.assertIn('membershipText(membership.svip)', app_js)
         self.assertIn('"membership": {', bff_server_py)
         self.assertIn('"source": "server"', bff_server_py)
         self.assertIn('"read_only": True', bff_server_py)
@@ -6268,7 +6046,7 @@ if (merged.profile_resolved !== false) throw new Error("partial merged profile m
         chat_pane = app_js.split("function chatPaneHtml", 1)[1].split(
             "function renderConversationList", 1
         )[0]
-        self.assertIn('<div class="card-actions">${presence}${actions.join("")}</div>', user_card)
+        self.assertIn('<div class="card-actions">${actionHint}${presence}${actions.join("")}</div>', user_card)
         self.assertIn('presenceBadgeHtml(id, user, "", true)', user_card)
         self.assertIn('"presence-compact",\n    true', chat_pane)
         self.assertNotIn('<strong>${esc(name)}</strong>${presence}', user_card)
@@ -6404,7 +6182,7 @@ function assert(condition, message) {
         root = Path(__file__).resolve().parents[1]
         app_js = (root / "bbw_web" / "static" / "app.js").read_text(encoding="utf-8")
 
-        self.assertIn('aria-keyshortcuts="Control+Enter"', app_js)
+        self.assertIn('aria-keyshortcuts="Control+Enter Meta+Enter"', app_js)
         self.assertIn('event.key !== "Enter"', app_js)
         self.assertIn("!event.ctrlKey", app_js)
         self.assertIn("event.shiftKey", app_js)
@@ -6535,9 +6313,9 @@ function assert(condition, message) {
         self.assertNotIn('class="topbar-copy"', index_html)
         self.assertNotIn('id="page-title"', index_html)
         self.assertNotIn('id="page-subtitle"', index_html)
-        self.assertIn("top: calc(var(--app-viewport-offset-top, 0px) + 52px + var(--safe-top))", app_css)
-        self.assertIn(".chat-head {\n  min-height: 56px", app_css)
-        self.assertIn("grid-template-columns: minmax(300px, 360px) minmax(0, 1fr)", app_css)
+        self.assertIn("top: var(--app-viewport-offset-top, 0px)", app_css)
+        self.assertIn(".chat-head {\n  min-height: 64px", app_css)
+        self.assertIn("grid-template-columns: clamp(300px, 24vw, 368px) minmax(0, 1fr)", app_css)
         self.assertNotIn(".message-toolbar", app_css)
 
 
@@ -7313,9 +7091,9 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertIn("--safe-right: env(safe-area-inset-right", app_css)
         tablet_layout = app_css.split("@media (max-width: 960px)", 1)[1].split("@media (min-width: 961px)", 1)[0]
         self.assertIn(".page-root.message-route", tablet_layout)
-        self.assertIn("padding-bottom: calc(var(--bottom-h) + var(--safe-bottom) + 1.2rem)", tablet_layout)
+        self.assertIn("padding: var(--safe-top) var(--safe-right) calc(var(--bottom-h) + var(--safe-bottom)) var(--safe-left)", tablet_layout)
         desktop_layout = app_css.split("@media (min-width: 961px)", 1)[1].split("@media (max-width: 640px)", 1)[0]
-        self.assertIn("--side-w: clamp(130.667px, 12vw, 169.333px)", desktop_layout)
+        self.assertIn("--side-w: clamp(158px, 14vw, 200px)", desktop_layout)
         self.assertIn("@media (min-width: 961px) and (max-width: 1180px)", app_css)
         self.assertIn("min-height: 44px", app_css)
         self.assertIn("font-size: 16px", app_css)
@@ -7339,7 +7117,13 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertIn("window.isSecureContext", availability)
         self.assertIn("录音需要安全网页环境或本机访问", availability)
         self.assertIn("voiceRecordingAvailability()", recording)
-        self.assertIn('sendTimMediaFile("audio", file', recording)
+        self.assertNotIn('sendTimMediaFile("audio"', recording)
+        self.assertIn("S.imVoicePreview =", recording)
+        preview_sender = self._app_fragment(app_js, "async function sendVoicePreview", "function resetFailedVoiceRecording")
+        self.assertIn('sendTimMediaFile("audio", file', preview_sender)
+        self.assertIn("currentVoiceContext(preview)", preview_sender)
+        self.assertIn("preview.sending", preview_sender)
+        self.assertIn("beginVoicePress(event)", app_js)
         self.assertIn("消息服务已连接", connection_status)
         self.assertNotIn("Web 本地文字和媒体可用", connection_status)
         self.assertIn("ensureTimMediaReady()", native_sender)
@@ -7540,7 +7324,8 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertIn(".drawer-mask", mobile_media)
         self.assertIn(".bottom-nav", mobile_media)
         self.assertIn("display: flex !important", mobile_media)
-        self.assertIn(".mine-subnav", mobile_media)
+        self.assertIn(".mine-subnav", app_css)
+        self.assertIn("mine-switcher", app_js)
         self.assertIn(".sidebar", short_landscape_media)
         self.assertIn("display: flex !important", short_landscape_media)
         self.assertIn(".bottom-nav", short_landscape_media)
@@ -7561,7 +7346,9 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertIn('id="mine-tab-panel"', app_js)
         self.assertNotIn("MINE_MOMENTS_ROUTE", app_js)
         self.assertNotIn("pageMineMoments", app_js)
-        self.assertIn('return [...MOMENT_TABS, "我的"]', app_js)
+        self.assertIn('const MOMENT_TABS = ["推荐", "附近", "最新", "关注"]', app_js)
+        self.assertIn('data-action="open-own-moments"', page_me)
+        self.assertIn('data-action="community-personal"', app_js)
         self.assertNotIn("我的消息", page_me)
         self.assertNotIn("发布内容与权限管理", page_me)
         self.assertNotIn("乐园币、会员与礼物", page_me)
@@ -7679,9 +7466,9 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
             connection_form.index("clearAgentApiKeyInputs(form)"),
             connection_form.index('await agentApi("/api/agent/connection"'),
         )
-        self.assertIn('normalized === "agent" || normalized === "mine:agent"', app_js)
-        self.assertIn('if (S.route === "agent" || isSensitiveRouteCacheKey(key))', app_js)
-        self.assertIn('if (target !== "msg" && target !== "agent")', activate_route)
+        self.assertIn('["agent", "mine:agent", "wallet", "mine:wallet"].includes(normalized)', app_js)
+        self.assertIn('if (isSensitiveRouteCacheKey(S.route) || isSensitiveRouteCacheKey(key))', app_js)
+        self.assertIn('if (target !== "msg" && !isSensitiveRouteCacheKey(target))', activate_route)
 
     def test_byok_account_execution_is_separately_gated_and_twice_confirmed(self) -> None:
         root = Path(__file__).resolve().parents[1]
@@ -7908,8 +7695,8 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         )[0]
 
         self.assertIn('data-form="profile-details"', page_me)
-        self.assertIn("资料以原账号服务为准", page_me)
-        self.assertIn("原 APK 接口", page_me)
+        self.assertIn("保存后将更新账号资料，只提交有变化的项目", page_me)
+        self.assertNotIn("原 APK 接口", page_me)
         for field in ("nickname", "signature", "city", "gender"):
             self.assertIn(f'name="{field}"', page_me)
         self.assertNotIn('data-form="profile-avatar"', page_me)
@@ -7975,15 +7762,13 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertNotIn("composeObjectUrls", app_js)
 
     def test_static_asset_cache_versions_match_content_hashes(self) -> None:
-        root = Path(__file__).resolve().parents[1]
-        index_html = (root / "bbw_web" / "static" / "index.html").read_text(encoding="utf-8")
-
-        css_version = index_html.split('/static/app.css?v=', 1)[1].split('"', 1)[0]
-        js_version = index_html.split('/static/app.js?v=', 1)[1].split('"', 1)[0]
-        css_hash = hashlib.sha256((root / "bbw_web" / "static" / "app.css").read_bytes()).hexdigest()[:16]
-        js_hash = hashlib.sha256((root / "bbw_web" / "static" / "app.js").read_bytes()).hexdigest()[:16]
-        self.assertEqual(css_version, css_hash)
-        self.assertEqual(js_version, js_hash)
+        static = Path(__file__).resolve().parents[1] / "bbw_web" / "static"
+        for page, prefix in (("index.html", "app"), ("admin.html", "admin")):
+            html = (static / page).read_text(encoding="utf-8")
+            for filename in ("theme.css", f"{prefix}.css", f"{prefix}.js", "favicon.svg"):
+                with self.subTest(page=page, filename=filename):
+                    version = hashlib.sha256((static / filename).read_bytes()).hexdigest()[:16]
+                    self.assertIn(f'/static/{filename}?v={version}"', html)
 
 
 class FlashPhotoBffContractTests(unittest.TestCase):

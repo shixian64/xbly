@@ -241,6 +241,16 @@ class NormalizerContractTests(unittest.TestCase):
             "https://oss.banghua.xin/" + thumbnail,
         )
 
+    def test_task_status_does_not_reopen_expired_or_misread_negative_states(self) -> None:
+        for label in ("unclaimed", "unavailable"):
+            task = normalize_task({"id": "1", "available": label, "progress": 1, "num": 3})
+            self.assertFalse(task["is_claimed"])
+            self.assertFalse(task["can_receive"])
+        expired = normalize_task({"id": "2", "status": "expired", "available": "可领取", "progress": 3, "num": 3})
+        self.assertTrue(expired["is_inactive"])
+        self.assertFalse(expired["can_receive"])
+        self.assertEqual(expired["status_text"], "已过期")
+
     def test_task_receivability_prefers_completed_progress_without_reopening_claimed(self) -> None:
         completed_with_stale_status = normalize_task(
             {"id": "1", "available": "不可领取", "progress": 3, "num": 3}

@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <title>XBLY 界面预览 · 瓷白与浅天蓝</title>
+  <style>
+    * { box-sizing: border-box; }
+    html { scroll-padding-top: 64px; }
+    body {
+      margin: 0; color: #383e44; background: #f9fbfd;
+      font: 16px/1.65 "Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+    }
+    header,main,footer,nav div { width: min(1180px, 92vw); margin-inline: auto; }
+    header { padding: clamp(28px,5vw,62px) 0 22px; }
+    h1,h2,p,figure { margin: 0; }
+    h1 { font-size: clamp(28px,3.2vw,38px); font-weight: 650; line-height: 1.35; }
+    h2 { font-size: clamp(21px,2.5vw,26px); line-height: 1.35; font-weight: 650; }
+    p { max-width: 50em; margin-top: 8px; color: #606b74; }
+    nav {
+      position: sticky; top: 0; z-index: 1; border-block: 1px solid #e6edf2;
+      background: #fff;
+    }
+    nav div { display:flex; align-items:center; gap: clamp(12px,3vw,42px); }
+    a { color: #35749b; text-underline-offset: 4px; }
+    nav a { color: #445867; text-decoration: none; padding-block: 13px; font-weight: 600; }
+    nav a:hover { color: #35749b; text-decoration: underline; text-decoration-color: #6abcf3; }
+    a:focus-visible { outline: 3px solid #438dbb; outline-offset: 3px; }
+    section { padding: clamp(32px,4vw,56px) 0; }
+    section + section { border-top: 1px solid #dce8ef; }
+    .block {
+      display: grid; gap: clamp(14px,2vw,26px); align-items: start;
+      margin-top: clamp(22px,3vw,32px);
+    }
+    .pair { grid-template-columns: minmax(0,3.519fr) minmax(0,1fr); }
+    .phones { grid-template-columns: repeat(4,minmax(0,1fr)); }
+    .trio { grid-template-columns: repeat(3,minmax(0,1fr)); max-width: 1000px; }
+    figure { min-width: 0; }
+    figure a {
+      display: block; border: 1px solid #dce8ef; border-radius: 16px;
+      background: white; box-shadow: 0 4px 15px rgba(66,93,114,.05);
+      overflow:hidden; cursor:zoom-in;
+    }
+    figure a:hover { border-color: #6abcf3; }
+    img { display:block; width:100%; height:auto; }
+    figcaption { margin-top: 12px; font-size: 14px; color: #606b74; }
+    figcaption strong { display:block; color:#383e44; font-size:16px; font-weight:600; margin-bottom:2px; }
+    footer { border-top: 1px solid #dce8ef; display:flex; gap:20px; padding:20px 0 38px; }
+    @media(max-width:950px) {
+      .phones { grid-template-columns: repeat(2,minmax(0,1fr)); }
+      .pair { grid-template-columns: minmax(0,1fr); }
+      .pair figure:last-child { width:min(100%,350px); justify-self:center; }
+    }
+    @media(max-width:680px) {
+      nav div { justify-content:space-between; font-size:14px; }
+      body { font-size:15px; }
+      .phones,.trio {
+        display:flex; margin-inline:-4vw; padding: 5px 4vw 14px; overflow-x:auto;
+        scroll-snap-type:x proximity; scroll-padding-inline:4vw; overscroll-behavior-inline:contain;
+      }
+      .phones figure,.trio figure { flex:0 0 min(78vw,340px); scroll-snap-align:start; }
+      .pair figure:last-child { grid-row:1; }
+    }
+  </style>
+</head>
+<body>
+  <header id="top">
+    <h1>XBLY 界面预览</h1>
+    <p>瓷白底、浅天蓝按钮、淡蓝气泡。以下为手机和电脑界面的本地截图，使用模拟数据。点击可看原图，手机上可左右滑动浏览同组页面。</p>
+  </header>
+  <nav aria-label="切换预览板块"><div>
+    <a href="#messages">消息</a><a href="#people">身边</a><a href="#community">社区</a>
+    <a href="#account">我的</a><a href="#admin">管理端</a>
+  </div></nav>
+  <main>
+    <section id="messages">
+      <h2>消息与聊天</h2>
+      <p>打开就是最近会话。点入输入框后可正常编辑，空白且还未点入时才可长按录音。</p>
+      <div class="block pair">
+        <figure>
+          <a href="desktop-chat.png" aria-label="查看电脑聊天原图"><img loading="eager" width="2049" height="1260" src="desktop-chat.png" alt="电脑聊天界面"></a>
+          <figcaption><strong>电脑聊天</strong>会话列表固定在对话左侧，草稿只显示状态。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-chat.png" aria-label="查看手机聊天原图"><img loading="eager" width="780" height="1688" src="mobile-chat.png" alt="手机聊天界面"></a>
+          <figcaption><strong>手机聊天</strong>输入文字后，“更多”变为“发送”。</figcaption>
+        </figure>
+      </div>
+      <div class="block phones">
+        <figure>
+          <a href="mobile-messages.png" aria-label="查看最近会话原图"><img loading="lazy" width="780" height="1688" src="mobile-messages.png" alt="最近会话界面"></a>
+          <figcaption><strong>最近会话</strong>通讯录、管理和未读筛选都在列表上方。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-search.png" aria-label="查看查找记录原图"><img loading="lazy" width="780" height="1688" src="mobile-search.png" alt="查找记录界面"></a>
+          <figcaption><strong>查找记录</strong>支持关键词、消息类型和日期。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-more.png" aria-label="查看更多功能原图"><img loading="lazy" width="780" height="1688" src="mobile-more.png" alt="更多功能界面"></a>
+          <figcaption><strong>更多功能</strong>没有文字时可选附件或点按录制。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-voice.png" aria-label="查看语音试听原图"><img loading="lazy" width="780" height="1688" src="mobile-voice.png" alt="语音试听界面"></a>
+          <figcaption><strong>语音试听</strong>松手只生成本地预览，删除或确认发送。</figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="people">
+      <h2>身边与关系</h2>
+      <p>在线、附近和匹配放在一起。浏览名单、查看资料与发起匹配是不同的操作。</p>
+      <div class="block phones">
+        <figure>
+          <a href="mobile-nearby.png" aria-label="查看身边原图"><img loading="lazy" width="780" height="1688" src="mobile-nearby.png" alt="身边界面"></a>
+          <figcaption><strong>身边</strong>收起筛选时给名单留出更多空间。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-match.png" aria-label="查看匹配原图"><img loading="lazy" width="780" height="1688" src="mobile-match.png" alt="匹配界面"></a>
+          <figcaption><strong>匹配</strong>按钮标明免费机会或消耗，再决定是否匹配。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-contacts.png" aria-label="查看通讯录原图"><img loading="lazy" width="780" height="1688" src="mobile-contacts.png" alt="通讯录界面"></a>
+          <figcaption><strong>通讯录</strong>查找好友和按编号查找用户分开。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-profile.png" aria-label="查看用户资料原图"><img loading="lazy" width="780" height="1688" src="mobile-profile.png" alt="用户资料界面"></a>
+          <figcaption><strong>用户资料</strong>资料、关系操作和动态在同一层查看。</figcaption>
+        </figure>
+      </div>
+      <div class="block wide">
+        <figure>
+          <a href="desktop-nearby.png" aria-label="查看电脑名单原图"><img loading="lazy" width="2049" height="1260" src="desktop-nearby.png" alt="电脑名单界面"></a>
+          <figcaption><strong>电脑名单</strong>统一人物信息与操作的位置，不生成文字头像。</figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="community">
+      <h2>社区与评论</h2>
+      <p>阅读、评论、搜索和发布各有入口。打开评论不会自动弹出键盘。</p>
+      <div class="block phones">
+        <figure>
+          <a href="mobile-community.png" aria-label="查看社区时间线原图"><img loading="lazy" width="780" height="1688" src="mobile-community.png" alt="社区时间线界面"></a>
+          <figcaption><strong>社区时间线</strong>用细线分隔动态，点赞和评论直接可见。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-comments.png" aria-label="查看评论与回复原图"><img loading="lazy" width="780" height="1688" src="mobile-comments.png" alt="评论与回复界面"></a>
+          <figcaption><strong>评论与回复</strong>先看到输入区，再按需展开更多评论。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-publish.png" aria-label="查看发布动态原图"><img loading="lazy" width="780" height="1688" src="mobile-publish.png" alt="发布动态界面"></a>
+          <figcaption><strong>发布动态</strong>可见范围、评论设置和话题放在一起。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-personal.png" aria-label="查看我的动态原图"><img loading="lazy" width="780" height="1688" src="mobile-personal.png" alt="我的动态界面"></a>
+          <figcaption><strong>我的动态</strong>独立查看和管理，返回不改变公开分类。</figcaption>
+        </figure>
+      </div>
+      <div class="block wide">
+        <figure>
+          <a href="desktop-community.png" aria-label="查看电脑社区原图"><img loading="lazy" width="2049" height="1260" src="desktop-community.png" alt="电脑社区界面"></a>
+          <figcaption><strong>电脑社区</strong>限制正文行宽，让昵称、内容与互动区对齐。</figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="account">
+      <h2>账号与设置</h2>
+      <p>常用入口直接列出，低频功能折叠。受限功能只在有权限的账号上显示。</p>
+      <div class="block trio">
+        <figure>
+          <a href="mobile-me.png" aria-label="查看我的原图"><img loading="lazy" width="780" height="1688" src="mobile-me.png" alt="我的界面"></a>
+          <figcaption><strong>我的</strong>资料与关系统计在上方，功能按用途归组。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-settings.png" aria-label="查看设置原图"><img loading="lazy" width="780" height="1688" src="mobile-settings.png" alt="设置界面"></a>
+          <figcaption><strong>设置</strong>通知、会话范围和退出登录分开。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-login.png" aria-label="查看登录原图"><img loading="lazy" width="780" height="1688" src="mobile-login.png" alt="登录界面"></a>
+          <figcaption><strong>登录</strong>密码和短信登录共用一张表单。</figcaption>
+        </figure>
+      </div>
+      <div class="block trio">
+        <figure>
+          <a href="mobile-tasks.png" aria-label="查看任务奖励原图"><img loading="lazy" width="780" height="1688" src="mobile-tasks.png" alt="任务奖励界面"></a>
+          <figcaption><strong>任务奖励</strong>查看动态只是打开社区，领取由本人确认。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-wallet.png" aria-label="查看我的钱包原图"><img loading="lazy" width="780" height="1688" src="mobile-wallet.png" alt="我的钱包界面"></a>
+          <figcaption><strong>我的钱包</strong>余额与账号状态先展示，提现默认收起。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-agent.png" aria-label="查看社交助手原图"><img loading="lazy" width="780" height="1688" src="mobile-agent.png" alt="社交助手界面"></a>
+          <figcaption><strong>社交助手</strong>展示已获授权的入口，连接状态与开启状态分开。</figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="admin">
+      <h2>管理工作台</h2>
+      <p>浏览任务进度同步默认关闭。仅管理员可以为指定用户开启；有未完成的任务时，复用实际浏览核对进度。</p>
+      <div class="block wide">
+        <figure>
+          <a href="desktop-admin-permissions.png" aria-label="查看账号授权原图"><img loading="lazy" width="2049" height="1260" src="desktop-admin-permissions.png" alt="账号授权界面"></a>
+          <figcaption><strong>账号授权</strong>用户管理 → 查看详情 → 用户概况 → 功能授权。</figcaption>
+        </figure>
+      </div>
+      <div class="block phones">
+        <figure>
+          <a href="mobile-admin-login.png" aria-label="查看管理员登录原图"><img loading="lazy" width="780" height="1688" src="mobile-admin-login.png" alt="管理员登录界面"></a>
+          <figcaption><strong>管理员登录</strong>去掉与登录无关的功能展示。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-admin-overview.png" aria-label="查看运行概览原图"><img loading="lazy" width="780" height="1688" src="mobile-admin-overview.png" alt="运行概览界面"></a>
+          <figcaption><strong>运行概览</strong>缺失的数据标为未提供，不当作零。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-admin-users.png" aria-label="查看用户管理原图"><img loading="lazy" width="780" height="1688" src="mobile-admin-users.png" alt="用户管理界面"></a>
+          <figcaption><strong>用户管理</strong>手机端把每一行整理成可以直接核对的资料。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-admin-task.png" aria-label="查看开启前确认原图"><img loading="lazy" width="780" height="1688" src="mobile-admin-task.png" alt="开启前确认界面"></a>
+          <figcaption><strong>开启前确认</strong>确认操作对象与影响范围，不会自动刷次数或领奖。</figcaption>
+        </figure>
+      </div>
+      <div class="block wide">
+        <figure>
+          <a href="desktop-admin-users.png" aria-label="查看电脑用户管理原图"><img loading="lazy" width="2049" height="1260" src="desktop-admin-users.png" alt="电脑用户管理界面"></a>
+          <figcaption><strong>电脑用户管理</strong>筛选、附加权限、最近登录和查看详情集中在一处。</figcaption>
+        </figure>
+      </div>
+    </section>
+  </main>
+  <footer><a href="#top">返回顶部</a><a href="../../docs/23_WEB_UX_IMPLEMENTATION.md">查看设计与验收说明</a></footer>
+</body>
+</html>

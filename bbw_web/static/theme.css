@@ -1,0 +1,48 @@
+/* Shared by the client and admin console. Action surfaces and readable
+   foregrounds are separate so a brighter fill never lightens the text. */
+:root {
+  color-scheme: light;
+  --caption-size: 0.75rem;
+  --bg: #f9fbfd;
+  --bg-strong: #f0f6fa;
+  --surface: #ffffff;
+  --surface-soft: #f7fbfe;
+  --text: #383e44;
+  --muted: #606b74;
+  --faint: #63707a;
+  --line: #e6edf2;
+  --line-strong: #ccdae4;
+
+  --brand: #35749b;
+  --brand-rgb: 81, 157, 211;
+  --brand-dark: #445867;
+  --brand-soft: #eaf6ff;
+  --accent: #6abcf3;
+  --focus: #438dbb;
+  --action-fill: #a9dfff;
+  --action-hover: #91d5ff;
+  --action-ink: #344550;
+  --bubble-own: #e3f4ff;
+  --bubble-text: #38434c;
+
+  --positive: #4e7083;
+  --positive-soft: #edf8ff;
+  --warning: #935e2f;
+  --warm: #fff5e9;
+  --danger: #b94653;
+  --danger-soft: #fff1f3;
+  --shadow-sm: 0 2px 6px rgba(66, 93, 114, 0.04);
+  --shadow: 0 12px 36px rgba(66, 93, 114, 0.12);
+}
+
+/* Keep hints legible even on the tinted search fields. */
+input::placeholder,
+textarea::placeholder {
+  color: var(--faint);
+  opacity: 1;
+}
+
+/* Native dialogs otherwise fall back to the system's black CanvasText. */
+dialog {
+  color: var(--text);
+}

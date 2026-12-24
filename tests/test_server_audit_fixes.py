@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import tempfile
 import unittest
@@ -51,8 +52,9 @@ class FaviconAndStaticIconTests(unittest.TestCase):
 
         index_html = (ROOT / "bbw_web" / "static" / "index.html").read_text(encoding="utf-8-sig")
         admin_html = (ROOT / "bbw_web" / "static" / "admin.html").read_text(encoding="utf-8-sig")
-        self.assertIn('href="/static/favicon.svg"', index_html)
-        self.assertIn('href="/static/favicon.svg"', admin_html)
+        version = hashlib.sha256(svg_path.read_bytes()).hexdigest()[:16]
+        self.assertIn(f'href="/static/favicon.svg?v={version}"', index_html)
+        self.assertIn(f'href="/static/favicon.svg?v={version}"', admin_html)
 
     def test_bff_serves_favicon_without_requiring_authentication(self) -> None:
         previous_store = bff_server.STORE

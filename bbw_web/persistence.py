@@ -104,6 +104,7 @@ class UserIdentity:
     # Snapshot from the same account row used to validate this request. Not an
     # authorization flag and never stored in the provider's session cache.
     show_all_conversations: Optional[bool] = None
+    moment_view_task_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1906,6 +1907,9 @@ return 1
             nearby_custom_city_enabled=bool(
                 completion.user.nearby_custom_city_enabled
             ),
+            moment_view_task_enabled=bool(
+                getattr(completion.user, "moment_view_task_enabled", False)
+            ),
             show_all_conversations=getattr(completion.user, "show_all_conversations", None),
         )
         web_user.clear_pending()
@@ -1961,6 +1965,9 @@ return 1
                 ),
                 nearby_custom_city_enabled=bool(
                     authenticated.user.nearby_custom_city_enabled
+                ),
+                moment_view_task_enabled=bool(
+                    getattr(authenticated.user, "moment_view_task_enabled", False)
                 ),
                 auth_source="web-local",
             )
@@ -2094,6 +2101,7 @@ return 1
                     user.match_pool_online_list_enabled
                 ),
                 nearby_custom_city_enabled=bool(user.nearby_custom_city_enabled),
+                moment_view_task_enabled=bool(getattr(user, "moment_view_task_enabled", False)),
                 auth_source="provider",
             )
         self._attach_runtime(web_user, identity)
@@ -2149,6 +2157,7 @@ return 1
                     user.match_pool_online_list_enabled
                 ),
                 nearby_custom_city_enabled=bool(user.nearby_custom_city_enabled),
+                moment_view_task_enabled=bool(getattr(user, "moment_view_task_enabled", False)),
                 auth_source="provider",
             )
         self._attach_runtime(web_user, identity)
@@ -2162,6 +2171,7 @@ return 1
             identity.match_pool_online_list_enabled
         )
         web_user.nearby_custom_city_enabled = bool(identity.nearby_custom_city_enabled)
+        web_user.moment_view_task_enabled = bool(getattr(identity, "moment_view_task_enabled", False))
         client = web_user.app.client
         if str(getattr(web_user, "authentication_source", "") or "") == "local":
             client.response_hook = None
@@ -2252,6 +2262,7 @@ return 1
                     user.match_pool_online_list_enabled
                 ),
                 nearby_custom_city_enabled=bool(user.nearby_custom_city_enabled),
+                moment_view_task_enabled=bool(getattr(user, "moment_view_task_enabled", False)),
                 auth_source="provider",
             )
 
@@ -2349,6 +2360,7 @@ return 1
                     user.match_pool_online_list_enabled
                 ),
                 nearby_custom_city_enabled=bool(user.nearby_custom_city_enabled),
+                moment_view_task_enabled=bool(getattr(user, "moment_view_task_enabled", False)),
                 auth_source="provider",
                 show_all_conversations=getattr(user, "show_all_conversations", None),
             )

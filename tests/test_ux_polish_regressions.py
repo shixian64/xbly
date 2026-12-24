@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -20,6 +21,27 @@ class UxPolishRegressionTests(unittest.TestCase):
         s_idx = self.app_js.index(start)
         e_idx = self.app_js.index(end, s_idx + len(start))
         return self.app_js[s_idx:e_idx]
+
+    def test_shared_light_surfaces_keep_readable_foregrounds(self) -> None:
+        theme = (self.root / "bbw_web" / "static" / "theme.css").read_text(encoding="utf-8")
+        colors = dict(re.findall(r"--([\w-]+):\s*#([a-f0-9]{6});", theme, flags=re.I))
+
+        def luminance(token):
+            channels = [int(value, 16) / 255 for value in re.findall("..", colors[token])]
+            linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+            return sum(weight * c for weight, c in zip((0.2126, 0.7152, 0.0722), linear))
+
+        for foreground, background in (
+            ("text", "surface"), ("muted", "bg"), ("faint", "brand-soft"),
+            ("action-ink", "action-fill"), ("action-ink", "action-hover"),
+            ("bubble-text", "bubble-own"), ("brand", "brand-soft"),
+            ("positive", "positive-soft"), ("warning", "warm"), ("danger", "danger-soft"),
+        ):
+            with self.subTest(foreground=foreground, background=background):
+                self.assertGreaterEqual((luminance(background) + 0.05) / (luminance(foreground) + 0.05), 4.5)
+        self.assertGreater(luminance("action-fill"), 0.6)
+        self.assertLess(luminance("action-fill"), luminance("bubble-own"))
+        self.assertLess(luminance("bubble-own"), luminance("surface"))
 
     def test_bff_presence_hydrates_from_fresh_profile_cache_when_tim_suspended(self) -> None:
         backend = SimpleNamespace(
@@ -153,7 +175,7 @@ assert(presenceFromEntity({hideOnlineStatus:true, is_online:true}).status === "h
         if not node:
             self.skipTest("Node.js is required")
         moment_media = self._js_between("function momentMediaHtml", "function momentOwnershipMenu")
-        comments_js = self._js_between("function momentCommentCard", "function bottleCard")
+        comments_js = self._js_between("function momentCommentCard", "function isBrowseMomentsTaskTitle")
         confirm_js = self._js_between("const INLINE_CONFIRM_TIMERS", "function clearMomentReplyTarget")
         script = (
             """
@@ -187,7 +209,7 @@ const html = momentCommentsHtml(
   { dataset: { postId: "p9", authorId: "42" } },
   false
 );
-assert(html.includes("全部评论 (3)"), "missing total comment count header");
+assert(html.includes("已显示 3 条评论"), "missing loaded comment count header");
 assert(html.includes("comment-author-tag"), "missing post author badge");
 assert(html.includes("moment-comment-replies"), "replies were not nested under root comment");
 assert(html.includes("回复 <strong>路人甲</strong>"), "sub-reply did not resolve parent nickname");

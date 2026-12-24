@@ -404,6 +404,7 @@ class ProductionContractTests(unittest.TestCase):
             "/users/{user_id}/media-quota",
             "/users/{user_id}/match-pool-online-list",
             "/users/{user_id}/nearby-custom-city",
+            "/users/{user_id}/moment-view-task",
             "/users/{user_id}/credentials",
             "/users/{user_id}/conversations",
             "/users/{user_id}/messages",
@@ -444,7 +445,10 @@ class ProductionContractTests(unittest.TestCase):
         self.assertIn("ADMIN_ENDPOINTS.userMatchPoolOnlineList", js)
         self.assertIn('id="admin-match-pool-online-list-dialog"', html)
         self.assertIn("ADMIN_ENDPOINTS.userNearbyCustomCity", js)
-        self.assertIn('id="admin-nearby-custom-city-dialog"', html)
+        self.assertIn('id="admin-user-feature-dialog"', html)
+        self.assertIn("ADMIN_ENDPOINTS.userMomentViewTask", js)
+        self.assertIn("浏览动态任务进度同步", js)
+        self.assertIn("user.moment_view_task_changed", api)
         self.assertIn('featureInput.setAttribute("role", "switch")', js)
         self.assertIn("user.match_pool_online_list_changed", api)
         self.assertIn("修改非匹配主动私信授权", html)

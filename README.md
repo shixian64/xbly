@@ -125,7 +125,7 @@ python -m bbw_web --port 8765
 # 不提供 Redis/RQ/R2 动态视频兼容转换，原生不支持的 HEVC 视频会明确降级；
 # 不注册管理 API，只看管理页面可访问：
 # http://127.0.0.1:8765/static/admin.html
-# 身边·消息·匹配·动态·我的；侧栏按所属主模块展开二级入口
+# 消息·身边·社区·我的；匹配在身边，关系中心、钱包、任务奖励与设置在我的
 # 手机录音需要受信任的 HTTPS 安全上下文，部署说明见 bbw_web/README.md
 # 授权研究时才使用：python -m bbw_web --enable-lab
 ```
@@ -415,7 +415,7 @@ Browser SPA（社交娱乐风 · PC 侧栏 / 手机五项底栏）
         └── Agent Runner ──► 经固定动作调用 APK/TIM
 ```
 
-- **Web 目标**：按 APK 的“身边 / 消息 / 匹配 / 动态 / 我的”组织主流程；匹配页顶部通过“匹配 / 语音匹配 / 漂流瓶”标签切换下方功能区，语音匹配使用融云 Web CallLib 与官方客户端互通，关系中心、资产与权益、任务与奖励归入我的。
+- **Web 界面**：手机底栏和电脑侧栏统一为“消息 / 身边 / 社区 / 我的”，默认打开消息。身边包含在线、附近和匹配；社区保留推荐、附近、最新和关注。见[界面截图](output/ux/index.html)与[操作及上线说明](docs/23_WEB_UX_IMPLEMENTATION.md)。
 - **产品与研究隔离**：普通用户登录页只提供密码和短信登录，不暴露仅凭手机号登录。完整生产入口仅允许已登录管理员在“用户管理”中输入手机号即时进入对应用户端；无需预先建立本地用户或上游绑定，也无需邀请码，但必须由上游认证成功后建立账号/绑定。已有账号仍须状态正常，已有上游 UID 必须严格匹配，绑定冲突拒绝登录，并记录操作理由。`--enable-lab` 不会恢复浏览器手机号登录入口。
 - **会话安全**：SID 只存在 HttpOnly Cookie；CORS 默认关闭。本地入口默认使用内存会话，生产 FastAPI 入口使用 PostgreSQL 与 Redis 持久 Session。
 - **会员边界**：项目不提供购买、充值、会员开通、试用或余额兑换入口；服务端下发的 `vip` / `svip` 状态继续持久化并展示。
@@ -459,6 +459,7 @@ Browser SPA（社交娱乐风 · PC 侧栏 / 手机五项底栏）
 | [12 原生集成](docs/12_NATIVE_INTEGRATION.md) | IM / 刷脸 / RoomKit |
 | [13 v154 diff](docs/13_APK_V154_DIFF.md) | 148→154 |
 | [14 生产部署](docs/14_PRODUCTION_DEPLOYMENT.md) | Docker、PostgreSQL、Redis、R2、管理端与运维 |
+| [23 Web 界面与验收](docs/23_WEB_UX_IMPLEMENTATION.md) | 手机及电脑页面、录音试听、用户级浏览任务开关及 0032 迁移 |
 | [api_catalog.json](docs/api_catalog.json) | action 目录 |
 
 包内手册：

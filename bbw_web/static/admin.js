@@ -27,6 +27,8 @@ const ADMIN_ENDPOINTS = Object.freeze({
     `${ADMIN_API_ROOT}/users/${encodeURIComponent(userId)}/match-pool-online-list`,
   userNearbyCustomCity: (userId) =>
     `${ADMIN_API_ROOT}/users/${encodeURIComponent(userId)}/nearby-custom-city`,
+  userMomentViewTask: (userId) =>
+    `${ADMIN_API_ROOT}/users/${encodeURIComponent(userId)}/moment-view-task`,
   userByokModelRunner: (userId) =>
     `${ADMIN_API_ROOT}/users/${encodeURIComponent(userId)}/byok-model-runner`,
   userByokAccountActions: (userId) =>
@@ -165,7 +167,7 @@ const ADMIN_STATE = {
   pendingUserStatus: null,
   pendingUserMediaQuota: null,
   pendingMatchPoolOnlineList: null,
-  pendingNearbyCustomCity: null,
+  pendingUserFeature: null,
   pendingInvitePolicy: null,
   pendingByokModelRunnerGlobal: null,
   pendingUserByokModelRunner: null,
@@ -200,6 +202,7 @@ const ADMIN_FIELD_LABELS = Object.freeze({
   chat_retention_days: "聊天保存天数",
   match_pool_online_list_enabled: "非匹配主动私信权限",
   nearby_custom_city_enabled: "自定义城市筛选权限",
+  moment_view_task_enabled: "浏览任务进度同步",
   byok_model_runner_enabled: "BYOK 模型运行器权限",
   byok_account_actions_enabled: "模型账号动作执行权限",
   byok_autonomous_agent_enabled: "无人值守运营 Agent 权限",
@@ -493,11 +496,13 @@ function formatDate(value) {
 }
 
 function formatNumber(value) {
+  if (value == null || value === "") return "未提供";
   const numeric = Number(value);
   return Number.isFinite(numeric) ? adminNumberFormat.format(numeric) : textOrDash(value);
 }
 
 function formatBytes(value) {
+  if (value == null || value === "") return "未提供";
   const bytes = Number(value);
   if (!Number.isFinite(bytes) || bytes < 0) return textOrDash(value);
   const units = ["字节", "千字节", "兆字节", "吉字节", "太字节"];
@@ -1011,10 +1016,10 @@ function closeMatchPoolOnlineListDialog() {
   if (dialog.open) dialog.close();
 }
 
-function closeNearbyCustomCityDialog() {
-  ADMIN_STATE.pendingNearbyCustomCity = null;
-  clearInputValues($("admin-nearby-custom-city-form"));
-  const dialog = $("admin-nearby-custom-city-dialog");
+function closeUserFeatureDialog() {
+  ADMIN_STATE.pendingUserFeature = null;
+  clearInputValues($("admin-user-feature-form"));
+  const dialog = $("admin-user-feature-dialog");
   if (dialog.open) dialog.close();
 }
 
@@ -1139,7 +1144,7 @@ function clearSensitiveDom({ clearData = true } = {}) {
   closeUserMediaQuotaDialog();
   closeAdminUserLoginDialog();
   closeMatchPoolOnlineListDialog();
-  closeNearbyCustomCityDialog();
+  closeUserFeatureDialog();
   closeInvitePolicyDialog();
   closeByokModelRunnerGlobalDialog();
   closeUserByokModelRunnerDialog();
@@ -1466,8 +1471,10 @@ function dataMetric(label, value) {
   return card;
 }
 
-function knownMetric(source, keys, fallback = 0) {
-  return firstValue(source, keys, fallback);
+function knownMetric(source, keys) {
+  const value = firstValue(source, keys, null);
+  const number = Number(value);
+  return value != null && Number.isFinite(number) && number >= 0 ? number : null;
 }
 
 async function loadOverview() {
@@ -1490,45 +1497,50 @@ async function loadOverview() {
     const archivedData = overview.data || {};
     const sessions = overview.sessions || {};
     const invites = overview.invites || {};
-    const totalUsers = Number(knownMetric(users, ["total"], 0)) || 0;
-    const activeUsers = Number(knownMetric(users, ["active"], 0)) || 0;
-    const disabledUsers = Number(knownMetric(users, ["disabled"], 0)) || 0;
-    const activeInvites = Number(knownMetric(invites, ["active"], 0)) || 0;
-    const totalInvites = Number(knownMetric(invites, ["total"], 0)) || 0;
+    const totalUsers = knownMetric(users, ["total"]);
+    const activeUsers = knownMetric(users, ["active"]);
+    const disabledUsers = knownMetric(users, ["disabled"]);
+    const activeInvites = knownMetric(invites, ["active"]);
+    const totalInvites = knownMetric(invites, ["total"]);
+    const inviteSummary = totalInvites == null ? "总数未提供" : `共 ${formatNumber(totalInvites)} 个`;
+    const messageCount = knownMetric(archivedData, ["messages"]);
     const storageData = overview.storage || {};
     const dependencies = Array.isArray(overview.dependencies) ? overview.dependencies : [];
     const unavailableDependencies = dependencies.filter((item) => item?.status === "unavailable");
     const degradedDependencies = dependencies.filter((item) => item?.status === "degraded");
+    const verifiedDependencies = dependencies.length && dependencies.every((item) => item?.status === "available");
     const dependencyTone = unavailableDependencies.length
       ? "danger"
       : degradedDependencies.length
         ? "warning"
-        : dependencies.length
+        : verifiedDependencies
           ? "success"
-          : "warning";
+          : "neutral";
     const dependencySummary = unavailableDependencies.length
       ? `${formatNumber(unavailableDependencies.length)} 项不可用`
       : degradedDependencies.length
         ? `${formatNumber(degradedDependencies.length)} 项降级`
-        : dependencies.length
+        : verifiedDependencies
           ? "已观测依赖均可用"
-          : "尚未获得外部依赖状态";
-    const used = Number(knownMetric(storageData, ["used_bytes", "media_used_bytes"], 0)) || 0;
-    const quota = Number(knownMetric(storageData, ["quota_bytes", "media_quota_bytes"], 0)) || 0;
-    const storagePercent = quota > 0 ? Math.min(999, (used / quota) * 100) : 0;
-    const storageTone = quota <= 0 || storagePercent < 80 ? "success" : storagePercent < 95 ? "warning" : "danger";
+          : "依赖状态不完整";
+    const used = knownMetric(storageData, ["used_bytes", "media_used_bytes"]);
+    const quota = knownMetric(storageData, ["quota_bytes", "media_quota_bytes"]);
+    const storagePercent = quota > 0 && used != null ? (used / quota) * 100 : null;
+    const storageTone = storagePercent == null ? "neutral" : storagePercent < 80 ? "success" : storagePercent < 95 ? "warning" : "danger";
+    const storageLabel = storagePercent == null ? (quota === 0 ? "待配置" : "未提供") :
+      `${storagePercent.toFixed(storagePercent >= 10 ? 0 : 1)}%`;
     alerts.replaceChildren(
       healthCard(
         "用户状态",
         `正常 ${formatNumber(activeUsers)} · 停用 ${formatNumber(disabledUsers)}`,
-        totalUsers ? `${Math.round((activeUsers / totalUsers) * 100)}% 正常` : "暂无",
-        disabledUsers > 0 ? "warning" : "success"
+        totalUsers && activeUsers != null ? `${Math.round((activeUsers / totalUsers) * 100)}% 正常` : "暂无",
+        disabledUsers == null ? "neutral" : disabledUsers > 0 ? "warning" : "success"
       ),
       healthCard(
         "存储水位",
-        quota > 0 ? `剩余 ${formatBytes(Math.max(0, quota - used))}` : "未配置额度",
-        quota > 0 ? `${storagePercent.toFixed(storagePercent >= 10 ? 0 : 1)}%` : "待配置",
-        quota > 0 ? storageTone : "warning"
+        storagePercent == null ? "暂时无法计算剩余额度" : `剩余 ${formatBytes(Math.max(0, quota - used))}`,
+        storageLabel,
+        storageTone
       ),
       healthCard(
         "敏感保护",
@@ -1545,26 +1557,26 @@ async function loadOverview() {
     );
     replaceLoaded(metrics,
       metricCard("用户总数", formatNumber(totalUsers), `正常 ${formatNumber(activeUsers)} · 停用 ${formatNumber(disabledUsers)}`),
-      metricCard("活跃会话", formatNumber(knownMetric(sessions, ["web_active"], 0)), `管理会话 ${formatNumber(knownMetric(sessions, ["admin_active"], 0))}`),
-      metricCard("归档会话", formatNumber(knownMetric(archivedData, ["conversations"], 0)), `消息 ${formatNumber(knownMetric(archivedData, ["messages"], 0))} 条`),
+      metricCard("活跃会话", formatNumber(knownMetric(sessions, ["web_active"])), `管理会话 ${formatNumber(knownMetric(sessions, ["admin_active"]))}`),
+      metricCard("归档会话", formatNumber(knownMetric(archivedData, ["conversations"])), messageCount == null ? "消息数未提供" : `消息 ${formatNumber(messageCount)} 条`),
       metricCard(
         "可用邀请码",
         formatNumber(activeInvites),
         typeof invites.invite_required === "boolean"
           ? invites.invite_required
-            ? `需邀请码 · 共 ${formatNumber(totalInvites)} 个`
-            : `免邀请码 · 共 ${formatNumber(totalInvites)} 个`
-          : `共 ${formatNumber(totalInvites)} 个`
+            ? `需邀请码 · ${inviteSummary}`
+            : `免邀请码 · ${inviteSummary}`
+          : inviteSummary
       )
     );
     storage.replaceChildren();
     const storageSummary = element("div", "admin-storage-summary");
     storageSummary.append(
-      element("strong", "", quota > 0 ? `${storagePercent.toFixed(storagePercent >= 10 ? 0 : 1)}%` : "待配置"),
+      element("strong", "", storageLabel),
       element("span", "", quota > 0 ? `已使用 ${formatBytes(used)}` : `当前使用 ${formatBytes(used)}`)
     );
     storage.appendChild(storageSummary);
-    if (quota > 0) {
+    if (storagePercent != null) {
       const progress = element("progress", "admin-progress");
       progress.max = quota;
       progress.value = Math.min(used, quota);
@@ -1577,13 +1589,13 @@ async function loadOverview() {
       );
       storage.appendChild(storageMeta);
     } else {
-      storage.appendChild(element("p", "admin-field-note", "未提供系统存储总额度，暂时无法计算使用比例。"));
+      storage.appendChild(element("p", "admin-field-note", "暂时无法计算使用比例，请核对已用空间与总额度。"));
     }
     health.replaceChildren();
     const healthGrid = element("div", "admin-data-metric-grid");
     healthGrid.append(
-      dataMetric("用户端有效会话", formatNumber(knownMetric(sessions, ["web_active"], 0))),
-      dataMetric("管理端有效会话", formatNumber(knownMetric(sessions, ["admin_active"], 0))),
+      dataMetric("用户端有效会话", formatNumber(knownMetric(sessions, ["web_active"]))),
+      dataMetric("管理端有效会话", formatNumber(knownMetric(sessions, ["admin_active"]))),
       dataMetric("快照时间", overview.generated_at ? formatDate(overview.generated_at) : "未提供")
     );
     const dependencyStatusLabels = {
@@ -1601,13 +1613,13 @@ async function loadOverview() {
     jobs.replaceChildren();
     const dataGrid = element("div", "admin-data-metric-grid");
     dataGrid.append(
-      dataMetric("会话", formatNumber(knownMetric(archivedData, ["conversations"], 0))),
-      dataMetric("消息", formatNumber(knownMetric(archivedData, ["messages"], 0))),
-      dataMetric("媒体", formatNumber(knownMetric(archivedData, ["media"], 0))),
-      dataMetric("关系", formatNumber(knownMetric(archivedData, ["relationships"], 0))),
-      dataMetric("活动", formatNumber(knownMetric(archivedData, ["activities"], 0))),
-      dataMetric("有效原始响应", formatNumber(knownMetric(archivedData, ["raw_responses_active"], 0))),
-      dataMetric("有效审计日志", formatNumber(knownMetric(archivedData, ["audit_logs_active"], 0))),
+      dataMetric("会话", formatNumber(knownMetric(archivedData, ["conversations"]))),
+      dataMetric("消息", formatNumber(knownMetric(archivedData, ["messages"]))),
+      dataMetric("媒体", formatNumber(knownMetric(archivedData, ["media"]))),
+      dataMetric("关系", formatNumber(knownMetric(archivedData, ["relationships"]))),
+      dataMetric("活动", formatNumber(knownMetric(archivedData, ["activities"]))),
+      dataMetric("有效原始响应", formatNumber(knownMetric(archivedData, ["raw_responses_active"]))),
+      dataMetric("有效审计日志", formatNumber(knownMetric(archivedData, ["audit_logs_active"]))),
       dataMetric("媒体存储", formatBytes(used))
     );
     jobs.appendChild(dataGrid);
@@ -1829,6 +1841,7 @@ function userPermissionCell(user) {
   const permissions = [];
   if (user?.match_pool_online_list_enabled) permissions.push("主动私信");
   if (user?.nearby_custom_city_enabled) permissions.push("自选城市");
+  if (user?.moment_view_task_enabled) permissions.push("浏览任务");
   if (user?.byok_model_runner_enabled) permissions.push("模型运行");
   if (user?.byok_account_actions_enabled) permissions.push("动作执行");
   if (user?.byok_autonomous_agent_enabled) permissions.push("无人值守");
@@ -1870,7 +1883,7 @@ async function loadUsers(page = ADMIN_STATE.userPage) {
         },
         {
           label: "媒体空间",
-          render: (row) => primaryCell(formatBytes(row.media_used_bytes || 0), `额度 ${formatBytes(row.media_quota_bytes || 0)}`),
+          render: (row) => primaryCell(formatBytes(row.media_used_bytes), `额度 ${formatBytes(row.media_quota_bytes)}`),
         },
         {
           label: "最近登录",
@@ -1879,7 +1892,7 @@ async function loadUsers(page = ADMIN_STATE.userPage) {
         {
           label: "操作",
           render: (row) => {
-            const button = element("button", "admin-button admin-button-primary admin-button-small", "查看详情");
+            const button = element("button", "admin-button admin-button-secondary admin-button-small", "查看详情");
             button.type = "button";
             button.disabled = !row.id;
             button.setAttribute("aria-label", `查看用户 ${userDisplayName(row)} 的完整数据`);
@@ -1914,13 +1927,14 @@ async function openUserDetail(userId, seed = null, trigger = null) {
   ADMIN_STATE.selectedUserTab = "profile";
   ADMIN_STATE.selectedConversation = null;
   ADMIN_STATE.userListReturnFocus = trigger instanceof HTMLElement ? trigger : null;
+  ADMIN_STATE.userListScroll = window.scrollY;
   ADMIN_STATE.detailPage = 1;
   $("admin-user-list-panel").hidden = true;
   $("admin-user-detail").hidden = false;
   updateUserTabButtons();
   renderUserDetailHeader();
   $("admin-user-detail-close").focus({ preventScroll: true });
-  $("admin-user-detail").scrollIntoView({ block: "start" });
+  window.scrollTo({ top: 0, behavior: "instant" });
   await loadUserProfile();
 }
 
@@ -1957,7 +1971,10 @@ function closeUserDetail({ restoreFocus = false } = {}) {
   $("admin-user-detail-pagination").replaceChildren();
   $("admin-user-detail").hidden = true;
   $("admin-user-list-panel").hidden = false;
-  if (restoreFocus && returnFocus?.isConnected) setTimeout(() => returnFocus.focus(), 0);
+  if (restoreFocus && returnFocus?.isConnected) {
+    window.scrollTo({ top: ADMIN_STATE.userListScroll || 0, behavior: "instant" });
+    returnFocus.focus({ preventScroll: true });
+  }
 }
 
 function renderUserDetailHeader() {
@@ -1970,17 +1987,22 @@ function renderUserDetailHeader() {
 
 function updateUserTabButtons() {
   const counts = ADMIN_STATE.selectedUser?.counts || {};
+  const sections = $("admin-user-section");
+  const options = [];
   let selectedButton = null;
-  $("admin-user-tabs")
-    .querySelectorAll("[data-user-tab]")
+  const tabs = $("admin-user-tabs");
+  tabs.querySelectorAll("[data-user-tab]")
     .forEach((button) => {
       const selected = button.dataset.userTab === ADMIN_STATE.selectedUserTab;
       const meta = ADMIN_USER_TAB_META[button.dataset.userTab] || { label: button.textContent, countKey: "" };
       const label = element("span", "admin-tab-label", meta.label);
       button.replaceChildren(label);
-      if (meta.countKey && counts[meta.countKey] !== null && counts[meta.countKey] !== undefined) {
-        label.appendChild(element("span", "admin-tab-count", formatNumber(counts[meta.countKey])));
-      }
+      const count = meta.countKey && counts[meta.countKey] != null ? formatNumber(counts[meta.countKey]) : "";
+      if (count) label.appendChild(element("span", "admin-tab-count", count));
+      const option = element("option", "", count ? `${meta.label}（${count}）` : meta.label);
+      option.value = button.dataset.userTab;
+      option.selected = selected;
+      options.push(option);
       button.setAttribute("aria-selected", selected ? "true" : "false");
       button.tabIndex = selected ? 0 : -1;
       if (selected) {
@@ -1990,10 +2012,13 @@ function updateUserTabButtons() {
         button.removeAttribute("aria-current");
       }
     });
+  sections.replaceChildren(...options);
   const panel = $("admin-user-detail-content");
   if (selectedButton) {
     panel.setAttribute("aria-labelledby", selectedButton.id);
-    selectedButton.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (tabs.scrollWidth > tabs.clientWidth && tabs.contains(document.activeElement)) {
+      selectedButton.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   }
 }
 
@@ -2006,10 +2031,10 @@ function renderUserProfile() {
   const counts = user.counts || {};
   const metricGrid = element("div", "admin-detail-metric-grid");
   metricGrid.append(
-    dataMetric("有效会话", formatNumber(counts.active_sessions || 0)),
-    dataMetric("归档消息", formatNumber(counts.messages || 0)),
-    dataMetric("媒体资源", formatNumber(counts.media || 0)),
-    dataMetric("关系与活动", formatNumber((Number(counts.relationships) || 0) + (Number(counts.activities) || 0)))
+    dataMetric("有效会话", formatNumber(counts.active_sessions)),
+    dataMetric("归档消息", formatNumber(counts.messages)),
+    dataMetric("媒体资源", formatNumber(counts.media)),
+    dataMetric("关系与活动", counts.relationships == null || counts.activities == null ? "未提供" : formatNumber(Number(counts.relationships) + Number(counts.activities)))
   );
   metricGrid.querySelectorAll(".admin-data-metric").forEach((item) => item.className = "admin-detail-metric");
   profileHeader.appendChild(metricGrid);
@@ -2037,10 +2062,11 @@ function renderUserProfile() {
   leftColumn.appendChild(accountSection);
 
   const dataSection = element("section", "admin-detail-section admin-detail-card");
-  const mediaUsedBytes = Math.max(0, Number(user.media_used_bytes) || 0);
-  const mediaPendingBytes = Math.max(0, Number(user.media_pending_bytes) || 0);
-  const mediaQuotaBytes = Math.max(0, Number(user.media_quota_bytes) || 0);
-  const mediaRemainingBytes = Math.max(0, mediaQuotaBytes - mediaUsedBytes - mediaPendingBytes);
+  const mediaUsedBytes = knownMetric(user, ["media_used_bytes"]);
+  const mediaPendingBytes = knownMetric(user, ["media_pending_bytes"]);
+  const mediaQuotaBytes = knownMetric(user, ["media_quota_bytes"]);
+  const mediaRemainingBytes = [mediaUsedBytes, mediaPendingBytes, mediaQuotaBytes].includes(null)
+    ? null : Math.max(0, mediaQuotaBytes - mediaUsedBytes - mediaPendingBytes);
   const quotaHeader = element("div", "admin-card-title-row");
   quotaHeader.appendChild(element("h4", "", "配额与数据保留"));
   const quotaButton = element("button", "admin-button admin-button-secondary admin-button-small", "调整媒体额度");
@@ -2074,7 +2100,7 @@ function renderUserProfile() {
   leftColumn.appendChild(dataSection);
 
   const permissionsSection = element("section", "admin-detail-section admin-detail-card admin-permission-section");
-  permissionsSection.appendChild(element("h4", "", "功能权限授权"));
+  permissionsSection.appendChild(element("h4", "", "功能授权"));
   const accountActive = user.status !== "disabled" && !user.disabled_at;
 
   const onlineListEnabled = Boolean(user.match_pool_online_list_enabled);
@@ -2111,35 +2137,29 @@ function renderUserProfile() {
   featurePanel.append(featureCopy, featureToggle);
   permissionsSection.appendChild(featurePanel);
 
-  const customCityEnabled = Boolean(user.nearby_custom_city_enabled);
-  const cityPanel = element("section", "admin-feature-panel");
-  const cityCopy = element("div", "admin-feature-panel-copy");
-  cityCopy.appendChild(element("h4", "", "附近的人自定义城市"));
-  cityCopy.appendChild(
-    element("p", "", "开启后可在附近的人中输入并筛选其他城市。")
-  );
-  const cityToggle = element("label", "admin-feature-switch");
-  const cityInput = document.createElement("input");
-  cityInput.type = "checkbox";
-  cityInput.checked = customCityEnabled;
-  cityInput.disabled = !ADMIN_STATE.selectedUserId;
-  cityInput.setAttribute("role", "switch");
-  cityInput.setAttribute("aria-label", "允许该用户自定义附近的人城市");
-  const cityTrack = element("span", "admin-feature-switch-track");
-  cityTrack.setAttribute("aria-hidden", "true");
-  const cityLabel = element(
-    "span",
-    "admin-feature-switch-label",
-    customCityEnabled ? "已授权" : "未授权"
-  );
-  cityInput.addEventListener("change", () => {
-    const targetEnabled = cityInput.checked;
-    cityInput.checked = !targetEnabled;
-    openNearbyCustomCityDialog(targetEnabled);
-  });
-  cityToggle.append(cityInput, cityTrack, cityLabel);
-  cityPanel.append(cityCopy, cityToggle);
-  permissionsSection.appendChild(cityPanel);
+  for (const feature of USER_FEATURES) {
+    const enabled = user[feature.field] === true;
+    const panel = element("section", "admin-feature-panel");
+    const copy = element("div", "admin-feature-panel-copy");
+    copy.append(element("h4", "", feature.label), element("p", "", feature.enable));
+    const toggle = element("label", "admin-feature-switch");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = enabled;
+    input.disabled = !ADMIN_STATE.selectedUserId;
+    input.setAttribute("role", "switch");
+    input.dataset.userFeature = feature.field;
+    input.setAttribute("aria-label", feature.label);
+    input.addEventListener("change", () => {
+      input.checked = enabled;
+      openUserFeatureDialog(feature, !enabled);
+    });
+    const track = element("span", "admin-feature-switch-track");
+    track.setAttribute("aria-hidden", "true");
+    toggle.append(input, track, element("span", "admin-feature-switch-label", enabled ? "已开启" : "未开启"));
+    panel.append(copy, toggle);
+    permissionsSection.appendChild(panel);
+  }
 
   const byokModelRunnerEnabled = Boolean(user.byok_model_runner_enabled);
   const byokModelRunnerPanel = element("section", "admin-feature-panel");
@@ -2388,23 +2408,32 @@ function openMatchPoolOnlineListDialog(enabled) {
   setTimeout(() => $("admin-match-pool-online-list-submit").focus(), 0);
 }
 
-function openNearbyCustomCityDialog(enabled) {
-  if (!ADMIN_STATE.selectedUserId) return;
-  ADMIN_STATE.pendingNearbyCustomCity = {
-    userId: ADMIN_STATE.selectedUserId,
-    enabled: Boolean(enabled),
-  };
-  clearInputValues($("admin-nearby-custom-city-form"));
-  $("admin-nearby-custom-city-title").textContent = enabled
-    ? "授权自定义城市筛选"
-    : "撤销自定义城市筛选授权";
-  $("admin-nearby-custom-city-description").textContent = enabled
-    ? "授权后，该用户可以在附近的人中输入其他城市；在线列表和默认城市定位逻辑不受影响。"
-    : "撤销后，附近的人将恢复使用资料城市；资料没有城市时申请浏览器定位。";
-  $("admin-nearby-custom-city-submit").textContent = enabled ? "确认授权" : "确认撤销授权";
-  const dialog = $("admin-nearby-custom-city-dialog");
-  showUserActionDialog(dialog);
-  setTimeout(() => $("admin-nearby-custom-city-submit").focus(), 0);
+const USER_FEATURES = [
+  {
+    field: "nearby_custom_city_enabled",
+    label: "附近的人自定义城市",
+    endpoint: ADMIN_ENDPOINTS.userNearbyCustomCity,
+    enable: "允许此用户在附近的人中输入其他城市，不改变在线列表。",
+    disable: "恢复使用资料城市。若资料中没有城市，需先完善资料再查看附近的人。",
+  },
+  {
+    field: "moment_view_task_enabled",
+    label: "浏览动态任务进度同步",
+    endpoint: ADMIN_ENDPOINTS.userMomentViewTask,
+    enable: "仅在此用户有未完成的浏览任务时，实际浏览后核对一次进度。不重复上报，不自动领奖。",
+    disable: "停止自动核对进度，正常浏览、手动查看任务和领奖不受影响。",
+  },
+];
+
+function openUserFeatureDialog(feature, enabled) {
+  if (!ADMIN_STATE.selectedUserId || !USER_FEATURES.includes(feature)) return;
+  ADMIN_STATE.pendingUserFeature = { userId: ADMIN_STATE.selectedUserId, feature, enabled };
+  const verb = enabled ? "开启" : "关闭";
+  $("admin-user-feature-title").textContent = verb + feature.label;
+  $("admin-user-feature-description").textContent = enabled ? feature.enable : feature.disable;
+  $("admin-user-feature-submit").textContent = `确认${verb}`;
+  showUserActionDialog($("admin-user-feature-dialog"));
+  $("admin-user-feature-cancel").focus();
 }
 
 function openAdminUserLoginDialog() {
@@ -2554,8 +2583,7 @@ function openUserByokAutonomousAgentDialog(enabled) {
 
 async function selectUserTab(tab) {
   if (!ADMIN_STATE.selectedUserId) return;
-  const allowed = ["profile", "messages", "media", "relationships", "activities", "agent", "raw", "credentials"];
-  if (!allowed.includes(tab)) return;
+  if (!Object.hasOwn(ADMIN_USER_TAB_META, tab)) return;
   clearCredentialDisplay();
   if (tab !== "raw") ADMIN_STATE.rawDetailVisible = false;
   ADMIN_STATE.selectedUserTab = tab;
@@ -2652,7 +2680,7 @@ async function loadUserConversations(page = 1) {
       [
         { label: "会话名称", render: (row) => row.title || row.peer_name || "未命名会话" },
         { label: "对方用户编号", render: (row) => row.peer_upstream_uid || row.peer_uid || "未提供" },
-        { label: "未读数量", render: (row) => formatNumber(row.unread_count || 0) },
+        { label: "未读数量", render: (row) => formatNumber(row.unread_count) },
         { label: "最近消息时间", render: (row) => formatDate(row.last_message_at) },
         {
           label: "操作",
@@ -3423,6 +3451,7 @@ const AUDIT_ACTION_LABELS = {
   "user.admin_phone_login": "管理员通过手机号登录用户端",
   "user.match_pool_online_list_changed": "修改主动私信授权",
   "user.nearby_custom_city_changed": "修改自定义城市授权",
+  "user.moment_view_task_changed": "修改浏览任务进度同步权限",
   "user.byok_model_runner_changed": "修改用户 BYOK 模型运行器授权",
   "ai.model_runner_control_view": "查看 BYOK 模型运行器全局状态",
   "ai.model_runner_global_changed": "修改 BYOK 模型运行器全局开关",
@@ -3675,12 +3704,12 @@ function renderByokModelRunnerControl() {
 
   const metrics = element("div", "admin-data-metric-grid admin-data-metric-grid-2");
   metrics.append(
-    dataMetric("已授权用户", formatNumber(Number(feature.authorized_users) || 0)),
-    dataMetric("启用中 / 连接", `${formatNumber(Number(feature.user_enabled_runners) || 0)} / ${formatNumber(Number(feature.configured_connections) || 0)}`),
+    dataMetric("已授权用户", formatNumber(feature.authorized_users)),
+    dataMetric("启用中 / 连接", `${formatNumber(feature.user_enabled_runners)} / ${formatNumber(feature.configured_connections)}`),
     dataMetric(
       "域名白名单",
       feature.allowed_hosts_configured
-        ? `${formatNumber(Number(feature.allowed_host_count) || 0)} 个`
+        ? `${formatNumber(feature.allowed_host_count)} 个`
         : "未配置"
     ),
     dataMetric("最近变更", feature.updated_at ? formatDate(feature.updated_at) : "未变更")
@@ -3773,8 +3802,8 @@ function renderByokAccountActionsControl() {
 
   const metrics = element("div", "admin-data-metric-grid admin-data-metric-grid-2");
   metrics.append(
-    dataMetric("已授权用户", formatNumber(Number(feature.authorized_users) || 0)),
-    dataMetric("启用中用户", formatNumber(Number(feature.user_enabled_executors) || 0)),
+    dataMetric("已授权用户", formatNumber(feature.authorized_users)),
+    dataMetric("启用中用户", formatNumber(feature.user_enabled_executors)),
     dataMetric("前置运行器", modelRunnerEnabled ? "已开启" : "已关闭"),
     dataMetric("最近变更", feature.updated_at ? formatDate(feature.updated_at) : "未变更")
   );
@@ -3884,8 +3913,8 @@ function renderByokAutonomousAgentControl() {
 
   const metrics = element("div", "admin-data-metric-grid admin-data-metric-grid-2");
   metrics.append(
-    dataMetric("已授权用户", formatNumber(Number(feature.authorized_users) || 0)),
-    dataMetric("启用中用户", formatNumber(Number(feature.user_enabled_agents) || 0)),
+    dataMetric("已授权用户", formatNumber(feature.authorized_users)),
+    dataMetric("启用中用户", formatNumber(feature.user_enabled_agents)),
     dataMetric("后台调度", backgroundEnabled ? "已启用" : "未启用"),
     dataMetric("最近变更", feature.updated_at ? formatDate(feature.updated_at) : "未变更")
   );
@@ -3985,6 +4014,8 @@ async function activateView(view, { force = false, updateHash = true, replaceHas
     $("admin-user-detail-pagination").replaceChildren();
   }
   ADMIN_STATE.currentView = nextView;
+  // The list owns the only search box on Users. Other views keep quick search.
+  $("admin-global-search-form").hidden = nextView === "users";
   ADMIN_STATE.viewGeneration += 1;
   ADMIN_STATE.needsRefresh = false;
   updateViewContext(nextView);
@@ -4401,6 +4432,10 @@ $("admin-user-detail-close").addEventListener("click", () => {
   }
 });
 
+$("admin-user-section").addEventListener("change", (event) => {
+  void selectUserTab(event.currentTarget.value);
+});
+
 $("admin-user-tabs").addEventListener("click", (event) => {
   const button = event.target.closest("[data-user-tab]");
   if (button) void selectUserTab(button.dataset.userTab);
@@ -4559,34 +4594,40 @@ $("admin-match-pool-online-list-dialog").addEventListener("cancel", (event) => {
   closeMatchPoolOnlineListDialog();
 });
 
-$("admin-nearby-custom-city-form").addEventListener("submit", (event) => {
+$("admin-user-feature-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  const button = $("admin-nearby-custom-city-submit");
+  const button = $("admin-user-feature-submit");
   void withPending(button, async () => {
-    const pending = ADMIN_STATE.pendingNearbyCustomCity;
+    const pending = ADMIN_STATE.pendingUserFeature;
     const requestState = captureUserDetailRequest("profile");
-    if (!pending?.userId || typeof pending.enabled !== "boolean") {
-      throw new AdminApiError("自定义城市筛选授权操作已经失效，请重新打开用户详情");
+    if (!pending?.userId || pending.userId !== requestState.userId ||
+        !USER_FEATURES.includes(pending.feature) || typeof pending.enabled !== "boolean") {
+      throw new AdminApiError("操作对象已更改，请重新打开用户详情");
     }
-    const data = await adminApi(ADMIN_ENDPOINTS.userNearbyCustomCity(pending.userId), {
+    const data = await adminApi(pending.feature.endpoint(pending.userId), {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled }),
     });
+    if (pending !== ADMIN_STATE.pendingUserFeature) return;
     const updated = data.user || data.data?.user || data.data || {};
-    closeNearbyCustomCityDialog();
+    if (String(updated.id) !== pending.userId || updated[pending.feature.field] !== pending.enabled) {
+      throw new AdminApiError("未确认授权结果，请取消并刷新用户详情后核对。");
+    }
+    closeUserFeatureDialog();
     if (isCurrentUserDetailRequest(requestState) && requestState.userId === pending.userId) {
       ADMIN_STATE.selectedUser = { ...(ADMIN_STATE.selectedUser || {}), ...updated };
       renderUserProfile();
+      $("admin-user-detail-content").querySelector(`[data-user-feature="${pending.feature.field}"]`)?.focus({ preventScroll: true });
     }
     ADMIN_STATE.needsRefresh = true;
-    toast(pending.enabled ? "已授权自定义城市筛选" : "已撤销自定义城市筛选授权", "success", 4200);
+    toast(`已${pending.enabled ? "开启" : "关闭"}${pending.feature.label}`, "success", 4200);
   });
 });
 
-$("admin-nearby-custom-city-cancel").addEventListener("click", closeNearbyCustomCityDialog);
-$("admin-nearby-custom-city-dialog").addEventListener("cancel", (event) => {
+$("admin-user-feature-cancel").addEventListener("click", closeUserFeatureDialog);
+$("admin-user-feature-dialog").addEventListener("cancel", (event) => {
   event.preventDefault();
-  closeNearbyCustomCityDialog();
+  closeUserFeatureDialog();
 });
 
 $("admin-byok-model-runner-global-form").addEventListener("submit", (event) => {

@@ -52,7 +52,7 @@ class ClientLayoutTests(unittest.TestCase):
             path = url.path
             if url.netloc != "xbly.test":
                 return request.abort()
-            if path in ("/", "/static/app.css", "/static/app.js", "/static/favicon.svg"):
+            if path in ("/", "/static/theme.css", "/static/app.css", "/static/app.js", "/static/favicon.svg"):
                 filename = "index.html" if path == "/" else path.rsplit("/", 1)[1]
                 return request.fulfill(path=STATIC / filename)
             if not path.startswith("/api/"):
@@ -213,7 +213,7 @@ class ClientLayoutTests(unittest.TestCase):
         attempts = []
 
         def intercept(request, url):
-            if url.path == "/api/match/history":
+            if url.path == "/api/match/history" and not held:
                 held.append(request)
                 return True
             if url.path in ("/api/match/online", "/api/match/local"):
@@ -229,8 +229,11 @@ class ClientLayoutTests(unittest.TestCase):
             rect = button.bounding_box()
             self.assertLessEqual(rect["y"] + rect["height"], page.locator("#bottom-nav").bounding_box()["y"])
             self.assertTrue(button.is_enabled())
+        confirmations = []
+        page.on("dialog", lambda dialog: (confirmations.append(dialog.message), dialog.accept()))
         with page.expect_request("**/api/match/online"):
             online.click()
+        self.assertIn("可能消耗 1 张匹配卡", confirmations[0])
         self.wait_for_held(page, attempts)
         self.assertTrue(online.is_disabled())
         self.assertTrue(local.is_disabled())
@@ -238,10 +241,13 @@ class ClientLayoutTests(unittest.TestCase):
         page.evaluate("() => runMatch('/api/match/local')")
         self.assertEqual(len(attempts), 1)
         held[0].fulfill(status=503, json={"ok": False})
-        page.locator("#match-hub-tab-bottle").click()
-        page.locator("#bottle-text").wait_for()
+        page.locator("#discovery-tab-online").click()
+        page.locator("#discovery-panel").wait_for()
         attempts[0].fulfill(json={"ok": True, "matched": True, "message": "迟到的匹配结果"})
         page.wait_for_function("() => !S.matchSubmitting")
+        self.assertNotIn("迟到的匹配结果", page.locator("#page-root").inner_text())
+        page.locator("#match-hub-tab-match").click()
+        page.locator("#match-hub-panel").wait_for()
         self.assertNotIn("迟到的匹配结果", page.locator("#match-hub-panel").inner_text())
         self.assertEqual(len(attempts), 1)
 
@@ -263,9 +269,15 @@ class ClientLayoutTests(unittest.TestCase):
         page = self.open_page(route="match", intercept=intercept)
         retry = page.locator('[data-action="match-stats-refresh"]')
         retry.wait_for()
-        self.assertNotIn("在线匹配消耗", page.locator("#match-stats").inner_text())
+        cost = page.locator('[data-match-cost="online"]')
+        self.assertEqual(cost.get_attribute("data-known"), "false")
+        self.assertIn("次数未知", cost.inner_text())
+        self.assertNotIn("在线免费", page.locator("#match-stats").inner_text())
         retry.click()
-        page.locator("#match-stats").get_by_text("在线匹配消耗", exact=True).wait_for()
+        page.locator("#match-stats").get_by_text("在线免费", exact=True).wait_for()
+        self.assertEqual(cost.get_attribute("data-known"), "true")
+        self.assertIn("消耗 1 张匹配卡", cost.inner_text())
+        self.assertIn("使用 1 次免费机会", page.locator('[data-match-cost="local"]').inner_text())
         self.assertEqual(len(posts), 0)
         self.assertEqual(len(statuses), 2)
         other = page.context.new_page()
@@ -309,6 +321,8 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator('[data-action="focus-profile-editor"]').click()
         page.locator("#profile-nickname").fill("未保存编辑")
         page.locator('[data-action="cancel-profile-editor"]').click()
+        self.assertTrue(page.locator("#profile-editor").is_visible())
+        page.get_by_role("button", name="放弃修改").click()
         self.assertTrue(page.locator("#profile-editor").is_hidden())
         self.assertEqual(page.locator("#profile-nickname").input_value(), "测试窗口")
         page.evaluate("""() => {
@@ -357,7 +371,11 @@ class ClientLayoutTests(unittest.TestCase):
                 request.fulfill(json={"ok": True, "items": [post(3, "按时间显示")],
                                       "has_more": False, "next_cursor": "8"})
             elif query.get("cursor") == ["2"]:
-                held.append(request)
+                if not held:
+                    held.append(request)
+                else:
+                    # Restoring the original tab can ask for its next page again.
+                    request.fulfill(json={"ok": True, "items": [], "has_more": False})
             else:
                 request.fulfill(json={"ok": True, "items": [post(1, "原始推荐"), post(1, "重复内容")],
                                       "next_cursor": "2"})
@@ -368,6 +386,7 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.locator("#moment-feed [data-post-card]").count(), 1)
         page.wait_for_function("() => document.querySelector('[data-action=moment-load-more]')?.dataset.loadingMore === '1'")
         self.wait_for_held(page, held)
+        page.locator("[data-action=moment-search-toggle]").click()
         search = page.get_by_role("searchbox", name="搜索动态内容")
         search.fill("长岛")
         search.press("Enter")
@@ -377,7 +396,8 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertNotIn("过期响应", page.locator("#moment-feed").inner_text())
         page.locator("[data-action=moment-clear-search]").click()
         page.locator('#moment-feed [data-post-id="1"]').wait_for()
-        self.assertEqual(search.input_value(), "")
+        self.assertEqual(page.locator("#community-search input").input_value(), "")
+        self.assertTrue(page.locator("#community-search").is_hidden())
         page.locator('.moment-tabs [data-tab="最新"]').click()
         page.locator('#moment-feed [data-post-id="3"]').wait_for()
         self.assertEqual(page.locator("[data-action=moment-load-more]").count(), 0)
@@ -399,6 +419,7 @@ class ClientLayoutTests(unittest.TestCase):
           Object.assign(item, {unread_count: 2, unread:2, activity_sequence:"30"});
           recalculateUnreadTotal();
         }""")
+        page.locator(".conversation-manage summary").click()
         with page.expect_request("**/api/im/read"):
             page.locator("#mark-all-read-list").click()
         self.wait_for_held(page, held)
@@ -619,8 +640,8 @@ class ClientLayoutTests(unittest.TestCase):
         summary = page.locator("details.moment-compose > summary")
         text = form.locator("textarea")
         topic = form.locator("input[name=topic]")
-        scope = form.locator("select")
-        privacy = form.locator("input[name=hide_comment]")
+        scope = form.locator("select[name=visibility_scope]")
+        privacy = form.locator("select[name=comment_mode]")
         submit = form.locator("button[type=submit]")
 
         def open_editor():
@@ -646,7 +667,7 @@ class ClientLayoutTests(unittest.TestCase):
         text.fill("不应落盘的动态草稿")
         topic.fill("假期")
         scope.select_option(label="仅自己可见")
-        privacy.check()
+        privacy.select_option("private")
         page.evaluate("go('me')")
         page.locator(".profile-summary-card").wait_for()
         page.evaluate("() => { clearMomentCache(); go('moments'); }")
@@ -654,7 +675,7 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(text.input_value(), "不应落盘的动态草稿")
         self.assertEqual(topic.input_value(), "假期")
         self.assertEqual(scope.input_value(), "仅自己可见")
-        self.assertTrue(privacy.is_checked())
+        self.assertEqual(privacy.input_value(), "private")
         self.assertFalse(page.evaluate("""() => JSON.stringify([localStorage,sessionStorage])
             .includes("不应落盘的动态草稿")"""))
         form.evaluate("el => { el.requestSubmit(); el.requestSubmit(); }")
@@ -683,9 +704,10 @@ class ClientLayoutTests(unittest.TestCase):
         open_editor()
         self.assertEqual(text.input_value(), "")
         self.assertEqual(scope.input_value(), "公开")
-        self.assertFalse(privacy.is_checked())
-        self.assertTrue(submit.is_enabled())
+        self.assertEqual(privacy.input_value(), "open")
+        self.assertTrue(submit.is_disabled())
         text.fill("未提交的另一条动态")
+        self.assertTrue(submit.is_enabled())
         page.evaluate("() => logout({ notifyServer: false })")
         self.assertIsNone(page.evaluate("S.momentDraft"))
 
@@ -996,10 +1018,21 @@ class ClientLayoutTests(unittest.TestCase):
                 self.assertEqual(title.text_content(), NAME)
                 self.assertLess(title.bounding_box()["height"], 30)
                 self.assertTrue(page.locator(".chat-head").evaluate("e=>e.scrollWidth <= e.clientWidth + 1"))
-                for action in ("查找聊天记录", "导出聊天记录"):
-                    button = page.get_by_role("button", name=action, exact=True)
-                    self.assertTrue(button.is_visible())
-                    self.assertEqual(button.inner_text(), action[:2] if width <= 960 else action)
+                search = page.get_by_role("button", name="查找聊天记录", exact=True)
+                self.assertTrue(search.is_visible())
+                self.assertEqual(search.inner_text(), "查找" if width <= 960 else "查找聊天记录")
+                export = page.locator('[data-action="export-chat-record"]')
+                self.assertTrue(export.is_hidden())
+                page.locator(".chat-details summary").click()
+                self.assertTrue(export.is_visible())
+                self.assertEqual(export.inner_text(), "导出聊天记录")
+                self.assertIn("访客记录", page.locator(".chat-profile").inner_text())
+                page.keyboard.press("Escape")
+                self.assertTrue(export.is_hidden())
+                if 641 <= width <= 960:
+                    self.assertTrue(page.locator("#bottom-nav").is_visible())
+                    self.assertLessEqual(page.locator(".chat-composer").evaluate("e=>e.getBoundingClientRect().bottom"),
+                                         page.locator("#bottom-nav").bounding_box()["y"] + 1)
 
     def test_keyboard_resizing_does_not_jump_to_latest_or_block_send(self):
         page = self.open_page()
@@ -1048,17 +1081,20 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertLessEqual(send["y"] + send["height"], 195)
         self.assertGreaterEqual(page.locator("#im-log").bounding_box()["height"], 24)
 
-    def test_selected_tab_visible_on_deep_link(self):
+    def test_section_deep_link_has_visible_return_and_keyboard_switcher(self):
         page = self.open_page(route="settings")
-        page.locator("#mine-tab-settings.on").wait_for()
-        page.wait_for_function("""() => {
-          const rect = document.getElementById('mine-tab-settings').getBoundingClientRect();
-          return rect.left>=0 && rect.right<=innerWidth;
-        }""")
-        page.locator("#mine-tab-settings").focus()
-        page.keyboard.press("Home")
-        self.assertEqual(page.evaluate("document.activeElement.id"), "mine-tab-me")
+        page.locator("#mine-page-title").wait_for()
+        self.assertEqual(page.locator("#mine-page-title").inner_text(), "设置")
+        page.locator(".mine-switcher summary").click()
+        self.assertTrue(page.locator("#mine-tab-tasks").is_visible())
+        page.keyboard.press("Escape")
+        self.assertTrue(page.locator("#mine-tab-tasks").is_hidden())
         self.assertEqual(page.evaluate("location.hash"), "#/settings")
+        page.get_by_role("button", name="返回我的").click()
+        page.locator("#mine-tab-settings").wait_for()
+        self.assertEqual(page.evaluate("location.hash"), "#/me")
+        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        self.assertEqual(page.locator('[data-action="logout"]').count(), 0)
 
     def test_fast_tab_return_discards_stale_busy_state(self):
         page = self.open_page(route="moments")
@@ -1147,12 +1183,13 @@ class ClientLayoutTests(unittest.TestCase):
     def test_second_tab_failure_never_restores_a_pending_placeholder(self):
         failed = {"/api/tasks"}
         page = self.open_page(route="me", fail=failed)
-        page.locator("#mine-tab-me.on").wait_for()
+        page.locator("#mine-tab-wallet").wait_for()
         held = []
         page.route("**/api/wallet", lambda request: held.append(request))
         with page.expect_request("**/api/wallet"):
             page.locator("#mine-tab-wallet").click()
         page.locator('#mine-tab-panel[aria-busy="true"]').wait_for()
+        page.locator(".mine-switcher summary").click()
         page.locator("#mine-tab-tasks").click()
         retry = page.locator('#mine-tab-panel .error-state [data-action="refresh-route"]')
         retry.wait_for()
@@ -1165,19 +1202,19 @@ class ClientLayoutTests(unittest.TestCase):
 
     def test_compact_filters_and_feed_at_320(self):
         page = self.open_page(320, 568, route="nearby")
-        selects = page.locator(".discovery-select-trigger")
-        selects.nth(2).click()
-        page.get_by_role("option", name="35-44", exact=True).click()
-        # The filter response can replace all three controls between two
-        # bounding_box calls. Measure the same rendered row in one frame.
-        page.wait_for_function("""() => {
-          const controls = document.querySelectorAll('.discovery-select-trigger');
-          return controls[2]?.innerText.includes('35-44') && controls[0].offsetHeight > 0 &&
-                 controls[2].offsetHeight > 0;
-        }""")
+        page.locator(".discovery-filters summary").click()
+        selects = page.locator(".discovery-filter-field select")
+        selects.nth(2).select_option("35-44")
+        self.assertEqual(page.evaluate("S.nearbyFilters.online.age"), "不限")
         positions = selects.evaluate_all("els => els.map(e => e.getBoundingClientRect().y)")
         self.assertEqual(positions[0], positions[2])
+        page.get_by_role("button", name="应用筛选").click()
+        page.locator(".filter-summary").wait_for()
+        self.assertIn("35-44", page.locator(".filter-summary").inner_text())
+        self.assertEqual(page.evaluate("S.nearbyFilters.online.age"), "35-44")
+        self.assertTrue(selects.first.is_hidden())
         page.locator('#bottom-nav [data-route="moments"]').click()
+        page.locator('[data-action="moment-search-toggle"]').click()
         search = page.locator(".moment-search input")
         search.wait_for()
         button = page.locator(".moment-search [type=submit]")
@@ -1432,7 +1469,8 @@ class ClientLayoutTests(unittest.TestCase):
         failed = {"/api/profile/user"}
         page = self.open_page(fail=failed)
         page.locator(".conversation-card").first.click()
-        page.locator('[data-action="open-profile"]').first.click()
+        page.locator(".chat-details summary").click()
+        page.locator('.chat-profile').click()
         retry = page.locator('#profile-dialog [data-action="retry-profile"]')
         retry.wait_for()
         self.assertIn("用户资料暂时没有加载成功", page.locator("#profile-dialog-body").inner_text())
@@ -1491,6 +1529,794 @@ class ClientLayoutTests(unittest.TestCase):
         page.get_by_text("聊天记录已同步", exact=True).wait_for()
         page.evaluate("() => pollJdLiveMessages({ force: true })")
         self.assertTrue(banner.is_hidden())
+
+    def open_voice_fixture(self):
+        # Browser-only doubles: no microphone, audio playback or network upload.
+        page = self.open_page(375, 700)
+        page.evaluate("""async () => {
+          window.testVoice = {requests:0,stops:0,calls:[],players:[]};
+          const v = window.testVoice;
+          if (!navigator.mediaDevices) Object.defineProperty(navigator, 'mediaDevices', {value:{}, configurable:true});
+          Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {configurable:true, value:async () => {
+            v.requests++;
+            if(v.delay) await new Promise(r => v.resolve=r);
+            if(v.deny) throw new DOMException("denied", "NotAllowedError");
+            let live=true;
+            return {getTracks:() => [{stop(){if(live)v.stops++;live=false}}]};
+          }});
+          window.MediaRecorder=class {
+            static isTypeSupported(){return true}
+            constructor(){this.state='inactive';this.mimeType='audio/webm'}
+            start(){this.state="recording"}
+            stop(){
+              this.state='inactive';
+              this.ondataavailable?.({data:new Blob(['test-only'],{type:this.mimeType})});
+              window.setTimeout(()=>this.onstop?.(), v.stopDelay || 5)
+            }
+          };
+          window.Audio=class extends EventTarget {
+            constructor(src){super();this.src=src;this.paused=true;v.players.push(this)}
+            async play(){this.paused=false;this.dispatchEvent(new Event('play'))}
+            pause(){this.paused=true;this.dispatchEvent(new Event('pause'))}
+            removeAttribute(){this.src=''}
+            load(){}
+          };
+          window.sendTimMediaFile=async (kind,file,meta)=>{
+            v.calls.push([kind,file.size,meta.peer,meta.duration]);
+            clearVoicePreview();
+          };
+        }""")
+        page.locator(".conversation-card").first.tap()
+        page.locator("#im-log").get_by_text("一条测试消息 14", exact=True).wait_for()
+        return page, page.locator("#im-text")
+
+    @staticmethod
+    def press_voice_field(page, field):
+        rect = field.bounding_box()
+        x, y = rect["x"] + 38, rect["y"] + 20
+        page.mouse.move(x, y)
+        page.mouse.down()
+        return x, y
+
+    def test_voice_hold_preserves_native_editing_and_release_only_previews(self):
+        page, field = self.open_voice_fixture()
+        self.assertIn("长按录音", field.get_attribute("placeholder"))
+        self.assertEqual(page.locator(".chat-compose-main button:visible").all_inner_texts(), ["更多"])
+        field.tap()
+        self.assertTrue(field.evaluate("el => el === document.activeElement"))
+        self.press_voice_field(page, field)
+        self.assertTrue(field.evaluate("el => el.dispatchEvent(new Event('contextmenu', {bubbles:true,cancelable:true}))"))
+        page.wait_for_timeout(510)
+        page.mouse.up()
+        self.assertEqual(page.evaluate("testVoice.requests"), 0)
+        field.fill("还没写完")
+        self.assertEqual(page.locator(".chat-compose-main button:visible").all_inner_texts(), ["发送"])
+        field.blur()
+        self.press_voice_field(page, field)
+        self.assertFalse(page.evaluate("Boolean(S.imVoicePress)"))
+        page.mouse.up()
+        self.assertEqual(field.input_value(), "还没写完")
+        field.fill("")
+        field.blur()
+        self.press_voice_field(page, field)
+        page.wait_for_function("() => S.imRecordingState?.recorder?.state === 'recording'")
+        page.evaluate("S.imRecordingState.startedAt -= 1500")
+        page.mouse.up()
+        listen = page.locator("[data-action=listen-voice-note]")
+        listen.wait_for()
+        self.assertEqual(page.evaluate("[testVoice.requests,testVoice.stops,testVoice.players.length,testVoice.calls]"), [1, 1, 0, []])
+        self.assertEqual(listen.get_attribute("aria-pressed"), "false")
+        listen.tap()
+        self.assertEqual(listen.get_attribute("aria-pressed"), "true")
+        self.assertEqual(page.evaluate("testVoice.calls"), [])
+        page.locator("[data-action=discard-voice-note]").tap()
+        self.assertTrue(page.evaluate("!S.imVoicePreview && testVoice.players[0].paused && !testVoice.players[0].src"))
+        self.assertEqual(page.evaluate("testVoice.calls"), [])
+        self.assertTrue(field.is_editable())
+
+        # A keyboard-accessible alternative has the same local preview contract.
+        page.locator(".chat-more-toggle").tap()
+        page.locator("[data-action=begin-voice-note]").click()
+        page.locator("[data-action=stop-voice-note]:enabled").wait_for()
+        page.evaluate("S.imRecordingState.startedAt -= 1200")
+        page.locator("[data-action=stop-voice-note]").click()
+        listen.wait_for()
+        self.assertEqual(page.evaluate("testVoice.calls"), [])
+        page.locator("[data-action=send-voice-note]").click()
+        page.wait_for_function("() => testVoice.calls.length === 1 && !S.imVoicePreview")
+        self.assertEqual(page.evaluate("testVoice.calls[0].slice(0,3)"), ["audio", 9, "88002"])
+        self.assertEqual(page.evaluate("testVoice.stops"), 2)
+
+    def test_voice_release_before_permission_swipe_cancel_and_leave_are_local(self):
+        page, field = self.open_voice_fixture()
+        page.evaluate("testVoice.delay = true")
+        self.press_voice_field(page, field)
+        page.wait_for_function("() => Boolean(testVoice.resolve)")
+        page.mouse.up()
+        page.evaluate("() => { testVoice.resolve(); testVoice.delay = false; }")
+        page.wait_for_function("() => testVoice.stops === 1 && !S.imRecordingState")
+        self.assertFalse(page.evaluate("Boolean(S.imVoicePreview)"))
+        x, y = self.press_voice_field(page, field)
+        page.wait_for_function("() => Boolean(S.imRecordingState?.recorder)")
+        page.evaluate("S.imRecordingState.startedAt -= 2000")
+        page.mouse.move(x, y - 110)
+        self.assertIn("松手取消", page.locator("#im-record-status").inner_text())
+        page.mouse.up()
+        page.wait_for_function("() => testVoice.stops === 2 && !S.imRecordingState")
+        self.assertFalse(page.evaluate("Boolean(S.imVoicePreview)"))
+        self.press_voice_field(page, field)
+        page.wait_for_function("() => Boolean(S.imRecordingState?.recorder)")
+        page.evaluate("S.imRecordingState.startedAt -= 1800")
+        page.mouse.up()
+        page.locator("[data-action=listen-voice-note]").wait_for()
+        page.go_back()
+        page.wait_for_function("() => !S.activePeer && !S.imVoicePreview && !S.imRecordingState")
+        self.assertEqual(page.evaluate("testVoice.stops"), 3)
+        self.assertEqual(page.evaluate("testVoice.calls"), [])
+
+    def test_view_task_requires_permission_and_a_real_task_one_stationary_post_only(self):
+        for enabled, active in ((False, True), (True, False), (True, True)):
+            with self.subTest(enabled=enabled, active=active):
+                views, checks = [], []
+
+                def intercept(route, url):
+                    params = parse_qs(url.query)
+                    if url.path == "/api/me":
+                        payload = {"user": {"uid": "88001", "nickname": "测试", "logged_in": True},
+                                   "capabilities": {"moment_view_task": enabled}}
+                    elif url.path == "/api/tasks":
+                        checks.append(params)
+                        state = ("completed" if "task_id" in params else "active") if active else "inactive"
+                        payload = {"moment_view_task": {"state": state, "id": "v", "remaining": 1}}
+                    elif url.path == "/api/moments/posts":
+                        payload = {"items": [
+                            {"id": str(i), "author_id": "88002", "nickname": NAME, "content": f"第 {i} 条动态"}
+                            for i in range(101, 116)
+                        ], "has_more": False}
+                    elif url.path == "/api/moments/view":
+                        views.append(route.request.post_data_json)
+                        payload = {"counted": True}
+                    else:
+                        return False
+                    route.fulfill(json={"ok": True, **payload})
+                    return True
+
+                page = self.open_page(390, 844, route="moments", intercept=intercept)
+                page.locator("#moment-feed [data-post-card]").first.wait_for()
+                page.wait_for_function("() => S.momentViewedIds.size === 1")
+                page.evaluate("() => { observeMomentCards(); scheduleMomentViewScan(); }")
+                page.wait_for_timeout(790)
+                self.assertEqual(len(views), 1)
+                self.assertEqual(list(views[0]), ["post_id"])
+                expected = [{"moment_view": ["1"]}] if enabled else []
+                if enabled and active:
+                    expected.append({"moment_view": ["1"], "task_id": ["v"]})
+                    self.assertIn("浏览动态任务已完成", page.locator("#toast").inner_text())
+                self.assertEqual(checks, expected)
+                page.evaluate("window.scrollTo({top: document.body.scrollHeight, behavior: 'instant'})")
+                page.wait_for_function("() => S.momentViewedIds.size === 2")
+                page.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
+                page.wait_for_timeout(780)
+                self.assertEqual(len(views), 2)
+                self.assertNotEqual(views[0]["post_id"], views[1]["post_id"])
+                self.assertEqual(checks, expected)
+                page.context.close()
+
+    def test_profile_topic_back_restores_original_feed_without_second_visit(self):
+        visits, profile_posts, searches = [], [], []
+
+        def intercept(request, url):
+            if url.path == "/api/profile/user":
+                visits.append(url.query)
+            elif url.path == "/api/moments/posts":
+                params = parse_qs(url.query)
+                payload = {"ok": True, "has_more": False}
+                if "uid" in params:
+                    profile_posts.append(params["uid"])
+                    payload.update(feed_type="user", target_uid="88002")
+                    ids = [300]
+                elif "search" in params:
+                    searches.append(params["search"])
+                    ids = [400]
+                else:
+                    ids = range(101, 116)
+                payload["items"] = [
+                    {"id": str(i), "content": f"海边散步 {i}", "topics": ["周末漫步"],
+                     "author_id": "88002", "nickname": NAME}
+                    for i in ids
+                ]
+                request.fulfill(json=payload)
+                return True
+
+        page = self.open_page(390, 844, route="moments", intercept=intercept)
+        author = page.locator('#moment-feed [data-post-id="110"] .moment-author')
+        author.scroll_into_view_if_needed()
+        before = page.evaluate("window.scrollY")
+        self.assertGreater(before, 500)
+        author.tap()
+        page.locator('[data-action="profile-moments-toggle"]').click()
+        topic = page.locator("#profile-moment-feed [data-action=moment-topic-search]")
+        topic.click()
+        page.locator('#moment-feed [data-post-id="400"]').wait_for()
+        self.assertFalse(page.locator("#profile-dialog").is_visible())
+        page.get_by_text("返回资料", exact=True).click()
+        topic.wait_for()
+        page.wait_for_function("pos => Math.abs(scrollY - pos) < 3", arg=before)
+        self.assertTrue(topic.evaluate("el => el === document.activeElement"))
+        page.go_back()
+        page.locator("#profile-dialog").wait_for(state="hidden")
+        self.assertLess(abs(page.evaluate("scrollY") - before), 3)
+        self.assertEqual(len(visits), 1)
+        self.assertEqual(profile_posts, [["88002"]])
+        self.assertEqual(searches, [["周末漫步"]])
+        self.assertNotIn("周末漫步", page.url)
+
+    def test_community_hides_retired_category_and_remembers_public_tab_after_personal_view(self):
+        def intercept(route, url):
+            if url.path == "/api/moments/posts":
+                route.fulfill(json={"ok": True, "has_more": False, "items": [
+                    {"id": "901", "plate": "招募令", "content": "旧分类内容"},
+                    {"id": "902", "plate": "recruitment", "content": "旧分类内容"},
+                    {"id": "903", "plate": "动态", "content": "正文提到招募令仍可阅读"},
+                ]})
+                return True
+
+        page = self.open_page(route="moments", intercept=intercept)
+        feed = page.locator("#moment-feed")
+        feed.get_by_text("正文提到招募令仍可阅读").wait_for()
+        self.assertNotIn("旧分类内容", feed.inner_text())
+        self.assertEqual(page.locator(".moment-tabs button").all_inner_texts(), ["推荐", "附近", "最新", "关注"])
+        page.locator('.moment-tabs [data-tab="最新"]').tap()
+        page.wait_for_function("() => S.momentsTab === '最新'")
+        page.locator("#bottom-nav [data-route=me]").tap()
+        page.locator("[data-action=open-own-moments]").click()
+        page.get_by_text("返回我的", exact=True).first.wait_for()
+        page.locator("#bottom-nav [data-route=msg]").tap()
+        page.locator(".conversation-card").first.wait_for()
+        page.locator("#bottom-nav [data-route=moments]").tap()
+        page.locator('.moment-tabs [data-tab="最新"][aria-selected=true]').wait_for()
+        self.assertNotIn("旧分类内容", feed.inner_text())
+        self.assertTrue(page.locator("#community-search").is_hidden())
+
+    def test_wallet_review_masks_details_locks_unknown_outcome_and_never_saves_inputs_to_cache(self):
+        requests = []
+
+        def intercept(route, url):
+            if url.path == "/api/wallet/withdraw":
+                requests.append(route)
+                return True
+
+        page = self.open_page(360, 720, route="wallet", intercept=intercept)
+        page.locator(".wallet-withdraw summary").tap()
+        form = page.locator('[data-form="wallet-withdraw"]')
+        form.locator("#withdraw-account").fill("sample-only@example.invalid")
+        form.locator("#withdraw-name").fill("示例账户")
+        form.locator("#withdraw-amount").fill("12.3")
+        form.locator('[type="submit"]').click()
+        self.assertNotIn("sample-only", form.inner_text())
+        self.assertNotIn("示例账户", form.inner_text())
+        self.assertIn("12.30", form.inner_text())
+        self.assertEqual(requests, [])
+        form.locator("[data-action=withdraw-edit]").click()
+        self.assertEqual(form.locator("#withdraw-name").input_value(), "示例账户")
+        form.locator("#withdraw-amount").fill("0.07")
+        form.locator('[type="submit"]').click()
+        form.locator("[data-action=withdraw-confirm]").click()
+        self.wait_for_held(page, requests)
+        self.assertEqual(requests[0].request.post_data_json, {
+            "alipay": "sample-only@example.invalid", "name": "示例账户", "amount": "0.07"
+        })
+        self.assertTrue(form.locator("[data-action=withdraw-edit]").is_disabled())
+        self.assertTrue(form.locator("[data-action=withdraw-confirm]").is_disabled())
+        page.locator("#bottom-nav [data-route=msg]").click()
+        page.locator(".conversation-card").first.wait_for()
+        requests[0].fulfill(status=502, json={"ok": False})
+        page.wait_for_function("() => S.withdrawalState === 'unknown'")
+        self.assertTrue(page.evaluate("""() => [S.pageCache,S.panelCache,S.routeDomCache,S.panelDomCache]
+          .every(cache => !cache.has("wallet") && !cache.has("mine:wallet"))"""))
+        page.go_back()
+        page.locator(".wallet-withdraw summary").click()
+        self.assertIn("不要重复提交", page.locator("#wallet-result").inner_text())
+        self.assertTrue(form.is_hidden())
+        self.assertEqual(form.locator("#withdraw-account").input_value(), "")
+        self.assertNotIn("sample-only", page.evaluate("JSON.stringify(history.state) || ''"))
+        self.assertEqual(len(requests), 1)
+
+    def test_profile_partial_failure_only_resubmits_the_unsaved_field(self):
+        requests = []
+        user = {"uid": "88001", "nickname": "旧昵称", "city": "杭州", "signature": "你好"}
+
+        def intercept(route, url):
+            if url.path == "/api/profile/me":
+                route.fulfill(json={"ok": True, "user": user})
+                return True
+            if url.path == "/api/profile/reset":
+                body = route.request.post_data_json
+                requests.append(body["type"])
+                if len(requests) == 2:
+                    route.fulfill(json={"ok": False, "error": "城市暂未保存"})
+                else:
+                    user["nickname" if body["type"] == "昵称设置" else "city"] = body["value"]
+                    route.fulfill(json={"ok": True})
+                return True
+
+        page = self.open_page(route="me", intercept=intercept)
+        page.locator(".profile-edit-button").click()
+        form = page.locator('[data-form="profile-details"]')
+        submit = form.locator('[type="submit"]')
+        self.assertTrue(submit.is_disabled())
+        form.locator("#profile-nickname").fill("新昵称")
+        form.locator("#profile-city").fill("苏州")
+        submit.click()
+        form.locator('#profile-city[aria-invalid="true"]').wait_for()
+        self.assertIn("已保存 1 项", form.inner_text())
+        self.assertEqual(form.locator("#profile-city").input_value(), "苏州")
+        self.assertEqual(page.locator(".profile-head h2").inner_text(), "新昵称")
+        self.assertEqual(requests, ["昵称设置", "城市设置"])
+        # Another view can refresh the user object before a retry.
+        page.evaluate("S.user.nickname = '旧昵称'")
+        submit.click()
+        page.locator("#profile-editor").wait_for(state="hidden")
+        self.assertEqual(requests, ["昵称设置", "城市设置", "城市设置"])
+        self.assertIn("苏州", page.locator(".profile-head").inner_text())
+
+    def test_comment_pagination_preserves_reply_and_prevents_unintended_public_comment(self):
+        pages, sends = [], []
+
+        def intercept(route, url):
+            if url.path == "/api/moments/posts":
+                route.fulfill(json={"ok": True, "has_more": False, "items": [
+                    {"id": "200", "author_id": "88002", "nickname": NAME, "content": "春天", "comment_count": 2}
+                ]})
+            elif url.path == "/api/moments/comments":
+                page_no = parse_qs(url.query)["page"][0]
+                pages.append(page_no)
+                comments = [{"id": "201", "author_id": "88003", "nickname": "岸边", "content": "一起去吗"}]
+                if page_no == "2":
+                    comments.append({"id": "202", "author_id": "88004", "nickname": "晴天", "main_id": "201",
+                                     "content": "周六可以"})
+                route.fulfill(json={"ok": True, "items": comments, "has_more": page_no == "1"})
+            elif url.path == "/api/moments/comment":
+                sends.append(route.request.post_data_json)
+                route.fulfill(json={"ok": True})
+            else:
+                return False
+            return True
+
+        page = self.open_page(route="moments", intercept=intercept)
+        page.locator('[data-action="moment-toggle-comments"]').tap()
+        page.locator('[data-action="moment-comment-reply"]').click()
+        text = page.get_by_role("textbox", name="评论内容")
+        text.fill("可以的")
+        page.locator("[data-action=moment-more-comments]").tap()
+        page.locator('[data-comment-id="202"]').wait_for()
+        self.assertEqual(page.locator("[data-comment-row]").count(), 2)
+        self.assertEqual(pages, ["1", "2"])
+        self.assertEqual(text.input_value(), "可以的")
+        self.assertIn("岸边", page.locator("[data-reply-label]").inner_text())
+        self.assertEqual(page.locator("[data-action=moment-more-comments]").count(), 0)
+        page.locator('[data-comment-id="201"]').evaluate("row => row.remove()")
+        text.press("Enter")
+        page.get_by_text("原评论已不可用", exact=False).first.wait_for()
+        self.assertEqual(sends, [])
+        self.assertEqual(text.input_value(), "可以的")
+        page.locator("[data-action=moment-cancel-reply]").click()
+        self.assertEqual(text.input_value(), "可以的")
+        text.press("Enter")
+        self.wait_for_held(page, sends)
+        self.assertNotIn("parent_comment_id", sends[0])
+        self.assertEqual(sends[0]["main_id"], "0")
+        self.assertEqual(sends[0]["text"], "可以的")
+        page.locator("[data-action=moment-more-comments]").wait_for()
+
+    def test_clear_moment_draft_requires_second_click_and_never_publishes(self):
+        published = []
+
+        def intercept(route, url):
+            if url.path == "/api/moments/publish":
+                published.append(route.request.post_data_json)
+                route.fulfill(json={"ok": True})
+                return True
+
+        page = self.open_page(320, 568, route="moments", intercept=intercept)
+        summary = page.locator("details.moment-compose > summary")
+        summary.click()
+        form = page.locator('form[data-form="moment-publish"]')
+        text = form.locator("textarea")
+        visibility = form.locator('[name="visibility_scope"]')
+        clear = form.locator('[data-action="clear-moment-draft"]')
+        submit = form.locator('button[type="submit"]')
+        self.assertTrue(clear.is_hidden())
+        self.assertTrue(submit.is_disabled())
+        visibility.select_option(label="仅自己可见")
+        self.assertTrue(clear.is_visible())
+        self.assertTrue(submit.is_disabled())
+        text.fill("春日记事")
+        clear.tap()
+        self.assertEqual(clear.inner_text(), "确认清空")
+        self.assertEqual(text.input_value(), "春日记事")
+        text.fill("春日记事 第二稿")
+        self.assertEqual(clear.inner_text(), "清空草稿")
+        clear.tap()
+        self.assertEqual(text.input_value(), "春日记事 第二稿")
+        clear.tap()
+        self.assertEqual(text.input_value(), "")
+        self.assertEqual(visibility.input_value(), "公开")
+        self.assertTrue(clear.is_hidden())
+        self.assertTrue(submit.is_disabled())
+        self.assertIsNone(page.evaluate("S.momentDraft"))
+        self.assertEqual(published, [])
+
+    def test_message_first_navigation_and_retired_match_tab(self):
+        retired = []
+
+        def intercept(route, url):
+            if "bottle" in url.path:
+                retired.append(url.path)
+            return False
+
+        page = self.open_page(390, 844, route="", intercept=intercept)
+        page.locator(".conversation-card").first.wait_for()
+        self.assertEqual(page.evaluate("S.route"), "msg")
+        self.assertEqual(page.locator("#bottom-nav [data-route]").evaluate_all(
+            "buttons => buttons.map(button => button.dataset.route)"
+        ), ["msg", "nearby", "moments", "me"])
+        page.locator("[data-action=open-contacts]:visible").first.tap()
+        page.get_by_text("通讯录", exact=True).first.wait_for()
+        page.get_by_text("返回消息", exact=True).first.click()
+        page.locator(".conversation-card").first.wait_for()
+        page.evaluate("location.hash = '#/match?tab=bottle'")
+        page.locator("#match-stats").wait_for()
+        self.assertEqual(page.evaluate("location.hash"), "#/match?tab=match")
+        self.assertNotIn("漂流瓶", page.locator("body").inner_text())
+        self.assertEqual(retired, [])
+
+    def test_private_chat_draft_returns_to_the_same_peer_but_not_to_the_list_preview(self):
+        page = self.open_page(390, 844, route="msg")
+        card = page.locator(".conversation-card").first
+        text = page.locator("#im-text")
+        close = page.locator('[data-action="close-conversation"]')
+        card.tap()
+        text.fill("未发送的私人内容")
+        close.tap()
+        card.wait_for()
+        self.assertIn("有草稿", card.inner_text())
+        self.assertIn("有草稿", card.get_attribute("aria-label"))
+        self.assertNotIn("私人内容", card.inner_text() + card.get_attribute("aria-label"))
+        card.tap()
+        self.assertEqual(text.input_value(), "未发送的私人内容")
+        text.fill("")
+        close.tap()
+        card.wait_for()
+        self.assertNotIn("有草稿", card.inner_text() + card.get_attribute("aria-label"))
+
+    def test_batch_scope_does_not_expand_when_a_new_unread_conversation_arrives(self):
+        page = self.open_page(390, 844, route="msg")
+        page.locator(".conversation-card").first.wait_for()
+        page.evaluate("""() => {
+            Object.assign(S.conversations[0], {unread_count: 1, unread: 1});
+            ensureConversationForPeer("88099", {name: "已读的会话"});
+            recalculateUnreadTotal();
+            refreshMessageConversationRegion({refreshList: true, refreshPane: false});
+        }""")
+        page.get_by_text("只看未读", exact=True).tap()
+        page.locator(".conversation-manage summary").tap()
+        page.locator("[data-action=start-conversation-batch]").tap()
+        self.assertEqual(page.evaluate("S.conversationBatchPeers"), ["88002"])
+        page.evaluate("""() => {
+            const newPeer = ensureConversationForPeer("88090", {name: "刚刚收到的会话"});
+            Object.assign(newPeer, {unread_count: 1, unread: 1});
+            recalculateUnreadTotal();
+            refreshMessageConversationRegion({refreshList: true, refreshPane: false});
+        }""")
+        page.locator("[data-action=toggle-conversation-select-all]").tap()
+        self.assertEqual(page.evaluate("Array.from(S.selectedConversationPeers)"), ["88002"])
+        self.assertEqual(page.evaluate("S.conversationBatchPeers"), ["88002"])
+        self.assertNotIn("刚刚收到的会话", page.locator("#conversation-list").inner_text())
+
+    def test_comment_reader_can_collapse_while_loading_and_return_to_the_cached_thread(self):
+        held = []
+
+        def intercept(route, url):
+            if url.path == "/api/moments/posts":
+                route.fulfill(json={"ok": True, "has_more": False, "items": [
+                    {"id": "201", "author_id": "88002", "nickname": NAME, "content": "夏日出行", "comment_count": 20}
+                ]})
+            elif url.path == "/api/moments/comments":
+                held.append(route)
+            else:
+                return False
+            return True
+
+        page = self.open_page(320, 568, route="moments", intercept=intercept)
+        toggle = page.locator("[data-action=moment-toggle-comments]").first
+        toggle.tap()
+        self.wait_for_held(page, held)
+        toggle.tap()
+        self.assertEqual(toggle.get_attribute("aria-expanded"), "false")
+        toggle.tap()
+        self.assertEqual(toggle.get_attribute("aria-expanded"), "true")
+        page.get_by_text("最新", exact=True).first.click()
+        page.wait_for_function('() => S.momentsTab === "最新"')
+        held[0].fulfill(json={"ok": True, "items": [
+            {"id": str(i), "author_id": "88003", "nickname": "岸边", "content": f"散步路线 {i}"}
+            for i in range(501, 521)
+        ], "has_more": False})
+        self.assertEqual(page.locator("[data-comment-row]").count(), 0)
+        page.get_by_text("推荐", exact=True).first.click()
+        page.locator('[data-comment-id="501"]').wait_for()
+        self.assertEqual(len(held), 1)
+        self.assertEqual(page.locator("[data-comment-row]").count(), 20)
+        text = page.get_by_role("textbox", name="评论内容")
+        send = page.locator(".moment-comment-form button[type=submit]")
+        self.assertTrue(send.is_disabled())
+        self.assertFalse(text.evaluate("input => input === document.activeElement"))
+        self.assertLess(text.bounding_box()["y"], page.locator("[data-comment-row]").first.bounding_box()["y"])
+        text.fill("  ")
+        self.assertTrue(send.is_disabled())
+        text.fill("可以分享路线吗")
+        self.assertTrue(send.is_enabled())
+        toggle.tap()
+        self.assertTrue(text.is_hidden())
+        toggle.tap()
+        self.assertEqual(text.input_value(), "可以分享路线吗")
+        self.assertEqual(len(held), 1)
+
+    def test_deleted_comment_does_not_return_in_late_pagination_or_redirect_a_reply(self):
+        late = []
+        removed = []
+
+        def intercept(route, url):
+            if url.path == "/api/moments/posts":
+                route.fulfill(json={"ok": True, "items": [
+                    {"id": "203", "author_id": "88002", "nickname": NAME, "content": "看晚霞", "comment_count": 4}
+                ]})
+            elif url.path == "/api/moments/comments":
+                if parse_qs(url.query)["page"][0] == "1":
+                    route.fulfill(json={"ok": True, "items": [
+                        {"id": "301", "author_id": "88001", "is_self": True, "nickname": "我", "content": "桥上见"}
+                    ], "has_more": True})
+                else:
+                    late.append(route)
+            elif url.path == "/api/moments/comment-delete":
+                removed.append(route.request.post_data_json)
+                route.fulfill(json={"ok": True})
+            else:
+                return False
+            return True
+
+        page = self.open_page(route="moments", intercept=intercept)
+        page.locator("[data-action=moment-toggle-comments]").tap()
+        page.locator("[data-action=moment-comment-reply]").click()
+        text = page.get_by_role("textbox", name="评论内容")
+        text.fill("周六好")
+        page.locator("[data-action=moment-more-comments]").click()
+        self.wait_for_held(page, late)
+        delete = page.locator("[data-action=moment-comment-delete]")
+        delete.click()
+        self.assertEqual(removed, [])
+        delete.click()
+        page.locator('[data-comment-id="301"]').wait_for(state="detached")
+        self.assertEqual(removed, [{"comment_id": "301"}])
+        late[0].fulfill(json={"ok": True, "has_more": False, "items": [
+            {"id": "301", "author_id": "88001", "nickname": "我", "content": "桥上见"},
+            {"id": "302", "main_id": "301", "author_id": "88003", "nickname": "岸边", "content": "几点"},
+            {"id": "303", "author_id": "88004", "nickname": "晚风", "content": "想看照片"}
+        ]})
+        page.locator('[data-comment-id="303"]').wait_for()
+        self.assertEqual(page.locator("[data-comment-row]").count(), 1)
+        self.assertEqual(text.input_value(), "周六好")
+        self.assertIn("原评论已不可用", page.locator("[data-reply-label]").inner_text())
+
+    def test_light_gallery_centers_images_and_keeps_all_controls_available(self):
+        page = self.open_page(320, 568, route="moments")
+        page.wait_for_selector(".moment-tabs")
+        page.evaluate("""() => {
+            const url = location.origin + "/static/favicon.svg";
+            openMediaGalleryViewer([url, url + "?page=2", url + "?page=3"]);
+        }""")
+        dialog = page.get_by_role("dialog", name="动态图片", exact=False)
+        image = dialog.locator("[data-viewer-image].is-loaded")
+        image.wait_for()
+        self.assertEqual(dialog.get_by_role("button").count(), 4)
+        for w, h in ((320, 568), (844, 390), (1366, 840)):
+            page.set_viewport_size({"width": w, "height": h})
+            page.wait_for_function("""() => {
+                const dialog = document.querySelector('#chat-media-viewer');
+                const box = dialog.querySelector('.chat-viewer-body').getBoundingClientRect();
+                const image = dialog.querySelector('[data-viewer-image]').getBoundingClientRect();
+                return Math.abs(image.top+image.bottom-box.top-box.bottom) < 8 &&
+                    image.height > 50 && image.height <= box.height && dialog.scrollWidth <= dialog.clientWidth;
+            }""")
+            self.assertTrue(dialog.get_by_role("button").evaluate_all("""buttons => buttons.every(button => {
+                const bounds = button.getBoundingClientRect();
+                return bounds.top >= 0 && bounds.bottom <= innerHeight && bounds.height >= 44 &&
+                    bounds.width >= 44 && bounds.left >= 0 && bounds.right <= innerWidth &&
+                    bounds.height < 52;
+            })"""))
+        page.keyboard.press("ArrowRight")
+        image.wait_for()
+        self.assertIn("2 / 3", dialog.locator("[data-viewer-title]").inner_text())
+        dialog.get_by_role("button", name="放大").click()
+        self.assertTrue(dialog.locator("img.is-zoomed").is_visible())
+        dialog.get_by_role("button", name="上一张").click()
+        image.wait_for()
+        self.assertEqual(dialog.locator("img.is-zoomed").count(), 0)
+        self.assertIn("1 / 3", dialog.locator("[data-viewer-title]").inner_text())
+        page.keyboard.press("Escape")
+        dialog.wait_for(state="hidden")
+        self.assertEqual(page.locator("#chat-media-viewer img").count(), 0)
+        page.evaluate("""() => openChatMediaViewer("image", location.origin + "/static/absent.jpg")""")
+        page.locator("[data-viewer-error]").wait_for()
+        self.assertTrue(page.locator("[data-action=zoom-viewer-media]").is_disabled())
+        self.assertTrue(page.locator(".chat-viewer-pages").is_hidden())
+
+    def test_keyboard_opens_gallery_and_recovers_a_single_photo_after_switching_tabs(self):
+        requests = []
+
+        def intercept(route, url):
+            if url.path == "/api/test-picture":
+                requests.append(url.path)
+                if len(requests) == 1:
+                    route.fulfill(status=404)
+                else:
+                    route.fulfill(path=STATIC / "favicon.svg")
+            elif url.path == "/api/moments/posts":
+                pictures = ["https://xbly.test/api/test-picture"] if parse_qs(url.query).get("tab") == ["推荐"] else []
+                route.fulfill(json={"ok": True, "has_more": False, "items": [
+                    {"id": "777", "nickname": NAME, "author_id": "88002", "content": "散步", "pictures": pictures}
+                ]})
+            else:
+                return False
+            return True
+
+        page = self.open_page(390, 844, route="moments", intercept=intercept)
+        page.locator('img[data-media-retry-pending="1"]').wait_for(state="attached")
+        page.get_by_text("最新", exact=True).first.tap()
+        page.locator(".moment-image-open").wait_for(state="detached")
+        page.wait_for_timeout(1060)
+        self.assertEqual(len(requests), 1)
+        page.get_by_text("推荐", exact=True).first.tap()
+        photo = page.locator(".moment-image-open:enabled")
+        photo.wait_for()
+        self.assertEqual(len(requests), 2)
+        self.assertGreaterEqual(photo.bounding_box()["width"], 44)
+        photo.press("Enter")
+        page.locator("#chat-media-viewer[open]").wait_for()
+        page.keyboard.press("Escape")
+        page.locator("#chat-media-viewer").wait_for(state="hidden")
+        self.assertTrue(photo.evaluate("el => document.activeElement === el"))
+
+    def test_relationship_filters_follow_count_and_removal_of_the_last_matching_row(self):
+        removed = []
+
+        def intercept(route, url):
+            if url.path in {"/api/social/follows", "/api/social/friends"}:
+                route.fulfill(json={"ok": True, "items": [
+                    {"user_id": str(i), "nickname": "小周" if i == 100 else "晚风",
+                     "city": "杭州西湖" if i == 100 else "杭州"} for i in range(100, 106)
+                ]})
+            elif url.path == "/api/social/unfollow":
+                removed.append(route.request.post_data_json)
+                route.fulfill(json={"ok": True})
+            else:
+                return False
+            return True
+
+        page = self.open_page(320, 568, route="social?tab=follows", intercept=intercept)
+        query = page.locator("[data-social-filter]")
+        query.fill("西湖")
+        page.get_by_text("找到 1 人", exact=True).wait_for()
+        target = page.locator("[data-action=unfollow-user]:visible")
+        target.tap()
+        self.assertEqual(target.inner_text(), "确认取关")
+        self.assertFalse(removed)
+        target.tap()
+        page.get_by_text("没有找到匹配的用户", exact=True).wait_for()
+        self.assertEqual(removed, [{"uid": "100"}])
+        self.assertEqual(query.input_value(), "西湖")
+        self.assertEqual(page.locator("[data-social-count]").inner_text(), "找到 0 人")
+        query.fill("")
+        page.get_by_text("共 5 人", exact=True).wait_for()
+        self.assertEqual(page.locator("[data-friend-row]:visible").count(), 5)
+        page.get_by_text("通讯录", exact=True).first.tap()
+        page.locator("#friend-filter").fill("104")
+        page.get_by_text("找到 1 位", exact=True).wait_for()
+        self.assertEqual(page.locator("[data-friend-row]:visible .user-card").get_attribute("data-uid"), "104")
+
+    def test_profile_shows_relationships_as_text_and_only_offers_available_actions(self):
+        profile = {"uid": "88002", "nickname": "晚风和纸鸢"}
+
+        def intercept(request, url):
+            if url.path == "/api/profile/user":
+                request.fulfill(json={"ok": True, "items": [profile]})
+                return True
+            return False
+
+        page = self.open_page(320, 700, intercept=intercept)
+        page.locator(".conversation-card").first.click()
+
+        def open_profile():
+            page.locator(".chat-details summary").click()
+            page.locator(".chat-profile").click()
+            page.locator(".profile-identity").wait_for()
+
+        open_profile()
+        actions = page.locator(".profile-dialog-actions")
+        friend = actions.locator("[data-action=add-friend]")
+        follow = actions.locator("[data-action=follow-user]")
+        self.assertTrue(actions.evaluate("el => el.scrollWidth <= el.clientWidth"))
+        self.assertAlmostEqual(friend.bounding_box()["y"], follow.bounding_box()["y"], delta=2)
+        friend.click()
+        page.locator("#friend-request-form button[type=submit]").click()
+        page.locator(".profile-identity").get_by_text("已申请").wait_for()
+        self.assertEqual(friend.count(), 0)
+        follow.click()
+        page.locator(".profile-identity").get_by_text("已关注").wait_for()
+        self.assertEqual(follow.count(), 0)
+        page.locator("#close-profile").click()
+
+        profile["is_follower"] = True
+        open_profile()
+        self.assertIn("已申请", page.locator(".profile-identity").inner_text())
+        self.assertIn("已关注", page.locator(".profile-identity").inner_text())
+        self.assertEqual(actions.locator("[disabled], [data-action=add-friend], [data-action=follow-user]").count(), 0)
+        page.locator("#close-profile").click()
+        profile["is_friend"] = True
+        open_profile()
+        self.assertIn("已是好友", page.locator(".profile-identity").inner_text())
+        self.assertNotIn("已申请", page.locator(".profile-identity").inner_text())
+
+    def test_quick_media_reopen_keeps_the_new_image_and_each_back_step(self):
+        page = self.open_page(320, 568, route="moments")
+        page.wait_for_selector(".moment-tabs")
+        page.evaluate("() => openProfile('88002')")
+        page.locator(".profile-identity").wait_for()
+        # The next view opens before the asynchronous popstate from the first close.
+        page.evaluate("""() => {
+            openMediaGalleryViewer([location.origin + '/static/favicon.svg']);
+            closeChatMediaViewer();
+            openChatMediaViewer('image', location.origin + '/static/absent.jpg');
+        }""")
+        page.locator("[data-viewer-error]").wait_for()
+        page.wait_for_function("() => !pendingLayerReturns.length && history.state?.bbwLayer === screenLayers.at(-1)?.id")
+        viewer = page.locator("#chat-media-viewer")
+        self.assertTrue(viewer.is_visible())
+        page.go_back()
+        viewer.wait_for(state="hidden")
+        self.assertTrue(page.locator("#profile-dialog").is_visible())
+        self.assertEqual(page.evaluate("screenLayers.map(l => l.name)"), ["profile"])
+
+        # Closing both layers and opening a fresh image must not leave a ghost profile.
+        page.evaluate("""() => {
+            const url = location.origin + '/static/favicon.svg';
+            openMediaGalleryViewer([url]);
+            closeChatMediaViewer();
+            closeProfileDialog();
+            openMediaGalleryViewer([url]);
+        }""")
+        page.wait_for_function("() => !pendingLayerReturns.length && history.state?.bbwLayer === screenLayers.at(-1)?.id")
+        viewer.locator("img.is-loaded").wait_for()
+        page.go_back()
+        viewer.wait_for(state="hidden")
+        self.assertTrue(page.locator("#profile-dialog").is_hidden())
+        self.assertEqual(page.evaluate("screenLayers.length"), 0)
+        self.assertEqual(page.evaluate("location.hash"), "#/moments")
+
+    def test_switching_sections_during_a_close_keeps_only_the_last_destination(self):
+        page = self.open_page(375, 764, route="moments")
+        page.wait_for_selector(".moment-tabs")
+        page.evaluate("""() => {
+            openMediaGalleryViewer([location.origin + '/static/favicon.svg']);
+            closeChatMediaViewer();
+            go('me');
+            go('nearby');
+        }""")
+        page.wait_for_function("() => location.hash === '#/nearby' && S.route === 'nearby' && !pendingLayerReturns.length")
+        self.assertTrue(page.locator("#chat-media-viewer").is_hidden())
+        page.go_back()
+        page.wait_for_function("() => location.hash === '#/moments' && S.route === 'moments'")
+        self.assertEqual(page.evaluate("screenLayers.length"), 0)
 
 if __name__ == "__main__":
     unittest.main()

@@ -264,6 +264,10 @@ class UserNearbyCustomCityBody(_OptionalReasonBody):
     enabled: StrictBool
 
 
+class UserMomentViewTaskBody(_OptionalReasonBody):
+    enabled: StrictBool
+
+
 class AdminUserLoginBody(_OptionalReasonBody):
     phone: str = Field(min_length=6, max_length=32)
 
@@ -1153,6 +1157,7 @@ def _user_public(user: User, account: ExternalAccount | None) -> dict[str, Any]:
             user.match_pool_online_list_enabled
         ),
         "nearby_custom_city_enabled": bool(user.nearby_custom_city_enabled),
+        "moment_view_task_enabled": bool(getattr(user, "moment_view_task_enabled", False)),
         "byok_model_runner_enabled": bool(user.byok_model_runner_enabled),
         "byok_account_actions_enabled": bool(user.byok_account_actions_enabled),
         "byok_autonomous_agent_enabled": bool(
@@ -3320,6 +3325,43 @@ def set_user_nearby_custom_city(
         if isinstance(exc, ServiceError):
             _raise_service_error(exc)
         raise
+    return {"ok": True, "user": item, "changed": changed}
+
+
+@router.post("/users/{user_id}/moment-view-task")
+def set_user_moment_view_task(
+    user_id: uuid.UUID,
+    body: UserMomentViewTaskBody,
+    request: Request,
+    context: AdminContext = Depends(_admin_context),
+) -> dict[str, Any]:
+    """Authorize a read-only progress check, never synthetic views or reward claims."""
+    try:
+        with session_scope() as db:
+            user = _require_user(db, user_id, for_update=True)
+            account = ExternalAccountRepository(db).get_for_user(user_id)
+            old_enabled = bool(user.moment_view_task_enabled)
+            changed = old_enabled != body.enabled
+            user.moment_view_task_enabled = body.enabled
+            _audit_service(db, request).record(
+                actor_type="admin",
+                action="user.moment_view_task_changed",
+                admin_user_id=context.admin_user_id,
+                target_user_id=user_id,
+                resource_type="user_feature",
+                resource_id="moment_view_task",
+                reason=body.reason,
+                client_ip=context.client_ip,
+                details={
+                    "old_enabled": old_enabled,
+                    "new_enabled": body.enabled,
+                    "changed": changed,
+                    "scope": ["moment_view_task_progress"],
+                },
+            )
+            item = _user_public(user, account)
+    except ServiceError as exc:
+        _raise_service_error(exc)
     return {"ok": True, "user": item, "changed": changed}
 
 

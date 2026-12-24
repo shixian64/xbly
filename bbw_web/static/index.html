@@ -3,12 +3,13 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#f8f5ff" />
+  <meta name="theme-color" content="#f9fbfd" />
   <meta name="color-scheme" content="light" />
   <title>XBLY</title>
-  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/app.css?v=b612e4b0ba42148b" />
-  <script defer src="/static/app.js?v=6fa2aadac9187bbd"></script>
+  <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
+  <link rel="stylesheet" href="/static/theme.css?v=da4c5e661750d633" />
+  <link rel="stylesheet" href="/static/app.css?v=27bdad2a2688efc6" />
+  <script defer src="/static/app.js?v=0a3fd61b8d9c7a30"></script>
 </head>
 <body>
   <div id="toast" class="toast hide" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -25,9 +26,9 @@
     <section class="login-card" aria-labelledby="login-title">
       <div class="login-brand">
         <div>
-          <p class="eyebrow" id="login-eyebrow">欢迎回来</p>
-          <h1 id="login-title">回到XBLY</h1>
-          <p id="login-subtitle">发现新朋友，分享此刻的快乐。</p>
+          <p class="eyebrow" id="login-eyebrow">XBLY</p>
+          <h1 id="login-title">欢迎回来</h1>
+          <p id="login-subtitle" hidden></p>
         </div>
       </div>
 
@@ -90,7 +91,6 @@
       <div class="side-brand">
         <div>
           <strong>XBLY</strong>
-          <span>让相遇更有趣</span>
         </div>
         <button type="button" class="utility-btn side-close mobile-only" id="close-menu">关闭</button>
       </div>
@@ -109,7 +109,7 @@
           <strong id="side-name">游客</strong>
           <span id="side-meta">尚未登录</span>
         </div>
-        <button type="button" class="utility-btn" id="logout-side">退出</button>
+        <button type="button" class="utility-btn" data-route="settings">设置</button>
       </div>
     </aside>
 
