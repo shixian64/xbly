@@ -330,6 +330,63 @@ class JdHistoryPostgresTests(unittest.TestCase):
             self.assertEqual(conversation.peer_upstream_uid, self.peer)
         self.assertEqual(self.remote.call_count, 3)
 
+    def test_old_tim_and_imported_jd_history_keep_both_rows_but_show_one_receipt(self):
+        from bbw_web import archive_api
+
+        when = self.now - timedelta(days=6)
+        epoch = int(when.timestamp())
+        tim_key = f"812345678_987654321_{epoch}"
+        initial = jobs.ingest_history_response(
+            str(self.owner), str(self.account), "/api/im/messages", {"peer": self.peer},
+            {"ok": True, "items": [{
+                "id": tim_key, "msg_key": tim_key, "sequence": "812345678",
+                "message_random": "987654321", "from": self.uid, "to": self.peer,
+                "text": "offline mirror", "timestamp": epoch, "message_type": "text",
+                "is_peer_read": True,
+            }]},
+        )
+        self.assertEqual(initial["messages_created"], 1)
+        with self.scope() as db:
+            original = db.scalar(select(Message).where(Message.owner_user_id == self.owner))
+            original.created_at = when + timedelta(seconds=1)
+            original_id = original.upstream_message_id
+
+        jd_id = str(uuid.uuid4())
+        self.remote.return_value = httpx.Response(200, json=[{
+            "messageId": jd_id, "fromUserId": self.uid, "toUserId": self.peer,
+            "content": "offline mirror", "type": "TEXT", "sequence": 1234567,
+            "timestamp": epoch * 1000, "status": "SENT",
+        }])
+        self.assertEqual(self.sync()["messages_created"], 1)
+        self.now += timedelta(minutes=5)
+        replay = self.sync()
+        self.assertEqual((replay["messages_created"], replay["messages_existing"]), (0, 1))
+
+        persistence_stub = Mock()
+        persistence_stub.require_identity.return_value = SimpleNamespace(
+            user_id=self.owner, upstream_uid=self.uid,
+        )
+        request = SimpleNamespace(
+            cookies={archive_api.legacy.COOKIE_NAME: "fixture"},
+            app=SimpleNamespace(state=SimpleNamespace(persistence=persistence_stub)),
+        )
+        with patch.object(archive_api, "session_scope", self.scope):
+            result = archive_api.archived_messages(request, peer=self.peer)
+            search = archive_api.archived_message_search(
+                request, q="offline mirror", peer=self.peer, kind="all", search_date="", limit=20,
+            )
+            for page in (result, search):
+                item, = page["items"]
+                self.assertEqual(item["id"], jd_id)
+                self.assertEqual(item["sequence"], "1234567")
+                self.assertEqual(item["status"], "read")
+                self.assertTrue(item["is_peer_read"])
+        with self.scope() as db:
+            records = dict(db.execute(select(Message.upstream_message_id, Message.status).where(
+                Message.owner_user_id == self.owner,
+            )).all())
+            self.assertEqual(records, {original_id: "read", jd_id: "sent"})
+
     def test_block_override_or_missing_snapshot_never_fetches_a_message(self):
         with self.scope() as db:
             db.add(Relationship(

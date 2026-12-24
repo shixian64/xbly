@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Literal, Optional
@@ -456,6 +457,13 @@ def _annotate_native_flash_claims(
             item["native_flash_claimed"] = True
 
 
+_ARCHIVE_ID_FIELDS = ("canonical_message_id", "message_random", "message_key", "id", "sequence")
+_ARCHIVE_ID_PAIRS = (
+    *((name, name) for name in _ARCHIVE_ID_FIELDS),
+    ("id", "sequence"), ("sequence", "id"),
+)
+
+
 def _archived_items_refer_to_same_message(
     left: dict[str, Any], right: dict[str, Any]
 ) -> bool:
@@ -465,21 +473,10 @@ def _archived_items_refer_to_same_message(
         return False
     if left.get("to") and right.get("to") and left["to"] != right["to"]:
         return False
-    pairs = (
-        (
-            left.get("canonical_message_id"),
-            right.get("canonical_message_id"),
-        ),
-        (left.get("message_random"), right.get("message_random")),
-        (left.get("message_key"), right.get("message_key")),
-        (left.get("id"), right.get("id")),
-        (left.get("sequence"), right.get("sequence")),
-        (left.get("id"), right.get("sequence")),
-        (left.get("sequence"), right.get("id")),
-    )
     return any(
-        str(first or "").strip() and str(first or "").strip() == str(second or "").strip()
-        for first, second in pairs
+        (value := str(left.get(first) or "").strip())
+        and value == str(right.get(second) or "").strip()
+        for first, second in _ARCHIVE_ID_PAIRS
     )
 
 
@@ -597,24 +594,127 @@ def _merge_archived_message_items(
     return merged
 
 
-def _deduplicate_archived_message_items(
-    items: list[dict[str, Any]],
+def _is_imported_text_pair(
+    tim: dict[str, Any], jd: dict[str, Any], old: Message, imported: Message,
+) -> bool:
+    if not re.fullmatch(r"tim-c2c:[0-9a-f]{64}", tim["id"]):
+        return False
+    if jd["message_random"] or jd["message_key"] != jd["id"] or not re.fullmatch(
+        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", jd["id"], re.IGNORECASE
+    ):
+        return False
+    numbers = (tim["sequence"], tim["message_random"], jd["sequence"])
+    if not all(re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in numbers):
+        return False
+    for item, row in ((tim, old), (jd, imported)):
+        if item["canonical_message_id"] or item["quote"] or item["flash_id"] or any(item["media"].values()):
+            return False
+        # A browser archive retry key is derived from the message, not an
+        # independent client send ID. Never ignore a real client identifier.
+        if item["client_message_id"] and (
+            row.extra_data.get("client_message_id")
+            or item["client_message_id"] != row.extra_data.get("client_message_key")
+            or not re.fullmatch(r"web-message:[0-9a-z]{2,14}", item["client_message_id"])
+        ):
+            return False
+    when = old.occurred_at
+    # A day between *archive writes*, never between message timestamps.
+    # Nearby writes may be two live sends. Do not try to reconcile them.
+    return (
+        when.tzinfo is not None and not when.microsecond
+        and tim["message_key"] == f"{tim['sequence']}_{tim['message_random']}_{int(when.timestamp())}"
+        and imported.created_at - old.created_at >= timedelta(days=1)
+    )
+
+
+def _fold_imported_text_mirrors(
+    items: list[dict[str, Any]], rows: list[Message],
 ) -> list[dict[str, Any]]:
-    merged: list[dict[str, Any]] = []
-    for item in items:
-        index = next(
-            (
-                position
-                for position, previous in enumerate(merged)
-                if _archived_items_refer_to_same_message(previous, item)
-            ),
-            -1,
+    """Collapse only a unique, cold TIM-to-JD history copy on the read side.
+
+    The legacy import uses the same provider column for both ID namespaces.
+    Never use text proximity to identify live sends, change a stored ID or
+    carry a TIM sequence/random into a JD receipt, recall or pagination key.
+    """
+    history = {
+        row.upstream_message_id: row for row in rows
+        if getattr(row, "provider", "") == "tim"
+        and getattr(row, "direction", "") in {"incoming", "outgoing"}
+        and isinstance(row.extra_data, dict) and row.extra_data.get("source") == "history"
+        and getattr(row, "owner_user_id", None) and getattr(row, "conversation_id", None)
+        and isinstance(getattr(row, "created_at", None), datetime) and row.created_at.tzinfo is not None
+    }
+    if len(history) < 2:
+        return items
+    groups: dict[tuple[Any, ...], list[int]] = {}
+    for index, item in enumerate(items):
+        row = history.get(item.get("id"))
+        if row is None or item.get("provider") != "tim" or item.get("kind") != "text":
+            continue
+        sender, recipient = item.get("from"), item.get("to")
+        body = item.get("text")
+        if not sender or not recipient or sender == recipient or not body or not body.strip():
+            continue
+        group = (
+            row.owner_user_id, row.conversation_id, sender, recipient, item["flow"],
+            row.occurred_at, body,
         )
-        if index < 0:
+        groups.setdefault(group, []).append(index)
+
+    replacements: dict[int, dict[str, Any]] = {}
+    skipped: set[int] = set()
+    for positions in groups.values():
+        if len(positions) != 2:
+            continue  # Repeated text within a second is ambiguous. Keep all rows.
+        first, second = positions
+        a, b = items[first], items[second]
+        tim, jd = (a, b) if a["message_random"] else (b, a)
+        if not _is_imported_text_pair(tim, jd, history[tim["id"]], history[jd["id"]]):
+            continue
+
+        # Keep the entire JD identity together. The existing merger supplies
+        # the oldest physical cursor and monotonic read / revoke information.
+        state = _merge_archived_message_items(tim, jd)
+        visible = dict(jd)
+        for key in ("_archive_cursor", "_archive_cursor_key", "is_peer_read", "read_at"):
+            if key in state:
+                visible[key] = state[key]
+        if state["revoked"]:
+            visible.update(status="revoked", revoked=True, text="", body="", recalled_text="")
+        elif visible["flow"] == "out" and visible["is_peer_read"] is True:
+            visible["status"] = "read"
+        replacements[first] = visible
+        skipped.add(second)
+    return [replacements.get(i, item) for i, item in enumerate(items) if i not in skipped]
+
+
+def _deduplicate_archived_message_items(
+    items: list[dict[str, Any]], *, rows: list[Message] | None = None,
+) -> list[dict[str, Any]]:
+    # A 200-message page can contain 600 physical rows. Index only this page;
+    # still verify the exact identity and parties, in the same first-match
+    # order as a linear scan. A previously replaced alias is never proof.
+    merged: list[dict[str, Any]] = []
+    positions: dict[tuple[str, str], set[int]] = {}
+    for item in items:
+        candidates: set[int] = set()
+        for first, second in _ARCHIVE_ID_PAIRS:
+            value = str(item.get(second) or "").strip()
+            if value:
+                candidates.update(positions.get((first, value), ()))
+        index = next(
+            (i for i in sorted(candidates) if _archived_items_refer_to_same_message(merged[i], item)),
+            len(merged),
+        )
+        if index == len(merged):
             merged.append(item)
         else:
             merged[index] = _merge_archived_message_items(merged[index], item)
-    return merged
+        for field in _ARCHIVE_ID_FIELDS:
+            value = str(merged[index].get(field) or "").strip()
+            if value:
+                positions.setdefault((field, value), set()).add(index)
+    return _fold_imported_text_mirrors(merged, rows) if rows else merged
 
 
 @router.get("/conversations")
@@ -1001,7 +1101,7 @@ def archived_messages(
                 ),
             )
             items = _deduplicate_archived_message_items(
-                [_archived_message_item(message) for message in ordered_rows]
+                [_archived_message_item(message) for message in ordered_rows], rows=ordered_rows,
             )[-bounded_limit:]
             return {
                 "ok": True,
@@ -1104,7 +1204,7 @@ def archived_messages(
             item["_archive_cursor"] = _encode_archive_message_cursor(message)
             item["_archive_cursor_key"] = _archive_message_cursor_key(message)
             raw_items.append(item)
-        items = _deduplicate_archived_message_items(raw_items)
+        items = _deduplicate_archived_message_items(raw_items, rows=ordered_rows)
         page_was_trimmed = len(items) > bounded_limit
         if page_was_trimmed:
             items = items[-bounded_limit:]
@@ -1244,7 +1344,7 @@ def archived_message_search(
                 }
             )
 
-        deduplicated = _deduplicate_archived_message_items(candidates)
+        deduplicated = _deduplicate_archived_message_items(candidates, rows=rows)
         _annotate_native_flash_claims(db, identity.user_id, deduplicated)
         if len(deduplicated) > limit:
             has_more = True
