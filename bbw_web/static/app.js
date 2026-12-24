@@ -8676,14 +8676,6 @@ function conversationCard(item) {
     conversation.text ||
     "打开对话继续聊聊"
   );
-  const time = formatSocialTime(
-    conversation.updated_at ||
-      conversation.timestamp ||
-      conversation.msg_timestamp ||
-      conversation.msgTimestamp ||
-      conversation.time ||
-      conversation.created_at
-  );
   const unread = conversationUnreadCount(conversation);
   const active = peer && peer === S.activePeer;
   const hasDraft = Boolean(S.imComposerDrafts?.get(peer)?.trim());
@@ -8732,7 +8724,6 @@ function conversationCard(item) {
         <span class="conversation-preview">${esc(preview)}</span>
       </span>
       <span class="conversation-meta">
-        ${time ? `<time>${esc(time)}</time>` : ""}
         ${presence}
         ${unread > 0 ? `<span class="unread-badge" aria-label="${esc(unread)} 条未读">${esc(unread > 99 ? "99+" : unread)}</span>` : ""}
       </span>

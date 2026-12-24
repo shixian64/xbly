@@ -2550,14 +2550,14 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertNotIn("0/30", page.locator(".task-card").inner_text())
         self.assertEqual(page.locator("[data-action=receive-task]").count(), 0)
 
-    def test_conversation_presence_aligns_next_to_time_without_moving_it(self):
+    def test_conversation_list_aligns_presence_and_unread_counts_without_times(self):
         def intercept(request, url):
             if url.path != "/api/im/conversations":
                 return False
             now = int(time.time())
             request.fulfill(json={"ok": True, "items": [
-                {"peer_id": "88002", "nickname": NAME * 4, "timestamp": now, "unread_count": 101},
                 {"peer_id": "88099", "nickname": "小川", "timestamp": now - 172800},
+                {"peer_id": "88002", "nickname": NAME * 4, "timestamp": now, "unread_count": 101},
             ]})
             return True
 
@@ -2565,28 +2565,30 @@ class ClientLayoutTests(unittest.TestCase):
             with self.subTest(width=width):
                 page = self.open_page(width, 740, mobile=width <= 960, intercept=intercept)
                 first = page.locator('.conversation-card[data-uid="88002"]')
-                stamp = first.locator("time")
-                stamp.wait_for()
-                original = stamp.bounding_box()
+                first.wait_for()
+                badge = first.locator(".unread-badge")
+                self.assertEqual(badge.inner_text(), "99+")
+                original = badge.bounding_box()
+                center = original["x"] + original["width"] / 2
                 page.evaluate("""() => rememberPeerPresence([
                   {uid:'88002',status:'online'}, {uid:'88099',status:'offline'}
                 ])""")
+                self.assertEqual(page.locator(".conversation-card time").count(), 0)
                 self.assertEqual(page.locator(".conversation-title-line .presence-badge").count(), 0)
-                rows = page.locator(".conversation-meta")
+                rows = page.locator(".conversation-card")
                 self.assertEqual(rows.count(), 2)
-                x = first.locator(".presence-badge").bounding_box()["x"]
-                for meta in rows.all():
-                    box = meta.locator("time").bounding_box()
-                    dot = meta.locator(".presence-badge").bounding_box()
-                    self.assertAlmostEqual(dot["x"], x, delta=1)
-                    self.assertLess(box["x"] + box["width"], dot["x"])
-                    self.assertAlmostEqual(box["y"] + box["height"] / 2, dot["y"] + dot["height"] / 2, delta=1)
-                self.assertEqual(stamp.bounding_box(), original)
-                unread = first.locator(".unread-badge").bounding_box()
-                self.assertGreater(unread["y"], original["y"] + original["height"])
+                self.assertEqual(rows.first.get_attribute("data-uid"), "88002")
+                self.assertEqual(rows.locator(".conversation-meta").all_inner_texts(), ["99+", ""])
+                for row in rows.all():
+                    name = row.locator(".conversation-title-line").bounding_box()
+                    dot = row.locator(".conversation-meta .presence-badge").bounding_box()
+                    self.assertGreater(dot["x"], name["x"] + name["width"])
+                    self.assertAlmostEqual(dot["y"] + dot["height"] / 2, name["y"] + name["height"] / 2, delta=2)
+                    self.assertAlmostEqual(dot["x"] + dot["width"] / 2, center, delta=1)
+                self.assertEqual(badge.bounding_box(), original)
                 page.evaluate("() => rememberPeerPresence([{uid:'88002',hide_online:true}])")
                 self.assertTrue(first.locator(".presence-badge").is_hidden())
-                self.assertEqual(stamp.bounding_box(), original)
+                self.assertEqual(badge.bounding_box(), original)
 
     def test_presence_dots_and_compact_composer_have_no_repeated_explanations(self):
         page = self.open_page(390, 655)
@@ -2601,6 +2603,7 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertNotEqual(dot.evaluate("b => getComputedStyle(b).backgroundColor"), "rgba(0, 0, 0, 0)")
         row.tap()
         page.locator("#im-text").wait_for()
+        page.locator("#im-log .chat-message-time").first.wait_for()
         page.evaluate("() => rememberPeerPresence([{uid:'88002',status:'offline'}])")
         chat_dot = page.locator(".chat-head .presence-badge")
         chat_dot.wait_for()
