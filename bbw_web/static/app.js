@@ -8728,12 +8728,14 @@ function conversationCard(item) {
     )}">
       ${avatarMarkup}
       <span class="conversation-copy">
-        <span class="conversation-title-line"><strong>${esc(name)}</strong>${presence}<span class="conversation-draft" ${hasDraft ? "" : "hidden"}>有草稿</span></span>
+        <span class="conversation-title-line"><strong>${esc(name)}</strong><span class="conversation-draft" ${hasDraft ? "" : "hidden"}>有草稿</span></span>
         <span class="conversation-preview">${esc(preview)}</span>
       </span>
-      <span class="conversation-meta">${time ? `<time>${esc(time)}</time>` : ""}${
-      unread > 0 ? `<span class="unread-badge" aria-label="${esc(unread)} 条未读">${esc(unread > 99 ? "99+" : unread)}</span>` : ""
-    }</span>
+      <span class="conversation-meta">
+        ${time ? `<time>${esc(time)}</time>` : ""}
+        ${presence}
+        ${unread > 0 ? `<span class="unread-badge" aria-label="${esc(unread)} 条未读">${esc(unread > 99 ? "99+" : unread)}</span>` : ""}
+      </span>
     </button>
     ${deleteAction}
   </div>`;
