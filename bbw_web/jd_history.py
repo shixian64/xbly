@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any, Mapping
 
 from bbw_prod import db as database
+from bbw_prod.chat_session import restore_chat_session
 from bbw_prod.config import Settings
 from bbw_prod.crypto import CredentialCipher
 from bbw_prod.repositories import ExternalAccountRepository
@@ -68,7 +69,7 @@ class JdHistoryReader:
         from bbw_web.providers import LegacyBanghuaProvider
 
         # Check the live account again after TIM and policy work. Only unseal
-        # its own provider token; profiles are not an authentication source.
+        # its own provider credentials; profiles are never an authentication source.
         identity = self.identity
         provider = LegacyBanghuaProvider()
         with database.session_scope() as db:
@@ -94,17 +95,24 @@ class JdHistoryReader:
             if not isinstance(account.token_encrypted, Mapping) or not account.token_encrypted:
                 raise HistoryUnavailable("jd_session_missing")
             encrypted = dict(account.token_encrypted)
+            chat_envelope = getattr(account, "jd_chat_token_encrypted", None)
         try:
-            token = CredentialCipher.from_settings(self.settings).decrypt_text(
+            cipher = CredentialCipher.from_settings(self.settings)
+            token = cipher.decrypt_text(
                 encrypted, purpose="external-account.token",
                 context=f"external-account:{identity.external_account_id}:token",
+            )
+            chat_token = restore_chat_session(
+                cipher, identity.external_account_id, identity.upstream_uid, chat_envelope,
             )
         except Exception:
             raise HistoryUnavailable("jd_credential_unavailable") from None
         if not token or token.strip() in {"", "0"}:
             raise HistoryUnavailable("jd_session_missing")
         return provider.create_runtime_from_state(
-            ProviderSessionState(uid=identity.upstream_uid, token=token.strip())
+            ProviderSessionState(
+                uid=identity.upstream_uid, token=token.strip(), jd_chat_token=chat_token,
+            )
         )
 
     def _allowed(self, peer: str) -> bool:

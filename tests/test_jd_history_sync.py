@@ -185,6 +185,29 @@ class JdHistorySyncTests(unittest.TestCase):
         self.assertNotIn("test-session", str(self.save.call_args))
         self.assertNotIn("synthetic private text", str(result))
 
+    def test_separate_chat_session_is_restored_only_from_the_bound_envelope(self):
+        self.account.jd_chat_token_encrypted = {"sealed": "chat"}
+        self.cipher.decrypt_text.side_effect = ["general-test", "chat-test"]
+        result = self.sync()
+        self.assertTrue(result["ok"])
+        self.cipher.decrypt_text.assert_called_with(
+            self.account.jd_chat_token_encrypted, purpose="external-account.jd-chat",
+            context=f"external-account:{self.account_id}:jd-chat:42",
+        )
+        state = self.restore.call_args.args[0]
+        self.assertEqual((state.token, state.jd_chat_token, state.raw_user), ("general-test", "chat-test", {}))
+        self.assertNotIn("chat-test", str(self.save.call_args))
+        self.assertNotIn("chat-test", repr(state))
+
+    def test_damaged_chat_envelope_cannot_fall_back_to_general_or_profile(self):
+        self.account.jd_chat_token_encrypted = {"sealed": "invalid"}
+        self.cipher.decrypt_text.side_effect = ["general-test", ValueError("private detail")]
+        result = self.sync()
+        self.assertEqual(result["history_reason"], "jd_credential_unavailable")
+        self.assertNotIn("private detail", str(result))
+        self.restore.assert_not_called()
+        self.jd.history.assert_not_called()
+
     def test_fresh_60020_on_contacts_switches_in_the_same_job_even_without_profile(self):
         self.user.profile = {}
         self.redis.get.return_value = None

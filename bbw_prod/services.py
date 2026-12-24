@@ -15,6 +15,7 @@ from typing import Any, Mapping, Protocol
 from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
+from .chat_session import encrypt_chat_session
 from .config import Settings
 from .crypto import CredentialCipher, normalize_phone, phone_lookup_hmac, redact_raw_payload
 from .models import (
@@ -131,6 +132,8 @@ _PROVIDER_PROFILE_SECRET_KEYS = frozenset(
         "clientsecret",
         "token",
         "accesstoken",
+        "usertoken",
+        "jdchattoken",
         "refreshtoken",
         "authorization",
         "phone",
@@ -1008,6 +1011,7 @@ class LoginAccountService:
         password_verified: bool,
         token: str | None,
         token_expires_at: datetime | None,
+        jd_chat_token: str | None = None,
     ) -> datetime:
         authenticated_at = utcnow()
         account.phone_encrypted = self.cipher.encrypt_text(
@@ -1036,6 +1040,12 @@ class LoginAccountService:
             )
             if token
             else None
+        )
+        # Never carry a previous JD session across provider logins, even on
+        # the same account. Profile, device and request data are not sources.
+        account.jd_chat_token_encrypted = encrypt_chat_session(
+            self.cipher, account.id, str(account.upstream_uid or ""),
+            jd_chat_token if account.provider == "beibeiwu" and token and token != "0" else None,
         )
         account.token_expires_at = token_expires_at
         account.last_authenticated_at = authenticated_at
@@ -1069,6 +1079,7 @@ class LoginAccountService:
         login_account: str,
         password: str,
         token: str | None,
+        jd_chat_token: str | None = None,
         token_expires_at: datetime | None = None,
         password_verified: bool = False,
         provider: str = "beibeiwu",
@@ -1108,6 +1119,7 @@ class LoginAccountService:
                 password_verified=password_verified,
                 token=token,
                 token_expires_at=token_expires_at,
+                jd_chat_token=jd_chat_token,
             )
             user.last_login_at = authenticated_at
             current_profile = dict(user.profile or {})
@@ -1182,6 +1194,7 @@ class LoginAccountService:
             password_verified=password_verified,
             token=token,
             token_expires_at=token_expires_at,
+            jd_chat_token=jd_chat_token,
         )
         user.last_login_at = authenticated_at
         # There is intentionally no ORM relationship between these security

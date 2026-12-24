@@ -119,6 +119,7 @@ class AuthAPI:
         r = self.c.call("logout")
         self.c.session.uid = "0"
         self.c.session.token = "0"
+        self.c.session.jd_chat_token = ""
         return r
 
     def unique_login_check(self, myid: Optional[str] = None, token: Optional[str] = None) -> ApiResult:
@@ -140,7 +141,7 @@ class AuthAPI:
     def _apply_login_result(
         self, r: ApiResult, phone: str = "", password: str = ""
     ) -> None:
-        if not r.data or not isinstance(r.data, dict):
+        if not r.ok or not r.data or not isinstance(r.data, dict):
             return
         user = r.data.get("json_obj")
         if user is None and isinstance(r.data.get("json"), str):
@@ -154,7 +155,7 @@ class AuthAPI:
                 user = r.data
             else:
                 return
-        self.c.session.update_from_user(user)
+        self.c.session.update_from_user(user, authenticated=True)
         if phone:
             self.c.session.phone = phone
         if password:

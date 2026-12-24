@@ -172,6 +172,7 @@ class ExternalAccount(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Ba
             "login_account_encrypted",
             "password_encrypted",
             "token_encrypted",
+            "jd_chat_token_encrypted",
         }
     )
 
@@ -187,6 +188,7 @@ class ExternalAccount(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Ba
     login_account_encrypted: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     password_encrypted: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     token_encrypted: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    jd_chat_token_encrypted: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     device_data: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, default=dict, server_default=JSON_EMPTY_OBJECT

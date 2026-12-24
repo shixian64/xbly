@@ -128,6 +128,7 @@ class ProviderSessionState:
     login_id: str = ""
     raw_user: dict[str, Any] = field(default_factory=dict, repr=False)
     device_data: dict[str, Any] = field(default_factory=dict, repr=False)
+    jd_chat_token: str = field(default="", repr=False)
 
 
 @runtime_checkable

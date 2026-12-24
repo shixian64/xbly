@@ -301,7 +301,7 @@ class WebUser:
     def persist(self) -> Optional[Path]:
         """Persist a reduced protocol session, when explicitly enabled.
 
-        ``Session.save`` serializes every dataclass field, including ``password`` and
+        ``Session.save`` can serialize sensitive fields, including ``password`` and
         ``raw_user``.  Web persistence must not do that, so it owns a small sanitized
         writer here instead.
         """
@@ -316,6 +316,7 @@ class WebUser:
         data.pop("path", None)
         data.pop("password", None)
         data.pop("raw_user", None)
+        data.pop("jd_chat_token", None)
         # Write atomically so two request threads cannot leave truncated JSON.
         tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

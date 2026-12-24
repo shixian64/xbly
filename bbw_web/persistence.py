@@ -22,6 +22,7 @@ from rq.exceptions import InvalidJobOperation
 from sqlalchemy import and_, func, literal, or_, select, text, union_all
 from sqlalchemy.orm import aliased
 
+from bbw_prod.chat_session import restore_chat_session
 from bbw_prod.config import Settings
 from bbw_prod.crypto import CredentialCipher, normalize_phone
 from bbw_prod.db import session_scope
@@ -30,6 +31,7 @@ from bbw_prod.models import (
     ExternalAccount,
     Relationship,
     SyncCursor,
+    User,
     utcnow,
 )
 from bbw_prod.repositories import (
@@ -353,6 +355,8 @@ _REQUEST_SECRET_KEYS = frozenset(
         "confirmationtoken",
         "token",
         "accesstoken",
+        "usertoken",
+        "jdchattoken",
         "refreshtoken",
         "authorization",
         "useraccount",
@@ -414,6 +418,8 @@ _PROFILE_SECRET_KEYS = {
     "clientsecret",
     "token",
     "accesstoken",
+    "usertoken",
+    "jdchattoken",
     "refreshtoken",
     "authorization",
     "phone",
@@ -1853,6 +1859,7 @@ return 1
                 password=password,
                 password_verified=bool(password_verified),
                 token=str(upstream.token or "") or None,
+                jd_chat_token=getattr(upstream, "jd_chat_token", None),
                 display_name=str(upstream.nickname or "") or None,
                 profile=_sanitize_profile(dict(upstream.raw_user or {})),
                 device_data=self._device_data(web_user),
@@ -2012,6 +2019,33 @@ return 1
         )
         return login, password, token
 
+    def _provider_session_state(self, user: User, account: ExternalAccount) -> ProviderSessionState:
+        """Rebuild a bound runtime without sourcing credentials from its profile."""
+        login, _password, token = self._decrypt_account(account, include_password=False)
+        uid = str(account.upstream_uid or "0")
+        envelope = getattr(account, "jd_chat_token_encrypted", None)
+        chat_token = ""
+        if envelope is not None and token and token != "0":
+            chat_token = restore_chat_session(self.cipher, account.id, uid, envelope)
+        data = dict(account.device_data or {})
+        return ProviderSessionState(
+            uid=uid,
+            token=token,
+            jd_chat_token=chat_token,
+            phone=login,
+            nickname=str(user.display_name or ""),
+            user_role=str(data.get("user_role") or ""),
+            rp_verify_time=str(data.get("rp_verify_time") or "0"),
+            vip=str(data.get("vip") or "0"),
+            svip=str(data.get("svip") or "0"),
+            money=str(data.get("money") or "0"),
+            portrait=str(data.get("portrait") or ""),
+            user_sign=str(data.get("user_sign") or ""),
+            login_id=str(data.get("login_id") or ""),
+            raw_user=_sanitize_profile(dict(user.profile or {})),
+            device_data=data,
+        )
+
     def restore_web_user(self, sid: str) -> Optional[WebUser]:
         if not sid:
             return None
@@ -2039,27 +2073,8 @@ return 1
             if stored_auth_source != "provider":
                 sessions.revoke(sid, reason="provider_relogin_required")
                 return None
-            login, _password, token = self._decrypt_account(
-                account, include_password=False
-            )
-            data = dict(account.device_data or {})
             runtime = self.runtime_provider.create_runtime_from_state(
-                ProviderSessionState(
-                    uid=str(account.upstream_uid or "0"),
-                    token=token,
-                    phone=login,
-                    nickname=str(user.display_name or ""),
-                    user_role=str(data.get("user_role") or ""),
-                    rp_verify_time=str(data.get("rp_verify_time") or "0"),
-                    vip=str(data.get("vip") or "0"),
-                    svip=str(data.get("svip") or "0"),
-                    money=str(data.get("money") or "0"),
-                    portrait=str(data.get("portrait") or ""),
-                    user_sign=str(data.get("user_sign") or ""),
-                    login_id=str(data.get("login_id") or ""),
-                    raw_user=dict(user.profile or {}),
-                    device_data=data,
-                )
+                self._provider_session_state(user, account)
             )
             web_user = WebUser(
                 web_sid=sid,
@@ -2113,27 +2128,8 @@ return 1
                 return None
             if str(account.upstream_uid or "").strip() != expected_uid:
                 return None
-            login, _password, token = self._decrypt_account(
-                account, include_password=False
-            )
-            data = dict(account.device_data or {})
             runtime = self.runtime_provider.create_runtime_from_state(
-                ProviderSessionState(
-                    uid=str(account.upstream_uid or "0"),
-                    token=token,
-                    phone=login,
-                    nickname=str(user.display_name or ""),
-                    user_role=str(data.get("user_role") or ""),
-                    rp_verify_time=str(data.get("rp_verify_time") or "0"),
-                    vip=str(data.get("vip") or "0"),
-                    svip=str(data.get("svip") or "0"),
-                    money=str(data.get("money") or "0"),
-                    portrait=str(data.get("portrait") or ""),
-                    user_sign=str(data.get("user_sign") or ""),
-                    login_id=str(data.get("login_id") or ""),
-                    raw_user=dict(user.profile or {}),
-                    device_data=data,
-                )
+                self._provider_session_state(user, account)
             )
             web_user = WebUser(
                 web_sid=f"agent-{owner_user_id}",
@@ -2220,6 +2216,7 @@ return 1
                 password=password,
                 password_verified=True,
                 token=str(app.session.token or "") or None,
+                jd_chat_token=getattr(app.session, "jd_chat_token", None),
                 display_name=str(app.session.nickname or "") or None,
                 profile=_sanitize_profile(dict(app.session.raw_user or {})),
                 device_data={**app.session.device_dict()},

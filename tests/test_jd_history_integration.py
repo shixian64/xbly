@@ -9,17 +9,22 @@ import uuid
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
 from bbw_prod import db as database
+from bbw_prod import migrate_chat_sessions as migration
 from bbw_prod.compatibility import CompatibilityMode
-from bbw_prod.crypto import CredentialCipher
+from bbw_prod.crypto import CredentialCipher, phone_lookup_hmac
 from bbw_prod.models import Conversation, ExternalAccount, Message, Relationship, SyncCursor, User
+from bbw_prod.services import LoginAccountService
+from bbw_protocol.client import ApiResult
 from bbw_web import jobs, persistence
+from bbw_web.providers import LegacyBanghuaProvider
+from bbw_web.store import WebUser, close_web_runtime
 
 
 DATABASE_URL = os.getenv("BBW_TEST_DATABASE_URL", "")
@@ -49,7 +54,7 @@ class JdHistoryPostgresTests(unittest.TestCase):
         self.peer = str(int(self.uid) + 1)
         self.message_id = uuid.uuid4().hex
         key = os.urandom(32)
-        cipher = CredentialCipher({1: key}, 1)
+        cipher = self.cipher = CredentialCipher({1: key}, 1)
         fixture_token = uuid.uuid4().hex
         self.fixture_token = fixture_token
         settings = SimpleNamespace(
@@ -105,6 +110,165 @@ class JdHistoryPostgresTests(unittest.TestCase):
         return db.scalar(select(SyncCursor).where(
             SyncCursor.owner_user_id == self.owner, SyncCursor.stream == "chat-history",
         ))
+
+    def test_login_web_restore_and_scheduled_read_share_one_trusted_chat_session(self):
+        secret = os.urandom(32)
+        phone = "13800000000"
+        with self.scope() as db:
+            db.get(ExternalAccount, self.account).phone_hmac = phone_lookup_hmac(phone, secret)
+
+        provider = LegacyBanghuaProvider()
+        runtime = provider.create_runtime()
+        self.addCleanup(close_web_runtime, runtime.app, runtime.native)
+        web_user = WebUser("fixture", runtime.app, runtime.native)
+        chat = "synthetic-" + uuid.uuid4().hex
+        runtime.app.auth._apply_login_result(ApiResult(True, 200, "", {"json_obj": {
+            "id": self.uid, "token": self.fixture_token, "user_token": chat, "nickname": "test",
+        }}))
+        bridge = persistence.RuntimePersistence.__new__(persistence.RuntimePersistence)
+        bridge.cipher, bridge.phone_hmac_key = self.cipher, secret
+        bridge.settings = SimpleNamespace(invite_required=False)
+        bridge.redis, bridge.session_hmac_key = Mock(), os.urandom(32)
+        bridge.runtime_provider, bridge.dependency_status = provider, Mock()
+        with patch.object(persistence, "UserSessionService") as sessions:
+            identity = bridge.complete_login(
+                web_user=web_user, phone=phone, invite_code=None, password="",
+                login_context=None, old_sid=None, client_ip="", user_agent="fixture",
+                clear_login_failures=False,
+            )
+            self.assertEqual(identity.external_account_id, self.account)
+            sessions.return_value.recover.return_value = SimpleNamespace(
+                user_id=self.owner, external_account_id=self.account, auth_source="provider",
+                created_at=self.now, last_seen_at=self.now,
+            )
+            restored = bridge.restore_web_user("fixture")
+        self.assertIsNotNone(restored)
+        self.addCleanup(close_web_runtime, restored.app, restored.native)
+        agent = bridge.restore_agent_web_user(self.owner, self.account, expected_upstream_uid=self.uid)
+        self.assertIsNotNone(agent)
+        self.addCleanup(close_web_runtime, agent.app, agent.native)
+        self.assertIsNone(agent.app.client.reauth_callback)
+        self.assertIsNone(bridge.restore_agent_web_user(
+            self.owner, self.account, expected_upstream_uid=self.peer,
+        ))
+        for active in (web_user, restored, agent):
+            self.assertEqual(active.app.session.token, self.fixture_token)
+            self.assertEqual(active.native.jd_chat._access_token(), chat)
+            self.assertNotIn(chat, json.dumps(active.app.session.raw_user))
+        with self.scope() as db:
+            self.assertNotIn(chat, json.dumps(db.get(User, self.owner).profile))
+        self.remote.assert_not_called()
+        result = self.sync()
+        self.assertEqual(result["history_state"], "synced")
+        self.remote.assert_called_once()
+        self.assertEqual(self.remote.call_args.kwargs["headers"]["Authorization"], f"Bearer {chat}")
+        self.assertNotIn(chat, json.dumps(result))
+
+    def seed_legacy(self, **overrides):
+        value = "synthetic-" + uuid.uuid4().hex
+        profile = {"id": self.uid, "user_token": value, "nested": {"keep": "ok"}, **overrides}
+        with self.scope() as db:
+            user = db.get(User, self.owner)
+            user.profile = profile
+            db.get(ExternalAccount, self.account).last_authenticated_at = self.now
+        return value
+
+    def test_one_time_migration_changes_only_the_chat_binding_and_replays_idempotently(self):
+        value = self.seed_legacy()
+        signed_in_at = self.now
+        with self.scope() as db:
+            self.assertEqual(migration.preview(db), {"eligible": 1, "untouched": 0})
+            account = db.get(ExternalAccount, self.account)
+            self.assertIsNone(account.jd_chat_token_encrypted)
+            original = account.token_encrypted
+            self.assertIn("user_token", db.get(User, self.owner).profile)
+        accepted = self.remote.return_value
+        self.remote.side_effect = lambda *a, **kw: (
+            accepted if kw["headers"]["Authorization"] == f"Bearer {value}"
+            else httpx.Response(401, json={})
+        )
+        self.assertEqual(self.sync()["history_reason"], "jd_access_denied")
+        self.now += timedelta(minutes=5)
+        self.assertEqual(self.sync()["history_reason"], "jd_access_cooldown")
+        self.remote.assert_called_once()
+        with self.scope() as db:
+            self.assertEqual(migration.migrate(db, self.cipher, expected_count=1), 1)
+        with self.scope() as db:
+            self.assertEqual(migration.preview(db), {"eligible": 0, "untouched": 0})
+            self.assertEqual(migration.migrate(db, self.cipher, expected_count=0), 0)
+            self.assertEqual(db.get(User, self.owner).profile, {"id": self.uid, "nested": {"keep": "ok"}})
+            account = db.get(ExternalAccount, self.account)
+            self.assertEqual(account.token_encrypted, original)
+            self.assertIsNone(account.password_encrypted)
+            self.assertEqual(account.last_authenticated_at, signed_in_at)
+            self.assertNotIn(value, json.dumps(account.jd_chat_token_encrypted))
+        self.now += timedelta(minutes=5)
+        result = self.sync()
+        self.assertEqual((result["history_state"], result["messages_created"]), ("synced", 1))
+        self.assertEqual(self.remote.call_count, 2)
+        with self.scope() as db:
+            self.assertNotIn(value, self.cursor(db).cursor)
+            self.assertEqual(self.cursor(db).last_succeeded_at, self.now)
+
+    def test_migration_rejects_unverified_ambiguous_or_occupied_bindings(self):
+        for override in (
+            {"id": self.peer}, {"id": None}, {"user_token": None}, {"user_token": "[REDACTED]"},
+            {"user_token": "wrong format"}, {"accessToken": "ambiguous"}, {"userToken": "ambiguous"},
+        ):
+            self.seed_legacy(**override)
+            with self.scope() as db:
+                self.assertEqual(migration.preview(db), {"eligible": 0, "untouched": 1})
+                self.assertEqual(migration.migrate(db, self.cipher, expected_count=0), 0)
+                self.assertIn("user_token", db.get(User, self.owner).profile)
+        self.seed_legacy()
+        for field, value in (
+            ("sync_enabled", False), ("last_authenticated_at", None),
+            ("provider", "other"), ("token_expires_at", self.now - timedelta(hours=1)),
+            ("token_encrypted", None), ("jd_chat_token_encrypted", {"occupied": True}),
+        ):
+            with self.scope() as db:
+                account = db.get(ExternalAccount, self.account)
+                old = getattr(account, field)
+                setattr(account, field, value)
+                db.flush()
+                self.assertEqual(migration.preview(db)["eligible"], 0)
+                setattr(account, field, old)
+
+    def test_migration_rolls_back_on_count_or_verification_failure(self):
+        value = self.seed_legacy()
+        with self.assertRaises(ValueError), self.scope() as db:
+            migration.migrate(db, self.cipher, expected_count=8)
+        with self.assertRaises(RuntimeError), self.scope() as db:
+            migration.migrate(db, self.cipher, expected_count=0)
+        with self.assertRaises(RuntimeError), self.scope() as db, patch.object(
+            migration, "restore_chat_session", return_value="verification-failed",
+        ):
+            migration.migrate(db, self.cipher, expected_count=1)
+        with self.scope() as db:
+            self.assertIsNone(db.get(ExternalAccount, self.account).jd_chat_token_encrypted)
+            self.assertEqual(db.get(User, self.owner).profile["user_token"], value)
+
+    def test_successful_provider_login_persists_independent_session_and_clears_on_rotation(self):
+        secret = os.urandom(32)
+        settings = SimpleNamespace(per_user_media_quota_bytes=123456, message_retention_days=180)
+        args = dict(
+            phone="13800000000", login_account="13800000000", invite_code=None,
+            upstream_uid=self.peer, password="", token="general", require_invite=False,
+            profile={"id": self.peer, "nickname": "synthetic", "user_token": "not-from-profile"},
+        )
+        with self.scope() as db:
+            service = LoginAccountService(db, settings, self.cipher, secret)
+            completed = service.complete_login(**args, jd_chat_token="independent")
+            account = completed.external_account
+            self.assertNotIn("user_token", completed.user.profile)
+            self.assertEqual(migration.restore_chat_session(
+                self.cipher, account.id, self.peer, account.jd_chat_token_encrypted,
+            ), "independent")
+        with self.scope() as db:
+            service = LoginAccountService(db, settings, self.cipher, secret)
+            completed = service.complete_login(**args)
+            self.assertIsNone(completed.external_account.jd_chat_token_encrypted)
+            self.assertNotIn("user_token", completed.user.profile)
 
     def test_denied_session_waits_without_advancing_success_or_repeating_the_request(self):
         self.remote.return_value = httpx.Response(401, json={})

@@ -1658,13 +1658,12 @@ class JdChatClient:
 
     def _access_token(self) -> str:
         session = self.session
-        raw = getattr(session, "raw_user", {}) if session is not None else {}
-        if isinstance(raw, dict):
-            for key in ("accessToken", "access_token", "user_token", "userToken"):
-                value = str(raw.get(key) or "").strip()
-                if value:
-                    return value
-        return str(getattr(session, "token", "") or self.token).strip()
+        # A signed-out or cleared runtime must not reuse a constructor token.
+        # Mutable profiles and device fields are never authentication sources.
+        general = self.token if session is None else str(getattr(session, "token", "") or "").strip()
+        if general in {"", "0"}:
+            return ""
+        return str(getattr(session, "jd_chat_token", "") or general).strip()
 
 
 __all__ = [

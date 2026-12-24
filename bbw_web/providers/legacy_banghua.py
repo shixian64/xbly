@@ -32,6 +32,7 @@ def _session_from_state(state: ProviderSessionState) -> ProviderSession:
     session = Session(
         uid=str(state.uid or "0"),
         token=str(state.token or "0"),
+        jd_chat_token=state.jd_chat_token,
         phone=str(state.phone or ""),
         password="",
         nickname=str(state.nickname or ""),

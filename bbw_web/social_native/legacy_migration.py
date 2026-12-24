@@ -13,12 +13,13 @@ import json
 import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any, ContextManager, Protocol, TextIO
 
 from sqlalchemy import select
 
+from bbw_prod.chat_session import encrypt_chat_session
 from bbw_prod.config import Settings, get_settings
 from bbw_prod.crypto import CredentialCipher
 from bbw_prod.db import session_scope
@@ -235,9 +236,10 @@ class ImportSummary:
 
 @dataclass(frozen=True, slots=True)
 class RefreshedProviderState:
-    token: str
+    token: str = field(repr=False)
     authenticated_at: datetime
     device_data: dict[str, Any]
+    jd_chat_token: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1536,6 +1538,7 @@ def _session_refresh_state(
             device_data[field] = text
     return RefreshedProviderState(
         token=token,
+        jd_chat_token=getattr(session, "jd_chat_token", None),
         authenticated_at=_as_utc(authenticated_at),
         device_data=device_data,
     )
@@ -1709,6 +1712,9 @@ def _persist_refreshed_provider_state(
             purpose="external-account.token",
             context=_credential_context(account, "token"),
         )
+        encrypted_chat_token = encrypt_chat_session(
+            cipher, account.external_account_id, account.upstream_uid, refreshed.jd_chat_token,
+        )
     except Exception as exc:
         raise LegacySocialDataError(
             "legacy_reauthenticated_token_encryption_failed"
@@ -1738,6 +1744,7 @@ def _persist_refreshed_provider_state(
             )
         _user, external = row
         external.token_encrypted = dict(encrypted_token)
+        external.jd_chat_token_encrypted = encrypted_chat_token
         external.token_expires_at = None
         external.last_authenticated_at = refreshed.authenticated_at
         external.device_data = {
