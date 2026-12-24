@@ -1136,7 +1136,7 @@ test('compareMessageOrder orders clock-skewed JD and optimistic messages by sequ
   assert.deepEqual(sortedTim.map((m) => m.id), ['42_111_1754910000', '42_222_1754910060']);
 });
 
-test("conversation list preserves blank avatar placeholder slot on missing or failed avatar", () => {
+test("missing and failed avatars keep one visual slot; only real URLs participate in retries", () => {
   const vm = require("node:vm");
   const context = vm.createContext({
     MEDIA_BASE: "https://oss.banghua.xin",
@@ -1167,17 +1167,25 @@ test("conversation list preserves blank avatar placeholder slot on missing or fa
     "avatarUrlCoolingDown",
     "rememberFailedAvatarUrl",
     "validAvatarValue",
+    "avatarSources",
     "avatarHtml",
     "conversationAvatarHtml",
     "discardFailedAvatar",
   ]) {
     vm.runInContext(fn(app, name), context);
   }
-  assert.equal(context.avatarHtml(""), "");
-  assert.equal(
-    context.conversationAvatarHtml("", "10086", ""),
-    '<span class="avatar avatar-empty" aria-hidden="true"></span>'
-  );
+  const empty = '<span class="avatar avatar-empty" aria-hidden="true"></span>';
+  for (const url of ["", "null", "undefined", "0", "data:audio/ogg;base64,abc"]) {
+    assert.equal(context.avatarHtml(url), empty);
+    assert.equal(context.conversationAvatarHtml(url, "10086"), empty);
+  }
+  const source = "https://oss.banghua.xin/a.jpg";
+  const backup = "https://oss.banghua.xin/backup.jpg";
+  assert.match(context.avatarHtml(source), /loading="lazy" fetchpriority="low"/);
+  assert.match(context.conversationAvatarHtml(source, "10086"), /loading="eager" fetchpriority="high"/);
+  assert.match(context.avatarHtml("", backup), /src="https:.*backup.jpg"/);
+  assert.doesNotMatch(context.avatarHtml(source, source), /data-avatar-fallback/);
+  assert.equal(context.S.failedAvatarUrls.size, 0);
 
   let convAvatarRemoved = false;
   let convImgRemoved = false;
@@ -1211,30 +1219,32 @@ test("conversation list preserves blank avatar placeholder slot on missing or fa
   assert.equal(convImgRemoved, true);
   assert.equal(convClasses.has("avatar-empty"), true);
 
-  let userCardAvatarRemoved = false;
-  const userCardClasses = new Set(["user-card", "has-avatar"]);
-  const userCard = {
-    classList: {
-      contains: (c) => userCardClasses.has(c),
-      remove: (c) => userCardClasses.delete(c),
-    },
-    querySelector: () => null,
-  };
-  const userAvatar = {
-    dataset: {},
-    parentElement: userCard,
-    remove: () => {
-      userCardAvatarRemoved = true;
-    },
-  };
-  const userImg = {
+  assert.equal(context.avatarHtml(source), empty);
+  assert.equal(convAvatar.dataset.pendingAvatarSrc, undefined);
+
+  const classes = new Set(["avatar", "avatar-loading"]);
+  const slot = { dataset: {}, classList: { add: c => classes.add(c), remove: c => classes.delete(c) } };
+  const img = {
     src: "https://oss.banghua.xin/b.jpg",
-    dataset: {},
-    closest: (sel) => (sel === ".avatar" ? userAvatar : null),
+    dataset: { avatarFallback: backup },
+    closest: sel => sel === ".avatar" ? slot : null,
+    removeAttribute: () => delete img.dataset.avatarFallback,
+    remove: () => { img.removed = true; },
   };
-  context.discardFailedAvatar(userImg);
-  assert.equal(userCardAvatarRemoved, true);
-  assert.equal(userCardClasses.has("has-avatar"), false);
+  context.discardFailedAvatar(img);
+  assert.equal(img.src, backup);
+  assert.ok(!img.removed);
+  context.discardFailedAvatar(img);
+  assert.ok(img.removed);
+  assert.ok(classes.has("avatar-empty"));
+  assert.ok(!classes.has("avatar-loading"));
+  assert.equal(context.avatarHtml(source, backup), empty);
+
+  context.navigator.onLine = false;
+  const offlineUrl = "https://oss.banghua.xin/offline.jpg";
+  context.discardFailedAvatar({ ...img, src: offlineUrl });
+  assert.ok(!context.S.failedAvatarUrls.has(offlineUrl));
+  assert.notEqual(context.avatarHtml(offlineUrl), empty);
 });
 test("JD live: allowHidden polls in background tabs and applies control_cursor receipts and revocations", async () => {
   const calls = [];
@@ -2749,7 +2759,7 @@ test("discovery nearby UI: human-first tag hierarchy, semantic meta kinds, and c
     seedEntityPresence: () => {},
     canOpenPrivateChatEntry: () => true,
     presenceBadgeHtml: (_id, u) => `<span class="presence-badge presence-online">${u.online || "在线"}</span>`,
-    avatarHtml: (src) => (src ? `<div class="avatar"><img src="${src}" alt="" /></div>` : ""),
+    avatarHtml: (src) => (src ? `<span class="avatar"><img src="${src}" alt="" /></span>` : '<span class="avatar avatar-empty" aria-hidden="true"></span>'),
     errorInfo: (d, fallback) => ({ title: d?.error || fallback, detail: "" }),
     $: (id) => (id === "discovery-panel" ? panelNode : null),
     root: () => ({
@@ -2788,7 +2798,8 @@ test("discovery nearby UI: human-first tag hierarchy, semantic meta kinds, and c
     },
     "nearby"
   );
-  assert.doesNotMatch(nearbyCardHtml, /has-avatar/);
+  assert.match(nearbyCardHtml, /has-avatar/);
+  assert.match(nearbyCardHtml, /avatar-empty/);
   assert.match(nearbyCardHtml, /data-uid="7001"/);
   assert.match(nearbyCardHtml, /data-chat-origin="nearby"/);
   const idxDistance = nearbyCardHtml.indexOf('data-meta-kind="distance">1.8km<');

@@ -5207,10 +5207,10 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
         app_css = (root / "bbw_web" / "static" / "app.css").read_text(encoding="utf-8")
         index_html = (root / "bbw_web" / "static" / "index.html").read_text(encoding="utf-8")
         agents_md = (root / "AGENTS.md").read_text(encoding="utf-8")
-        avatar_renderer = app_js.split("function avatarHtml(url)", 1)[1].split(
-            "function conversationAvatarHtml(url)", 1
+        avatar_renderer = app_js.split("function avatarSources(", 1)[1].split(
+            "function conversationAvatarHtml(", 1
         )[0]
-        conversation_avatar_renderer = app_js.split("function conversationAvatarHtml(url)", 1)[1].split(
+        conversation_avatar_renderer = app_js.split("function conversationAvatarHtml(", 1)[1].split(
             "function revealLoadedAvatar", 1
         )[0]
         avatar_failure_handler = app_js.split("function discardFailedAvatar(image)", 1)[1].split(
@@ -5227,25 +5227,30 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
         self.assertNotIn("function firstChar", app_js)
         self.assertNotIn("avatar.textContent", app_js)
         self.assertIn("mediaUrl(validAvatarValue(url))", avatar_renderer)
-        self.assertIn('if (!src) return "";', avatar_renderer)
+        self.assertIn('class="avatar avatar-empty" aria-hidden="true"></span>', avatar_renderer)
+        self.assertNotIn("avatar-default.svg", app_js)
+        default_image = (root / "bbw_web" / "static" / "avatar-default.svg").read_text(encoding="utf-8")
+        self.assertNotIn("<text", default_image)
+        self.assertNotIn("href=", default_image)
+        self.assertIn(".avatar.avatar-empty,", app_css)
         self.assertIn('class="avatar avatar-loading"', avatar_renderer)
         self.assertIn('aria-hidden="true"', avatar_renderer)
         self.assertIn('avatar.classList.remove("avatar-loading")', app_js)
-        self.assertIn(".avatar.avatar-loading", app_css)
-        self.assertIn("opacity: 0", app_css)
+        self.assertIn(".avatar.avatar-loading img", app_css)
         self.assertIn("data-avatar-image", avatar_renderer)
         self.assertIn('loading="lazy"', avatar_renderer)
         self.assertIn('fetchpriority="low"', avatar_renderer)
-        self.assertNotIn('loading="eager"', avatar_renderer)
-        self.assertNotIn("avatar-loading", conversation_avatar_renderer)
-        self.assertIn('loading="eager"', conversation_avatar_renderer)
-        self.assertIn('fetchpriority="high"', conversation_avatar_renderer)
+        self.assertIn('loading="eager"', avatar_renderer)
+        self.assertIn('fetchpriority="high"', avatar_renderer)
+        self.assertIn("eager: true", conversation_avatar_renderer)
         self.assertNotIn("onload=", avatar_renderer)
         self.assertNotIn("onerror=", avatar_renderer)
         self.assertIn("function revealLoadedAvatar(image)", app_js)
         self.assertIn("function discardFailedAvatar(image)", app_js)
-        self.assertIn('classList?.contains("user-card")', avatar_failure_handler)
-        self.assertIn('card.classList.remove("has-avatar")', avatar_failure_handler)
+        self.assertIn('avatar.classList.add("avatar-empty")', avatar_failure_handler)
+        self.assertIn("image.remove()", avatar_failure_handler)
+        self.assertNotIn("avatar.remove()", avatar_failure_handler)
+        self.assertNotIn('remove("has-avatar")', avatar_failure_handler)
         self.assertIn('matches("img[data-avatar-image]")', app_js)
         self.assertIn("const previousAvatars = new Map();", conversation_list_renderer)
         self.assertIn('image?.getAttribute("src")', conversation_list_renderer)
@@ -5504,7 +5509,7 @@ if (avatarFailureSource(displayed) !== avatarFailureSource(oldAvatar)) {
             self.assertIn(endpoint, app_js)
         self.assertIn('class="conversation-layout', app_js)
         self.assertIn('id="profile-dialog"', index_html)
-        self.assertIn('mediaUrl(user.avatar || user.portrait)', app_js)
+        self.assertIn('validAvatarValue(user.avatar, user.portrait)', app_js)
         self.assertIn('avatar.appendChild(image)', app_js)
         self.assertIn('readConversationPeers: new Map()', app_js)
         self.assertIn('refreshList: false', app_js)
@@ -5602,7 +5607,7 @@ if (avatarFailureSource(displayed) !== avatarFailureSource(oldAvatar)) {
         self.assertIn("messageSyncTimer: null", app_js)
         self.assertIn("ensureConversationForPeer(uid", app_js)
         self.assertIn("updateConversationActivity(peer", app_js)
-        self.assertIn("conversationAvatarHtml(avatar)", conversation_card)
+        self.assertIn("conversationAvatarHtml(avatar, peer, avatarFallback)", conversation_card)
         self.assertIn("conversationProfilesByUid: new Map()", app_js)
         self.assertIn("function conversationAvatar(item)", app_js)
         self.assertIn("function preserveConversationAvatar(preferred, fallback)", app_js)
@@ -7780,6 +7785,9 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
                 with self.subTest(page=page, filename=filename):
                     version = hashlib.sha256((static / filename).read_bytes()).hexdigest()[:16]
                     self.assertIn(f'/static/{filename}?v={version}"', html)
+        css = (static / "app.css").read_text(encoding="utf-8")
+        avatar_hash = hashlib.sha256((static / "avatar-default.svg").read_bytes()).hexdigest()[:16]
+        self.assertIn(f'url("/static/avatar-default.svg?v={avatar_hash}")', css)
 
 
 class FlashPhotoBffContractTests(unittest.TestCase):

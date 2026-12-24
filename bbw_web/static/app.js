@@ -2554,55 +2554,29 @@ function applyUser(user) {
   const uid = user.uid || user.id || "—";
   $("side-name").textContent = name;
   $("side-meta").textContent = uid ? `UID ${uid}` : "";
-  // The raw profile source remains normalized through the same mediaUrl path
-  // used by the original sidebar renderer: mediaUrl(user.avatar || user.portrait).
-  const src = mediaUrl(validAvatarValue(user.avatar, user.portrait));
-  const fallback = mediaUrl(
+  const { src, fallback } = avatarSources(
+    validAvatarValue(user.avatar, user.portrait),
     validAvatarValue(user.avatar_fallback, user.avatarFallback)
   );
+  avatar.hidden = false;
   const currentImage = avatar.querySelector("img");
   if (
-    (src || fallback) &&
-    currentImage?.getAttribute("src") === (src || fallback) &&
-    String(currentImage?.dataset?.avatarFallback || "") === fallback
-  ) {
-    if (currentImage.complete && currentImage.naturalWidth > 0) avatar.hidden = false;
-    return;
-  }
+    currentImage?.getAttribute("src") === src &&
+    (currentImage.dataset.avatarFallback || "") === fallback
+  ) return;
   avatar.replaceChildren();
-  avatar.hidden = true;
-  if (src || fallback) {
-    const image = document.createElement("img");
-    image.alt = "";
-    image.decoding = "async";
-    image.referrerPolicy = "no-referrer";
-    image.dataset.media = "";
-    if (fallback && fallback !== src) image.dataset.avatarFallback = fallback;
-    image.addEventListener(
-      "error",
-      () => {
-        rememberFailedAvatarUrl(image.currentSrc || image.src || "");
-        const nextFallback = String(image.dataset.avatarFallback || "").trim();
-        if (nextFallback && image.dataset.avatarFallbackUsed !== "1") {
-          image.dataset.avatarFallbackUsed = "1";
-          image.removeAttribute("data-avatar-fallback");
-          image.src = nextFallback;
-          return;
-        }
-        avatar.replaceChildren();
-        avatar.hidden = true;
-      }
-    );
-    image.addEventListener(
-      "load",
-      () => {
-        avatar.hidden = false;
-      },
-      { once: true }
-    );
-    avatar.appendChild(image);
-    image.src = src || fallback;
-  }
+  avatar.classList.toggle("avatar-empty", !src);
+  avatar.classList.toggle("avatar-loading", Boolean(src));
+  if (!src) return;
+
+  const image = document.createElement("img");
+  image.alt = "";
+  image.decoding = "async";
+  image.referrerPolicy = "no-referrer";
+  image.dataset.avatarImage = "";
+  if (fallback) image.dataset.avatarFallback = fallback;
+  avatar.appendChild(image);
+  image.src = src;
 }
 
 function applyCapabilities(
@@ -6522,40 +6496,30 @@ function actionRoute(action) {
   return "";
 }
 
-function avatarHtml(url) {
-  const fallbackUrl = arguments[1] || "";
-  const primarySrc = mediaUrl(validAvatarValue(url));
-  const fallback = mediaUrl(validAvatarValue(fallbackUrl));
-  const src = primarySrc || fallback;
-  if (!src) return "";
-  const fallbackMarkup =
-    fallback && fallback !== src
-      ? ` data-avatar-fallback="${esc(fallback)}"`
-      : "";
-  // Reserve the real avatar's dimensions while it loads so a list refresh does
-  // not collapse every row and then expand it again as images decode.
-  return `<span class="avatar avatar-loading" aria-hidden="true"><img src="${esc(
-    src
-  )}" alt="" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" data-avatar-image${fallbackMarkup} /></span>`;
+function avatarSources(url, fallbackUrl, peer = "") {
+  const primary = mediaUrl(validAvatarValue(url));
+  const alternate = mediaUrl(validAvatarValue(fallbackUrl));
+  const source = primary || alternate;
+  return {
+    src: peer ? conversationAvatarDisplaySource(source, peer) : source,
+    fallback: alternate !== source ? alternate : "",
+  };
 }
 
-function conversationAvatarHtml(url) {
-  const target = String(arguments[1] || "").trim();
-  const fallbackUrl = arguments[2] || "";
-  const primarySrc = mediaUrl(validAvatarValue(url));
-  const fallback = mediaUrl(validAvatarValue(fallbackUrl));
-  const src = conversationAvatarDisplaySource(primarySrc || fallback, target);
+function avatarHtml(url, fallbackUrl = "", { peer = "", eager = false } = {}) {
+  const { src, fallback } = avatarSources(url, fallbackUrl, peer);
+  // The default is painted by CSS only. It must never become a peer's photo,
+  // enter a profile cache, or stop a future retry of a real photo.
   if (!src) return '<span class="avatar avatar-empty" aria-hidden="true"></span>';
-  const fallbackMarkup =
-    fallback && fallback !== src
-      ? ` data-avatar-fallback="${esc(fallback)}"`
-      : "";
-  // Conversation avatars are visible immediately and load eagerly. A full
-  // browser refresh has no previous DOM node to reuse, so hiding these images
-  // until a lazy-load event would make the entire list blink into view.
-  return `<span class="avatar" aria-hidden="true"><img src="${esc(
+  const fallbackMarkup = fallback ? ` data-avatar-fallback="${esc(fallback)}"` : "";
+  const priority = eager ? 'loading="eager" fetchpriority="high"' : 'loading="lazy" fetchpriority="low"';
+  return `<span class="avatar avatar-loading" aria-hidden="true"><img src="${esc(
     src
-  )}" alt="" loading="eager" decoding="async" fetchpriority="high" referrerpolicy="no-referrer" data-avatar-image${fallbackMarkup} /></span>`;
+  )}" alt="" ${priority} decoding="async" referrerpolicy="no-referrer" data-avatar-image${fallbackMarkup} /></span>`;
+}
+
+function conversationAvatarHtml(url, peer = "", fallbackUrl = "") {
+  return avatarHtml(url, fallbackUrl, { peer, eager: true });
 }
 
 function revealLoadedAvatar(image) {
@@ -6736,47 +6700,32 @@ function invalidateConversationAvatar(peer, failedSource) {
 }
 
 function discardFailedAvatar(image) {
-  const retainBlankSlot = Boolean(
-    image?.closest?.(".conversation-card, .message-search-group")
-  );
-  if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    const conversationList = image?.closest?.(".conversation-list");
-    if (conversationList) CONVERSATION_LIST_RENDER_HTML.delete(conversationList);
-    const avatar = image?.closest?.(".avatar");
-    const card = avatar?.parentElement?.classList?.contains("user-card") ? avatar.parentElement : null;
-    if (retainBlankSlot && avatar) {
-      delete avatar.dataset.pendingAvatarSrc;
-      avatar.classList.remove("avatar-loading");
-      avatar.classList.add("avatar-empty");
-      image?.remove?.();
+  // The failed image no longer matches the rendered markup. Allow an unchanged
+  // URL to be rendered again after its cooldown or a network reconnect.
+  const list = image.closest(".conversation-list");
+  if (list) CONVERSATION_LIST_RENDER_HTML.delete(list);
+  if (typeof navigator === "undefined" || navigator.onLine !== false) {
+    const source = rememberFailedAvatarUrl(image.currentSrc || image.src || "");
+    const conversationItem = image.closest("[data-conversation-item][data-uid]");
+    const peer = String(conversationItem?.dataset?.uid || "").trim();
+    if (peer && source) invalidateConversationAvatar(peer, source);
+    const fallback = String(image.dataset.avatarFallback || "").trim();
+    if (fallback && image.dataset.avatarFallbackUsed !== "1") {
+      image.dataset.avatarFallbackUsed = "1";
+      image.removeAttribute("data-avatar-fallback");
+      image.src = fallback;
       return;
     }
-    avatar?.remove();
-    if (card && !card.querySelector(".avatar")) card.classList.remove("has-avatar");
-    return;
   }
-  const source = rememberFailedAvatarUrl(image?.currentSrc || image?.src || "");
-  const conversationItem = image?.closest?.("[data-conversation-item][data-uid]");
-  const peer = String(conversationItem?.dataset?.uid || "").trim();
-  if (peer && source) invalidateConversationAvatar(peer, source);
-  const fallback = String(image?.dataset?.avatarFallback || "").trim();
-  if (fallback && image?.dataset?.avatarFallbackUsed !== "1") {
-    image.dataset.avatarFallbackUsed = "1";
-    image.removeAttribute("data-avatar-fallback");
-    image.src = fallback;
-    return;
-  }
-  const avatar = image?.closest?.(".avatar");
-  const card = avatar?.parentElement?.classList?.contains("user-card") ? avatar.parentElement : null;
-  if (retainBlankSlot && avatar) {
+
+  // Preserve the slot, its parent button and the card's layout in all views.
+  const avatar = image.closest(".avatar");
+  if (avatar) {
     delete avatar.dataset.pendingAvatarSrc;
     avatar.classList.remove("avatar-loading");
     avatar.classList.add("avatar-empty");
-    image?.remove?.();
-    return;
   }
-  avatar?.remove();
-  if (card && !card.querySelector(".avatar")) card.classList.remove("has-avatar");
+  image.remove();
 }
 
 const PEER_PRESENCE_TTL_MS = 60 * 1000;
@@ -8664,11 +8613,7 @@ function conversationCard(item) {
     (peer ? `用户 ${peer}` : "聊天");
   const avatar = conversationAvatar(conversation);
   const avatarFallback = conversationAvatarFallback(conversation);
-  const avatarMarkup = peer
-    ? conversationAvatarHtml(avatar, peer, avatarFallback)
-    : avatarFallback
-      ? conversationAvatarHtml(avatar, "", avatarFallback)
-      : conversationAvatarHtml(avatar);
+  const avatarMarkup = conversationAvatarHtml(avatar, peer, avatarFallback);
   const preview = tuiEmojiPreviewText(
     conversation.last_message ||
     conversation.message ||
@@ -15881,7 +15826,7 @@ function scheduleConversationAvatarSwap({ currentAvatar, nextAvatar, nextImage, 
       nextImage.replaceWith(loader);
       delete currentAvatar.dataset.pendingAvatarSrc;
       currentAvatar.replaceWith(nextAvatar);
-      confirmConversationAvatar(peer, nextSrc);
+      revealLoadedAvatar(loader);
     };
     if (typeof loader.decode === "function") {
       void loader.decode().catch(() => {}).then(reveal);
@@ -15892,9 +15837,11 @@ function scheduleConversationAvatarSwap({ currentAvatar, nextAvatar, nextImage, 
   const fail = () => {
     if (settled) return;
     settled = true;
-    if (currentAvatar.dataset.pendingAvatarSrc === nextSrc) {
-      delete currentAvatar.dataset.pendingAvatarSrc;
-    }
+    if (!currentAvatar.isConnected || currentAvatar.dataset.pendingAvatarSrc !== nextSrc) return;
+    delete currentAvatar.dataset.pendingAvatarSrc;
+    const list = currentAvatar.closest(".conversation-list");
+    if (list) CONVERSATION_LIST_RENDER_HTML.delete(list);
+    if (navigator.onLine === false) return;
     const source = rememberFailedAvatarUrl(nextSrc);
     if (peer && source) invalidateConversationAvatar(peer, source);
     const fallback = mediaUrl(
