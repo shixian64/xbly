@@ -3265,7 +3265,9 @@ def _jd_outgoing_peer_read(
     return None
 
 
-def _jd_message_envelope(result: Any, account_uid: str, peer_uid: str) -> Dict[str, Any]:
+def _jd_message_envelope(
+    result: Any, account_uid: str, peer_uid: str, *, require_exact_pair: bool = False,
+) -> Dict[str, Any]:
     """Normalize v162 JD Chat history rows to the Web message envelope.
 
     The endpoint returns ``List<ChatMessage>`` (not TIM's ``MsgBody`` shape),
@@ -3294,6 +3296,10 @@ def _jd_message_envelope(result: Any, account_uid: str, peer_uid: str) -> Dict[s
         if account and peer:
             pair = {sender, receiver}
             if account not in pair or peer not in pair:
+                # Reject mismatches before deduplication can merge another
+                # conversation's content into a valid row with the same id.
+                if require_exact_pair or (sender and receiver):
+                    continue
                 partner = _jd_uid(
                     _jd_first(raw, ("partnerId", "partner_id", "peerId", "peer_id"), "")
                 )

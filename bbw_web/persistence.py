@@ -2679,8 +2679,8 @@ return 1
                 )
         return normalized
 
+    @staticmethod
     def trusted_message_block_snapshot(
-        self,
         identity: UserIdentity,
     ) -> Optional[dict[str, list[str]]]:
         """Restore both complete block directions from trusted durable state.
@@ -3103,7 +3103,8 @@ return 1
                 )
         return result
 
-    def can_message_peer(self, identity: UserIdentity, peer: Any) -> bool:
+    @staticmethod
+    def can_message_peer(identity: UserIdentity, peer: Any) -> bool:
         """Authorize one private-message target from live durable state."""
 
         target = _message_peer_uid(peer)

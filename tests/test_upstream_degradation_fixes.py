@@ -230,9 +230,14 @@ class UpstreamDegradationResilienceTests(unittest.TestCase):
                 transport_factory=lambda: SuspendedTim(),
             )
 
-        self.assertTrue(res["ok"])
+        # Injecting a TIM transport must not fall through to live JD. A
+        # short-circuit is not a successful remote history reconciliation.
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["history_reason"], "tim_suspended")
+        self.assertTrue(res["degraded"])
         self.assertEqual(roaming_calls, [])
         self.assertEqual(res["peer_errors"], 0)
+        self.assertFalse(patches["_save_sync_result"].call_args.kwargs["succeeded"])
 
 
 

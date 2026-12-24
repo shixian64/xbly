@@ -2685,6 +2685,8 @@ def ingest_history_response(
     path: str,
     query: Mapping[str, Any] | None,
     response_data: Any,
+    *,
+    expected_sync_uid: str | None = None,
 ) -> dict[str, Any]:
     """Ingest one normalized BFF history response."""
 
@@ -2694,6 +2696,11 @@ def ingest_history_response(
     outbox_ids: list[uuid.UUID] = []
     with session_scope() as db:
         user, account = _load_owner_binding(db, owner_id, account_id)
+        if expected_sync_uid is not None and (
+            not account.sync_enabled or user.disabled_at is not None
+            or str(account.upstream_uid or "").strip() != expected_sync_uid
+        ):
+            raise RuntimeError("history sync binding changed")
         result = _ingest_history_response_in_session(
             db,
             settings=settings,
@@ -4164,6 +4171,22 @@ def run_unattended_agent(task_id: str) -> dict[str, Any]:
         persistence.close()
 
 
+def _history_due_at(
+    account: ExternalAccount, cursor: SyncCursor | None, interval: int,
+) -> datetime | None:
+    # Failed/blocked attempts must not advance last_succeeded_at. Without
+    # last_attempted_at, an old success defeats backoff on every scheduler tick.
+    anchors = [account.last_sync_at]
+    if cursor is not None:
+        anchors.extend((cursor.last_succeeded_at, cursor.last_attempted_at))
+    last = max((_as_utc(t) for t in anchors if t is not None), default=None)
+    interval_due_at = last + timedelta(seconds=interval) if last else None
+    stored_due_at = _as_utc(cursor.next_sync_at) if cursor and cursor.next_sync_at else None
+    due_candidates = [t for t in (stored_due_at, interval_due_at) if t is not None]
+    due_at = min(due_candidates) if due_candidates else None
+    return due_at
+
+
 def schedule_due_syncs() -> dict[str, Any]:
     """Lease due accounts, enqueue reconciliation, and dispatch durable media work."""
 
@@ -4206,28 +4229,8 @@ def schedule_due_syncs() -> dict[str, Any]:
         for account, _user in account_rows:
             interval = active_seconds if account.user_id in active_ids else inactive_seconds
             cursor = cursor_rows.get(account.user_id)
-            stored_due_at = (
-                _as_utc(cursor.next_sync_at)
-                if cursor and cursor.next_sync_at
-                else None
-            )
-            last_sync_at = (
-                _as_utc(cursor.last_succeeded_at)
-                if cursor and cursor.last_succeeded_at
-                else _as_utc(account.last_sync_at)
-                if account.last_sync_at is not None
-                else None
-            )
-            interval_due_at = (
-                last_sync_at + timedelta(seconds=interval)
-                if last_sync_at is not None
-                else None
-            )
-            due_candidates = [
-                value for value in (stored_due_at, interval_due_at) if value is not None
-            ]
-            due_at = min(due_candidates) if due_candidates else None
-            if due_at is not None and _as_utc(due_at) > now:
+            due_at = _history_due_at(account, cursor, interval)
+            if due_at is not None and due_at > now:
                 continue
             candidates.append((account.user_id, account.id, interval))
             if len(candidates) >= batch_size:
@@ -4325,7 +4328,7 @@ def _save_sync_result(
             return
         active = owner_user_id in _active_owner_ids(db, now=now, active_seconds=active_seconds)
         interval = active_seconds if active else inactive_seconds
-        if not succeeded:
+        if not succeeded and (summary or {}).get("history_state") not in {"idle", "blocked"}:
             interval = min(interval, 300)
         repo = SyncCursorRepository(db)
         row = repo.get(owner_user_id, SYNC_SOURCE, SYNC_STREAM, for_update=True)
@@ -4647,7 +4650,7 @@ def sync_account_history(
     *,
     transport_factory: Callable[[], MessageHistoryTransport] | None = None,
 ) -> dict[str, Any]:
-    """Reconcile C2C conversations/messages through server-owned TIM REST APIs."""
+    """Reconcile C2C history through TIM, or authorized JD reads during suspension."""
 
     mode = compatibility_mode()
     if mode is not CompatibilityMode.ENABLED:
@@ -4693,13 +4696,13 @@ def sync_account_history(
         ),
     )
     now = utcnow()
-    jd_sync_profile: dict[str, Any] = {}
     with session_scope() as db:
-        _user, account = _load_owner_binding(db, owner_id, account_id)
-        if _user is not None and isinstance(getattr(_user, "profile", None), Mapping):
-            jd_sync_profile = dict(_user.profile)
-        if not account.sync_enabled:
+        user, account = _load_owner_binding(db, owner_id, account_id)
+        if not account.sync_enabled or getattr(user, "disabled_at", None) is not None:
             return {"ok": True, "ignored": True, "reason": "account synchronization is disabled"}
+        retention_days = max(
+            1, int(getattr(user, "chat_retention_days", None) or settings.message_retention_days)
+        )
         account_uid = _bounded(account.upstream_uid, 128)
         if not account_uid:
             raise RuntimeError("upstream account UID is missing")
@@ -4769,7 +4772,7 @@ def sync_account_history(
             except Exception:
                 pass
 
-    client = (transport_factory or _default_message_history_transport)()
+    client = None if tim_suspended else (transport_factory or _default_message_history_transport)()
     try:
         contact_fallback = False
         contact_error = ""
@@ -4790,7 +4793,7 @@ def sync_account_history(
             except Exception:
                 recent_conversations = []
                 contact_fallback = True
-                contact_error = "TIM recent contacts unavailable"
+                contact_error = "tim_contacts_unavailable"
 
         conversations: list[dict[str, Any]] = []
         seen_peers: set[str] = set()
@@ -4802,9 +4805,11 @@ def sync_account_history(
             conversations.append(item)
             if len(conversations) >= 500:
                 break
-        if conversations:
-            start = peer_offset % len(conversations)
-            rotated = conversations[start:] + conversations[:start]
+        start = peer_offset % len(conversations) if conversations else 0
+        rotated = conversations[start:] + conversations[:start]
+        next_peer_offset = start
+        selected_conversations = []
+        if conversations and not tim_suspended:
             if previous_watermark is None:
                 changed = list(conversations)
             else:
@@ -4837,150 +4842,189 @@ def sync_account_history(
                 fallback_added += 1
             advance = fallback_added or min(len(selected_conversations), max_conversations) or 1
             next_peer_offset = (start + advance) % len(conversations)
-        else:
-            selected_conversations = []
-            next_peer_offset = 0
-
-        conversation_result = ingest_history_response(
-            str(owner_id),
-            str(account_id),
-            "/api/im/conversations",
-            {"page": "tim-rest"},
-            {"ok": True, "items": conversations},
-        )
+        # Local relationships are only candidates for JD. Re-ingesting them
+        # would create synthetic chats even when no real history was authorized.
+        if not tim_suspended:
+            ingest_history_response(
+                str(owner_id), str(account_id), "/api/im/conversations",
+                {"page": "tim-rest"}, {"ok": True, "items": conversations},
+                expected_sync_uid=account_uid,
+            )
         messages_created = 0
         messages_existing = 0
         roaming_requests = 0
         peer_errors: list[str] = []
         now_epoch = int(now.timestamp())
-        retention_floor = now_epoch - max(1, int(settings.message_retention_days)) * 86400
-        jd_client = None
-        jd_runtime = None
-        if tim_suspended and transport_factory is None and jd_sync_profile:
-            try:
-                from bbw_web import bff_server as _bff
-                from bbw_web.providers.contracts import ProviderSessionState as _PSS
-                from bbw_web.providers.legacy_banghua import LegacyBanghuaProvider as _LBP
-                from bbw_web.store import close_web_runtime as _close_runtime
+        retention_floor = now_epoch - retention_days * 86400
+        synced_peers: set[str] = set()
+        jd_requests = 0
+        history_error = ""
 
-                jd_runtime = _LBP().create_runtime_from_state(
-                    _PSS(uid=account_uid, raw_user=jd_sync_profile)
-                )
-                _candidate_jd = getattr(jd_runtime.native, "jd_chat", None)
-                if _candidate_jd is not None and _candidate_jd._access_token():
-                    jd_client = _candidate_jd
-                else:
-                    _close_runtime(jd_runtime.app, jd_runtime.native)
-                    jd_runtime = None
-            except Exception:
-                jd_client = None
-                jd_runtime = None
+        def commit_page(peer: str, items: list[dict[str, Any]]) -> None:
+            nonlocal messages_created, messages_existing, watermark
+            result = ingest_history_response(
+                str(owner_id), str(account_id), "/api/im/messages",
+                {"peer": peer}, {"ok": True, "items": items},
+                expected_sync_uid=account_uid,
+            )
+            # A failed archive transaction must never move a history cursor.
+            if not result.get("ok") or result.get("ignored"):
+                raise RuntimeError("history archive did not commit")
+            messages_created += int(result.get("messages_created") or 0)
+            messages_existing += int(result.get("messages_existing") or 0)
+            synced_peers.add(peer)
+            peer_watermark = _as_int(peer_watermarks.get(peer), 0, minimum=0)
+            for item in items:
+                stamp = _optional_time(item.get("timestamp") or item.get("time"))
+                if stamp:
+                    peer_watermark = max(peer_watermark, int(stamp.timestamp()))
+                    if watermark is None or stamp > watermark:
+                        watermark = stamp
+            peer_watermarks[peer] = max(peer_watermark, now_epoch if not items else 0)
 
-        try:
-            for index, conversation in enumerate(selected_conversations, 1):
+        if not tim_suspended:
+            for conversation in selected_conversations:
                 peer = _bounded(
                     conversation.get("peer_id") or conversation.get("conversation_user"), 128
                 )
                 if not peer:
                     continue
-                previous_peer_time = _as_int(peer_watermarks.get(peer), 0, minimum=0)
-                min_time = max(retention_floor, previous_peer_time - 300) if previous_peer_time else retention_floor
-                if tim_suspended:
-                    if jd_client is None or index > 3:
-                        break
-                    try:
-                        jd_res = jd_client.history(
-                            peer_id=peer,
-                            limit=min(100, max(1, int(max_messages))),
-                            timeout=12.0,
-                        )
-                        roaming_requests += 1
-                        if not jd_res.ok:
-                            if jd_res.status_code in {-1, 408, 429, 504} or jd_res.status_code >= 500:
-                                break
-                            continue
-                        jd_env = _bff._jd_message_envelope(jd_res, account_uid, peer)
-                        items = list(jd_env.get("items") or [])
-                    except Exception:
-                        break
-                else:
-                    try:
-                        items, request_count = _tim_roaming_history(
-                            client,
-                            account_uid=account_uid,
-                            peer_uid=peer,
-                            min_time=min_time,
-                            max_time=now_epoch + 60,
-                            max_messages=max_messages,
-                        )
-                        roaming_requests += request_count
-                    except _TimServiceSuspendedError:
-                        _mark_tim_suspended()
-                        break
-                    except Exception as exc:
-                        peer_errors.append(f"peer-{index}:{str(exc)[:300]}")
-                        continue
-
-                peer_watermark = previous_peer_time
-                for item in items:
-                    stamp = _optional_time(item.get("timestamp") or item.get("time"))
-                    if stamp:
-                        peer_watermark = max(peer_watermark, int(stamp.timestamp()))
-                        if watermark is None or stamp > watermark:
-                            watermark = stamp
-                peer_watermarks[peer] = max(peer_watermark, now_epoch if not items else 0)
-                result_summary = ingest_history_response(
-                    str(owner_id),
-                    str(account_id),
-                    "/api/im/messages",
-                    {"peer": peer},
-                    {"ok": True, "items": items},
-                )
-                messages_created += int(result_summary.get("messages_created") or 0)
-                messages_existing += int(result_summary.get("messages_existing") or 0)
-        finally:
-            if jd_runtime is not None:
+                previous = _as_int(peer_watermarks.get(peer), 0, minimum=0)
                 try:
-                    _close_runtime(jd_runtime.app, jd_runtime.native)
+                    items, request_count = _tim_roaming_history(
+                        client, account_uid=account_uid, peer_uid=peer,
+                        min_time=max(retention_floor, previous - 300),
+                        max_time=now_epoch + 60, max_messages=max_messages,
+                    )
+                    roaming_requests += request_count
+                except _TimServiceSuspendedError:
+                    _mark_tim_suspended()
+                    break
                 except Exception:
-                    pass
+                    peer_errors.append("tim_history_failed")
+                    continue
+                commit_page(peer, items)
+
+        if tim_suspended and conversations:
+            # The TIM plan prioritizes changed chats and can repeatedly select
+            # the same first three. Rotate the much smaller JD budget by actual
+            # candidates examined, not the (larger) TIM batch size.
+            next_peer_offset = start
+            if transport_factory is not None:
+                # An injected transport must never fall through to live JD.
+                history_error = "tim_suspended"
+            else:
+                from bbw_web.jd_history import HistoryUnavailable, JdHistoryReader
+                from bbw_web.persistence import UserIdentity
+
+                reader = JdHistoryReader(
+                    UserIdentity(owner_id, account_id, account_uid), settings,
+                    now=now, retention_floor=retention_floor, max_messages=max_messages,
+                )
+                try:
+                    with reader:
+                        for conversation in rotated[:max_conversations]:
+                            peer = _bounded(
+                                conversation.get("peer_id") or conversation.get("conversation_user"), 128
+                            )
+                            if peer and peer not in synced_peers:
+                                try:
+                                    items = reader.read(peer)
+                                except HistoryUnavailable as exc:
+                                    if str(exc) != "jd_invalid_response":
+                                        raise
+                                    peer_errors.append("jd_invalid_response")
+                                else:
+                                    if items is not None:
+                                        commit_page(peer, items)
+                            next_peer_offset = (next_peer_offset + 1) % len(conversations)
+                            if reader.requests >= 3:
+                                break
+                except HistoryUnavailable as exc:
+                    history_error = str(exc)
+                jd_requests = reader.requests
+                roaming_requests += jd_requests
+
         peer_watermarks = dict(
             sorted(peer_watermarks.items(), key=lambda item: item[1], reverse=True)[:500]
         )
+        reason = history_error or contact_error or next(iter(peer_errors), "")
+        if reason:
+            if synced_peers:
+                state = "partial"
+            elif reason in {
+                "jd_policy_not_ready", "jd_session_missing", "jd_session_expired",
+                "jd_credential_unavailable",
+                "jd_access_denied", "jd_binding_unavailable", "jd_permission_changed",
+            }:
+                state = "blocked"
+            else:
+                state = "failed"
+        elif tim_suspended and not synced_peers:
+            state = "idle"
+            reason = "no_eligible_peers" if conversations else "no_conversations"
+        else:
+            state = "synced"
+        degraded = state in {"blocked", "failed", "partial"}
         summary = {
-            "conversations": int(conversation_result.get("conversations") or 0),
+            "conversations": len(conversations),
             "messages_created": messages_created,
             "messages_existing": messages_existing,
             "peer_errors": len(peer_errors),
             "next_peer_offset": next_peer_offset,
             "roaming_requests": roaming_requests,
             "contact_fallback": contact_fallback,
-            "degraded": bool(contact_error or peer_errors),
+            "tim_suspended": tim_suspended,
+            "jd_requests": jd_requests,
+            "history_synced_peers": len(synced_peers),
+            "history_state": state,
+            "history_reason": reason,
+            "degraded": degraded,
         }
-        cursor_state = {**summary, "peer_watermarks": peer_watermarks}
         _save_sync_result(
             owner_user_id=owner_id,
             external_account_id=account_id,
             active_seconds=active_seconds,
             inactive_seconds=inactive_seconds,
-            succeeded=True,
-            summary=cursor_state,
+            succeeded=state == "synced",
+            summary={**summary, "peer_watermarks": peer_watermarks},
             watermark_at=watermark,
-            error="; ".join(
-                item for item in (contact_error, *peer_errors[:10]) if item
-            ) or None,
+            error=reason if degraded else None,
         )
-        return {"ok": True, **summary}
+        # No job ID, peer/account identifiers, cursors, tokens, or response bodies.
+        logging.getLogger("rq.worker").log(
+            logging.WARNING if degraded else logging.INFO,
+            json.dumps({"event": "history_sync_result", **summary}, separators=(",", ":")),
+        )
+        return {"ok": not degraded, **summary}
     except Exception as exc:
+        # Preserve the last committed checkpoint, not stale success diagnostics
+        # or an upstream/database exception body. A retry may replay safely.
+        failure = {
+            "history_state": "failed",
+            "history_reason": "history_sync_failed",
+            "degraded": True,
+        }
+        logging.getLogger("rq.worker").error(
+            json.dumps({"event": "history_sync_result", **failure}, separators=(",", ":"))
+        )
         _save_sync_result(
             owner_user_id=owner_id,
             external_account_id=account_id,
             active_seconds=active_seconds,
             inactive_seconds=inactive_seconds,
             succeeded=False,
-            watermark_at=watermark,
-            error=str(exc),
+            summary={
+                **failure, "peer_watermarks": dict(stored_peer_watermarks),
+                "next_peer_offset": peer_offset,
+            },
+            watermark_at=previous_watermark,
+            error=f"history_sync_failed:{type(exc).__name__}",
         )
+        if tim_suspended:
+            # RQ retains exception text. Never copy a JD archive statement's
+            # parameters or a provider response into the failed-job registry.
+            raise RuntimeError(f"JD history sync failed: {type(exc).__name__}") from None
         raise
     finally:
         close = getattr(client, "close", None)

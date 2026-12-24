@@ -1,0 +1,383 @@
+"""Offline worker regression tests: an unavailable TIM must not hide a failed JD read."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack, nullcontext
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import uuid
+
+from bbw_prod import db as database
+from bbw_prod.compatibility import CompatibilityMode
+from bbw_protocol.adapters.jd_chat import JdChatResult
+from bbw_web import jobs
+from bbw_web.persistence import RuntimePersistence
+from bbw_web.providers import LegacyBanghuaProvider
+
+
+class JdHistorySyncTests(unittest.TestCase):
+    def setUp(self):
+        stack = self.enterContext(ExitStack())
+
+        def replace(target, name, **kw):
+            return stack.enter_context(patch.object(target, name, **kw))
+
+        self.now = datetime(2026, 12, 24, 1, 15, tzinfo=UTC)
+        self.owner, self.account_id = uuid.uuid4(), uuid.uuid4()
+        self.user = SimpleNamespace(
+            id=self.owner, status="active", disabled_at=None, chat_retention_days=7,
+            profile={"nickname": "fixture", "userToken": "untrusted-profile-value"},
+        )
+        self.account = SimpleNamespace(
+            id=self.account_id, user_id=self.owner, upstream_uid="42", provider="beibeiwu",
+            sync_enabled=True, token_encrypted={"sealed": "test"}, token_expires_at=None,
+        )
+        self.settings = SimpleNamespace(
+            active_sync_seconds=300, inactive_sync_seconds=3600, message_retention_days=180,
+            redis_url="redis://never.invalid", redis_prefix="test",
+        )
+        replace(jobs, "compatibility_mode", return_value=CompatibilityMode.ENABLED)
+        replace(jobs, "utcnow", return_value=self.now)
+        replace(jobs, "get_settings", return_value=self.settings)
+        for obj in (jobs, database):
+            replace(obj, "session_scope", side_effect=lambda: nullcontext(Mock()))
+        self.binding = replace(
+            jobs.ExternalAccountRepository, "get_user_binding",
+            return_value=(self.user, self.account),
+        )
+        self.cursor = replace(jobs.SyncCursorRepository, "get", return_value=None)
+        replace(jobs, "_active_owner_ids", return_value={self.owner})
+        self.durable = replace(jobs, "_durable_message_conversations")
+        self.peers("51")
+        self.ingest = replace(jobs, "ingest_history_response", side_effect=self.archive)
+        self.save = replace(jobs, "_save_sync_result")
+        self.redis = replace(jobs.Redis, "from_url").return_value
+        self.redis.get.return_value = b"60020"
+        self.tim = replace(jobs, "_default_message_history_transport").return_value
+        self.cipher = replace(jobs.CredentialCipher, "from_settings").return_value
+        self.cipher.decrypt_text.return_value = "test-session"
+        self.blocks = replace(
+            RuntimePersistence, "trusted_message_block_snapshot",
+            return_value={"blacklist": [], "blacklisted_by": []},
+        )
+        self.allowed = replace(RuntimePersistence, "can_message_peer", return_value=True)
+        self.restore = replace(LegacyBanghuaProvider, "create_runtime_from_state")
+        self.runtime = self.restore.return_value
+        self.runtime.app.session.uid = "42"
+        self.jd = self.runtime.native.jd_chat
+        self.jd.history.return_value = JdChatResult(True, 200, [])
+
+    def peers(self, *uids):
+        self.durable.return_value = [{"peer_id": peer} for peer in uids]
+
+    @staticmethod
+    def archive(_owner, _account, path, _query, data, *, expected_sync_uid=None):
+        field = "conversations" if path.endswith("/conversations") else "messages_created"
+        return {"ok": True, field: len(data["items"])}
+
+    def row(self, **kw):
+        return {
+            "messageId": "message-1", "fromUserId": "51", "toUserId": "42",
+            "timestamp": int(self.now.timestamp() * 1000), "type": "TEXT",
+            "content": "synthetic private text", **kw,
+        }
+
+    def sync(self):
+        return jobs.sync_account_history(str(self.owner), str(self.account_id))
+
+    def test_suspended_tim_restores_bound_jd_session_and_commits_real_history(self):
+        self.jd.history.return_value = JdChatResult(True, 200, [self.row(), self.row()])
+        result = self.sync()
+        self.jd.history.assert_called_once_with(peer_id="51", limit=100, timeout=12.0)
+        self.tim.recent_contacts.assert_not_called()
+        self.cipher.decrypt_text.assert_called_once_with(
+            self.account.token_encrypted, purpose="external-account.token",
+            context=f"external-account:{self.account_id}:token",
+        )
+        state = self.restore.call_args.args[0]
+        self.assertEqual((state.uid, state.token, state.raw_user), ("42", "test-session", {}))
+        self.assertEqual(self.ingest.call_count, 1)
+        owner, account, path, query, data = self.ingest.call_args.args
+        self.assertEqual((owner, account), (str(self.owner), str(self.account_id)))
+        self.assertEqual((path, query), ("/api/im/messages", {"peer": "51"}))
+        self.assertEqual([row["id"] for row in data["items"]], ["message-1"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["history_state"], "synced")
+        self.assertEqual(result["jd_requests"], 1)
+        self.assertEqual(result["messages_created"], 1)
+        self.assertTrue(self.save.call_args.kwargs["succeeded"])
+        self.assertEqual(self.save.call_args.kwargs["watermark_at"], self.now)
+        self.jd.close.assert_called_once()
+        self.runtime.app.client.close.assert_called_once()
+        self.assertNotIn("test-session", str(self.save.call_args))
+        self.assertNotIn("synthetic private text", str(result))
+
+    def test_fresh_60020_on_contacts_switches_in_the_same_job_even_without_profile(self):
+        self.user.profile = {}
+        self.redis.get.return_value = None
+        self.tim.recent_contacts.return_value = SimpleNamespace(ok=False, error_code=60020)
+        res = self.sync()
+        self.redis.set.assert_called_once_with("test:tim-rest:suspended", b"60020", ex=3600)
+        self.tim.roaming_messages.assert_not_called()
+        self.tim.close.assert_called_once()
+        self.assertTrue(res["contact_fallback"])
+        self.assertEqual((res["history_synced_peers"], res["jd_requests"]), (1, 1))
+
+    def test_mid_page_suspension_does_not_repeat_a_completed_tim_peer(self):
+        self.peers("51", "52", "53")
+        self.redis.get.return_value = None
+        with patch.object(jobs, "_tim_recent_conversations", return_value=[]), patch.object(
+            jobs, "_tim_roaming_history",
+            side_effect=[([], 2), jobs._TimServiceSuspendedError()],
+        ):
+            res = self.sync()
+        self.assertEqual(self.requested(), ["52", "53"])
+        self.assertEqual(res["history_synced_peers"], 3)
+        self.assertEqual(res["roaming_requests"], 4)
+        self.assertEqual(res["jd_requests"], 2)
+        self.assertEqual(res["history_state"], "synced")
+
+    def test_healthy_tim_never_opens_the_jd_session(self):
+        self.redis.get.return_value = None
+        with patch.object(jobs, "_tim_recent_conversations", return_value=[]), patch.object(
+            jobs, "_tim_roaming_history", return_value=([], 2),
+        ):
+            res = self.sync()
+        self.assertEqual(res["history_state"], "synced")
+        self.assertFalse(res["tim_suspended"])
+        self.restore.assert_not_called()
+        self.cipher.decrypt_text.assert_not_called()
+        self.tim.close.assert_called_once()
+
+    def requested(self):
+        return [call.kwargs["peer_id"] for call in self.jd.history.call_args_list]
+
+    def test_fallback_rotates_without_getting_stuck_on_initial_three(self):
+        self.peers("51", "52", "53", "54", "55", "56", "57")
+        res = self.sync()
+        self.assertEqual(self.requested(), ["51", "52", "53"])
+        self.assertEqual(res["next_peer_offset"], 3)
+        self.restore.assert_called_once()
+        self.jd.history.reset_mock()
+        self.cursor.return_value = SimpleNamespace(
+            cursor='{"next_peer_offset": 3}', watermark_at=None,
+        )
+        self.sync()
+        self.assertEqual(self.requested(), ["54", "55", "56"])
+
+    def test_only_explicitly_allowed_nonblocked_peers_spend_the_request_budget(self):
+        self.peers("42", "bad", "051", "51", "52", "53", "54", "55", "56", "57")
+        self.blocks.return_value = {"blacklist": ["51"], "blacklisted_by": ["52"]}
+        self.allowed.side_effect = lambda identity, peer: peer != "53"
+        self.sync()
+        self.assertEqual(self.requested(), ["54", "55", "56"])
+        identity = self.blocks.call_args.args[0]
+        self.assertEqual((identity.user_id, identity.external_account_id), (self.owner, self.account_id))
+        self.assertFalse(identity.match_pool_online_list_enabled)
+
+    def test_no_conversation_or_authorization_does_not_open_runtime_or_report_sync(self):
+        for peers in ((), ("51",)):
+            self.peers(*peers)
+            self.allowed.return_value = False
+            res = self.sync()
+            self.assertEqual(res["history_state"], "idle")
+            self.assertFalse(self.save.call_args.kwargs["succeeded"])
+            self.cipher.decrypt_text.assert_not_called()
+            self.restore.assert_not_called()
+
+    def test_absent_block_snapshot_fails_closed_without_attempting_jd(self):
+        self.blocks.return_value = None
+        res = self.sync()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["history_reason"], "jd_policy_not_ready")
+        self.assertFalse(self.save.call_args.kwargs["succeeded"])
+        self.cipher.decrypt_text.assert_not_called()
+        self.jd.history.assert_not_called()
+
+    def test_missing_expired_or_changed_binding_never_uses_profile_credentials(self):
+        for key, value, reason in (
+            ("token_encrypted", None, "jd_session_missing"),
+            ("token_expires_at", self.now, "jd_session_expired"),
+            ("upstream_uid", "99", "jd_binding_unavailable"),
+            ("sync_enabled", False, "jd_binding_unavailable"),
+        ):
+            with self.subTest(key=key):
+                changed = SimpleNamespace(**{**vars(self.account), key: value})
+                self.binding.side_effect = [(self.user, self.account), (self.user, changed)]
+                res = self.sync()
+                self.assertEqual(res["history_reason"], reason)
+                self.assertFalse(res["ok"])
+                self.restore.assert_not_called()
+                self.cipher.decrypt_text.assert_not_called()
+                self.assertFalse(self.save.call_args.kwargs["succeeded"])
+
+    def test_unavailable_session_material_is_not_replaced_by_profile_credentials(self):
+        self.cipher.decrypt_text.side_effect = RuntimeError("sensitive detail")
+        result = self.sync()
+        self.assertEqual(result["history_reason"], "jd_credential_unavailable")
+        self.assertNotIn("sensitive detail", str(self.save.call_args))
+        self.restore.assert_not_called()
+        self.ingest.assert_not_called()
+
+    def test_failed_restore_is_visible_but_never_copies_exception_or_token(self):
+        self.restore.side_effect = TypeError("sensitive detail test-session")
+        with self.assertLogs("rq.worker", level="WARNING") as captured:
+            res = self.sync()
+        self.assertEqual(res["history_reason"], "jd_restore_failed")
+        self.assertEqual(res["history_state"], "failed")
+        self.assertTrue(res["degraded"])
+        self.assertFalse(self.save.call_args.kwargs["succeeded"])
+        self.assertEqual(self.save.call_args.kwargs["summary"]["peer_watermarks"], {})
+        self.assertIn("jd_restore_failed", str(captured.output))
+        for data in (captured.output, self.save.call_args, res):
+            self.assertNotIn("sensitive detail", str(data))
+            self.assertNotIn("test-session", str(data))
+        self.assertNotIn(str(self.owner), str(captured.output))
+        self.jd.history.assert_not_called()
+
+    def test_account_failure_stops_after_one_attempt_and_keeps_old_watermark(self):
+        self.peers("51", "52", "53")
+        old = self.now - timedelta(days=1)
+        self.cursor.return_value = SimpleNamespace(
+            cursor='{"next_peer_offset": 1, "peer_watermarks": {"52": 1234}}',
+            watermark_at=old,
+        )
+        for code, reason in ((401, "jd_access_denied"), (403, "jd_access_denied"),
+                             (429, "jd_rate_limited"), (500, "jd_unavailable"),
+                             (-1, "jd_unavailable")):
+            with self.subTest(code=code):
+                self.jd.history.reset_mock()
+                self.jd.history.return_value = JdChatResult(False, code, error_info="not for logs")
+                res = self.sync()
+                self.assertEqual(self.requested(), ["52"])
+                self.assertEqual(res["history_reason"], reason)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["next_peer_offset"], 1)
+                self.assertEqual(res["jd_requests"], 1)
+                saved = self.save.call_args.kwargs
+                self.assertFalse(saved["succeeded"])
+                self.assertEqual(saved["watermark_at"], old)
+                self.assertEqual(saved["summary"]["peer_watermarks"], {"52": 1234})
+                self.assertNotIn("not for logs", str(saved))
+
+    def test_http_200_access_error_is_not_a_valid_empty_page(self):
+        self.jd.history.return_value = JdChatResult(False, 200, {"code": "401", "data": []})
+        result = self.sync()
+        self.assertEqual(result["history_reason"], "jd_access_denied")
+        self.assertFalse(result["ok"])
+        self.ingest.assert_not_called()
+
+    def test_partial_result_only_advances_committed_peers_and_can_resume(self):
+        self.peers("51", "52", "53")
+        self.jd.history.side_effect = [
+            JdChatResult(True, 200, {"data": {"items": [self.row()]}}),
+            RuntimeError("connection failure with sensitive payload"),
+        ]
+        res = self.sync()
+        self.assertEqual(self.requested(), ["51", "52"])
+        self.assertEqual(res["history_state"], "partial")
+        self.assertEqual(res["next_peer_offset"], 1)
+        saved = self.save.call_args.kwargs
+        self.assertEqual(saved["summary"]["peer_watermarks"], {"51": int(self.now.timestamp())})
+        self.assertFalse(saved["succeeded"])
+        self.assertNotIn("sensitive payload", str(saved))
+        self.jd.close.assert_called_once()
+
+    def test_invalid_or_cross_pair_data_does_not_advance_watermarks(self):
+        for data in (
+            {"raw": "<html>provider error</html>"}, {"items": [{}]},
+            [self.row(fromUserId="61", toUserId="77", partnerId="51")],
+            [self.row(messageId="")],
+        ):
+            res = self.sync_for_data(data)
+            self.assertEqual(res["history_reason"], "jd_invalid_response")
+            self.assertFalse(res["ok"])
+            self.assertIsNone(self.save.call_args.kwargs["watermark_at"])
+            self.assertEqual(self.save.call_args.kwargs["summary"]["peer_watermarks"], {})
+
+    def sync_for_data(self, data):
+        self.jd.history.return_value = JdChatResult(True, 200, data)
+        return self.sync()
+
+    def test_enforces_owner_retention_and_preserves_valid_empty_response(self):
+        old = (self.now - timedelta(days=8)).isoformat()
+        res = self.sync_for_data([self.row(messageId="old", timestamp=old), self.row()])
+        self.assertEqual(res["messages_created"], 1)
+        self.assertEqual(self.ingest.call_args.kwargs["expected_sync_uid"], "42")
+        self.assertEqual([i["id"] for i in self.ingest.call_args.args[4]["items"]], ["message-1"])
+        empty = self.sync_for_data({"data": {"list": []}})
+        self.assertEqual(empty["history_state"], "synced")
+        self.assertEqual(empty["messages_created"], 0)
+        self.assertEqual(empty["history_synced_peers"], 1)
+
+    def test_ingest_failure_never_moves_watermark_and_closes_runtime(self):
+        self.jd.history.return_value = JdChatResult(True, 200, [self.row()])
+        self.ingest.side_effect = RuntimeError("db-error")
+        with self.assertRaisesRegex(RuntimeError, "JD history sync failed: RuntimeError") as raised:
+            self.sync()
+        self.assertNotIn("db-error", str(raised.exception))
+        self.jd.close.assert_called_once()
+        saved = self.save.call_args.kwargs
+        self.assertIsNone(saved["watermark_at"])
+        self.assertFalse(saved["succeeded"])
+        self.assertNotIn("db-error", saved["error"])
+        self.assertEqual(saved["summary"]["history_state"], "failed")
+        self.assertEqual(saved["summary"]["peer_watermarks"], {})
+
+    def test_mixed_pair_duplicate_cannot_smuggle_a_foreign_body_into_an_allowed_row(self):
+        data = [
+            self.row(fromUserId="66", toUserId="77", partnerId="51", content="foreign"),
+            self.row(content=""),
+        ]
+        result = self.sync_for_data(data)
+        self.assertTrue(result["ok"])
+        self.assertNotIn("foreign", str(self.ingest.call_args.args))
+
+    def test_permission_retracted_while_reading_is_not_archived(self):
+        self.allowed.side_effect = [True, False]
+        result = self.sync_for_data([self.row()])
+        self.assertEqual(result["history_reason"], "jd_permission_changed")
+        self.assertFalse(self.save.call_args.kwargs["succeeded"])
+        self.ingest.assert_not_called()
+        self.jd.close.assert_called_once()
+
+    def test_no_jd_runtime_or_history_method_is_not_a_success(self):
+        self.runtime.native.jd_chat = None
+        result = self.sync()
+        self.assertEqual(result["history_reason"], "jd_runtime_unavailable")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["jd_requests"], 0)
+        self.runtime.app.client.close.assert_called_once()
+        self.ingest.assert_not_called()
+
+    def test_worker_does_not_synthesize_archive_rows_from_local_policy_candidates(self):
+        self.blocks.return_value = None
+        self.sync()
+        self.ingest.assert_not_called()
+
+    def test_sync_disabled_cannot_start_any_network_or_credential_work(self):
+        self.account.sync_enabled = False
+        self.assertTrue(self.sync()["ignored"])
+        self.redis.get.assert_not_called()
+        self.cipher.decrypt_text.assert_not_called()
+        self.ingest.assert_not_called()
+        self.save.assert_not_called()
+
+
+class HistorySchedulingTests(unittest.TestCase):
+    def test_old_success_does_not_override_blocked_interval_or_transient_backoff(self):
+        now = datetime(2026, 12, 24, 1, tzinfo=UTC)
+        old = now - timedelta(days=1)
+        account = SimpleNamespace(last_sync_at=old)
+        cursor = SimpleNamespace(
+            last_succeeded_at=old, last_attempted_at=now, next_sync_at=now + timedelta(hours=1),
+        )
+        self.assertEqual(jobs._history_due_at(account, cursor, 3600), now + timedelta(hours=1))
+        # Active sessions may shorten a previously inactive interval.
+        self.assertEqual(jobs._history_due_at(account, cursor, 300), now + timedelta(minutes=5))
+        cursor.next_sync_at = now + timedelta(minutes=5)
+        self.assertEqual(jobs._history_due_at(account, cursor, 3600), cursor.next_sync_at)
+        account.last_sync_at = None
+        self.assertIsNone(jobs._history_due_at(account, None, 300))

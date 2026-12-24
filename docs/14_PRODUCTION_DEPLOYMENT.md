@@ -333,6 +333,15 @@ docker system df
 
 消息使用上游 ID、消息键和幂等键去重，`owner_user_id` 必须从服务端 Session 推导，禁止信任浏览器提交的 owner。浏览器上报不是可信事实源，后台同步负责补漏；上游接口本身没有返回的数据无法保证恢复。
 
+#### TIM 暂停时的后台历史补拉
+
+- `sync-worker` 遇到 TIM 60020 或已有暂停标记，不再反复调用 TIM。仅对启用了同步的有效绑定，从已知会话候选中轮转，每轮最多查询 3 个获准的 JD 会话，每个最多 100 条近期消息；不会自动登录、发送消息或确认已读。只读取服务端绑定的会话凭据，不从个人资料恢复令牌。
+- 只有完整、属于当前账号的双向黑名单快照和逐对象授权均通过才允许查询。授权中途撤销、凭据失效、回包异常、落库失败均不能算成功。候选列表不是远端聊天记录，不创建空会话。有效空页与没有请求是两种不同情况。
+- 只看 RQ 的 `Job OK`、队列为空或接口 HTTP 200 不能证明补拉成功。查看 `docker compose logs --since 2h sync-worker 2>&1 | grep history_sync_result`；仅统计该事件，不对外提供整份任务日志。可与 `sync_cursors` 中 `source=beibeiwu`、`stream=chat-history` 的最近一次结果对照。游标中的对端水位和任务参数不应导出。
+- `history_state=synced` 表示本轮正常完成。JD 补拉还需核对 `jd_requests`（尝试数）、`history_synced_peers`（已提交的会话数，含有效空页）、`messages_created` 与 `messages_existing`。后两者是新增与幂等命中，不代表用户已读或对方已收到。正常 TIM 对账不需要 JD 请求。
+- `idle` 表示没有会话或没有可查询的对象；`blocked` 表示需先恢复前置条件；`partial` 和 `failed` 表示部分或全部失败。四者均不刷新上次成功时间。临时失败由现有调度器退避，不能靠清队列、清暂停标记或批量重放消息来恢复。
+- `jd_policy_not_ready` 需通过正常登录后的授权流程完成双向黑名单同步；`jd_session_missing`、`jd_session_expired`、`jd_access_denied` 先检查正常登录状态和账号授权，不能改用明文密码兜底。遇到限流或提供方异常，核对后续自然调度结果。不要将一次成功视为全部历史已补齐。
+
 ### 7.4 媒体
 
 - 收到消息后异步下载媒体，校验实际文件头、MIME、扩展名和长度，再上传私有 R2。
