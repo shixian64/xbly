@@ -270,6 +270,8 @@ MESSAGE_BLOCK_SNAPSHOT_RETRY_SEC = 10.0
 SYSTEM_CUSTOMER_SERVICE_UID = "1"
 FRIEND_APPLICATION_PAGE_SIZE = 15
 FRIEND_APPLICATION_SCAN_PAGES = 5
+VISITOR_SUMMARY_PAGES = 4
+VISITOR_SUMMARY_BUDGET_SECONDS = 2.0
 MOMENT_ID_CURSOR_TABS = frozenset({"推荐", "招募令", "关注"})
 MOMENT_PAGE_CURSOR_TABS = frozenset({"附近", "最新"})
 MOMENT_FEED_TABS = MOMENT_ID_CURSOR_TABS | MOMENT_PAGE_CURSOR_TABS
@@ -613,6 +615,105 @@ def RS(
     d["list"] = items
     d["status"] = getattr(r, "status", 0)
     return d
+
+
+def _visitor_page_hints(data: Any) -> Tuple[Optional[int], Optional[bool]]:
+    """Only trust collection-level metadata. 'count' often means this page."""
+    if not isinstance(data, dict):
+        return None, None
+    total: Optional[int] = None
+    more: Optional[bool] = None
+    for parent in (data, data.get("data"), data.get("json_obj")):
+        if not isinstance(parent, dict):
+            continue
+        for meta in (parent, parent.get("pagination"), parent.get("meta")):
+            if not isinstance(meta, dict):
+                continue
+            for key in ("total", "total_count", "totalCount"):
+                value = str(meta.get(key, "")).strip()
+                if total is None and re.fullmatch(r"[0-9]{1,15}", value):
+                    total = int(value)
+            value = str(meta.get("has_more", meta.get("hasMore", ""))).lower()
+            if more is None and value in ("0", "1", "true", "false"):
+                more = value in ("1", "true")
+    return total, more
+
+
+def _visitor_page(result: Any, page: int) -> Dict[str, Any]:
+    payload = empty_list_envelope(result, RL(result), "访客列表为空")
+    if not payload["ok"]:
+        return payload
+    # ISawAndSawMe normally returns a bare array or HTTP-200 false. Its
+    # page size is not a contract: a short nonempty page can have a successor.
+    data = getattr(result, "data", None)
+    if (
+        not payload["items"]
+        and not isinstance(data, (list, dict))
+        and not _is_false_response(result, "false")
+    ):
+        return {"ok": False, "error": "访客记录格式异常"}
+    users: Dict[str, Dict[str, Any]] = {}
+    for index, item in enumerate(payload["items"]):
+        key = str(item.get("id") or "").strip()
+        if not key:
+            # Do not merge different unidentified visitors by display name.
+            row = json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+            key = f"row:{index}:" + hashlib.sha256(row.encode()).hexdigest()[:24]
+            item["visitor_key"] = key
+        users.setdefault(key, item)
+    items = list(users.values())
+    total, more = _visitor_page_hints(data)
+    if total is not None and (total < len(items) or (more and total == len(items))):
+        total = None
+    if total is not None:
+        payload["total"] = total
+    if page == 0 and items:
+        # Reuse a fresh summary for pagination only if the same people and
+        # visit times still lead the list. Presence/portrait changes don't matter.
+        head = [(key, row.get("visit_time") or row.get("custom_time")) for key, row in users.items()]
+        payload["head_key"] = hashlib.sha256(json.dumps(head).encode()).hexdigest()[:24]
+    has_more = bool(items) and more is not False and not (page == 0 and total == len(items))
+    payload.update(
+        items=items, list=items, count=len(items), page=page,
+        has_more=has_more, next_page=page + 1 if has_more else None,
+    )
+    return payload
+
+
+def _visitor_summary(fetch: Callable[[str], Any], start: int) -> Dict[str, Any]:
+    """Read a bounded window. Only a real total or the end completes the count."""
+    deadline = time.monotonic() + VISITOR_SUMMARY_BUDGET_SECONDS
+    seen: Set[str] = set()
+    summary: Dict[str, Any] = {"ok": True}
+    next_page = start
+    stalled = False
+    for _ in range(VISITOR_SUMMARY_PAGES):
+        part = _visitor_page(fetch(str(next_page)), next_page)
+        if not part["ok"]:
+            return {"ok": False, "error": part.get("error") or "访客统计暂时不可用"}
+        if part.get("head_key"):
+            summary["head_key"] = part["head_key"]
+        before = len(seen)
+        for item in part["items"]:
+            seen.add(str(item.get("visitor_key") or item["id"]).strip())
+        total = part.get("total")
+        if total is not None and total >= len(seen) and (total or not start):
+            summary.update(count=total, total=total, count_exact=True, has_more=False, next_page=None)
+            return summary
+        stalled = bool(part["items"]) and len(seen) == before
+        next_page = None if stalled else part["next_page"]
+        if next_page is None or time.monotonic() >= deadline:
+            break
+    summary.update(
+        count=len(seen), count_exact=next_page is None and not stalled,
+        has_more=next_page is not None, next_page=next_page,
+    )
+    if start or next_page is not None:
+        # The browser only needs equality across windows, not user cards.
+        summary["visitor_keys"] = sorted(
+            hashlib.sha256(key.encode()).hexdigest()[:24] for key in seen
+        )
+    return summary
 
 
 def _accepted_friend_ids(app: Any, current_uid: str) -> Set[str]:
@@ -4831,23 +4932,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.ok(payload)
         if path == "/api/social/visitors":
             visit_type = q("type", "seen_me")
-            page = q("page", q("pageindex", "0"))
+            raw_page = q("page", q("pageindex", "0"))
+            if not re.fullmatch(r"[0-9]{1,10}", raw_page):
+                return self.ok({"ok": False, "error": "访客页码无效"}, 400)
+            page = int(raw_page)
             if visit_type == "seen_me":
-                result = app.social.viewed_me(page)
+                fetch = app.social.viewed_me
             elif visit_type == "seen_by_me":
-                result = app.social.i_viewed(page)
+                fetch = app.social.i_viewed
             else:
                 return self.ok(
                     {"ok": False, "error": "type 仅支持 seen_me 或 seen_by_me"},
                     400,
                 )
-            payload = RL(result)
-            payload = empty_list_envelope(result, payload, "访客列表为空")
             if q("summary", "0") == "1":
-                return self.ok(
-                    {"ok": payload.get("ok", True), "count": payload.get("count", 0)}
-                )
-            return self.ok(payload)
+                return self.ok(_visitor_summary(fetch, page))
+            return self.ok(_visitor_page(fetch(str(page)), page))
         if path == "/api/social/blacklist":
             _stored, payload = Handler._load_message_block_snapshot(
                 self,

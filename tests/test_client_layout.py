@@ -2432,6 +2432,194 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.locator("[data-action=agree-friend]:enabled").count(), 2)
         self.assertFalse(page.evaluate("S.privateMessagePeers.has('82')"))
 
+    def test_visitors_load_both_directions_filter_across_pages_and_keep_incoming_count(self):
+        calls = []
+        visits = []
+
+        def intercept(r, url):
+            if url.path == "/api/social/visit":
+                visits.append(r.request.method)
+            if url.path != "/api/social/visitors":
+                return False
+            params = parse_qs(url.query)
+            direction, index = params["type"][0], int(params["page"][0])
+            calls.append((direction, index))
+            if direction == "seen_me":
+                ids = [range(1, 15), [14, 15, 15, *range(16, 24)], []][index]
+                data = {"has_more": bool(ids), "next_page": index + 1 if ids else None}
+            else:
+                ids = [[51], [52, 53]][index]
+                data = {"total": 3, "has_more": True, "next_page": index + 1}
+            r.fulfill(json={"ok": True, **data, "items": [
+                {"id": str(uid), "nickname": f"访客 {uid}", "city": "厦门" if uid == 22 else "杭州"}
+                for uid in ids
+            ]})
+            return True
+
+        page = self.open_page(360, 740, route="social?tab=visitors", intercept=intercept)
+        rows = page.locator("#social-tab-panel [data-friend-row]")
+        count = page.locator("[data-social-count]")
+        more = page.locator("[data-action=visitor-load-more]")
+        search = page.locator("[data-social-filter]")
+        more.wait_for()
+        self.assertEqual(rows.count(), 14)
+        self.assertEqual(count.inner_text(), "已加载 14 人")
+        self.assertGreaterEqual(more.bounding_box()["height"], 44)
+        search.fill("厦门")
+        page.locator("[data-social-search-empty]").wait_for()
+        more.tap()
+        page.locator('[data-friend-row] .user-card[data-uid="22"]').wait_for()
+        self.assertEqual(rows.count(), 23)
+        self.assertEqual(page.locator("[data-friend-row]:visible").count(), 1)
+        self.assertEqual(count.inner_text(), "找到 1 人")
+        more.tap()
+        more.wait_for(state="detached")
+        search.fill("")
+        rows.nth(22).wait_for()
+        self.assertEqual(count.inner_text(), "共 23 人")
+        page.locator("[data-tab=seen_by_me]").tap()
+        page.locator("[data-visitor-type=seen_by_me]").wait_for()
+        self.assertEqual(count.inner_text(), "共 3 人")
+        more.tap()
+        more.wait_for(state="detached")
+        self.assertEqual(rows.count(), 3)
+        self.assertEqual(page.evaluate("S.meStats.visitors"), 23)
+        page.locator("[data-tab=seen_me]").tap()
+        page.locator("[data-visitor-type=seen_me]").wait_for()
+        self.assertEqual(rows.count(), 23)
+        self.assertEqual(more.count(), 0)
+        self.assertEqual(calls, [
+            ("seen_me", 0), ("seen_me", 1), ("seen_me", 2), ("seen_by_me", 0), ("seen_by_me", 1),
+        ])
+        self.assertFalse(visits)
+
+    def test_visitors_retry_the_same_page_ignore_late_results_and_stop_repeated_pages(self):
+        held = []
+        pages = []
+
+        def intercept(r, url):
+            if url.path != "/api/social/visitors":
+                return False
+            params = parse_qs(url.query)
+            if params["type"] == ["seen_by_me"]:
+                r.fulfill(json={"ok": True, "items": [{"id": "9", "nickname": "我看过的用户"}], "has_more": False})
+                return True
+            index = int(params["page"][0])
+            pages.append(index)
+            if index == 1 and pages.count(1) <= 2:
+                held.append(r)
+            else:
+                r.fulfill(json={"ok": True, "items": [{"id": "7", "nickname": "来访用户"}],
+                                "next_page": index + 1, "has_more": True})
+            return True
+
+        page = self.open_page(1366, 820, mobile=False, route="social?tab=visitors", intercept=intercept)
+        more = page.locator("[data-action=visitor-load-more]")
+        more.click()
+        self.wait_for_held(page, held)
+        self.assertTrue(more.is_disabled())
+        more.evaluate("el => el.click()")
+        held[0].fulfill(status=503, json={"ok": False, "error": "请求未完成"})
+        page.locator("[data-action=visitor-load-more]:enabled").wait_for()
+        self.assertEqual(page.locator("[data-friend-row]").count(), 1)
+        more.click()
+        self.wait_for_held(page, held, 2)
+        page.locator("[data-tab=seen_by_me]").click()
+        page.locator("[data-visitor-type=seen_by_me]").wait_for()
+        held[1].fulfill(json={"ok": True, "items": [{"id": "8", "nickname": "过期数据"}]})
+        self.assertEqual(page.locator("[data-friend-row] .user-card").get_attribute("data-uid"), "9")
+        page.locator("[data-tab=seen_me]").click()
+        more.click()
+        more.wait_for(state="detached")
+        self.assertEqual(pages, [0, 1, 1, 1])
+        self.assertEqual(page.locator("[data-friend-row]").count(), 1)
+        self.assertEqual(page.locator("[data-social-count]").inner_text(), "已加载 1 人")
+
+    def test_me_visitor_stat_accumulates_distinct_batches_and_reuses_a_matching_total(self):
+        calls = []
+
+        def intercept(r, url):
+            if url.path != "/api/social/visitors":
+                return False
+            params = parse_qs(url.query)
+            index = int(params["page"][0])
+            if params.get("summary") == ["1"]:
+                calls.append(index)
+                keys = ["a", "b", "c"] if index == 0 else ["c", "d"]
+                r.fulfill(json={"ok": True, "count": len(keys), "visitor_keys": keys, "head_key": "first",
+                                "count_exact": index == 4, "has_more": index == 0, "next_page": 4 if not index else None})
+            else:
+                ids = [1, 2] if index == 0 else [2, 3, 4]
+                r.fulfill(json={"ok": True, "head_key": "first", "items": [
+                    {"id": str(i), "nickname": f"访客 {i}"} for i in ids
+                ], "has_more": True})
+            return True
+
+        page = self.open_page(route="me", intercept=intercept)
+        status = page.locator("[data-me-stat=visitors]")
+        page.wait_for_function("document.querySelector('[data-me-stat=visitors]')?.textContent === '3+'")
+        page.wait_for_function("document.querySelector('[data-me-stat=visitors]')?.textContent === '4'")
+        self.assertEqual(calls, [0, 4])
+        status.tap()
+        page.locator("[data-visitor-type=seen_me]").wait_for()
+        self.assertEqual(page.locator("[data-social-count]").inner_text(), "共 4 人")
+        self.assertEqual(page.evaluate("S.meStats.visitors"), 4)
+        more = page.locator("[data-action=visitor-load-more]")
+        more.press("Enter")
+        more.wait_for(state="detached")
+        page.wait_for_function("document.activeElement?.dataset.uid === '3'")
+        self.assertEqual(page.locator("[data-friend-row]").count(), 4)
+        self.assertEqual(calls, [0, 4])
+
+    def test_visitors_new_first_page_does_not_inherit_an_old_limit(self):
+        def intercept(r, url):
+            if url.path != "/api/social/visitors":
+                return False
+            params = parse_qs(url.query)
+            if params.get("summary") == ["1"]:
+                r.fulfill(json={"ok": True, "count": 1, "count_exact": True, "head_key": "old"})
+            else:
+                first = params["page"] == ["0"]
+                r.fulfill(json={"ok": True, "head_key": "new", "items": [
+                    {"uid": "20" if first else "19", "nickname": "同名用户"}
+                ], "has_more": first})
+            return True
+
+        page = self.open_page(route="me", intercept=intercept)
+        page.wait_for_function("document.querySelector('[data-me-stat=visitors]')?.textContent === '1'")
+        page.locator("[data-me-stat=visitors]").tap()
+        more = page.locator("[data-action=visitor-load-more]")
+        more.wait_for()
+        self.assertEqual(page.locator("[data-social-count]").inner_text(), "已加载 1 人")
+        more.tap()
+        more.wait_for(state="detached")
+        page.wait_for_function("document.querySelector('[data-social-count]')?.textContent === '共 2 人'")
+        self.assertEqual(page.evaluate("S.meStats.visitors"), 2)
+
+    def test_me_visitor_summary_stops_when_leaving_the_page(self):
+        calls = []
+
+        def intercept(r, url):
+            if url.path != "/api/social/visitors":
+                return False
+            params = parse_qs(url.query)
+            if params.get("summary") == ["1"]:
+                calls.append(params["page"][0])
+                r.fulfill(json={"ok": True, "count": 1, "count_exact": False, "visitor_keys": ["a"],
+                                "has_more": True, "next_page": 4})
+            else:
+                r.fulfill(json={"ok": True, "items": [{"id": "12", "nickname": "访客"}], "has_more": False})
+            return True
+
+        page = self.open_page(route="me", intercept=intercept)
+        page.wait_for_function("document.querySelector('[data-me-stat=visitors]')?.textContent === '1+'")
+        page.evaluate("window.pendingVisitStats = ME_STATS_REQUESTS.get(S.routeController.signal); void 0")
+        page.locator("[data-me-stat=visitors]").tap()
+        page.locator("[data-visitor-type=seen_me]").wait_for()
+        page.evaluate("window.pendingVisitStats")
+        self.assertEqual(calls, ["0"])
+        self.assertTrue(page.evaluate("S.meStats.visitorsExact"))
+
     def test_relationship_tools_do_not_move_the_list_and_restore_the_current_tab(self):
         visits = []
 

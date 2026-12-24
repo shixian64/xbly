@@ -80,6 +80,25 @@ class ExperienceMetricsTests(unittest.TestCase):
             self.assertIs(result, expected)
             self.assertEqual(owner._queue_history_response.called, claimed)
 
+    def test_visitor_count_windows_do_not_queue_relationship_imports(self):
+        from bbw_web.persistence import RuntimePersistence
+
+        identity = SimpleNamespace(user_id="owner", external_account_id="account", upstream_uid="42")
+        owner = SimpleNamespace(
+            _claim_response_digest=Mock(return_value=True), default_queue=Mock(), _queue_product_event=Mock(),
+        )
+        for query, response in [
+            ({"summary": "1", "page": "4"}, {"ok": True, "count": 1, "visitor_keys": ["batch-key"]}),
+            ({"page": "1"}, {"ok": True, "count": 1, "items": [{"id": "61"}]}),
+        ]:
+            RuntimePersistence.capture_product_response(
+                owner, sid="test", identity=identity, method="GET", path="/api/social/visitors",
+                query=query, request_data={}, response_data=response, status=200, client_ip="127.0.0.1",
+            )
+        owner.default_queue.enqueue.assert_called_once()
+        self.assertEqual(owner.default_queue.enqueue.call_args.args[-1]["items"], [{"id": "61"}])
+        self.assertEqual(owner._queue_product_event.call_count, 2)
+
     def test_window_counts_all_completed_requests_and_keeps_dynamic_fields_out(self):
         now = 0.0
         metrics = ExperienceWindow(lambda: now)

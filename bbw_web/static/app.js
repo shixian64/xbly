@@ -6164,15 +6164,85 @@ function rememberPanelElementSnapshot(key, panel) {
 
 const ME_STATS_REQUESTS = new WeakMap();
 
+function relationshipCount(value) {
+  if (typeof value !== "number" && !(typeof value === "string" && /^\d+$/.test(value))) return null;
+  const count = Number(value);
+  return Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
+function meStatText(key) {
+  const value = relationshipCount(S.meStats?.[key]);
+  if (value == null) return "—";
+  return key === "visitors" && S.meStats.visitorsExact === false ? `${value}+` : String(value);
+}
+
+function rememberVisitorCount(count, exact, head = S.meStats?.visitorHead) {
+  const previous = S.meStats;
+  const changed = head && previous?.visitorHead && head !== previous.visitorHead;
+  if (S.route === "me" && (changed || (exact && count !== previous?.visitors))) {
+    clearViewCachePrefix("social:visitors:seen_me");
+  }
+  // Opening just the first page must not replace a larger known total.
+  if (!changed && !exact && count <= previous?.visitors &&
+      (!previous.visitorsExact || recentVisitorTotal() != null)) return;
+  if (!exact) S.meStatsAt = 0;
+  S.meStats = { ...previous, visitors: count, visitorsExact: exact, visitorsAt: Date.now(), visitorHead: head };
+}
+
+function recentVisitorTotal() {
+  return S.meStats?.visitorsExact && Date.now() - S.meStats.visitorsAt < ME_STATS_TTL_MS
+    ? S.meStats.visitors : null;
+}
+
 function updateMeStatsDom() {
   if (S.route !== "me") return;
   ["friends", "follows", "fans", "visitors"].forEach((key) => {
     const element = root().querySelector(`[data-me-stat="${key}"]`);
-    if (!element) return;
-    const raw = S.meStats?.[key];
-    const value = raw == null || raw === "" ? NaN : Number(raw);
-    element.textContent = Number.isFinite(value) && value >= 0 ? String(value) : "—";
+    if (element) element.textContent = meStatText(key);
   });
+}
+
+async function hydrateVisitorCount(endpoint, signal) {
+  const seen = new Set();
+  let page = 0;
+  let head = "";
+  while (!signal.aborted && S.route === "me") {
+    const { data } = requireApiSuccess(await api(`${endpoint}&page=${page}&summary=1`, { signal, timeout: 6000 }));
+    if (signal.aborted || S.route !== "me") return;
+    const total = relationshipCount(data.total);
+    const count = relationshipCount(data.count);
+    if (!page) head = data.head_key || "";
+    if (total != null || (!page && !data.has_more && count != null)) {
+      rememberVisitorCount(total ?? count, total != null || data.count_exact !== false, head);
+      updateMeStatsDom();
+      return;
+    }
+    const keys = data.visitor_keys;
+    if (!Array.isArray(keys) || keys.length !== count) throw new Error("访客统计暂时不可用");
+    const before = seen.size;
+    keys.forEach((key) => seen.add(key));
+    const stalled = count > 0 && seen.size === before;
+    rememberVisitorCount(seen.size, !data.has_more && !stalled && data.count_exact !== false, head);
+    updateMeStatsDom();
+    if (!data.has_more || stalled) return;
+    const next = relationshipCount(data.next_page);
+    if (!count || next == null || next <= page) throw new Error("访客统计暂时不可用");
+    page = next;
+    // Leave room in the shared request budget for chat and normal navigation.
+    await new Promise((resolve) => {
+      const resume = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", resume);
+        document.removeEventListener("visibilitychange", resume);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        if (document.hidden) document.addEventListener("visibilitychange", resume);
+        else resume();
+      }, 2000);
+      signal.addEventListener("abort", resume, { once: true });
+    });
+  }
 }
 
 async function hydrateMeStats(signal, { force = false } = {}) {
@@ -6184,25 +6254,27 @@ async function hydrateMeStats(signal, { force = false } = {}) {
     friends: "/api/social/friends?summary=1",
     follows: "/api/social/follows?summary=1",
     fans: "/api/social/fans?summary=1",
-    visitors: "/api/social/visitors?type=seen_me&page=0&summary=1",
+    visitors: "/api/social/visitors?type=seen_me",
   };
   const notice = $("me-stats-retry");
   const missing = force ? notice?.dataset.missing?.split(",") : null;
   if (notice) notice.hidden = true;
   const keys = Object.keys(endpoints).filter((key) => !missing?.length || missing.includes(key));
   const task = Promise.allSettled(keys.map(async (key) => {
+    if (key === "visitors") {
+      if (!force && recentVisitorTotal() != null) return;
+      return hydrateVisitorCount(endpoints.visitors, signal);
+    }
     const { data } = requireApiSuccess(await api(endpoints[key], { signal, timeout: 6000 }));
     if (signal.aborted || S.route !== "me") return;
-    const count = Number(data.count);
-    if (data.count == null || data.count === "" || !Number.isSafeInteger(count) || count < 0) {
-      throw new Error("暂无统计");
-    }
+    const count = relationshipCount(data.count);
+    if (count == null) throw new Error("暂无统计");
     S.meStats = { ...S.meStats, [key]: count };
     updateMeStatsDom();
   })).then((results) => {
     if (signal.aborted || S.route !== "me") return;
     const failed = keys.filter((_, index) => results[index].status === "rejected");
-    S.meStatsAt = failed.length ? 0 : Date.now();
+    S.meStatsAt = failed.length || S.meStats?.visitorsExact === false ? 0 : Date.now();
     const retry = $("me-stats-retry");
     if (retry) {
       retry.hidden = !failed.length;
@@ -8985,6 +9057,11 @@ function syncFriendApplicationCount(count, hasMore = false) {
 const FRIEND_COUNT_REQUESTS = new WeakMap();
 
 function hydrateSocialPanel(signal) {
+  if (S.socialTab === "visitors") {
+    // DOM snapshots keep input values, serialized snapshots do not.
+    const filter = root().querySelector("[data-visitor-type] [data-social-filter]");
+    if (filter) scheduleFriendFilter(filter);
+  }
   if (S.socialTab !== "apply") {
     void hydrateFriendApplicationCount(signal);
     return;
@@ -21770,7 +21847,7 @@ function socialSubtabs(action, label, entries, selected) {
   ).join("")}</div>${relationshipToolsHtml()}</div>`;
 }
 
-function socialSearchBar(tab, count) {
+function socialSearchBar(tab, count, countLabel = "") {
   const friends = tab === "friends";
   const visitors = tab === "visitors";
   const title = { friends: "搜索好友", visitors: "筛选访客", follows: "筛选关注", fans: "筛选粉丝", black: "搜索黑名单" }[tab];
@@ -21779,11 +21856,96 @@ function socialSearchBar(tab, count) {
     <div class="relationship-search-box">
       <input ${friends ? 'id="friend-filter"' : "data-social-filter"} type="search" placeholder="${title}" aria-label="${title}，支持昵称、城市或用户编号" autocomplete="off" />
       <span ${friends ? 'class="contact-total"' : "data-social-count"} role="status" aria-atomic="true">${
-        friends ? `${count} 位好友` : `共 ${count} 人`
+        friends ? `${count} 位好友` : esc(countLabel || `共 ${count} 人`)
       }</span>
     </div>
     ${visitors ? "" : relationshipToolsHtml()}
   </div>`;
+}
+
+function socialRowKey(item) {
+  return String(item?.visitor_key || item?.user_id || item?.uid || item?.id || "").trim();
+}
+
+function wrapFilterRow(item, cardMarkup) {
+  const searchText = [item?.nickname, item?.name, item?.id, item?.uid, item?.user_id, item?.city, item?.signature]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return `<div data-friend-row data-row-key="${esc(socialRowKey(item))}" data-search-text="${esc(searchText)}">${cardMarkup}</div>`;
+}
+
+function visitorCountLabel(type, loaded, total) {
+  const known = relationshipCount(total) ?? (type === "seen_me" ? recentVisitorTotal() : null);
+  return known != null && known >= loaded ? `共 ${known} 人` : `已加载 ${loaded} 人`;
+}
+
+async function visitorPage(type, page, signal, surface = null) {
+  const { data } = requireApiSuccess(
+    await api(`/api/social/visitors?type=${encodeURIComponent(type)}&page=${page}`, { signal }),
+    "访客记录暂时无法加载"
+  );
+  if (signal.aborted || (surface && !surface.isConnected)) throw new DOMException("Aborted", "AbortError");
+  if (!Array.isArray(data.items) && !Array.isArray(data.list)) throw new Error("访客记录暂时无法加载");
+  const rows = surface?.querySelectorAll("[data-friend-row]") || [];
+  const seen = new Set(Array.from(rows, (row) => row.dataset.rowKey));
+  const received = itemsOf(data);
+  const items = received.filter((item) => {
+    const key = socialRowKey(item);
+    if (!key) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const loaded = rows.length + items.length;
+  let total = relationshipCount(data.total) ?? relationshipCount(surface?.dataset.visitorTotal);
+  if (type === "seen_me" && !page && data.has_more !== false && data.head_key && data.head_key === S.meStats?.visitorHead) {
+    total ??= recentVisitorTotal();
+  }
+  if (total != null && total < loaded) total = null;
+  const stalled = received.length > 0 && !items.length;
+  let next = null;
+  if (items.length && data.has_more !== false && total !== loaded) {
+    next = data.next_page == null ? page + 1 : relationshipCount(data.next_page);
+    if (next == null || next <= page) throw new Error("访客页码无效");
+  } else if (total == null && !stalled) {
+    total = loaded;
+  }
+  if (type === "seen_me") rememberVisitorCount(total ?? loaded, total != null, page ? undefined : data.head_key || "");
+  seedEntityPresence(items);
+  return { items, total, next };
+}
+
+function visitorMoreHtml(next) {
+  if (next == null) return "";
+  return `<div class="visitor-pagination"><button type="button" class="btn secondary" data-action="visitor-load-more" data-page="${next}">加载更多</button></div>`;
+}
+
+async function loadMoreVisitors(button, keyboard) {
+  const surface = button.closest("[data-visitor-type]");
+  const type = surface?.dataset.visitorType;
+  const page = relationshipCount(button.dataset.page);
+  const panel = $("social-tab-panel");
+  const signal = S.routeController.signal;
+  if (!page || !type || type !== S.visitorTab || panel?.getAttribute("aria-busy") === "true") return;
+  const { items, total, next } = await visitorPage(type, page, signal, surface);
+  if (signal.aborted || !button.isConnected || S.socialTab !== "visitors" || S.visitorTab !== type) return;
+  const list = surface.querySelector(".stack");
+  const firstNewRow = list.childElementCount + 1;
+  list.insertAdjacentHTML("beforeend", items.map((item) => wrapFilterRow(item, visitorCard(item, type))).join(""));
+  surface.dataset.visitorTotal = total ?? "";
+  button.closest(".visitor-pagination").outerHTML = visitorMoreHtml(next);
+  scheduleFriendFilter(surface.querySelector("[data-social-filter]"));
+  if (keyboard) requestAnimationFrame(() => {
+    if (signal.aborted || !surface.isConnected || document.activeElement !== document.body) return;
+    const target = list.querySelector(`[data-friend-row]:nth-child(n+${firstNewRow}):not([hidden]) [data-action="open-profile"]`)
+      || surface.querySelector(".visitor-pagination button") || surface.querySelector("[data-social-filter]");
+    target?.focus({ preventScroll: true });
+  });
+  rememberPanelElementSnapshot(routeCacheKey("social"), panel);
+  rememberPanelElementSnapshot(minePanelCacheKey("social"), $("mine-tab-panel"));
+  rememberCurrentPageSnapshot();
+  void refreshVisiblePeerPresence();
 }
 
 async function loadSocialTab(tab, signal) {
@@ -21792,13 +21954,6 @@ async function loadSocialTab(tab, signal) {
   let applyCount = 0;
   let applyHasMore = false;
 
-  const wrapFilterRow = (item, cardMarkup) => {
-    const searchText = [item?.nickname, item?.name, item?.id, item?.uid, item?.user_id, item?.city, item?.signature]
-      .filter(Boolean)
-      .join(" ")
-      .toLowerCase();
-    return `<div data-friend-row data-search-text="${esc(searchText)}">${cardMarkup}</div>`;
-  };
   if (activeTab === "friends") {
     const friendResult = await api("/api/social/friends", { signal });
     const friends = itemsOf(requireApiSuccess(friendResult, "通讯录暂时无法加载").data);
@@ -21817,22 +21972,17 @@ async function loadSocialTab(tab, signal) {
     }${friendApplicationsHtml(data)}</section>`;
   } else if (activeTab === "visitors") {
     const type = S.visitorTab === "seen_by_me" ? "seen_by_me" : "seen_me";
-    const { data } = requireApiSuccess(
-      await api(`/api/social/visitors?type=${encodeURIComponent(type)}&page=0`, { signal }),
-      "访客记录暂时无法加载"
-    );
-    const visitorItems = itemsOf(data);
-    seedEntityPresence(visitorItems);
+    const { items, total, next } = await visitorPage(type, 0, signal);
     const visitorTabs = [
       ["seen_me", "谁看过我"],
       ["seen_by_me", "我看过谁"],
     ];
-    body = `<section class="section contact-surface social-filter-surface">${
+    body = `<section class="section contact-surface social-filter-surface" data-visitor-type="${type}" data-visitor-total="${total ?? ""}">${
       socialSubtabs("visitor-tab", "访客记录", visitorTabs, type)
-    }${socialSearchBar(activeTab, visitorItems.length)}${envelopeHtml(
-      data, (item) => wrapFilterRow(item, visitorCard(item, type)),
+    }${socialSearchBar(activeTab, items.length, visitorCountLabel(type, items.length, total))}${envelopeHtml(
+      { items }, (item) => wrapFilterRow(item, visitorCard(item, type)),
       type === "seen_me" ? "暂时还没有访客" : "还没有浏览记录", ""
-    )}<div class="empty-state compact-empty hide" data-social-search-empty><strong>没有找到匹配的访客</strong></div></section>`;
+    )}<div class="empty-state compact-empty hide" data-social-search-empty><strong>没有找到匹配的访客</strong></div>${visitorMoreHtml(next)}</section>`;
   } else {
     const paths = {
       follows: "/api/social/follows",
@@ -22309,17 +22459,12 @@ async function pageMe(signal) {
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
   const user = { ...(S.user || {}), ...(data.user || {}) };
   if (data.user) applyUser(user);
-  const countAt = (key) => {
-    if (S.meStats?.[key] == null || S.meStats[key] === "") return "—";
-    const value = Number(S.meStats[key]);
-    return Number.isFinite(value) && value >= 0 ? String(value) : "—";
-  };
   return `<section class="profile-summary-card"><div data-profile-heading>${profileHeadingHtml(user)}</div>
     <div class="profile-stats ui-scrollbar ui-scrollbar--compact">
-      <button type="button" data-action="social-open-tab" data-tab="friends"><strong data-me-stat="friends">${esc(countAt("friends"))}</strong><span>好友</span></button>
-      <button type="button" data-action="social-open-tab" data-tab="follows"><strong data-me-stat="follows">${esc(countAt("follows"))}</strong><span>关注</span></button>
-      <button type="button" data-action="social-open-tab" data-tab="fans"><strong data-me-stat="fans">${esc(countAt("fans"))}</strong><span>粉丝</span></button>
-      <button type="button" data-action="social-open-tab" data-tab="visitors" data-visitor-tab="seen_me"><strong data-me-stat="visitors">${esc(countAt("visitors"))}</strong><span>谁看过我</span></button>
+      <button type="button" data-action="social-open-tab" data-tab="friends"><strong data-me-stat="friends">${esc(meStatText("friends"))}</strong><span>好友</span></button>
+      <button type="button" data-action="social-open-tab" data-tab="follows"><strong data-me-stat="follows">${esc(meStatText("follows"))}</strong><span>关注</span></button>
+      <button type="button" data-action="social-open-tab" data-tab="fans"><strong data-me-stat="fans">${esc(meStatText("fans"))}</strong><span>粉丝</span></button>
+      <button type="button" data-action="social-open-tab" data-tab="visitors" data-visitor-tab="seen_me"><strong data-me-stat="visitors">${esc(meStatText("visitors"))}</strong><span>谁看过我</span></button>
     </div><div id="me-stats-retry" role="status" hidden><span>部分数据未更新</span><button type="button" class="utility-btn" data-action="retry-me-stats">重新获取</button></div></section>
     <section class="section" id="profile-editor" hidden><div class="form-grid">
       <form class="surface-card profile-details-editor" data-form="profile-details"><div class="section-head"><div><h2>基本资料</h2><p>保存后将更新账号资料，只提交有变化的项目。</p></div></div><div class="field"><label for="profile-nickname">昵称</label><input id="profile-nickname" name="nickname" value="${esc(
@@ -26810,6 +26955,7 @@ async function handleAction(action, button, activation = null) {
     const visitorTab = button.dataset.tab === "seen_by_me" ? "seen_by_me" : "seen_me";
     return switchSocialTab("visitors", { visitorTab });
   }
+  if (action === "visitor-load-more") return loadMoreVisitors(button, activation?.detail === 0);
   if (action === "social-open-tab") {
     const tab = normalizeSocialTab(button.dataset.tab);
     const visitorTab = button.dataset.visitorTab === "seen_by_me" ? "seen_by_me" : "seen_me";
@@ -28069,7 +28215,13 @@ function scheduleFriendFilter(input) {
       if (group.hidden !== hidden) group.hidden = hidden;
     });
     const count = surface.querySelector("[data-social-count]");
-    if (count) count.textContent = query ? `找到 ${visible} 人` : `共 ${visible} 人`;
+    const type = surface.dataset.visitorType;
+    if (count) count.textContent = query ? `找到 ${visible} 人`
+      : type ? visitorCountLabel(type, visible, surface.dataset.visitorTotal) : `共 ${visible} 人`;
+    if (type && !visible) {
+      surface.querySelector("[data-social-search-empty] strong").textContent = surface.querySelector(".visitor-pagination")
+        ? "已加载的访客中暂无匹配" : "没有找到匹配的访客";
+    }
     const total = surface.querySelector(".contact-total");
     if (total) total.textContent = query ? `找到 ${visible} 位` : `${visible} 位好友`;
     surface.querySelector("#friend-search-empty")?.classList.toggle("hide", visible > 0);

@@ -4295,7 +4295,9 @@ return 1
             "/api/social/blacklist",
             "/api/social/blacklist-me",
         }
-        if method.upper() == "GET" and path in social_snapshot_paths and response_data:
+        # Count-only windows (including visitor deduplication keys) contain
+        # no relationship rows. Do not queue one empty import per window.
+        if method.upper() == "GET" and path in social_snapshot_paths and _response_has_item_list(response_data):
             snapshot_digest = hashlib.sha256(
                 json.dumps(
                     {"path": path, "query": query, "response": response_data},

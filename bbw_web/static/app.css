@@ -5547,6 +5547,19 @@ html.flash-viewing body {
   min-height: 44px;
 }
 
+.visitor-pagination {
+  display: flex;
+  justify-content: center;
+  margin-inline: var(--list-pad);
+  border-top: 1px solid var(--line);
+  padding-block: 0.875rem;
+}
+
+.visitor-pagination .btn {
+  min-width: min(12rem, 100%);
+  min-height: 44px;
+}
+
 .contact-book,
 .social-filter-surface > .stack,
 .friend-application-groups {

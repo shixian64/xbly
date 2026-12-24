@@ -1405,6 +1405,7 @@ class SocialBffRoutingTests(unittest.TestCase):
         *,
         false_social: set[str] | None = None,
         im_result: ApiResult | None = None,
+        visitor_pages: list[ApiResult] | None = None,
         authorized_peer: bool = True,
     ):
         result = im_result if im_result is not None else ApiResult(True, 200, "[]", data=[])
@@ -1420,6 +1421,13 @@ class SocialBffRoutingTests(unittest.TestCase):
         false_actions = false_social or set()
         social_result = lambda action, fallback: false_result if action in false_actions else fallback
         calls = []
+
+        def visit_page(direction, page):
+            calls.append((direction, page))
+            if visitor_pages is not None:
+                return visitor_pages[int(page)]
+            return social_result(direction, result)
+
         app = SimpleNamespace(
             session=SimpleNamespace(uid="42"),
             profile=SimpleNamespace(
@@ -1457,10 +1465,8 @@ class SocialBffRoutingTests(unittest.TestCase):
                         data=[{"fansid": "10", "fansnickname": "粉丝用户"}],
                     ),
                 ),
-                viewed_me=lambda page: calls.append(("seen_me", page))
-                or social_result("seen_me", result),
-                i_viewed=lambda page: calls.append(("seen_by_me", page))
-                or social_result("seen_by_me", result),
+                viewed_me=lambda page: visit_page("seen_me", page),
+                i_viewed=lambda page: visit_page("seen_by_me", page),
                 my_blacklist=lambda: calls.append(("blacklist", None))
                 or social_result("blacklist", result),
                 blacklist_me=lambda: calls.append(("blacklist_me", None))
@@ -1672,6 +1678,121 @@ class SocialBffRoutingTests(unittest.TestCase):
         harness = Harness()
         bff_server.Handler.do_POST(harness)
         return calls, harness.response
+
+    @staticmethod
+    def _visitor_result(*uids):
+        rows = [{"uid": str(uid), "nickname": "同名访客"} for uid in uids]
+        return ApiResult(True, 200, json.dumps(rows), data=rows)
+
+    def test_visitor_pages_and_summary_count_people_not_the_first_page(self):
+        pages = [
+            self._visitor_result(*range(1, 15)),
+            self._visitor_result(14, 15, 15, *range(16, 24)),
+            ApiResult(False, 200, "false", data=False, code="FALSE_RESPONSE"),
+        ]
+        for direction in ("seen_me", "seen_by_me"):
+            path = f"/api/social/visitors?type={direction}"
+            calls, (_, data) = self._run_get(path + "&pageindex=1", visitor_pages=pages)
+            self.assertEqual(calls, [(direction, "1")])
+            self.assertEqual([row["id"] for row in data["items"]], list(map(str, range(14, 24))))
+            self.assertEqual(data["list"], data["items"])
+            self.assertEqual(data["count"], 10)
+            self.assertNotIn("total", data)
+            self.assertEqual(data["next_page"], 2)
+            self.assertTrue(data["has_more"])
+            _, (_, end) = self._run_get(path + "&page=2", visitor_pages=pages)
+            self.assertTrue(end["ok"])
+            self.assertFalse(end["has_more"])
+            self.assertIsNone(end["next_page"])
+            calls, (_, summary) = self._run_get(path + "&summary=1", visitor_pages=pages)
+            self.assertEqual(calls, [(direction, str(n)) for n in range(3)])
+            self.assertEqual(summary["count"], 23)
+            self.assertTrue(summary["count_exact"])
+            self.assertNotIn("items", summary)
+            self.assertNotIn("visitor_keys", summary)
+
+    def test_visitor_explicit_total_short_circuits_but_page_count_does_not(self):
+        path = "/api/social/visitors?summary=1"
+        page = {"items": [{"uid": "7"}], "count": 1, "pagination": {"totalCount": "1873"}}
+        calls, (_, summary) = self._run_get(path, visitor_pages=[ApiResult(True, 200, "", data=page)])
+        self.assertEqual(calls, [("seen_me", "0")])
+        self.assertEqual(summary["count"], 1873)
+        self.assertTrue(summary["count_exact"])
+        page["pagination"] = {"total": -5}
+        last = {"items": [{"uid": "8"}], "has_more": False}
+        calls, (_, summary) = self._run_get(path, visitor_pages=[
+            ApiResult(True, 200, "", data=x) for x in (page, last)
+        ])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(summary["count"], 2)
+        self.assertTrue(summary["count_exact"])
+
+    def test_visitor_summary_continues_large_histories_in_bounded_batches(self):
+        size = bff_server.VISITOR_SUMMARY_PAGES
+        pages = [self._visitor_result(n, n + 1) for n in range(1, size + 3)]
+        pages.append(self._visitor_result())
+        path = "/api/social/visitors?summary=1"
+        calls, (_, first) = self._run_get(path, visitor_pages=pages)
+        self.assertEqual(len(calls), size)
+        self.assertEqual(first["next_page"], size)
+        self.assertFalse(first["count_exact"])
+        self.assertEqual(first["count"], size + 1)
+        _, (_, last) = self._run_get(path + f"&page={size}", visitor_pages=pages)
+        self.assertFalse(last["has_more"])
+        self.assertEqual(len(set(first["visitor_keys"] + last["visitor_keys"])), size + 3)
+        self.assertNotIn("同名访客", json.dumps(first, ensure_ascii=False))
+
+    def test_visitor_summary_budget_and_first_page_freshness(self):
+        path = "/api/social/visitors"
+        first = self._visitor_result(1, 2)
+        with patch.object(bff_server, "VISITOR_SUMMARY_BUDGET_SECONDS", 0):
+            calls, (_, summary) = self._run_get(path + "?summary=1", visitor_pages=[first])
+        self.assertEqual(calls, [("seen_me", "0")])
+        self.assertEqual(summary["next_page"], 1)
+        self.assertFalse(summary["count_exact"])
+        first.data[0]["online"] = True
+        _, (_, unchanged) = self._run_get(path, visitor_pages=[first])
+        self.assertEqual(summary["head_key"], unchanged["head_key"])
+        first.data[0]["custom_time"] = "2026-12-24 14:10"
+        _, (_, changed) = self._run_get(path, visitor_pages=[first])
+        self.assertNotEqual(summary["head_key"], changed["head_key"])
+
+    def test_visitor_summary_is_not_capped_at_a_round_number(self):
+        width = 14
+        pages = [self._visitor_result(*range(i, min(i + width, 1058))) for i in range(1, 1058, width)]
+        pages.append(self._visitor_result())
+        keys = set()
+        page = 0
+        while page is not None:
+            calls, (_, summary) = self._run_get(
+                f"/api/social/visitors?summary=1&page={page}", visitor_pages=pages
+            )
+            self.assertLessEqual(len(calls), bff_server.VISITOR_SUMMARY_PAGES)
+            keys.update(summary["visitor_keys"])
+            if summary["has_more"]:
+                self.assertGreater(summary["next_page"], page)
+            page = summary["next_page"]
+        self.assertEqual(len(keys), 1057)
+
+    def test_visitor_empty_error_and_non_advancing_pages_are_distinct(self):
+        path = "/api/social/visitors?summary=1"
+        _, (_, empty) = self._run_get(path, false_social={"seen_me"})
+        self.assertTrue(empty["count_exact"])
+        self.assertEqual(empty["count"], 0)
+        same = self._visitor_result(11, 12)
+        calls, (_, stalled) = self._run_get(path, visitor_pages=[same, same])
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(stalled["count_exact"])
+        self.assertFalse(stalled["has_more"])
+        self.assertEqual(stalled["count"], 2)
+        for failure in [ApiResult(False, 503, "false", data=False), ApiResult(False, 200, "", code="EMPTY_RESPONSE")]:
+            _, (_, failed) = self._run_get(path, visitor_pages=[same, failure])
+            self.assertFalse(failed["ok"])
+            self.assertNotIn("count", failed)
+        for value in ("-1", "1.5", "bad"):
+            calls, (status, _) = self._run_get(path + "&page=" + value)
+            self.assertEqual(status, 400)
+            self.assertFalse(calls)
 
     def test_social_and_conversation_routes(self) -> None:
         calls, response = self._run_get("/api/social/friends")
