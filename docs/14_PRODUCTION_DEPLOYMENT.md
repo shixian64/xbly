@@ -340,6 +340,7 @@ docker system df
 - 只看 RQ 的 `Job OK`、队列为空或接口 HTTP 200 不能证明补拉成功。查看 `docker compose logs --since 2h sync-worker 2>&1 | grep history_sync_result`；仅统计该事件，不对外提供整份任务日志。可与 `sync_cursors` 中 `source=beibeiwu`、`stream=chat-history` 的最近一次结果对照。游标中的对端水位和任务参数不应导出。
 - `history_state=synced` 表示本轮正常完成。JD 补拉还需核对 `jd_requests`（尝试数）、`history_synced_peers`（已提交的会话数，含有效空页）、`messages_created` 与 `messages_existing`。后两者是新增与幂等命中，不代表用户已读或对方已收到。正常 TIM 对账不需要 JD 请求。
 - `idle` 表示没有会话或没有可查询的对象；`blocked` 表示需先恢复前置条件；`partial` 和 `failed` 表示部分或全部失败。四者均不刷新上次成功时间。临时失败由现有调度器退避，不能靠清队列、清暂停标记或批量重放消息来恢复。
+- `jd_access_cooldown` 表示上次 JD 拒绝后的一小时内先跳过该账号的 JD 后台读取，不解密聊天凭据、不请求其他会话、不延长冷却时间。正常上游登录更新后即可在下一轮重新判断。TIM 恢复检查和前台操作不受影响。
 - `jd_policy_not_ready` 需通过正常登录后的授权流程完成双向黑名单同步；`jd_session_missing`、`jd_session_expired`、`jd_access_denied` 先检查正常登录状态和账号授权，不能改用明文密码兜底。遇到限流或提供方异常，核对后续自然调度结果。不要将一次成功视为全部历史已补齐。
 
 ### 7.4 媒体

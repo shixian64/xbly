@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -86,6 +87,76 @@ class JdHistorySyncTests(unittest.TestCase):
 
     def sync(self):
         return jobs.sync_account_history(str(self.owner), str(self.account_id))
+
+    def test_same_denial_is_not_retried_by_active_sync_or_extended_by_ticks(self):
+        self.jd.history.return_value = JdChatResult(False, 401, {})
+        res = self.sync()
+        self.assertEqual(res["history_reason"], "jd_access_denied")
+        self.assertNotIn("jd_denied", res)
+        original = self.save.call_args.kwargs["summary"]
+        self.assertEqual(original["jd_denied"]["at"], self.now.isoformat())
+        self.assertNotIn("test-session", str(original))
+        self.jd.history.reset_mock()
+        self.cipher.decrypt_text.reset_mock()
+        for minutes in (5, 40, 59):
+            checkpoint = self.save.call_args.kwargs["summary"]
+            self.cursor.return_value = SimpleNamespace(cursor=json.dumps(checkpoint), watermark_at=None)
+            with patch.object(jobs, "utcnow", return_value=self.now + timedelta(minutes=minutes)):
+                held = self.sync()
+            self.assertEqual(held["history_state"], "blocked")
+            self.assertEqual(held["history_reason"], "jd_access_cooldown")
+            self.assertEqual(held["jd_requests"], 0)
+            self.assertEqual(self.save.call_args.kwargs["summary"]["jd_denied"], original["jd_denied"])
+            self.assertFalse(self.save.call_args.kwargs["succeeded"])
+        self.cipher.decrypt_text.assert_not_called()
+        self.jd.history.assert_not_called()
+        self.jd.history.return_value = JdChatResult(True, 200, [])
+        with patch.object(jobs, "utcnow", return_value=self.now + timedelta(hours=1)):
+            self.assertEqual(self.sync()["history_state"], "synced")
+        self.assertNotIn("jd_denied", self.save.call_args.kwargs["summary"])
+        self.jd.history.assert_called_once()
+
+    def test_hold_is_lifted_for_new_login_new_chat_session_or_tim_recovery(self):
+        then = self.now - timedelta(minutes=3)
+        self.cursor.return_value = SimpleNamespace(
+            cursor=json.dumps({"jd_denied": {"at": then.isoformat(), "independent": False}}),
+            watermark_at=None,
+        )
+        self.account.last_authenticated_at = self.now - timedelta(minutes=1)
+        self.assertEqual(self.sync()["history_state"], "synced")
+        self.account.last_authenticated_at = self.now - timedelta(hours=1)
+        self.account.jd_chat_token_encrypted = {"sealed": "fixture"}
+        self.assertEqual(self.sync()["history_state"], "synced")
+        self.assertEqual(self.jd.history.call_count, 2)
+        self.account.jd_chat_token_encrypted = None
+        self.redis.get.return_value = None
+        with patch.object(jobs, "_tim_recent_conversations", return_value=[]), patch.object(
+            jobs, "_tim_roaming_history", return_value=([], 1),
+        ) as tim:
+            recovered = self.sync()
+        self.assertEqual(recovered["history_state"], "synced")
+        tim.assert_called_once()
+        self.assertEqual(self.jd.history.call_count, 2)
+
+    def test_invalid_or_future_hold_cannot_indefinitely_delay_reconciliation(self):
+        for marker in (None, "not-a-marker", {}, {"at": "tomorrow", "independent": False},
+                       {"at": (self.now + timedelta(days=1)).isoformat(), "independent": False}):
+            self.assertIsNone(jobs._jd_denial_hold({"jd_denied": marker}, None, False, self.now))
+
+    def test_previous_release_denial_cools_down_but_a_new_session_is_not_suppressed(self):
+        previous = {"history_reason": "jd_access_denied"}
+        denied_at = self.now - timedelta(minutes=6)
+        self.cursor.return_value = SimpleNamespace(
+            cursor=json.dumps(previous), last_attempted_at=denied_at, watermark_at=None,
+        )
+        self.assertEqual(self.sync()["history_reason"], "jd_access_cooldown")
+        self.jd.history.assert_not_called()
+        self.assertIsNone(jobs._jd_denial_hold(
+            previous, None, True, self.now, last_attempted_at=denied_at,
+        ))
+        self.assertIsNone(jobs._jd_denial_hold(
+            previous, self.now, False, self.now, last_attempted_at=denied_at,
+        ))
 
     def test_suspended_tim_restores_bound_jd_session_and_commits_real_history(self):
         self.jd.history.return_value = JdChatResult(True, 200, [self.row(), self.row()])

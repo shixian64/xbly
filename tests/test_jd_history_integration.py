@@ -106,6 +106,29 @@ class JdHistoryPostgresTests(unittest.TestCase):
             SyncCursor.owner_user_id == self.owner, SyncCursor.stream == "chat-history",
         ))
 
+    def test_denied_session_waits_without_advancing_success_or_repeating_the_request(self):
+        self.remote.return_value = httpx.Response(401, json={})
+        self.assertEqual(self.sync()["history_reason"], "jd_access_denied")
+        refused_at = self.now
+        self.now += timedelta(minutes=6)
+        held = self.sync()
+        self.assertEqual((held["history_reason"], held["jd_requests"]), ("jd_access_cooldown", 0))
+        self.remote.assert_called_once()
+        with self.scope() as db:
+            row = self.cursor(db)
+            self.assertIsNone(row.last_succeeded_at)
+            self.assertEqual(row.last_attempted_at, self.now)
+            self.assertIsNone(db.get(ExternalAccount, self.account).last_sync_at)
+            self.assertEqual(json.loads(row.cursor)["jd_denied"]["at"], refused_at.isoformat())
+            self.assertNotIn(self.fixture_token, row.cursor)
+        self.now = refused_at + timedelta(hours=1)
+        self.remote.return_value = httpx.Response(200, json=[])
+        self.assertEqual(self.sync()["history_state"], "synced")
+        self.assertEqual(self.remote.call_count, 2)
+        with self.scope() as db:
+            self.assertNotIn("jd_denied", json.loads(self.cursor(db).cursor))
+            self.assertEqual(self.cursor(db).last_succeeded_at, self.now)
+
     def test_real_provider_read_replay_is_idempotent_and_failures_are_not_successes(self):
         res = self.sync()
         self.assertEqual(res["history_state"], "synced", res)
