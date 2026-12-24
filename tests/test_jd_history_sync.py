@@ -13,7 +13,7 @@ import uuid
 from bbw_prod import db as database
 from bbw_prod.compatibility import CompatibilityMode
 from bbw_protocol.adapters.jd_chat import JdChatResult
-from bbw_web import jobs
+from bbw_web import bff_server as bff, jobs
 from bbw_web.persistence import RuntimePersistence
 from bbw_web.providers import LegacyBanghuaProvider
 
@@ -379,17 +379,133 @@ class JdHistorySyncTests(unittest.TestCase):
         self.assertNotIn("sensitive payload", str(saved))
         self.jd.close.assert_called_once()
 
-    def test_invalid_or_cross_pair_data_does_not_advance_watermarks(self):
+    def test_invalid_pages_are_not_empty_successes_or_diagnosed_as_other_pairs(self):
+        self.peers("51", "52", "53")
         for data in (
             {"raw": "<html>provider error</html>"}, {"items": [{}]},
-            [self.row(fromUserId="61", toUserId="77", partnerId="51")],
-            [self.row(messageId="")],
+            [self.row(messageId="")], [self.row(fromUserId="", partnerId="51")],
+            [self.row(fromUserId="bad")], [self.row(timestamp="bad")],
+            [self.row(fromUserId="61"), self.row(messageId="")],
+            self.row(messageId="", content=[]), {"id": "row", "from": "52", "content": []},
+            {"data": [], "items": [self.row(fromUserId="61")]},
         ):
-            res = self.sync_for_data(data)
-            self.assertEqual(res["history_reason"], "jd_invalid_response")
-            self.assertFalse(res["ok"])
-            self.assertIsNone(self.save.call_args.kwargs["watermark_at"])
-            self.assertEqual(self.save.call_args.kwargs["summary"]["peer_watermarks"], {})
+            with self.subTest(data=data):
+                self.jd.history.reset_mock()
+                res = self.sync_for_data(data)
+                self.assertEqual(res["history_reason"], "jd_invalid_response")
+                self.assertFalse(res["ok"])
+                self.assertEqual(self.requested(), ["51"])
+                self.assertEqual(res["next_peer_offset"], 0)
+                saved = self.save.call_args.kwargs
+                self.assertIsNone(saved["watermark_at"])
+                self.assertEqual(saved["summary"]["peer_watermarks"], {})
+                self.assertEqual(saved["summary"]["jd_denied"]["cause"], "jd_invalid_response")
+        self.ingest.assert_not_called()
+
+    def test_wrong_pair_rejects_even_partner_hint_stops_and_holds_without_leaks(self):
+        self.peers("51", "52", "53")
+        old = self.now - timedelta(days=1)
+        self.cursor.return_value = SimpleNamespace(
+            cursor='{"next_peer_offset": 1, "peer_watermarks": {"52": 1234}}',
+            watermark_at=old,
+        )
+        page = {"data": {"items": [
+            self.row(fromUserId="761930", toUserId="876540", partnerId="52"),
+            {"message_id": "other-message", "sender_id": 42, "receiver_id": 53},
+        ]}}
+        # Web history also discards explicit mismatches, before merging IDs.
+        self.assertEqual(bff._jd_message_envelope(JdChatResult(True, 200, page), "42", "52")["items"], [])
+        with self.assertLogs("rq.worker", level="WARNING") as logs:
+            res = self.sync_for_data(page)
+        self.assertEqual(self.requested(), ["52"])
+        self.assertEqual((res["history_state"], res["history_reason"]), ("blocked", "jd_pair_mismatch"))
+        self.assertEqual((res["jd_requests"], res["peer_errors"], res["history_synced_peers"]), (1, 1, 0))
+        self.assertEqual(res["next_peer_offset"], 1)
+        self.assertNotIn("jd_denied", res)
+        self.ingest.assert_not_called()
+        saved = self.save.call_args.kwargs
+        self.assertFalse(saved["succeeded"])
+        self.assertEqual(saved["watermark_at"], old)
+        self.assertEqual(saved["summary"]["peer_watermarks"], {"52": 1234})
+        marker = saved["summary"]["jd_denied"]
+        self.assertEqual(marker["cause"], "jd_pair_mismatch")
+        for value in ("761930", "876540", "other-message", "synthetic private text", "test-session"):
+            self.assertNotIn(value, str((res, saved["summary"], logs.output)))
+        self.cipher.decrypt_text.reset_mock()
+        self.jd.history.reset_mock()
+        for minutes in (5, 59):
+            self.cursor.return_value.cursor = json.dumps(self.save.call_args.kwargs["summary"])
+            with patch.object(jobs, "utcnow", return_value=self.now + timedelta(minutes=minutes)):
+                held = self.sync()
+            self.assertEqual((held["history_state"], held["history_reason"]), ("blocked", "jd_pair_cooldown"))
+            self.assertEqual((held["jd_requests"], held["next_peer_offset"]), (0, 1))
+            self.assertEqual(self.save.call_args.kwargs["summary"]["jd_denied"], marker)
+        self.cipher.decrypt_text.assert_not_called()
+        self.jd.history.assert_not_called()
+        self.jd.history.return_value = JdChatResult(True, 200, [])
+        with patch.object(jobs, "utcnow", return_value=self.now + timedelta(hours=1)):
+            self.assertEqual(self.sync()["history_state"], "synced")
+        self.assertEqual(self.requested(), ["52", "53", "51"])
+        self.assertNotIn("jd_denied", self.save.call_args.kwargs["summary"])
+
+    def test_pair_rejection_keeps_only_previous_successful_peer_and_allows_new_login(self):
+        self.peers("51", "52", "53")
+        self.jd.history.side_effect = [
+            JdChatResult(True, 200, [self.row()]),
+            JdChatResult(True, 200, [self.row(fromUserId="52", toUserId="67")]),
+        ]
+        result = self.sync()
+        self.assertEqual(self.requested(), ["51", "52"])
+        self.assertEqual((result["history_state"], result["history_reason"]), ("partial", "jd_pair_mismatch"))
+        self.assertEqual((result["next_peer_offset"], result["history_synced_peers"]), (1, 1))
+        self.ingest.assert_called_once()
+        saved = self.save.call_args.kwargs
+        self.assertFalse(saved["succeeded"])
+        self.assertEqual(saved["summary"]["peer_watermarks"], {"51": int(self.now.timestamp())})
+        self.cursor.return_value = SimpleNamespace(
+            cursor=json.dumps(saved["summary"]), watermark_at=saved["watermark_at"],
+        )
+        self.account.last_authenticated_at = self.now + timedelta(minutes=1)
+        self.jd.history.side_effect = None
+        with patch.object(jobs, "utcnow", return_value=self.now + timedelta(minutes=5)):
+            self.assertEqual(self.sync()["history_state"], "synced")
+        self.assertEqual(self.requested()[2], "52")
+
+    def test_old_invalid_batch_uses_original_attempt_time_not_a_pair_diagnosis(self):
+        previous = {
+            "history_state": "failed", "history_reason": "jd_invalid_response",
+            "jd_requests": 3, "peer_errors": 3, "history_synced_peers": 0,
+        }
+        then = self.now - timedelta(minutes=55)
+        self.account.jd_chat_token_encrypted = {"sealed": "fixture"}
+        self.cursor.return_value = SimpleNamespace(
+            cursor=json.dumps(previous), last_attempted_at=then, watermark_at=None,
+        )
+        result = self.sync()
+        self.assertEqual((result["history_reason"], result["jd_requests"]), ("jd_invalid_cooldown", 0))
+        self.cipher.decrypt_text.assert_not_called()
+        self.jd.history.assert_not_called()
+        marker = self.save.call_args.kwargs["summary"]["jd_denied"]
+        self.assertEqual(marker, {"at": then.isoformat(), "independent": True, "cause": "jd_invalid_response"})
+        for changes in ({"jd_requests": 0}, {"peer_errors": 1}, {"history_synced_peers": 1},
+                        {"history_state": "partial"}, {"jd_requests": []}):
+            self.assertIsNone(jobs._jd_denial_hold(
+                previous | changes, None, True, self.now, last_attempted_at=then,
+            ))
+        self.assertIsNone(jobs._jd_denial_hold(
+            previous, self.now, True, self.now, last_attempted_at=then,
+        ))
+        self.assertIsNone(jobs._jd_denial_hold(
+            {"jd_denied": marker | {"cause": ["unsafe"]}}, None, True, self.now,
+        ))
+        self.cursor.return_value.cursor = json.dumps(self.save.call_args.kwargs["summary"])
+        self.redis.get.return_value = None
+        with patch.object(jobs, "_tim_recent_conversations", return_value=[]), patch.object(
+            jobs, "_tim_roaming_history", return_value=([], 1),
+        ) as tim:
+            self.assertEqual(self.sync()["history_state"], "synced")
+        tim.assert_called_once()
+        self.jd.history.assert_not_called()
 
     def sync_for_data(self, data):
         self.jd.history.return_value = JdChatResult(True, 200, data)

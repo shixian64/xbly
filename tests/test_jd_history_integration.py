@@ -270,6 +270,51 @@ class JdHistoryPostgresTests(unittest.TestCase):
             self.assertIsNone(completed.external_account.jd_chat_token_encrypted)
             self.assertNotIn("user_token", completed.user.profile)
 
+    def test_unrelated_history_never_archives_or_moves_success_across_scheduler_ticks(self):
+        # Start with a committed page so stagnation of both watermarks is observable.
+        good = self.remote.return_value
+        self.assertEqual(self.sync()["history_state"], "synced")
+        succeeded_at = self.now
+        with self.scope() as db:
+            row = self.cursor(db)
+            watermark = row.watermark_at
+            peer_watermarks = json.loads(row.cursor)["peer_watermarks"]
+        self.now += timedelta(minutes=6)
+        rejected_at = self.now
+        self.remote.return_value = httpx.Response(200, json=[{
+            "messageId": "unrelated-id", "fromUserId": self.uid,
+            "toUserId": str(int(self.peer) + 1), "partnerId": self.peer,
+            "content": "unrelated text", "type": "TEXT", "timestamp": int(self.now.timestamp() * 1000),
+        }])
+        result = self.sync()
+        self.assertEqual((result["history_reason"], result["jd_requests"]), ("jd_pair_mismatch", 1))
+        self.now += timedelta(minutes=6)
+        held = self.sync()
+        self.assertEqual((held["history_reason"], held["jd_requests"]), ("jd_pair_cooldown", 0))
+        self.assertEqual(self.remote.call_count, 2)
+        with self.scope() as db:
+            row = self.cursor(db)
+            state = json.loads(row.cursor)
+            self.assertEqual(row.last_attempted_at, self.now)
+            self.assertEqual(row.last_succeeded_at, succeeded_at)
+            self.assertEqual(row.watermark_at, watermark)
+            self.assertEqual(state["peer_watermarks"], peer_watermarks)
+            self.assertEqual(state["jd_denied"]["at"], rejected_at.isoformat())
+            self.assertEqual(state["jd_denied"]["cause"], "jd_pair_mismatch")
+            self.assertEqual(db.get(ExternalAccount, self.account).last_sync_at, succeeded_at)
+            self.assertEqual(db.scalar(select(func.count()).select_from(Message).where(
+                Message.owner_user_id == self.owner,
+            )), 1)
+            for value in ("unrelated-id", "unrelated text", self.fixture_token):
+                self.assertNotIn(value, row.cursor)
+        self.now = rejected_at + timedelta(hours=1)
+        self.remote.return_value = good
+        resumed = self.sync()
+        self.assertEqual((resumed["history_state"], resumed["messages_existing"]), ("synced", 1))
+        self.assertEqual(self.remote.call_count, 3)
+        with self.scope() as db:
+            self.assertNotIn("jd_denied", json.loads(self.cursor(db).cursor))
+
     def test_denied_session_waits_without_advancing_success_or_repeating_the_request(self):
         self.remote.return_value = httpx.Response(401, json={})
         self.assertEqual(self.sync()["history_reason"], "jd_access_denied")

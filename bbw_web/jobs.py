@@ -4171,21 +4171,43 @@ def run_unattended_agent(task_id: str) -> dict[str, Any]:
         persistence.close()
 
 
+_JD_COOLDOWNS = {
+    "jd_access_denied": "jd_access_cooldown",
+    "jd_pair_mismatch": "jd_pair_cooldown",
+    "jd_invalid_response": "jd_invalid_cooldown",
+}
+
+
 def _jd_denial_hold(
     cursor: Any, authenticated_at: datetime | None, has_chat_session: bool, now: datetime,
     *, last_attempted_at: datetime | None = None,
-) -> datetime | None:
-    """Remember the first denial, not each scheduler tick. Never block TIM."""
-    marker = cursor.get("jd_denied") if isinstance(cursor, Mapping) else None
-    # The previous release only stored the denial reason, and only used
-    # the generic provider session. Honor its last *actual* denied read too.
-    if (
-        marker is None and isinstance(cursor, Mapping)
-        and cursor.get("history_reason") == "jd_access_denied"
-        and isinstance(last_attempted_at, datetime)
-    ):
-        marker = {"at": last_attempted_at.isoformat(), "independent": False}
+) -> tuple[datetime, str] | None:
+    """Remember the first failed read, not each scheduler tick. Never block TIM."""
+    if not isinstance(cursor, Mapping):
+        return None
+    marker = cursor.get("jd_denied")
+    if marker is None and isinstance(last_attempted_at, datetime):
+        # Legacy access denials only used the generic provider session.
+        if cursor.get("history_reason") == "jd_access_denied":
+            marker = {"at": last_attempted_at.isoformat(), "independent": False}
+        # The previous reader rotated through invalid pages. Only carry over
+        # an entire failed batch, without claiming to know why it was invalid.
+        requests = cursor.get("jd_requests")
+        if (
+            cursor.get("history_reason") == "jd_invalid_response"
+            and cursor.get("history_state") == "failed"
+            and type(requests) is int and 1 <= requests <= 3
+            and cursor.get("peer_errors") == requests
+            and cursor.get("history_synced_peers") == 0
+        ):
+            marker = {
+                "at": last_attempted_at.isoformat(), "independent": has_chat_session,
+                "cause": "jd_invalid_response",
+            }
     if not isinstance(marker, Mapping) or marker.get("independent") is not has_chat_session:
+        return None
+    cause = marker.get("cause", "jd_access_denied")
+    if not isinstance(cause, str) or cause not in _JD_COOLDOWNS:
         return None
     try:
         denied_at = _as_utc(datetime.fromisoformat(str(marker.get("at") or "")))
@@ -4195,7 +4217,7 @@ def _jd_denial_hold(
         return None
     if authenticated_at is not None and _as_utc(authenticated_at) > denied_at:
         return None
-    return denied_at
+    return denied_at, cause
 
 
 def _history_due_at(
@@ -4739,7 +4761,7 @@ def sync_account_history(
         except (TypeError, json.JSONDecodeError):
             previous_cursor = {}
         has_chat_session = bool(getattr(account, "jd_chat_token_encrypted", None))
-        jd_denied_at = _jd_denial_hold(
+        jd_hold = _jd_denial_hold(
             previous_cursor, getattr(account, "last_authenticated_at", None), has_chat_session, now,
             last_attempted_at=getattr(cursor_row, "last_attempted_at", None),
         )
@@ -4945,10 +4967,9 @@ def sync_account_history(
             if transport_factory is not None:
                 # An injected transport must never fall through to live JD.
                 history_error = "tim_suspended"
-            elif jd_denied_at is not None:
-                # Keep scheduled TIM recovery and login changes independent
-                # from JD access failures. Do not contact another peer.
-                history_error = "jd_access_cooldown"
+            elif jd_hold is not None:
+                # Don't decrypt or contact another peer during the hold.
+                history_error = _JD_COOLDOWNS[jd_hold[1]]
             else:
                 from bbw_web.jd_history import HistoryUnavailable, JdHistoryReader
                 from bbw_web.persistence import UserIdentity
@@ -4964,15 +4985,11 @@ def sync_account_history(
                                 conversation.get("peer_id") or conversation.get("conversation_user"), 128
                             )
                             if peer and peer not in synced_peers:
-                                try:
-                                    items = reader.read(peer)
-                                except HistoryUnavailable as exc:
-                                    if str(exc) != "jd_invalid_response":
-                                        raise
-                                    peer_errors.append("jd_invalid_response")
-                                else:
-                                    if items is not None:
-                                        commit_page(peer, items)
+                                # A rejected page must neither advance this peer
+                                # nor cause requests for the next conversation.
+                                items = reader.read(peer)
+                                if items is not None:
+                                    commit_page(peer, items)
                             next_peer_offset = (next_peer_offset + 1) % len(conversations)
                             if reader.requests >= 3:
                                 break
@@ -4980,8 +4997,10 @@ def sync_account_history(
                     history_error = str(exc)
                 jd_requests = reader.requests
                 roaming_requests += jd_requests
-                if history_error == "jd_access_denied":
-                    jd_denied_at = now
+                if history_error in {"jd_pair_mismatch", "jd_invalid_response"}:
+                    peer_errors.append(history_error)
+                if history_error in _JD_COOLDOWNS:
+                    jd_hold = (now, history_error)
 
         peer_watermarks = dict(
             sorted(peer_watermarks.items(), key=lambda item: item[1], reverse=True)[:500]
@@ -4993,7 +5012,7 @@ def sync_account_history(
             elif reason in {
                 "jd_policy_not_ready", "jd_session_missing", "jd_session_expired",
                 "jd_credential_unavailable",
-                "jd_access_denied", "jd_access_cooldown",
+                "jd_access_denied", "jd_pair_mismatch", *_JD_COOLDOWNS.values(),
                 "jd_binding_unavailable", "jd_permission_changed",
             }:
                 state = "blocked"
@@ -5021,10 +5040,11 @@ def sync_account_history(
             "degraded": degraded,
         }
         checkpoint = {**summary, "peer_watermarks": peer_watermarks}
-        if jd_denied_at is not None:
+        if jd_hold is not None:
             # Internal only: no account identifier, token, or fingerprint.
+            denied_at, cause = jd_hold
             checkpoint["jd_denied"] = {
-                "at": jd_denied_at.isoformat(), "independent": has_chat_session,
+                "at": denied_at.isoformat(), "independent": has_chat_session, "cause": cause,
             }
         _save_sync_result(
             owner_user_id=owner_id,

@@ -17,6 +17,9 @@ from bbw_web.store import close_web_runtime
 
 
 _EARLIEST_MESSAGE = datetime(2000, 1, 1, tzinfo=UTC).timestamp()
+_HISTORY_ROW_KEYS = bff._JD_ROW_KEYS | {
+    "id", "messageKey", "message_key", "msgUID", "msg_uid", "from", "to",
+}
 
 
 class HistoryUnavailable(RuntimeError):
@@ -28,10 +31,35 @@ def _empty_page(value: Any) -> bool:
     for _ in range(9):
         if isinstance(value, (list, tuple)):
             return not value
-        if not isinstance(value, Mapping):
+        if not isinstance(value, Mapping) or not _HISTORY_ROW_KEYS.isdisjoint(value):
             return False
-        value = next((value[key] for key in bff._JD_COLLECTION_KEYS if key in value), None)
+        # A row with empty content, or two competing collections, is not
+        # an authoritative empty page. Fall through to the strict parser.
+        keys = [key for key in bff._JD_COLLECTION_KEYS if key in value]
+        if len(keys) != 1:
+            return False
+        value = value[keys[0]]
     return False
+
+
+def _unrelated_history_page(payload: Any, account: str, peer: str) -> bool:
+    """Classify rejected pages only. Never use these fields to authorize a row."""
+    rows = bff._jd_collection_rows(payload)
+    for raw in rows:
+        sender = bff._jd_uid(bff._jd_first(
+            raw, ("fromUserId", "from_user_id", "senderId", "sender_id", "from"),
+        ))
+        receiver = bff._jd_uid(bff._jd_first(
+            raw, ("toUserId", "to_user_id", "receiverId", "receiver_id", "to"),
+        ))
+        if not all(
+            uid.isascii() and uid.isdecimal() and not uid.startswith("0")
+            for uid in (sender, receiver)
+        ):
+            return False
+        if {sender, receiver} == {account, peer}:
+            return False
+    return bool(rows)
 
 
 class JdHistoryReader:
@@ -173,14 +201,17 @@ class JdHistoryReader:
         if not self._allowed(peer):
             # Policy may have changed while the upstream read was in flight.
             raise HistoryUnavailable("jd_permission_changed")
-        if _empty_page(result.data):
-            return []
         try:
+            if _empty_page(result.data):
+                return []
             items = bff._jd_message_envelope(
                 result, account, peer, require_exact_pair=True,
             )["items"]
+            mismatch = not items and _unrelated_history_page(result.data, account, peer)
         except Exception:
             raise HistoryUnavailable("jd_invalid_response") from None
+        if mismatch:
+            raise HistoryUnavailable("jd_pair_mismatch")
         # An all-invalid page is not evidence of a completed empty read.
         rows = []
         valid = False
