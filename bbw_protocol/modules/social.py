@@ -40,12 +40,14 @@ class SocialAPI:
     def follow_list(self, id_: Optional[str] = None) -> ApiResult:
         return self.c.call("getFollowList", id=id_ or self.c.session.uid)
 
-    def follow_users(self, id_: Optional[str] = None, page: str = "1") -> ApiResult:
+    def follow_users(self, id_: Optional[str] = None, page: str = "0") -> ApiResult:
+        """The first cursor is '0'; continue with the last raw row's subid."""
         return self.c.call(
             "getFollowUser", id=id_ or self.c.session.uid, pageindex=page
         )
 
-    def fans_users(self, id_: Optional[str] = None, page: str = "1") -> ApiResult:
+    def fans_users(self, id_: Optional[str] = None, page: str = "0") -> ApiResult:
+        """Fans and follows use the same subid cursor, not a page counter."""
         return self.c.call(
             "getFansUser", id=id_ or self.c.session.uid, pageindex=page
         )

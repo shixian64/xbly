@@ -363,6 +363,214 @@ class AdminLayoutTests(unittest.TestCase):
         self.assertTrue(field.evaluate("el => el === document.activeElement"))
         self.assert_fits(p)
 
+    def test_paging_and_refresh_use_last_applied_filters_not_unsent_edits(self):
+        for view, scope, key, field_id, parameter, initial, draft in (
+            ("users", "user", "users", "admin-user-query", "search", "测试", "未提交"),
+            ("invites", "invite", "invites", "admin-invite-status", "state", "active", "expired"),
+            ("audit", "audit", "audits", "admin-audit-action", "action", "user.status", "user.quota"),
+        ):
+            with self.subTest(view=view):
+                f = self.fixture(375, 812, True)
+                p = f.open(view)
+                field = p.locator("#" + field_id)
+                change = field.select_option if scope == "invite" else field.fill
+                submit = p.locator(f"#admin-{scope}-filter-form button[type=submit]")
+                marker = p.locator(f"#admin-{scope}-draft")
+                more = p.locator(f"#admin-{scope}-pagination button").last
+
+                def check(page_number, expected):
+                    more.wait_for()
+                    request = [q for method, path, q in f.requests if path == key and method == "GET"][-1]
+                    self.assertEqual(request["page"], [str(page_number)])
+                    self.assertEqual(request.get(parameter, [""])[0], expected)
+
+                change(initial)
+                self.assertTrue(marker.is_visible())
+                submit.click()
+                check(1, initial)
+                self.assertTrue(marker.is_hidden())
+                change(draft)
+                more.click()
+                check(2, initial)
+                p.locator("#admin-refresh").click()
+                check(2, initial)
+                self.assertTrue(marker.is_visible())
+                self.assertEqual(field.input_value(), draft)
+                submit.click()
+                check(1, draft)
+                p.locator(f"#admin-{scope}-filter-reset").click()
+                check(1, "all" if scope == "invite" else "")
+                self.assertTrue(marker.is_hidden())
+                self.assertEqual(field.input_value(), "")
+                self.assert_fits(p)
+
+    def test_enlarged_type_keeps_filter_actions_and_ids_readable(self):
+        f = self.fixture(320, 568, True)
+        p = f.open("users")
+        p.evaluate("document.documentElement.style.fontSize = '20px'")
+        form = p.locator("#admin-user-filter-form")
+        self.assertTrue(form.evaluate("""e=>e.scrollWidth <= e.clientWidth"""))
+        for button in form.locator("button").all():
+            self.assertGreaterEqual(button.bounding_box()["height"], 44)
+            self.assertTrue(button.evaluate("""e=>{
+                const r = document.createRange();
+                r.selectNodeContents(e);
+                return r.getClientRects().length === 1;
+            }"""))
+        identifier = p.locator("#admin-user-table td .admin-table-secondary").first
+        self.assertIn(USER["id"], identifier.inner_text())
+        self.assertTrue(identifier.evaluate("""e=> e.offsetHeight <= 3 * parseFloat(getComputedStyle(e).lineHeight) + 1"""))
+        p.locator("#admin-user-table button").click()
+        p.locator("h2#admin-user-detail-title").wait_for()
+        p.locator(".admin-user-profile-header").wait_for()
+        picker = p.locator("#admin-user-section")
+        picker.select_option("messages")
+        self.assertTrue(picker.evaluate("""e => {
+            const style = getComputedStyle(e);
+            const ctx = document.createElement('canvas').getContext('2d');
+            ctx.font = style.fontSize + ' ' + style.fontFamily;
+            return e.clientWidth - parseFloat(style.paddingLeft) - Math.max(24, parseFloat(style.paddingRight))
+                >= ctx.measureText(e.selectedOptions[0].textContent).width;
+        }"""))
+        self.assert_fits(p)
+
+    def test_browser_back_closes_admin_dialog_before_returning_to_previous_section(self):
+        for view, opener in (
+            ("invites", "#admin-invite-policy-control .admin-feature-switch"),
+            ("security", "#admin-byok-model-runner-control .admin-feature-switch"),
+            ("users", "#admin-user-login-open"),
+        ):
+            with self.subTest(view=view):
+                f = self.fixture(1280, 800, False)
+                p = f.open("overview")
+                p.locator(f'#admin-navigation [data-admin-view="{view}"]').click()
+                p.locator(opener).first.click()
+                p.locator("dialog[open]").wait_for()
+                p.go_back()
+                p.locator("dialog[open]").wait_for(state="hidden")
+                self.assertEqual(urlsplit(p.url).fragment, "/" + view)
+                self.assertTrue(p.locator("#admin-view-" + view).is_visible())
+                p.go_back()
+                p.locator("#admin-view-overview").wait_for()
+                self.assertTrue(all(method == "GET" for method, *_ in f.requests))
+
+    def test_user_detail_back_forward_and_escape_keep_the_filtered_list_private(self):
+        f = self.fixture(390, 844, True)
+        p = f.open("users")
+        field = p.locator("#admin-user-query")
+        field.fill("测试条件")
+        field.press("Enter")
+        p.locator("#admin-user-pagination button").last.click()
+        row = p.locator("#admin-user-table button")
+        row.click()
+        p.locator(".admin-user-profile-header").wait_for()
+        self.assertTrue(p.url.endswith("#/users/detail"))
+        self.assertEqual(p.evaluate("history.state"), {"adminUserDetail": True})
+        self.assertNotIn(USER["id"], p.url)
+        self.assertNotIn(USER["display_name"], p.title())
+        p.get_by_text("停用该用户", exact=True).click()
+        self.assertEqual(p.evaluate("document.activeElement.id"), "admin-user-status-cancel")
+        p.go_back()
+        p.locator("#admin-user-status-dialog").wait_for(state="hidden")
+        self.assertTrue(p.locator("#admin-user-detail").is_visible())
+        p.go_back()
+        row.wait_for()
+        self.assertTrue(row.evaluate("e=>e===document.activeElement"))
+        self.assertEqual(field.input_value(), "测试条件")
+        self.assertIn("第 2 /", p.locator("#admin-user-pagination").inner_text())
+        p.go_forward()
+        p.locator(".admin-user-profile-header").wait_for()
+        p.locator("#admin-user-section").select_option("media")
+        p.locator("#admin-user-detail-content .admin-detail-filter select").first.select_option("failed")
+        p.locator("#admin-user-detail-content .admin-detail-filter [type=submit]").click()
+        p.wait_for_function("ADMIN_STATE.detailFilters.mediaState === 'failed'")
+        p.locator("#admin-user-detail-close").focus()
+        p.keyboard.press("Escape")
+        row.wait_for()
+        row.click()
+        p.locator(".admin-user-profile-header").wait_for()
+        self.assertEqual(p.evaluate("ADMIN_STATE.detailFilters.mediaState"), "all")
+        p.reload()
+        row.wait_for()
+        self.assertTrue(p.url.endswith("#/users"))
+        self.assertTrue(p.locator("#admin-user-detail").is_hidden())
+        self.assertTrue(all(method == "GET" for method, *_ in f.requests))
+        self.assert_fits(p)
+
+    def test_user_profile_and_status_require_matching_identity_and_confirmed_result(self):
+        f = self.fixture(390, 844, True)
+        p = f.open("users")
+        row = p.locator("#admin-user-table button")
+        f.paused.add(USER["id"])
+        with p.expect_request("**/api/admin/users/" + USER["id"]):
+            row.click()
+        f.waiting.pop().fulfill(json={"user": {"id": "wrong-user", "display_name": "不应渲染"}})
+        p.locator("#admin-user-detail-content .admin-error-panel").wait_for()
+        self.assertNotIn("不应渲染", p.locator("#admin-user-detail").inner_text())
+        p.get_by_text("重新加载", exact=True).click()
+        p.get_by_text("停用该用户", exact=True).click()
+        p.keyboard.press("Enter")
+        status = p.locator("#admin-user-status-dialog")
+        status.wait_for(state="hidden")
+        self.assertTrue(all(method == "GET" for method, *_ in f.requests))
+        p.get_by_text("停用该用户", exact=True).click()
+        f.paused.add("status")
+        with p.expect_request("**/api/admin/users/*/status"):
+            p.locator("#admin-user-status-submit").click()
+        p.go_back()
+        p.wait_for_function("location.hash === '#/users/detail'")
+        self.assertTrue(status.is_visible())
+        f.waiting.pop().fulfill(json={"ok": True, "user": {**USER, "status": "active"}})
+        status.get_by_text("未确认修改结果，请取消并刷新用户详情后核对。", exact=True).first.wait_for()
+        self.assertIn("停用该用户", p.locator("#admin-user-detail").inner_text())
+        p.locator("#admin-user-status-cancel").click()
+        p.locator("#admin-user-detail-close").click()
+        row.wait_for()
+        p.wait_for_function("document.activeElement.closest('#admin-user-table')")
+        self.assertEqual([key for method, key, _ in f.requests if method == "POST"], ["status"])
+        self.assert_fits(p)
+
+    def test_shrinking_filtered_user_results_return_to_the_last_page_once(self):
+        f = self.fixture(390, 844, True)
+        requests = []
+
+        def shrinking_results(r):
+            query = parse_qs(urlsplit(r.request.url).query)
+            page = int(query["page"][0])
+            limit = int(query["limit"][0])
+            requests.append((page, query.get("status"), query.get("search")))
+            removed = f.user["status"] == "disabled"
+            other = {**USER, "id": "other", "display_name": "仍在列表"}
+            rows = [other] if page == 1 else [] if removed else [f.user]
+            r.fulfill(json={"ok": True, "items": rows, "page": page, "limit": limit,
+                            "total": limit if removed else limit + 1})
+
+        f.page.route("**/api/admin/users?*", shrinking_results)
+        p = f.open("users")
+        p.locator("#admin-user-status").select_option("active")
+        p.locator("#admin-user-filter-form button[type=submit]").click()
+        p.locator("#admin-user-pagination").get_by_text("下一页").click()
+        p.locator("#admin-user-table").get_by_text(USER["display_name"], exact=True).wait_for()
+        query = p.locator("#admin-user-query")
+        query.fill("尚未筛选")
+        p.locator("#admin-user-table button").click()
+        p.get_by_text("停用该用户", exact=True).click()
+        f.paused.add("status")
+        with p.expect_request("**/api/admin/users/*/status"):
+            p.locator("#admin-user-status-submit").click()
+        f.user["status"] = "disabled"
+        f.waiting.pop().fulfill(json={"ok": True, "user": f.user})
+        p.locator("#admin-user-status-dialog").wait_for(state="hidden")
+        p.locator("#admin-user-detail-close").click()
+        p.locator("#admin-user-table").get_by_text("仍在列表", exact=True).wait_for()
+        self.assertEqual([x[0] for x in requests], [1, 1, 2, 2, 1])
+        self.assertEqual(requests[-2:], [(2, ["active"], None), (1, ["active"], None)])
+        self.assertIn("第 1 / 1 页", p.locator("#admin-user-pagination").inner_text())
+        self.assertEqual(query.input_value(), "尚未筛选")
+        self.assertTrue(query.evaluate("el => el === document.activeElement"))
+        self.assertEqual([key for method, key, _ in f.requests if method == "POST"], ["status"])
+        self.assert_fits(p)
+
     def test_return_to_conversations_preserves_page_across_refresh(self):
         f = self.fixture()
         p = f.open("users")
@@ -384,10 +592,18 @@ class AdminLayoutTests(unittest.TestCase):
         p = f.open("audit")
         details = p.locator("#admin-audit-table details")
         self.assertEqual(details.locator("pre").count(), 0)
-        details.locator("summary").click()
+        summary = details.locator("summary")
+        self.assertEqual(summary.inner_text(), "查看详情")
+        summary.click()
         text = details.locator("pre").inner_text()
+        self.assertEqual(summary.inner_text(), "收起详情")
         self.assertIn(LONG, text)
         self.assertNotIn("hidden-value", text)
+        self.assert_fits(p)
+        p.set_viewport_size({"width": 320, "height": 568})
+        self.assertGreaterEqual(summary.bounding_box()["height"], 44)
+        summary.press("Enter")
+        self.assertTrue(details.locator("pre").is_hidden())
         self.assert_fits(p)
 
     def test_dialog_follows_keyboard_viewport_and_recovery(self):
@@ -518,6 +734,7 @@ class AdminLayoutTests(unittest.TestCase):
         p.locator("#admin-login-form").wait_for()
         self.assertEqual(p.locator("#admin-global-search").input_value(), "")
         self.assertEqual(p.locator("#admin-user-query").input_value(), "")
+        self.assertEqual(p.evaluate("ADMIN_STATE.appliedFilters"), {})
         self.assertNotIn(USER["display_name"], p.locator("#admin-shell").text_content())
         self.assertNotIn(USER["id"], p.locator("#admin-shell").text_content())
 

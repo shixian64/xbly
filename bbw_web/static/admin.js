@@ -120,6 +120,18 @@ const ADMIN_AGENT_STATUS_LABELS = Object.freeze({
   manual_review: "待人工检查",
 });
 
+function defaultDetailFilters() {
+  return {
+    mediaState: "all",
+    relationshipKind: "",
+    relationshipState: "",
+    activityEventType: "",
+    agentRecordKind: "runs",
+    agentRecordStatus: "",
+    agentRunType: "",
+  };
+}
+
 const ADMIN_STATE = {
   authenticated: false,
   authGeneration: 0,
@@ -127,6 +139,7 @@ const ADMIN_STATE = {
   currentView: "overview",
   viewGeneration: 0,
   listRequestGenerations: {},
+  appliedFilters: {},
   requestControllers: new Set(),
   pageHidden: document.hidden,
   visibilityRefreshPending: false,
@@ -149,15 +162,7 @@ const ADMIN_STATE = {
   conversationListPage: 1,
   userListReturnFocus: null,
   detailPage: 1,
-  detailFilters: {
-    mediaState: "all",
-    relationshipKind: "",
-    relationshipState: "",
-    activityEventType: "",
-    agentRecordKind: "runs",
-    agentRecordStatus: "",
-    agentRunType: "",
-  },
+  detailFilters: defaultDetailFilters(),
   unlockUntil: 0,
   unlockReason: "",
   unlockTimer: null,
@@ -810,6 +815,26 @@ function abortAdminRequests() {
   ADMIN_STATE.requestControllers.clear();
 }
 
+// Pagination and retry must use what produced the visible results, not an
+// unfinished edit. Only these three non-credential forms have filter snapshots.
+const LIST_FILTERS = ["user", "invite", "audit"];
+
+function readListFilters(scope) {
+  const form = $(`admin-${scope}-filter-form`);
+  return Object.fromEntries([...new FormData(form)].map(([key, value]) => [key, String(value).trim()]));
+}
+
+function applyListFilters(scope) {
+  ADMIN_STATE.appliedFilters[scope] = readListFilters(scope);
+  $(`admin-${scope}-draft`).hidden = true;
+}
+
+function updateFilterDraft(scope) {
+  const applied = ADMIN_STATE.appliedFilters[scope] || {};
+  $(`admin-${scope}-draft`).hidden = Object.entries(readListFilters(scope))
+    .every(([key, value]) => value === (applied[key] || ""));
+}
+
 function beginAdminListRequest(list) {
   const generation = (ADMIN_STATE.listRequestGenerations[list] || 0) + 1;
   ADMIN_STATE.listRequestGenerations[list] = generation;
@@ -1158,12 +1183,12 @@ function clearSensitiveDom({ clearData = true } = {}) {
   clearInputValues($("admin-password-form"));
   clearInputValues($("admin-totp-start-form"));
   if (clearData) {
-    [
-      "admin-invite-create-form",
-      "admin-invite-filter-form",
-      "admin-user-filter-form",
-      "admin-audit-filter-form",
-    ].forEach((id) => $(id)?.reset());
+    $("admin-invite-create-form")?.reset();
+    ADMIN_STATE.appliedFilters = {};
+    LIST_FILTERS.forEach((scope) => {
+      $(`admin-${scope}-filter-form`).reset();
+      $(`admin-${scope}-draft`).hidden = true;
+    });
     clearDataViewDom();
   }
   ADMIN_STATE.pendingRawResponse = null;
@@ -1178,15 +1203,7 @@ function resetAdminState() {
   ADMIN_STATE.currentView = "overview";
   ADMIN_STATE.sidebarOpen = false;
   ADMIN_STATE.sidebarCollapsed = false;
-  ADMIN_STATE.detailFilters = {
-    mediaState: "all",
-    relationshipKind: "",
-    relationshipState: "",
-    activityEventType: "",
-    agentRecordKind: "runs",
-    agentRecordStatus: "",
-    agentRunType: "",
-  };
+  ADMIN_STATE.detailFilters = defaultDetailFilters();
   ADMIN_STATE.viewGeneration += 1;
   ADMIN_STATE.invitePage = 1;
   ADMIN_STATE.userPage = 1;
@@ -1310,6 +1327,25 @@ function paginationMeta(data, fallbackPage, fallbackLimit, itemCount) {
   const hasMoreValue = firstValue(data, ["has_more"], firstValue(nested, ["has_more"], ""));
   const hasMore = hasMoreValue === "" ? (total === null ? itemCount >= limit : page * limit < total) : Boolean(hasMoreValue);
   return { page, limit, total, hasMore };
+}
+
+async function readAdminListPage(requestState, endpoint, page, filters) {
+  // A status change can remove the only record on the last filtered page.
+  // Retry at most once, using the submitted filters, never the live form.
+  const read = async (requested) => {
+    const data = await adminApi(`${endpoint}${queryString({ page: requested, limit: ADMIN_PAGE_LIMIT, ...filters })}`);
+    const rows = extractItems(data);
+    const meta = paginationMeta(data, requested, ADMIN_PAGE_LIMIT, rows.length);
+    if (!rows.length && meta.total === 0) meta.page = 1;
+    return { data, rows, meta };
+  };
+  const result = await read(page);
+  const { rows, meta } = result;
+  if (!rows.length && meta.total > 0 && (meta.page - 1) * meta.limit >= meta.total &&
+      isCurrentAdminListRequest(requestState)) {
+    return read(Math.ceil(meta.total / meta.limit));
+  }
+  return result;
 }
 
 function renderLoading(container, text = "正在加载数据") {
@@ -1740,7 +1776,6 @@ function openInvitePolicyDialog(inviteRequired) {
     : "确认关闭邀请码限制";
   const dialog = $("admin-invite-policy-dialog");
   if (!dialog.open) dialog.showModal();
-  setTimeout(() => $("admin-invite-policy-submit").focus(), 0);
 }
 
 async function loadInvites(page = ADMIN_STATE.invitePage) {
@@ -1750,18 +1785,18 @@ async function loadInvites(page = ADMIN_STATE.invitePage) {
   renderLoading(container);
   $("admin-invite-pagination").replaceChildren();
   const requestState = beginAdminListRequest("invites");
-  const state = $("admin-invite-status").value || "all";
+  const state = ADMIN_STATE.appliedFilters.invite?.status || "all";
   const summary = $("admin-invite-summary");
   summary.textContent = "正在统计邀请码结果";
   try {
-    const data = await adminApi(
-      `${ADMIN_ENDPOINTS.invites}${queryString({ page: ADMIN_STATE.invitePage, limit: ADMIN_PAGE_LIMIT, state })}`
+    const { data, rows, meta } = await readAdminListPage(
+      requestState, ADMIN_ENDPOINTS.invites, ADMIN_STATE.invitePage, { state }
     );
     if (!isCurrentAdminListRequest(requestState)) return;
+    ADMIN_STATE.invitePage = meta.page;
     if (typeof syncInvitePolicyFromListResponse === "function") {
       syncInvitePolicyFromListResponse(data);
     }
-    const rows = extractItems(data);
     renderTable(
       container,
       [
@@ -1798,7 +1833,6 @@ async function loadInvites(page = ADMIN_STATE.invitePage) {
       rows,
       "没有符合条件的邀请码"
     );
-    const meta = paginationMeta(data, ADMIN_STATE.invitePage, ADMIN_PAGE_LIMIT, rows.length);
     const stateLabels = { all: "全部状态", active: "可使用", exhausted: "已用尽", expired: "已过期", disabled: "已禁用" };
     summary.textContent = resultSummaryText(meta, rows.length, `筛选条件：${stateLabels[state] || state}`);
     renderPagination($("admin-invite-pagination"), meta, (nextPage) => void loadInvites(nextPage));
@@ -1849,22 +1883,22 @@ function userPermissionCell(user) {
   return primaryCell(permissions.join(" · "), `共 ${permissions.length} 项附加授权`);
 }
 
-async function loadUsers(page = ADMIN_STATE.userPage) {
+async function loadUsers(page = ADMIN_STATE.userPage, returnUser = "") {
   ADMIN_STATE.userPage = Math.max(1, Number(page) || 1);
   const container = $("admin-user-table");
   renderLoading(container);
   $("admin-user-pagination").replaceChildren();
   const requestState = beginAdminListRequest("users");
-  const q = $("admin-user-query").value.trim();
-  const status = $("admin-user-status").value;
+  const { q = "", status = "" } = ADMIN_STATE.appliedFilters.user || {};
   const summary = $("admin-user-summary");
   summary.textContent = "正在统计用户结果";
   try {
-    const data = await adminApi(
-      `${ADMIN_ENDPOINTS.users}${queryString({ page: ADMIN_STATE.userPage, limit: ADMIN_PAGE_LIMIT, search: q, status })}`
+    const { rows, meta } = await readAdminListPage(
+      requestState, ADMIN_ENDPOINTS.users, ADMIN_STATE.userPage, { search: q, status }
     );
     if (!isCurrentAdminListRequest(requestState)) return;
-    const rows = extractItems(data);
+    ADMIN_STATE.userPage = meta.page;
+    let returnButton = null;
     renderTable(
       container,
       [
@@ -1896,6 +1930,7 @@ async function loadUsers(page = ADMIN_STATE.userPage) {
             button.type = "button";
             button.disabled = !row.id;
             button.setAttribute("aria-label", `查看用户 ${userDisplayName(row)} 的完整数据`);
+            if (returnUser && String(row.id) === returnUser) returnButton = button;
             button.addEventListener("click", () => void openUserDetail(row.id, row, button));
             return button;
           },
@@ -1904,11 +1939,24 @@ async function loadUsers(page = ADMIN_STATE.userPage) {
       rows,
       "没有符合条件的用户"
     );
-    const meta = paginationMeta(data, ADMIN_STATE.userPage, ADMIN_PAGE_LIMIT, rows.length);
     const statusLabel = status === "active" ? "正常用户" : status === "disabled" ? "已停用用户" : "全部状态";
     const queryLabel = q ? `，关键词“${q}”` : "";
     summary.textContent = resultSummaryText(meta, rows.length, `筛选条件：${statusLabel}${queryLabel}`);
     renderPagination($("admin-user-pagination"), meta, (nextPage) => void loadUsers(nextPage));
+    // WebKit focuses the enclosing main on a pointer click; don't displace
+    // an input or button the admin has reached while the list was loading.
+    const focus = returnUser && document.activeElement;
+    if (returnUser && !ADMIN_STATE.selectedUserId &&
+        (focus === document.body || focus === $("admin-content") || $("admin-user-detail").contains(focus))) {
+      if (returnButton) {
+        window.scrollTo({ top: ADMIN_STATE.userListScroll || 0, behavior: "instant" });
+        returnButton.focus({ preventScroll: true });
+        returnButton.scrollIntoView({ block: "nearest" });
+      } else {
+        // A status change can legitimately remove the selected row from the active filter.
+        $("admin-user-query").focus();
+      }
+    }
     markPageUpdated();
     return true;
   } catch (error) {
@@ -1919,10 +1967,44 @@ async function loadUsers(page = ADMIN_STATE.userPage) {
   }
 }
 
+// History has a panel marker only. Neither a user ID nor a sensitive sub-tab
+// is persisted. Forward can return to the same profile only while its row exists.
+const USER_DETAIL_HASH = "#/users/detail";
+
+function pushUserDetailEntry() {
+  window.history.pushState({ adminUserDetail: true }, "", USER_DETAIL_HASH);
+}
+
+function requestUserListReturn() {
+  closeCompactNavigation({ restoreFocus: false });
+  if (window.location.hash === USER_DETAIL_HASH && history.state?.adminUserDetail) {
+    history.back();
+  } else {
+    returnToUserList();
+  }
+}
+
+function returnToUserList() {
+  const refresh = ADMIN_STATE.needsRefresh;
+  const user = ADMIN_STATE.selectedUserId;
+  closeUserDetail({ restoreFocus: !refresh });
+  if (refresh) {
+    ADMIN_STATE.needsRefresh = false;
+    void loadUsers(ADMIN_STATE.userPage, user);
+  }
+}
+
 async function openUserDetail(userId, seed = null, trigger = null) {
   const requestedUserId = String(userId || "");
   if (!requestedUserId) return;
+  if (trigger?.isConnected) {
+    $("admin-user-table").querySelector("[data-detail-origin]")?.removeAttribute("data-detail-origin");
+    trigger.dataset.detailOrigin = "true";
+    if (window.location.hash !== USER_DETAIL_HASH) pushUserDetailEntry();
+  }
   ADMIN_STATE.selectedUserId = requestedUserId;
+  ADMIN_STATE.detailFilters = defaultDetailFilters();
+  ADMIN_STATE.conversationListPage = 1;
   ADMIN_STATE.selectedUser = seed;
   ADMIN_STATE.selectedUserTab = "profile";
   ADMIN_STATE.selectedConversation = null;
@@ -1947,7 +2029,11 @@ async function loadUserProfile() {
   try {
     const data = await adminApi(ADMIN_ENDPOINTS.user(requestState.userId));
     if (!isCurrentUserDetailRequest(requestState)) return;
-    ADMIN_STATE.selectedUser = data.user || data.data?.user || data.data || data;
+    const profile = data.user || data.data?.user || data.data || data;
+    if (String(profile?.id || "") !== requestState.userId) {
+      throw new AdminApiError("返回的资料与所选用户不一致，请重新加载。");
+    }
+    ADMIN_STATE.selectedUser = profile;
     renderUserDetailHeader();
     updateUserTabButtons();
     renderUserProfile();
@@ -1968,6 +2054,8 @@ function closeUserDetail({ restoreFocus = false } = {}) {
   ADMIN_STATE.selectedConversation = null;
   ADMIN_STATE.userListReturnFocus = null;
   $("admin-user-detail-content").replaceChildren();
+  $("admin-user-detail-title").textContent = "";
+  $("admin-user-detail-subtitle").textContent = "";
   $("admin-user-detail-pagination").replaceChildren();
   $("admin-user-detail").hidden = true;
   $("admin-user-list-panel").hidden = false;
@@ -2044,7 +2132,7 @@ function renderUserProfile() {
   const leftColumn = element("div", "admin-user-overview-col");
 
   const accountSection = element("section", "admin-detail-section admin-detail-card");
-  accountSection.appendChild(element("h4", "", "账号与同步"));
+  accountSection.appendChild(element("h3", "", "账号与同步"));
   const accountContent = element("div");
   renderDefinitionList(
     accountContent,
@@ -2068,8 +2156,9 @@ function renderUserProfile() {
   const mediaRemainingBytes = [mediaUsedBytes, mediaPendingBytes, mediaQuotaBytes].includes(null)
     ? null : Math.max(0, mediaQuotaBytes - mediaUsedBytes - mediaPendingBytes);
   const quotaHeader = element("div", "admin-card-title-row");
-  quotaHeader.appendChild(element("h4", "", "配额与数据保留"));
+  quotaHeader.appendChild(element("h3", "", "配额与数据保留"));
   const quotaButton = element("button", "admin-button admin-button-secondary admin-button-small", "调整媒体额度");
+  quotaButton.dataset.userFeature = "media_quota_bytes";
   quotaButton.type = "button";
   quotaButton.disabled = !ADMIN_STATE.selectedUserId;
   quotaButton.addEventListener("click", openUserMediaQuotaDialog);
@@ -2100,7 +2189,7 @@ function renderUserProfile() {
   leftColumn.appendChild(dataSection);
 
   const permissionsSection = element("section", "admin-detail-section admin-detail-card admin-permission-section");
-  permissionsSection.appendChild(element("h4", "", "功能授权"));
+  permissionsSection.appendChild(element("h3", "", "功能授权"));
   const accountActive = user.status !== "disabled" && !user.disabled_at;
 
   const onlineListEnabled = Boolean(user.match_pool_online_list_enabled);
@@ -2116,6 +2205,7 @@ function renderUserProfile() {
   );
   const featureToggle = element("label", "admin-feature-switch");
   const featureInput = document.createElement("input");
+  featureInput.dataset.userFeature = "match_pool_online_list_enabled";
   featureInput.type = "checkbox";
   featureInput.checked = onlineListEnabled;
   featureInput.disabled = !ADMIN_STATE.selectedUserId;
@@ -2170,6 +2260,7 @@ function renderUserProfile() {
   );
   const byokModelRunnerToggle = element("label", "admin-feature-switch");
   const byokModelRunnerInput = document.createElement("input");
+  byokModelRunnerInput.dataset.userFeature = "byok_model_runner_enabled";
   byokModelRunnerInput.type = "checkbox";
   byokModelRunnerInput.checked = byokModelRunnerEnabled;
   byokModelRunnerInput.disabled = !ADMIN_STATE.selectedUserId;
@@ -2204,6 +2295,7 @@ function renderUserProfile() {
   );
   const byokAccountActionsToggle = element("label", "admin-feature-switch");
   const byokAccountActionsInput = document.createElement("input");
+  byokAccountActionsInput.dataset.userFeature = "byok_account_actions_enabled";
   byokAccountActionsInput.type = "checkbox";
   byokAccountActionsInput.checked = byokAccountActionsEnabled;
   byokAccountActionsInput.disabled =
@@ -2246,6 +2338,7 @@ function renderUserProfile() {
   );
   const byokAutonomousAgentToggle = element("label", "admin-feature-switch");
   const byokAutonomousAgentInput = document.createElement("input");
+  byokAutonomousAgentInput.dataset.userFeature = "byok_autonomous_agent_enabled";
   byokAutonomousAgentInput.type = "checkbox";
   byokAutonomousAgentInput.checked = byokAutonomousAgentEnabled;
   byokAutonomousAgentInput.disabled =
@@ -2313,6 +2406,7 @@ function renderUserProfile() {
     targetStatus === "disabled" ? "admin-button admin-button-danger" : "admin-button admin-button-primary",
     targetStatus === "disabled" ? "停用该用户" : "重新启用该用户"
   );
+  statusButton.dataset.userFeature = "status";
   statusButton.type = "button";
   statusButton.addEventListener("click", () => openUserStatusDialog(targetStatus));
   actionPanel.appendChild(statusButton);
@@ -2320,6 +2414,31 @@ function renderUserProfile() {
   accountActionSection.appendChild(actionPanel);
   container.appendChild(accountActionSection);
   $("admin-user-detail-pagination").replaceChildren();
+}
+
+function captureUserAction(pending) {
+  const request = captureUserDetailRequest("profile");
+  if (!isCurrentUserDetailRequest(request) || pending?.userId !== request.userId ||
+      String(ADMIN_STATE.selectedUser?.id || "") !== request.userId) {
+    throw new AdminApiError("操作对象已更改，请重新打开用户详情");
+  }
+  return request;
+}
+
+function reflectUserAction(request, data, field, expected, closeDialog) {
+  if (!isCurrentUserDetailRequest(request)) return false;
+  ADMIN_STATE.needsRefresh = true;
+  const updated = data.user || data.data?.user || data.data || {};
+  if (String(updated.id) !== request.userId || updated[field] !== expected) {
+    const action = typeof expected === "boolean" ? "授权" : "修改";
+    throw new AdminApiError(`未确认${action}结果，请取消并刷新用户详情后核对。`);
+  }
+  closeDialog();
+  ADMIN_STATE.selectedUser = { ...ADMIN_STATE.selectedUser, ...updated };
+  renderUserDetailHeader();
+  renderUserProfile();
+  $("admin-user-detail-content").querySelector(`[data-user-feature="${field}"]`)?.focus({ preventScroll: true });
+  return true;
 }
 
 function showUserActionDialog(dialog) {
@@ -2357,7 +2476,6 @@ function openUserStatusDialog(targetStatus) {
     : "admin-button admin-button-primary";
   const dialog = $("admin-user-status-dialog");
   showUserActionDialog(dialog);
-  setTimeout(() => $("admin-user-status-submit").focus(), 0);
 }
 
 function openUserMediaQuotaDialog() {
@@ -2405,7 +2523,6 @@ function openMatchPoolOnlineListDialog(enabled) {
   $("admin-match-pool-online-list-submit").textContent = enabled ? "确认授权" : "确认撤销授权";
   const dialog = $("admin-match-pool-online-list-dialog");
   showUserActionDialog(dialog);
-  setTimeout(() => $("admin-match-pool-online-list-submit").focus(), 0);
 }
 
 const USER_FEATURES = [
@@ -2433,7 +2550,6 @@ function openUserFeatureDialog(feature, enabled) {
   $("admin-user-feature-description").textContent = enabled ? feature.enable : feature.disable;
   $("admin-user-feature-submit").textContent = `确认${verb}`;
   showUserActionDialog($("admin-user-feature-dialog"));
-  $("admin-user-feature-cancel").focus();
 }
 
 function openAdminUserLoginDialog() {
@@ -2457,7 +2573,6 @@ function openByokModelRunnerGlobalDialog(enabled) {
     : "确认关闭全局功能";
   const dialog = $("admin-byok-model-runner-global-dialog");
   if (!dialog.open) dialog.showModal();
-  setTimeout(() => $("admin-byok-model-runner-global-submit").focus(), 0);
 }
 
 function openUserByokModelRunnerDialog(enabled) {
@@ -2478,7 +2593,6 @@ function openUserByokModelRunnerDialog(enabled) {
     : "确认撤销授权";
   const dialog = $("admin-user-byok-model-runner-dialog");
   showUserActionDialog(dialog);
-  setTimeout(() => $("admin-user-byok-model-runner-submit").focus(), 0);
 }
 
 function openByokAccountActionsGlobalDialog(enabled) {
@@ -2495,7 +2609,6 @@ function openByokAccountActionsGlobalDialog(enabled) {
     : "确认关闭动作执行";
   const dialog = $("admin-byok-account-actions-global-dialog");
   if (!dialog.open) dialog.showModal();
-  setTimeout(() => $("admin-byok-account-actions-global-submit").focus(), 0);
 }
 
 function openUserByokAccountActionsDialog(enabled) {
@@ -2527,7 +2640,6 @@ function openUserByokAccountActionsDialog(enabled) {
     : "确认撤销动作执行授权";
   const dialog = $("admin-user-byok-account-actions-dialog");
   showUserActionDialog(dialog);
-  setTimeout(() => $("admin-user-byok-account-actions-submit").focus(), 0);
 }
 
 function openByokAutonomousAgentGlobalDialog(enabled) {
@@ -2544,7 +2656,6 @@ function openByokAutonomousAgentGlobalDialog(enabled) {
     : "确认关闭无人值守能力";
   const dialog = $("admin-byok-autonomous-agent-global-dialog");
   if (!dialog.open) dialog.showModal();
-  setTimeout(() => $("admin-byok-autonomous-agent-global-submit").focus(), 0);
 }
 
 function openUserByokAutonomousAgentDialog(enabled) {
@@ -2578,7 +2689,6 @@ function openUserByokAutonomousAgentDialog(enabled) {
     : "确认撤销无人值守授权";
   const dialog = $("admin-user-byok-autonomous-agent-dialog");
   showUserActionDialog(dialog);
-  setTimeout(() => $("admin-user-byok-autonomous-agent-submit").focus(), 0);
 }
 
 async function selectUserTab(tab) {
@@ -2947,6 +3057,19 @@ async function loadUserRelationships(page = 1) {
   }
 }
 
+function tableRowDetails(payload) {
+  const details = document.createElement("details");
+  const summary = element("summary", "admin-button admin-button-secondary admin-button-small", "查看详情");
+  details.appendChild(summary);
+  details.addEventListener("toggle", () => {
+    summary.textContent = details.open ? "收起详情" : "查看详情";
+    if (details.open && !details.querySelector("pre")) {
+      details.appendChild(element("pre", "admin-data-block", safeJson(payload)));
+    }
+  });
+  return details;
+}
+
 async function loadUserActivities(page = 1) {
   const requestedPage = Math.max(1, Number(page) || 1);
   ADMIN_STATE.detailPage = requestedPage;
@@ -2990,14 +3113,7 @@ async function loadUserActivities(page = 1) {
         { label: "关联用户编号", render: (row) => row.subject_upstream_uid || "未提供" },
         {
           label: "详细信息",
-          render: (row) => {
-            const details = document.createElement("details");
-            details.appendChild(element("summary", "", "查看详细信息"));
-            const pre = element("pre", "admin-data-block");
-            pre.textContent = safeJson(row.details || row.metadata || {});
-            details.appendChild(pre);
-            return details;
-          },
+          render: (row) => tableRowDetails(row.details || row.metadata || {}),
         },
       ],
       rows,
@@ -3520,24 +3636,15 @@ async function loadAudits(page = ADMIN_STATE.auditPage) {
   renderLoading(container);
   $("admin-audit-pagination").replaceChildren();
   const requestState = beginAdminListRequest("audits");
-  const form = new FormData($("admin-audit-filter-form"));
-  const action = String(form.get("action") || "").trim();
-  const targetUserId = String(form.get("target_user_id") || "").trim();
-  const actorType = String(form.get("actor_type") || "").trim();
+  const { action = "", target_user_id: targetUserId = "", actor_type: actorType = "" } = ADMIN_STATE.appliedFilters.audit || {};
   const summary = $("admin-audit-summary");
   summary.textContent = "正在统计审计结果";
   try {
-    const data = await adminApi(
-      `${ADMIN_ENDPOINTS.audits}${queryString({
-        page: ADMIN_STATE.auditPage,
-        limit: ADMIN_PAGE_LIMIT,
-        action,
-        target_user_id: targetUserId,
-        actor_type: actorType,
-      })}`
+    const { rows, meta } = await readAdminListPage(
+      requestState, ADMIN_ENDPOINTS.audits, ADMIN_STATE.auditPage, { action, target_user_id: targetUserId, actor_type: actorType }
     );
     if (!isCurrentAdminListRequest(requestState)) return;
-    const rows = extractItems(data);
+    ADMIN_STATE.auditPage = meta.page;
     renderTable(
       container,
       [
@@ -3551,25 +3658,14 @@ async function loadAudits(page = ADMIN_STATE.auditPage) {
         { label: "资源", render: (row) => primaryCell(row.resource_type || "无", row.resource_id ? `编号 ${row.resource_id}` : "") },
         {
           label: "详细信息",
-          render: (row) => {
-            const details = document.createElement("details");
-            details.appendChild(element("summary", "", "查看详细信息"));
-            const payload = row.reason
-              ? { reason: row.reason, ...(row.details || {}) }
-              : (row.details || {});
-            details.addEventListener("toggle", () => {
-              if (details.open && !details.querySelector("pre")) {
-                details.appendChild(element("pre", "admin-data-block", safeJson(payload)));
-              }
-            });
-            return details;
-          },
+          render: (row) => tableRowDetails(row.reason
+            ? { reason: row.reason, ...(row.details || {}) }
+            : (row.details || {})),
         },
       ],
       rows,
       "没有符合条件的审计日志"
     );
-    const meta = paginationMeta(data, ADMIN_STATE.auditPage, ADMIN_PAGE_LIMIT, rows.length);
     const filters = [action ? `操作 ${action}` : "", targetUserId ? `目标用户 ${targetUserId}` : "", actorType ? `操作者 ${auditActorLabel(actorType)}` : ""]
       .filter(Boolean)
       .join("，");
@@ -4020,9 +4116,12 @@ async function activateView(view, { force = false, updateHash = true, replaceHas
   ADMIN_STATE.needsRefresh = false;
   updateViewContext(nextView);
   $("admin-page-updated").textContent = "正在更新数据";
-  if (updateHash) setViewHash(nextView, { replace: replaceHash });
+  if (updateHash) setViewHash(nextView, { replace: replaceHash || window.location.hash === USER_DETAIL_HASH });
   closeCompactNavigation({ restoreFocus: false });
-  if (nextView !== "users") invalidateUserDetailRequests();
+  if (nextView !== "users") {
+    if (ADMIN_STATE.selectedUserId) closeUserDetail();
+    else invalidateUserDetailRequests();
+  }
   document.querySelectorAll(".admin-view[data-view]").forEach((section) => {
     section.hidden = section.dataset.view !== nextView;
   });
@@ -4287,11 +4386,19 @@ if (window.visualViewport) {
   fitDialogs();
 }
 
+LIST_FILTERS.forEach((scope) => {
+  const form = $(`admin-${scope}-filter-form`);
+  const update = () => updateFilterDraft(scope);
+  form.addEventListener("input", update);
+  form.addEventListener("change", update);
+});
+
 $("admin-global-search-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const query = $("admin-global-search").value.trim();
   $("admin-user-query").value = query;
   $("admin-user-status").value = "";
+  applyListFilters("user");
   ADMIN_STATE.userPage = 1;
   void activateView("users", { force: true });
 });
@@ -4318,7 +4425,9 @@ $("admin-lock-sensitive").addEventListener("click", (event) => {
 
 $("admin-navigation").addEventListener("click", (event) => {
   const button = event.target.closest("[data-admin-view]");
-  if (button) void activateView(button.dataset.adminView);
+  if (button?.dataset.adminView === "users" && ADMIN_STATE.currentView === "users" && ADMIN_STATE.selectedUserId) {
+    requestUserListReturn();
+  } else if (button) void activateView(button.dataset.adminView);
 });
 
 $("admin-invite-create-form").addEventListener("submit", (event) => {
@@ -4354,11 +4463,13 @@ $("admin-invite-create-form").addEventListener("submit", (event) => {
 
 $("admin-invite-filter-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  applyListFilters("invite");
   void loadInvites(1);
 });
 
 $("admin-invite-filter-reset").addEventListener("click", () => {
   $("admin-invite-filter-form").reset();
+  applyListFilters("invite");
   void loadInvites(1);
 });
 
@@ -4368,7 +4479,10 @@ $("admin-copy-invite").addEventListener("click", (event) => {
 });
 
 $("admin-invite-result-dialog").addEventListener("close", clearOneTimeInvite);
-$("admin-invite-result-dialog").addEventListener("cancel", () => setTimeout(clearOneTimeInvite, 0));
+$("admin-invite-result-dialog").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  clearOneTimeInvite();
+});
 
 $("admin-invite-policy-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -4411,6 +4525,7 @@ $("admin-invite-policy-dialog").addEventListener("cancel", (event) => {
 
 $("admin-user-filter-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  applyListFilters("user");
   $("admin-global-search").value = $("admin-user-query").value.trim();
   closeUserDetail();
   void loadUsers(1);
@@ -4418,19 +4533,13 @@ $("admin-user-filter-form").addEventListener("submit", (event) => {
 
 $("admin-user-filter-reset").addEventListener("click", () => {
   $("admin-user-filter-form").reset();
+  applyListFilters("user");
   $("admin-global-search").value = "";
   closeUserDetail();
   void loadUsers(1);
 });
 
-$("admin-user-detail-close").addEventListener("click", () => {
-  const refreshList = ADMIN_STATE.needsRefresh;
-  closeUserDetail({ restoreFocus: !refreshList });
-  if (refreshList) {
-    ADMIN_STATE.needsRefresh = false;
-    void loadUsers(ADMIN_STATE.userPage);
-  }
-});
+$("admin-user-detail-close").addEventListener("click", requestUserListReturn);
 
 $("admin-user-section").addEventListener("change", (event) => {
   void selectUserTab(event.currentTarget.value);
@@ -4462,23 +4571,17 @@ $("admin-user-status-form").addEventListener("submit", (event) => {
   const button = $("admin-user-status-submit");
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingUserStatus;
-    const requestState = captureUserDetailRequest("profile");
-    if (!pending?.userId || !["active", "disabled"].includes(pending.status)) {
+    const requestState = captureUserAction(pending);
+    if (!["active", "disabled"].includes(pending.status)) {
       throw new AdminApiError("用户状态操作已经失效，请重新打开用户详情");
     }
     const data = await adminApi(ADMIN_ENDPOINTS.userStatus(pending.userId), {
       method: "POST",
       body: JSON.stringify({ status: pending.status }),
     });
-    const updated = data.user || data.data?.user || data.data || {};
+    if (pending !== ADMIN_STATE.pendingUserStatus ||
+        !reflectUserAction(requestState, data, "status", pending.status, closeUserStatusDialog)) return;
     const revokedSessions = Number(data.revoked_sessions || data.data?.revoked_sessions || 0);
-    closeUserStatusDialog();
-    if (isCurrentUserDetailRequest(requestState) && requestState.userId === pending.userId) {
-      ADMIN_STATE.selectedUser = { ...(ADMIN_STATE.selectedUser || {}), ...updated };
-      renderUserDetailHeader();
-      renderUserProfile();
-    }
-    ADMIN_STATE.needsRefresh = true;
     toast(
       pending.status === "disabled"
         ? `用户已停用，已撤销 ${revokedSessions} 个本站会话`
@@ -4500,11 +4603,8 @@ $("admin-user-media-quota-form").addEventListener("submit", (event) => {
   const button = $("admin-user-media-quota-submit");
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingUserMediaQuota;
-    const requestState = captureUserDetailRequest("profile");
+    const requestState = captureUserAction(pending);
     const quotaMib = Number($("admin-user-media-quota-mib").value);
-    if (!pending?.userId) {
-      throw new AdminApiError("媒体额度操作已经失效，请重新打开用户详情");
-    }
     if (!Number.isSafeInteger(quotaMib) || quotaMib < 1) {
       throw new AdminInputError("请输入有效的整数兆字节额度", $("admin-user-media-quota-mib"));
     }
@@ -4522,14 +4622,9 @@ $("admin-user-media-quota-form").addEventListener("submit", (event) => {
       method: "POST",
       body: JSON.stringify({ quota_bytes: quotaBytes }),
     });
-    const updated = data.user || data.data?.user || data.data || {};
-    closeUserMediaQuotaDialog();
-    if (isCurrentUserDetailRequest(requestState) && requestState.userId === pending.userId) {
-      ADMIN_STATE.selectedUser = { ...(ADMIN_STATE.selectedUser || {}), ...updated };
-      renderUserProfile();
-    }
-    ADMIN_STATE.needsRefresh = true;
-    toast(`用户媒体额度已调整为 ${formatBytes(updated.media_quota_bytes || quotaBytes)}`, "success", 4200);
+    if (pending !== ADMIN_STATE.pendingUserMediaQuota ||
+        !reflectUserAction(requestState, data, "media_quota_bytes", quotaBytes, closeUserMediaQuotaDialog)) return;
+    toast(`用户媒体额度已调整为 ${formatBytes(quotaBytes)}`, "success", 4200);
   });
 });
 
@@ -4569,21 +4664,16 @@ $("admin-match-pool-online-list-form").addEventListener("submit", (event) => {
   const button = $("admin-match-pool-online-list-submit");
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingMatchPoolOnlineList;
-    const requestState = captureUserDetailRequest("profile");
-    if (!pending?.userId || typeof pending.enabled !== "boolean") {
+    const requestState = captureUserAction(pending);
+    if (typeof pending.enabled !== "boolean") {
       throw new AdminApiError("非匹配主动私信授权操作已经失效，请重新打开用户详情");
     }
     const data = await adminApi(ADMIN_ENDPOINTS.userMatchPoolOnlineList(pending.userId), {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled }),
     });
-    const updated = data.user || data.data?.user || data.data || {};
-    closeMatchPoolOnlineListDialog();
-    if (isCurrentUserDetailRequest(requestState) && requestState.userId === pending.userId) {
-      ADMIN_STATE.selectedUser = { ...(ADMIN_STATE.selectedUser || {}), ...updated };
-      renderUserProfile();
-    }
-    ADMIN_STATE.needsRefresh = true;
+    if (pending !== ADMIN_STATE.pendingMatchPoolOnlineList ||
+        !reflectUserAction(requestState, data, "match_pool_online_list_enabled", pending.enabled, closeMatchPoolOnlineListDialog)) return;
     toast(pending.enabled ? "已授权非匹配主动私信" : "已撤销非匹配主动私信授权", "success", 4200);
   });
 });
@@ -4599,27 +4689,16 @@ $("admin-user-feature-form").addEventListener("submit", (event) => {
   const button = $("admin-user-feature-submit");
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingUserFeature;
-    const requestState = captureUserDetailRequest("profile");
-    if (!pending?.userId || pending.userId !== requestState.userId ||
-        !USER_FEATURES.includes(pending.feature) || typeof pending.enabled !== "boolean") {
+    const requestState = captureUserAction(pending);
+    if (!USER_FEATURES.includes(pending.feature) || typeof pending.enabled !== "boolean") {
       throw new AdminApiError("操作对象已更改，请重新打开用户详情");
     }
     const data = await adminApi(pending.feature.endpoint(pending.userId), {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled }),
     });
-    if (pending !== ADMIN_STATE.pendingUserFeature) return;
-    const updated = data.user || data.data?.user || data.data || {};
-    if (String(updated.id) !== pending.userId || updated[pending.feature.field] !== pending.enabled) {
-      throw new AdminApiError("未确认授权结果，请取消并刷新用户详情后核对。");
-    }
-    closeUserFeatureDialog();
-    if (isCurrentUserDetailRequest(requestState) && requestState.userId === pending.userId) {
-      ADMIN_STATE.selectedUser = { ...(ADMIN_STATE.selectedUser || {}), ...updated };
-      renderUserProfile();
-      $("admin-user-detail-content").querySelector(`[data-user-feature="${pending.feature.field}"]`)?.focus({ preventScroll: true });
-    }
-    ADMIN_STATE.needsRefresh = true;
+    if (pending !== ADMIN_STATE.pendingUserFeature ||
+        !reflectUserAction(requestState, data, pending.feature.field, pending.enabled, closeUserFeatureDialog)) return;
     toast(`已${pending.enabled ? "开启" : "关闭"}${pending.feature.label}`, "success", 4200);
   });
 });
@@ -4772,22 +4851,17 @@ $("admin-user-byok-model-runner-form").addEventListener("submit", (event) => {
   const button = $("admin-user-byok-model-runner-submit");
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingUserByokModelRunner;
-    const requestState = captureUserDetailRequest("profile");
-    if (!pending?.userId || typeof pending.enabled !== "boolean") {
+    const requestState = captureUserAction(pending);
+    if (typeof pending.enabled !== "boolean") {
       throw new AdminApiError("BYOK 模型运行器授权操作已经失效，请重新打开用户详情");
     }
     const data = await adminApi(ADMIN_ENDPOINTS.userByokModelRunner(pending.userId), {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled }),
     });
-    const updated = data.user || data.data?.user || data.data || {};
+    if (pending !== ADMIN_STATE.pendingUserByokModelRunner ||
+        !reflectUserAction(requestState, data, "byok_model_runner_enabled", pending.enabled, closeUserByokModelRunnerDialog)) return;
     const cancelledRuns = Number(data.cancelled_runs || data.data?.cancelled_runs || 0);
-    closeUserByokModelRunnerDialog();
-    if (isCurrentUserDetailRequest(requestState) && requestState.userId === pending.userId) {
-      ADMIN_STATE.selectedUser = { ...(ADMIN_STATE.selectedUser || {}), ...updated };
-      renderUserProfile();
-    }
-    ADMIN_STATE.needsRefresh = true;
     toast(
       pending.enabled
         ? "已授权用户使用 BYOK 模型运行器"
@@ -4814,24 +4888,19 @@ $("admin-user-byok-account-actions-form").addEventListener("submit", (event) => 
   const button = $("admin-user-byok-account-actions-submit");
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingUserByokAccountActions;
-    const requestState = captureUserDetailRequest("profile");
-    if (!pending?.userId || typeof pending.enabled !== "boolean") {
+    const requestState = captureUserAction(pending);
+    if (typeof pending.enabled !== "boolean") {
       throw new AdminApiError("模型账号动作执行授权操作已经失效，请重新打开用户详情");
     }
     const data = await adminApi(ADMIN_ENDPOINTS.userByokAccountActions(pending.userId), {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled }),
     });
-    const updated = data.user || data.data?.user || data.data || {};
+    if (pending !== ADMIN_STATE.pendingUserByokAccountActions ||
+        !reflectUserAction(requestState, data, "byok_account_actions_enabled", pending.enabled, closeUserByokAccountActionsDialog)) return;
     const cancelledQueuedExecutions = Number(
       data.cancelled_queued_executions || data.data?.cancelled_queued_executions || 0
     );
-    closeUserByokAccountActionsDialog();
-    if (isCurrentUserDetailRequest(requestState) && requestState.userId === pending.userId) {
-      ADMIN_STATE.selectedUser = { ...(ADMIN_STATE.selectedUser || {}), ...updated };
-      renderUserProfile();
-    }
-    ADMIN_STATE.needsRefresh = true;
     toast(
       pending.enabled
         ? "已授权用户执行模型请求的社交账号动作"
@@ -4858,24 +4927,19 @@ $("admin-user-byok-autonomous-agent-form").addEventListener("submit", (event) =>
   const button = $("admin-user-byok-autonomous-agent-submit");
   void withPending(button, async () => {
     const pending = ADMIN_STATE.pendingUserByokAutonomousAgent;
-    const requestState = captureUserDetailRequest("profile");
-    if (!pending?.userId || typeof pending.enabled !== "boolean") {
+    const requestState = captureUserAction(pending);
+    if (typeof pending.enabled !== "boolean") {
       throw new AdminApiError("无人值守运营 Agent 授权操作已经失效，请重新打开用户详情");
     }
     const data = await adminApi(ADMIN_ENDPOINTS.userByokAutonomousAgent(pending.userId), {
       method: "POST",
       body: JSON.stringify({ enabled: pending.enabled }),
     });
-    const updated = data.user || data.data?.user || data.data || {};
+    if (pending !== ADMIN_STATE.pendingUserByokAutonomousAgent ||
+        !reflectUserAction(requestState, data, "byok_autonomous_agent_enabled", pending.enabled, closeUserByokAutonomousAgentDialog)) return;
     const cancelledTasks = Number(
       data.cancelled_autonomy_tasks || data.data?.cancelled_autonomy_tasks || 0
     );
-    closeUserByokAutonomousAgentDialog();
-    if (isCurrentUserDetailRequest(requestState) && requestState.userId === pending.userId) {
-      ADMIN_STATE.selectedUser = { ...(ADMIN_STATE.selectedUser || {}), ...updated };
-      renderUserProfile();
-    }
-    ADMIN_STATE.needsRefresh = true;
     toast(
       pending.enabled
         ? "已授权用户使用无人值守运营 Agent"
@@ -4901,11 +4965,13 @@ populateAuditActionOptions();
 
 $("admin-audit-filter-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  applyListFilters("audit");
   void loadAudits(1);
 });
 
 $("admin-audit-filter-reset").addEventListener("click", () => {
   $("admin-audit-filter-form").reset();
+  applyListFilters("audit");
   void loadAudits(1);
 });
 
@@ -5056,7 +5122,15 @@ $("admin-media-dialog").addEventListener("cancel", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (!ADMIN_STATE.sidebarOpen) return;
+  if (!ADMIN_STATE.sidebarOpen) {
+    if (event.key === "Escape" && !event.repeat && !event.isComposing && !event.defaultPrevented &&
+        ADMIN_STATE.currentView === "users" && ADMIN_STATE.selectedUserId &&
+        !document.querySelector("dialog[open]") && !event.target.closest?.("input,select,textarea,[contenteditable]")) {
+      event.preventDefault();
+      requestUserListReturn();
+    }
+    return;
+  }
   if (event.key === "Escape") {
     event.preventDefault();
     closeCompactNavigation();
@@ -5087,7 +5161,36 @@ if (typeof ADMIN_COMPACT_NAV_QUERY.addEventListener === "function") {
 }
 
 window.addEventListener("hashchange", () => {
-  if (ADMIN_STATE.authenticated) void activateView(viewFromHash(), { updateHash: false });
+  if (!ADMIN_STATE.authenticated) return;
+  const view = viewFromHash();
+  // On in-app history changes, close only the top layer. A confirmation
+  // must never float over a different section, even on a slow write.
+  const current = ADMIN_STATE.currentView;
+  const detail = current === "users" && ADMIN_STATE.selectedUserId;
+  const dialog = document.querySelector("dialog[open]");
+  if ((dialog || ADMIN_STATE.sidebarOpen) && location.hash !== (detail ? USER_DETAIL_HASH : `#/${current}`)) {
+    if (detail) pushUserDetailEntry();
+    else setViewHash(current);
+    if (dialog) dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
+    else closeCompactNavigation();
+    return;
+  }
+  if (view === "users" && current === "users") {
+    if (detail && location.hash !== USER_DETAIL_HASH) {
+      returnToUserList();
+      return;
+    }
+    if (location.hash === USER_DETAIL_HASH && !ADMIN_STATE.selectedUserId) {
+      const origin = $("admin-user-table").querySelector("button[data-detail-origin]");
+      if (history.state?.adminUserDetail && origin && !ADMIN_STATE.pageHidden && !document.querySelector("dialog[open]")) {
+        origin.click();
+      } else {
+        setViewHash("users", { replace: true });
+      }
+      return;
+    }
+  }
+  void activateView(view, { updateHash: false });
 });
 
 document.addEventListener("visibilitychange", () => {

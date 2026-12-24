@@ -11,7 +11,7 @@
   <title>XBLY 管理工作台</title>
   <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/theme.css?v=be0bce2af26656a4" />
-  <link rel="stylesheet" href="/static/admin.css?v=1175d5ef089cadfa" />
+  <link rel="stylesheet" href="/static/admin.css?v=e809e263f8b86e91" />
 </head>
 <body>
   <a class="admin-skip-link" href="#admin-content">跳到主要内容</a>
@@ -50,7 +50,7 @@
       </div>
       <form id="admin-global-search-form" class="admin-global-search" role="search" method="get" action="/admin">
         <label class="admin-visually-hidden" for="admin-global-search">全局搜索用户</label>
-        <input id="admin-global-search" name="search" type="search" maxlength="160" enterkeyhint="search" placeholder="搜用户昵称、UID 或编号" />
+        <input id="admin-global-search" name="search" type="search" maxlength="160" enterkeyhint="search" placeholder="昵称、UID 或编号" />
         <button class="admin-button admin-button-primary" type="submit">搜索</button>
       </form>
       <div class="admin-topbar-session">
@@ -187,6 +187,7 @@
               <div class="admin-list-heading-copy">
                 <h3 id="admin-invite-list-title">邀请码列表</h3>
                 <p id="admin-invite-summary" class="admin-result-summary" aria-live="polite">加载中</p>
+                <span id="admin-invite-draft" class="admin-filter-draft" role="status" hidden>筛选未应用</span>
               </div>
               <form id="admin-invite-filter-form" class="admin-filter-form" method="post" action="/admin">
                 <label class="admin-visually-hidden" for="admin-invite-status">状态</label>
@@ -201,7 +202,7 @@
                 <button id="admin-invite-filter-reset" class="admin-button admin-button-quiet" type="button">重置</button>
               </form>
             </div>
-            <div id="admin-invite-table" class="admin-table-region" aria-live="polite"></div>
+            <div id="admin-invite-table" class="admin-table-region" role="region" aria-labelledby="admin-invite-list-title admin-invite-summary"></div>
             <div id="admin-invite-pagination" class="admin-pagination"></div>
           </section>
         </section>
@@ -218,6 +219,7 @@
               <div class="admin-list-heading-copy">
                 <h3 id="admin-user-list-title">用户列表</h3>
                 <p id="admin-user-summary" class="admin-result-summary" aria-live="polite">加载中</p>
+                <span id="admin-user-draft" class="admin-filter-draft" role="status" hidden>筛选未应用</span>
               </div>
               <form id="admin-user-filter-form" class="admin-filter-form" role="search" method="post" action="/admin">
                 <div class="admin-field admin-field-compact">
@@ -236,14 +238,14 @@
                 <button id="admin-user-filter-reset" class="admin-button admin-button-quiet" type="button">重置</button>
               </form>
             </div>
-            <div id="admin-user-table" class="admin-table-region" aria-live="polite"></div>
+            <div id="admin-user-table" class="admin-table-region" role="region" aria-labelledby="admin-user-list-title admin-user-summary"></div>
             <div id="admin-user-pagination" class="admin-pagination"></div>
           </section>
 
           <section id="admin-user-detail" class="admin-user-detail" aria-labelledby="admin-user-detail-title" hidden>
             <header class="admin-detail-header">
               <div>
-                <h3 id="admin-user-detail-title">用户数据</h3>
+                <h2 id="admin-user-detail-title">用户数据</h2>
                 <p id="admin-user-detail-subtitle"></p>
               </div>
               <button id="admin-user-detail-close" class="admin-button admin-button-secondary" type="button">返回用户列表</button>
@@ -265,7 +267,7 @@
               <button id="admin-user-tab-raw" type="button" role="tab" aria-controls="admin-user-detail-content" aria-selected="false" data-user-tab="raw">原始响应</button>
               <button id="admin-user-tab-credentials" type="button" role="tab" aria-controls="admin-user-detail-content" aria-selected="false" data-user-tab="credentials">登录凭据</button>
             </nav>
-            <div id="admin-user-detail-content" class="admin-panel admin-detail-content" role="tabpanel" aria-labelledby="admin-user-tab-profile" aria-live="polite" tabindex="0"></div>
+            <div id="admin-user-detail-content" class="admin-panel admin-detail-content" role="tabpanel" aria-labelledby="admin-user-tab-profile" tabindex="0"></div>
             <div id="admin-user-detail-pagination" class="admin-pagination"></div>
           </section>
         </section>
@@ -280,8 +282,9 @@
           <section class="admin-panel">
             <div class="admin-panel-heading">
               <div class="admin-list-heading-copy">
-                <h3>操作记录</h3>
+                <h3 id="admin-audit-list-title">操作记录</h3>
                 <p id="admin-audit-summary" class="admin-result-summary" aria-live="polite">加载中</p>
+                <span id="admin-audit-draft" class="admin-filter-draft" role="status" hidden>筛选未应用</span>
               </div>
               <form id="admin-audit-filter-form" class="admin-filter-form admin-filter-form-audit" method="post" action="/admin">
                 <div class="admin-field admin-field-compact">
@@ -306,7 +309,7 @@
                 <button id="admin-audit-filter-reset" class="admin-button admin-button-quiet" type="button">重置</button>
               </form>
             </div>
-            <div id="admin-audit-table" class="admin-table-region" aria-live="polite"></div>
+            <div id="admin-audit-table" class="admin-table-region" role="region" aria-labelledby="admin-audit-list-title admin-audit-summary"></div>
             <div id="admin-audit-pagination" class="admin-pagination"></div>
           </section>
         </section>
@@ -410,7 +413,8 @@
                   </div>
                   <div class="admin-field">
                     <label for="admin-new-password">新密码</label>
-                    <input id="admin-new-password" name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" placeholder="至少 12 位，不满 20 位需含 3 类字符" required />
+                    <input id="admin-new-password" name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" aria-describedby="admin-password-requirement" required />
+                    <p id="admin-password-requirement" class="admin-field-note">至少 12 位，不满 20 位需含 3 类字符。</p>
                   </div>
                   <div class="admin-field">
                     <label for="admin-new-password-confirm">确认新密码</label>
@@ -459,8 +463,8 @@
       </div>
       <p id="admin-unlock-message" class="admin-form-message" role="alert"></p>
       <div class="admin-dialog-actions">
-        <button id="admin-unlock-submit" class="admin-button admin-button-primary" type="submit">验证并解锁</button>
         <button id="admin-unlock-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
+        <button id="admin-unlock-submit" class="admin-button admin-button-primary" type="submit">验证并解锁</button>
       </div>
     </form>
   </dialog>
@@ -498,8 +502,8 @@
         <p id="admin-byok-model-runner-global-description"></p>
       </header>
       <div class="admin-dialog-actions">
+        <button id="admin-byok-model-runner-global-cancel" class="admin-button admin-button-secondary" type="button" autofocus>取消</button>
         <button id="admin-byok-model-runner-global-submit" class="admin-button admin-button-primary" type="submit">确认修改全局开关</button>
-        <button id="admin-byok-model-runner-global-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>
@@ -511,8 +515,8 @@
         <p id="admin-byok-account-actions-global-description"></p>
       </header>
       <div class="admin-dialog-actions">
+        <button id="admin-byok-account-actions-global-cancel" class="admin-button admin-button-secondary" type="button" autofocus>取消</button>
         <button id="admin-byok-account-actions-global-submit" class="admin-button admin-button-primary" type="submit">确认修改全局开关</button>
-        <button id="admin-byok-account-actions-global-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>
@@ -524,8 +528,8 @@
         <p id="admin-byok-autonomous-agent-global-description"></p>
       </header>
       <div class="admin-dialog-actions">
+        <button id="admin-byok-autonomous-agent-global-cancel" class="admin-button admin-button-secondary" type="button" autofocus>取消</button>
         <button id="admin-byok-autonomous-agent-global-submit" class="admin-button admin-button-primary" type="submit">确认修改全局开关</button>
-        <button id="admin-byok-autonomous-agent-global-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>
@@ -537,8 +541,8 @@
         <p id="admin-user-status-description"></p>
       </header>
       <div class="admin-dialog-actions">
+        <button id="admin-user-status-cancel" class="admin-button admin-button-secondary" type="button" autofocus>取消</button>
         <button id="admin-user-status-submit" class="admin-button admin-button-danger" type="submit">确认修改状态</button>
-        <button id="admin-user-status-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>
@@ -554,8 +558,8 @@
         <input id="admin-user-media-quota-mib" name="quota_mib" type="number" inputmode="numeric" min="1" step="1" required>
       </div>
       <div class="admin-dialog-actions">
-        <button id="admin-user-media-quota-submit" class="admin-button admin-button-primary" type="submit">确认调整额度</button>
         <button id="admin-user-media-quota-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
+        <button id="admin-user-media-quota-submit" class="admin-button admin-button-primary" type="submit">确认调整额度</button>
       </div>
     </form>
   </dialog>
@@ -571,8 +575,8 @@
         <input id="admin-user-login-phone" name="phone" type="tel" inputmode="tel" autocomplete="off" minlength="6" maxlength="32" required>
       </div>
       <div class="admin-dialog-actions">
-        <button id="admin-user-login-submit" class="admin-button admin-button-primary" type="submit">登录并进入用户端</button>
         <button id="admin-user-login-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
+        <button id="admin-user-login-submit" class="admin-button admin-button-primary" type="submit">登录并进入用户端</button>
       </div>
     </form>
   </dialog>
@@ -584,8 +588,8 @@
         <p id="admin-match-pool-online-list-description"></p>
       </header>
       <div class="admin-dialog-actions">
+        <button id="admin-match-pool-online-list-cancel" class="admin-button admin-button-secondary" type="button" autofocus>取消</button>
         <button id="admin-match-pool-online-list-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
-        <button id="admin-match-pool-online-list-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>
@@ -597,8 +601,8 @@
         <p id="admin-user-feature-description"></p>
       </header>
       <div class="admin-dialog-actions">
+        <button id="admin-user-feature-cancel" class="admin-button admin-button-secondary" type="button" autofocus>取消</button>
         <button id="admin-user-feature-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
-        <button id="admin-user-feature-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>
@@ -610,8 +614,8 @@
         <p id="admin-user-byok-model-runner-description"></p>
       </header>
       <div class="admin-dialog-actions">
+        <button id="admin-user-byok-model-runner-cancel" class="admin-button admin-button-secondary" type="button" autofocus>取消</button>
         <button id="admin-user-byok-model-runner-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
-        <button id="admin-user-byok-model-runner-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>
@@ -623,8 +627,8 @@
         <p id="admin-user-byok-account-actions-description"></p>
       </header>
       <div class="admin-dialog-actions">
+        <button id="admin-user-byok-account-actions-cancel" class="admin-button admin-button-secondary" type="button" autofocus>取消</button>
         <button id="admin-user-byok-account-actions-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
-        <button id="admin-user-byok-account-actions-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>
@@ -636,8 +640,8 @@
         <p id="admin-user-byok-autonomous-agent-description"></p>
       </header>
       <div class="admin-dialog-actions">
+        <button id="admin-user-byok-autonomous-agent-cancel" class="admin-button admin-button-secondary" type="button" autofocus>取消</button>
         <button id="admin-user-byok-autonomous-agent-submit" class="admin-button admin-button-primary" type="submit">确认修改授权</button>
-        <button id="admin-user-byok-autonomous-agent-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>
@@ -649,12 +653,12 @@
         <p id="admin-invite-policy-dialog-description"></p>
       </header>
       <div class="admin-dialog-actions">
+        <button id="admin-invite-policy-cancel" class="admin-button admin-button-secondary" type="button" autofocus>取消</button>
         <button id="admin-invite-policy-submit" class="admin-button admin-button-primary" type="submit">确认修改准入策略</button>
-        <button id="admin-invite-policy-cancel" class="admin-button admin-button-secondary" type="button">取消</button>
       </div>
     </form>
   </dialog>
 
-  <script src="/static/admin.js?v=483566ece27f793b"></script>
+  <script src="/static/admin.js?v=524c906ac6381cf9"></script>
 </body>
 </html>

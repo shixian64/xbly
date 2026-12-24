@@ -2214,17 +2214,53 @@ function reportAsyncError(error, timeout = 3600) {
   toast(error.message || String(error), "error", timeout);
 }
 
+function clearLoginFieldError() {
+  const error = $("login-field-error");
+  if (!error) return;
+  const input = $(error.dataset.field);
+  input?.removeAttribute("aria-invalid");
+  input?.removeAttribute("aria-describedby");
+  error.remove();
+}
+
+function loginFieldError(id, message) {
+  clearLoginFieldError();
+  const input = $(id);
+  const error = document.createElement("p");
+  error.id = "login-field-error";
+  error.dataset.field = id;
+  error.textContent = message;
+  error.setAttribute("role", "alert");
+  input.closest(".field").append(error);
+  input.setAttribute("aria-invalid", "true");
+  input.setAttribute("aria-describedby", error.id);
+  input.readOnly = false;
+  input.focus();
+}
+
 function withLoginPending(button, task) {
   const form = $("login-form");
   if (!form || form.dataset.pending === "true") return Promise.resolve();
   form.dataset.pending = "true";
   form.setAttribute("aria-busy", "true");
-  const buttons = [$("login-submit"), $("login-back")].filter(Boolean);
+  // Keep the identity and method together while security and login requests are in flight.
+  const buttons = form.querySelectorAll("[data-mode], #login-submit, #login-back, #send-sms");
+  const fields = form.querySelectorAll("#phone, #password, #sms-code, #invite-code");
+  fields.forEach((field) => { field.readOnly = true; });
   buttons.forEach((item) => {
     if (item !== button) item.disabled = true;
   });
-  return withPending(button, task).finally(() => {
+  if ($("session-recovery-retry").classList.contains("hide")) $("login-message").textContent = "";
+  return withPending(button, async () => {
+    try {
+      return await task();
+    } catch (error) {
+      if (error?.name === "AbortError" || error instanceof AuthExpiredError || S.authenticated) throw error;
+      $("login-message").textContent = error?.message || "请求失败，请重试";
+    }
+  }).finally(() => {
     form.dataset.pending = "false";
+    fields.forEach((field) => { field.readOnly = false; });
     form.removeAttribute("aria-busy");
     buttons.forEach((item) => {
       if (item.dataset.pending !== "true") {
@@ -2235,6 +2271,8 @@ function withLoginPending(button, task) {
 }
 
 function resetLoginInputs() {
+  clearLoginFieldError();
+  loginSecurityFlight = null;
   clearInterval(S.smsTimer);
   S.smsTimer = null;
   ["phone", "password", "sms-code", "invite-code"].forEach((id) => {
@@ -2279,13 +2317,21 @@ function loadTurnstileScript() {
   S.turnstileScriptPromise = new Promise((resolve, reject) => {
     const existing = document.getElementById("cf-turnstile-script");
     const script = existing || document.createElement("script");
-    const onLoad = () => {
-      if (window.turnstile?.render) resolve(window.turnstile);
-      else reject(new Error("安全验证组件加载失败"));
+    const finish = () => {
+      clearTimeout(timer);
+      script.removeEventListener("load", finish);
+      script.removeEventListener("error", finish);
+      if (window.turnstile?.render) {
+        resolve(window.turnstile);
+      } else {
+        // A failed script won't emit another load event on a manual retry.
+        script.remove();
+        reject(new Error("安全验证加载失败，请重试"));
+      }
     };
-    const onError = () => reject(new Error("安全验证组件加载失败"));
-    script.addEventListener("load", onLoad, { once: true });
-    script.addEventListener("error", onError, { once: true });
+    const timer = setTimeout(finish, 12000);
+    script.addEventListener("load", finish);
+    script.addEventListener("error", finish);
     if (!existing) {
       script.id = "cf-turnstile-script";
       script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
@@ -2300,17 +2346,41 @@ function loadTurnstileScript() {
   return S.turnstileScriptPromise;
 }
 
-async function refreshLoginSecurity(phone) {
+// A tap on Submit also blurs the phone field. Share only an in-flight check,
+// never a completed decision, and ignore results after the number changes.
+let loginSecurityFlight = null;
+function refreshLoginSecurity(phone) {
   const normalizedPhone = String(phone || "").trim();
+  if (loginSecurityFlight?.phone === normalizedPhone) return loginSecurityFlight.promise;
+  const flight = { phone: normalizedPhone };
+  loginSecurityFlight = flight;
+  flight.promise = checkLoginSecurity(flight).finally(() => {
+    if (loginSecurityFlight === flight) loginSecurityFlight = null;
+  });
+  return flight.promise;
+}
+
+async function checkLoginSecurity(flight) {
+  const normalizedPhone = flight.phone;
+  const requireCurrentPhone = () => {
+    if (flight !== loginSecurityFlight || normalizedPhone !== $("phone").value.trim() || S.loginStage !== "credentials") {
+      throw new DOMException("Login details changed", "AbortError");
+    }
+  };
   if (!/^\d{6,18}$/.test(normalizedPhone)) {
     resetTurnstileChallenge({ hide: true });
     return { required: false, token: "" };
   }
-  const { data } = await api(`/api/auth/security?phone=${encodeURIComponent(normalizedPhone)}`, {
+  const response = await api(`/api/auth/security?phone=${encodeURIComponent(normalizedPhone)}`, {
     authOptional: true,
     timeout: 6000,
   });
-  const required = Boolean(data?.ok && data?.enabled && data?.required && data?.site_key);
+  requireCurrentPhone();
+  const { data } = requireApiSuccess(response, "安全验证暂时不可用，请稍后重试");
+  if (data.ok !== true || (data.required && (!data.enabled || !data.site_key))) {
+    throw new Error("安全验证暂时不可用，请稍后重试");
+  }
+  const required = Boolean(data.required);
   S.turnstileRequired = required;
   const field = $("turnstile-field");
   if (!required) {
@@ -2318,9 +2388,10 @@ async function refreshLoginSecurity(phone) {
     return { required: false, token: "" };
   }
 
-  if (field) field.classList.remove("hide");
   const siteKey = String(data.site_key || "");
   const turnstile = await loadTurnstileScript();
+  requireCurrentPhone();
+  if (field) field.classList.remove("hide");
   const container = $("turnstile-widget");
   if (!container) throw new Error("安全验证区域不可用");
   if (S.turnstileWidgetId == null || S.turnstileSiteKey !== siteKey) {
@@ -3207,6 +3278,8 @@ function newAgentIdempotencyKey() {
 function setLoginMode(mode) {
   const next = mode === "sms" ? "sms" : "password";
   if (S.loginMode !== next) {
+    clearLoginFieldError();
+    if ($("session-recovery-retry").classList.contains("hide")) $("login-message").textContent = "";
     $("password").value = "";
     $("sms-code").value = "";
   }
@@ -3222,6 +3295,7 @@ function setLoginMode(mode) {
 }
 
 function setLoginStage(stage) {
+  clearLoginFieldError();
   const inviteStage = stage === "invite";
   S.loginStage = inviteStage ? "invite" : "credentials";
   $("login-credentials-step").classList.toggle("hide", inviteStage);
@@ -3229,12 +3303,8 @@ function setLoginStage(stage) {
   $("login-form").classList.toggle("invite-step", inviteStage);
   $("login-back").classList.toggle("hide", !inviteStage);
   $("login-submit").textContent = inviteStage ? "验证并进入" : "登录";
-  $("login-eyebrow").textContent = inviteStage ? "最后一步" : "XBLY";
-  $("login-title").textContent = inviteStage ? "输入邀请码" : "欢迎回来";
-  $("login-subtitle").textContent = inviteStage
-    ? "账号验证已完成，通过邀请验证后即可进入。"
-    : "";
-  $("login-subtitle").hidden = !inviteStage;
+  $("login-eyebrow").textContent = inviteStage ? "账号已验证" : "XBLY";
+  $("login-title").textContent = inviteStage ? "首次登录" : "欢迎回来";
   if (inviteStage) {
     $("invite-code").value = "";
     resetTurnstileChallenge({ hide: true });
@@ -5479,7 +5549,18 @@ function syncMessageReadAction() {
   }
 }
 
+function syncScreenHeading() {
+  const heading = $("screen-heading");
+  if (!heading || !S.authenticated) return;
+  // Describe the route inside the page; keep the browser title private and unread-only.
+  const route = S.route === "match" ? "匹配" : navItems().find((item) => item.id === S.route)?.name;
+  const section = S.route === "social" && RELATIONSHIP_SECTIONS.find(([id]) => id === S.socialTab)?.[1];
+  const title = section ? `${section} · ${route}` : route || "消息";
+  if (heading.textContent !== title) heading.textContent = title;
+}
+
 function syncNav() {
+  syncScreenHeading();
   document.querySelectorAll("#primary-nav [data-route], #secondary-nav [data-route], #bottom-nav [data-route]").forEach((button) => {
     const route = button.dataset.route;
     const current = route === S.route || (S.route === "match" && route === "nearby");
@@ -6173,25 +6254,34 @@ function relationshipCount(value) {
 function meStatText(key) {
   const value = relationshipCount(S.meStats?.[key]);
   if (value == null) return "—";
-  return key === "visitors" && S.meStats.visitorsExact === false ? `${value}+` : String(value);
+  return S.meStats[`${key}Exact`] === false ? `${value}+` : String(value);
 }
 
-function rememberVisitorCount(count, exact, head = S.meStats?.visitorHead) {
+function relationshipStat(type) {
+  if (type === "seen_me") return "visitors";
+  return type === "follows" || type === "fans" ? type : null;
+}
+
+function rememberRelationshipCount(key, count, exact, head = S.meStats?.[`${key}Head`]) {
   const previous = S.meStats;
-  const changed = head && previous?.visitorHead && head !== previous.visitorHead;
-  if (S.route === "me" && (changed || (exact && count !== previous?.visitors))) {
-    clearViewCachePrefix("social:visitors:seen_me");
+  const previousHead = previous?.[`${key}Head`];
+  const changed = head && previousHead && head !== previousHead;
+  if (S.route === "me" && (changed || (exact && count !== previous?.[key]))) {
+    clearViewCachePrefix(key === "visitors" ? "social:visitors:seen_me" : `social:${key}`);
   }
-  // Opening just the first page must not replace a larger known total.
-  if (!changed && !exact && count <= previous?.visitors &&
-      (!previous.visitorsExact || recentVisitorTotal() != null)) return;
+  // A partial page cannot supersede a larger, still valid count.
+  if (!changed && !exact && count <= previous?.[key] &&
+      (!previous[`${key}Exact`] || recentRelationshipTotal(key) != null)) return;
   if (!exact) S.meStatsAt = 0;
-  S.meStats = { ...previous, visitors: count, visitorsExact: exact, visitorsAt: Date.now(), visitorHead: head };
+  S.meStats = {
+    ...previous, [key]: count, [`${key}Exact`]: exact,
+    [`${key}At`]: Date.now(), [`${key}Head`]: head,
+  };
 }
 
-function recentVisitorTotal() {
-  return S.meStats?.visitorsExact && Date.now() - S.meStats.visitorsAt < ME_STATS_TTL_MS
-    ? S.meStats.visitors : null;
+function recentRelationshipTotal(key) {
+  return key && S.meStats?.[`${key}Exact`] && Date.now() - S.meStats[`${key}At`] < ME_STATS_TTL_MS
+    ? S.meStats[key] : null;
 }
 
 function updateMeStatsDom() {
@@ -6202,46 +6292,62 @@ function updateMeStatsDom() {
   });
 }
 
-async function hydrateVisitorCount(endpoint, signal) {
+// Followers are paged by an opaque decimal subid, which may be wider
+// than a JavaScript number. Visitors instead use increasing page numbers.
+function nextRelationshipPage(visitors, current, value) {
+  const cursor = String(value ?? "");
+  if (!/^[0-9]{1,32}$/.test(cursor) || cursor === "0" || cursor === String(current)) return null;
+  if (visitors && (relationshipCount(cursor) ?? 0) <= Number(current)) return null;
+  return cursor;
+}
+
+function waitForRelationshipBatch(signal, delay) {
+  return new Promise((resolve) => {
+    const resume = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", resume);
+      document.removeEventListener("visibilitychange", resume);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (document.hidden) document.addEventListener("visibilitychange", resume);
+      else resume();
+    }, delay);
+    signal.addEventListener("abort", resume, { once: true });
+  });
+}
+
+async function hydrateRelationshipCount(key, endpoint, signal, waitNext) {
   const seen = new Set();
-  let page = 0;
+  const visited = new Set();
+  const visitors = key === "visitors";
+  let page = "0";
   let head = "";
   while (!signal.aborted && S.route === "me") {
-    const { data } = requireApiSuccess(await api(`${endpoint}&page=${page}&summary=1`, { signal, timeout: 6000 }));
+    visited.add(page);
+    const url = visitors ? `${endpoint}&page=${page}&summary=1` : `${endpoint}&page=${page}`;
+    const { data } = requireApiSuccess(await api(url, { signal, timeout: 6000 }));
     if (signal.aborted || S.route !== "me") return;
     const total = relationshipCount(data.total);
     const count = relationshipCount(data.count);
-    if (!page) head = data.head_key || "";
-    if (total != null || (!page && !data.has_more && count != null)) {
-      rememberVisitorCount(total ?? count, total != null || data.count_exact !== false, head);
+    if (page === "0") head = data.head_key || "";
+    if (total != null || (page === "0" && !data.has_more && count != null)) {
+      rememberRelationshipCount(key, total ?? count, total != null || data.count_exact !== false, head);
       updateMeStatsDom();
       return;
     }
-    const keys = data.visitor_keys;
-    if (!Array.isArray(keys) || keys.length !== count) throw new Error("访客统计暂时不可用");
+    const keys = visitors ? data.visitor_keys : data.member_keys;
+    if (!Array.isArray(keys) || keys.length !== count) throw new Error("关系统计暂时不可用");
     const before = seen.size;
-    keys.forEach((key) => seen.add(key));
+    keys.forEach((item) => seen.add(item));
     const stalled = count > 0 && seen.size === before;
-    rememberVisitorCount(seen.size, !data.has_more && !stalled && data.count_exact !== false, head);
+    rememberRelationshipCount(key, seen.size, !data.has_more && !stalled && data.count_exact !== false, head);
     updateMeStatsDom();
     if (!data.has_more || stalled) return;
-    const next = relationshipCount(data.next_page);
-    if (!count || next == null || next <= page) throw new Error("访客统计暂时不可用");
+    const next = nextRelationshipPage(visitors, page, data.next_page);
+    if (!count || !next || visited.has(next)) throw new Error("关系统计暂时不可用");
     page = next;
-    // Leave room in the shared request budget for chat and normal navigation.
-    await new Promise((resolve) => {
-      const resume = () => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", resume);
-        document.removeEventListener("visibilitychange", resume);
-        resolve();
-      };
-      const timer = setTimeout(() => {
-        if (document.hidden) document.addEventListener("visibilitychange", resume);
-        else resume();
-      }, 2000);
-      signal.addEventListener("abort", resume, { once: true });
-    });
+    await waitNext();
   }
 }
 
@@ -6260,10 +6366,17 @@ async function hydrateMeStats(signal, { force = false } = {}) {
   const missing = force ? notice?.dataset.missing?.split(",") : null;
   if (notice) notice.hidden = true;
   const keys = Object.keys(endpoints).filter((key) => !missing?.length || missing.includes(key));
+  // All long summaries share a single pace so chat retains its request budget.
+  let nextBatch = 0;
+  const waitNext = () => {
+    const now = Date.now();
+    nextBatch = Math.max(now, nextBatch) + 2000;
+    return waitForRelationshipBatch(signal, nextBatch - now);
+  };
   const task = Promise.allSettled(keys.map(async (key) => {
-    if (key === "visitors") {
-      if (!force && recentVisitorTotal() != null) return;
-      return hydrateVisitorCount(endpoints.visitors, signal);
+    if (key !== "friends") {
+      if (!force && recentRelationshipTotal(key) != null) return;
+      return hydrateRelationshipCount(key, endpoints[key], signal, waitNext);
     }
     const { data } = requireApiSuccess(await api(endpoints[key], { signal, timeout: 6000 }));
     if (signal.aborted || S.route !== "me") return;
@@ -6274,7 +6387,8 @@ async function hydrateMeStats(signal, { force = false } = {}) {
   })).then((results) => {
     if (signal.aborted || S.route !== "me") return;
     const failed = keys.filter((_, index) => results[index].status === "rejected");
-    S.meStatsAt = failed.length || S.meStats?.visitorsExact === false ? 0 : Date.now();
+    const partial = Object.keys(endpoints).some((key) => S.meStats?.[`${key}Exact`] === false);
+    S.meStatsAt = failed.length || partial ? 0 : Date.now();
     const retry = $("me-stats-retry");
     if (retry) {
       retry.hidden = !failed.length;
@@ -6350,7 +6464,11 @@ async function activateRoute(id, { force = false } = {}) {
     return;
   }
   if (target !== "msg" && S.messageSearchOpen) closeMessageSearch();
-  if (target !== "msg" && S.route === "msg") resetVoiceComposer();
+  if (target !== "msg" && S.route === "msg") {
+    resetVoiceComposer();
+    clearConversationBatchDeleteConfirmation();
+    root().querySelectorAll(".conversation-item.is-delete-revealed").forEach((row) => setConversationDeleteRevealed(row, false));
+  }
   if (S.route === "wallet") clearWithdrawalDetails();
   if (target !== "nearby") S.nearbyController?.abort();
   if (target === "social") {
@@ -8615,9 +8733,9 @@ async function setShowAllConversations(
 ) {
   const next = Boolean(enabled);
   if (next === S.showAllConversations) return;
+  const sessionGeneration = S.sessionGeneration;
   if (persistRemote) {
     const account = messageSyncAccountId();
-    const sessionGeneration = S.sessionGeneration;
     if (!S.authenticated || !account) throw new Error("登录状态已失效，请重新登录");
     const { status, data } = await api("/api/preferences/conversations", {
       method: "PUT",
@@ -8662,12 +8780,12 @@ async function setShowAllConversations(
     S.conversationArchivePromise,
   ].filter(Boolean);
   if (pendingRequests.length) await Promise.allSettled(pendingRequests);
-  if (S.showAllConversations !== next) return;
+  if (sessionGeneration !== S.sessionGeneration || S.showAllConversations !== next) return;
   await Promise.allSettled([
     refreshConversationSummary({ force: true }),
     loadArchivedConversationSummary({ force: true }),
   ]);
-  if (S.showAllConversations !== next) return;
+  if (sessionGeneration !== S.sessionGeneration || S.showAllConversations !== next) return;
   const checkbox = document.querySelector('input[data-setting="show-all-conversations"]');
   if (checkbox) checkbox.checked = S.showAllConversations;
   if (notify) toast(next ? "已显示全部会话" : "已隐藏一周前未联系的会话");
@@ -9057,11 +9175,9 @@ function syncFriendApplicationCount(count, hasMore = false) {
 const FRIEND_COUNT_REQUESTS = new WeakMap();
 
 function hydrateSocialPanel(signal) {
-  if (S.socialTab === "visitors") {
-    // DOM snapshots keep input values, serialized snapshots do not.
-    const filter = root().querySelector("[data-visitor-type] [data-social-filter]");
-    if (filter) scheduleFriendFilter(filter);
-  }
+  // DOM snapshots keep input values, serialized snapshots do not.
+  const filter = root().querySelector("#social-tab-panel :is(#friend-filter, [data-social-filter])");
+  if (filter) scheduleFriendFilter(filter);
   if (S.socialTab !== "apply") {
     void hydrateFriendApplicationCount(signal);
     return;
@@ -9446,6 +9562,9 @@ function observeMomentCards(container = root()) {
 function clearRelationshipCache(tabs = SOCIAL_TABS) {
   S.meStatsAt = 0;
   const selected = new Set(Array.isArray(tabs) ? tabs : [tabs]);
+  for (const key of ["follows", "fans"]) {
+    if (selected.has(key) && S.meStats) S.meStats[`${key}At`] = 0;
+  }
   if (selected.has("apply")) {
     S.friendSummary = null;
     if (S.routeController) FRIEND_COUNT_REQUESTS.delete(S.routeController.signal);
@@ -12402,7 +12521,8 @@ function chatMessageRowHtml(entry) {
       : ""
   }${
     contextualActionsHtml
-      ? `<span class="chat-message-actions contextual" role="group" aria-label="消息操作">${contextualActionsHtml}</span>`
+      ? `<button type="button" class="chat-message-toggle" data-chat-actions-toggle aria-expanded="false">消息操作</button>
+         <span class="chat-message-actions contextual" role="group" aria-label="消息操作">${contextualActionsHtml}</span>`
       : ""
   }`;
   const hasContextActions = Boolean(contextualActionsHtml);
@@ -12418,9 +12538,7 @@ function chatMessageRowHtml(entry) {
     messageIdentityKey(entry)
   )}"><div class="chat-message-main${mineClass}">${stateIndicator}<div class="chat-line${mineClass}${
     entry.revoked ? ` is-revoked${canEditRevoked ? " can-edit" : ""}` : ""
-  } chat-kind-${esc(entry.kind || "text")}" data-message-id="${esc(entry.id)}" data-chat-message-bubble${
-    hasContextActions ? ' tabindex="0" aria-label="显示消息操作" aria-expanded="false"' : ""
-  }>${chatMessageContentHtml(entry)}${
+  } chat-kind-${esc(entry.kind || "text")}" data-message-id="${esc(entry.id)}" data-chat-message-bubble>${chatMessageContentHtml(entry)}${
     entry.delivery === "sending" && entry.kind !== "text"
       ? `<progress class="chat-upload-track" max="100" value="${Math.min(
           100,
@@ -13070,13 +13188,13 @@ function refreshChatMessageEntry(entry, options = {}) {
   });
 }
 
+function setChatMessageActions(row, expanded) {
+  row.classList.toggle("is-actions-open", expanded);
+  row.querySelector("[data-chat-actions-toggle]")?.setAttribute("aria-expanded", String(expanded));
+}
+
 function closeChatMessageActions() {
-  document.querySelectorAll(".chat-message-row.is-actions-open").forEach((row) => {
-    row.classList.remove("is-actions-open");
-    const bubble = row.querySelector("[data-chat-message-bubble]");
-    bubble?.setAttribute("aria-label", "显示消息操作");
-    bubble?.setAttribute("aria-expanded", "false");
-  });
+  document.querySelectorAll(".chat-message-row.is-actions-open").forEach((row) => setChatMessageActions(row, false));
 }
 
 function toggleChatMessageActions(row) {
@@ -13084,10 +13202,10 @@ function toggleChatMessageActions(row) {
   const shouldOpen = !row.classList.contains("is-actions-open");
   closeChatMessageActions();
   if (shouldOpen) {
-    row.classList.add("is-actions-open");
-    const bubble = row.querySelector("[data-chat-message-bubble]");
-    bubble?.setAttribute("aria-label", "隐藏消息操作");
-    bubble?.setAttribute("aria-expanded", "true");
+    const log = row.closest("#im-log");
+    if (log && !chatLogIsNearBottom(log, 8)) cancelChatLogAutoScroll(log, { preserveUserIntent: true });
+    setChatMessageActions(row, true);
+    row.querySelector(".chat-message-actions.contextual")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
   return shouldOpen;
 }
@@ -17990,6 +18108,7 @@ async function sendFlashPhoto(file, { retryMessageId = "", peer: requestedPeer =
 }
 
 async function handleChatUploadInput(input) {
+  const generation = S.sessionGeneration;
   const kind = String(input.dataset.chatUpload || "file");
   const files = Array.from(input.files || []);
   const peer = String(S.activePeer || "").trim();
@@ -18000,7 +18119,7 @@ async function handleChatUploadInput(input) {
     const file = normalizeChatPickerFile("flash", files[0]);
     validateChatFile("flash", file);
     const confirmed = await confirmFlashPhoto(file);
-    if (!confirmed) return;
+    if (!confirmed || !isCurrentAuthenticatedSession(generation)) return;
     await sendFlashPhoto(file, { peer });
     return;
   }
@@ -18016,6 +18135,7 @@ async function handleChatUploadInput(input) {
       defineFileMetadata(file, "duration", meta.duration);
       if (meta.metadataWarning) toast(meta.metadataWarning, "info", 4200);
     }
+    if (!isCurrentAuthenticatedSession(generation)) return;
     await sendTimMediaFile(kind, file, { ...meta, peer });
   }
 }
@@ -20840,7 +20960,9 @@ function discoveryLoadingPanelHtml(tab) {
 }
 
 function discoveryHasMorePages(data, peopleCount) {
-  if (!peopleCount) return false;
+  if (typeof data?.has_more === "boolean") return data.has_more;
+  // City and age are filtered after fetching a page. Zero visible matches
+  // does not imply the unfiltered source ran out of people.
   const sourceCount = Number(data?.source_count ?? peopleCount) || 0;
   return sourceCount >= 10;
 }
@@ -20870,7 +20992,7 @@ function discoveryPanelHtml(data, tab) {
   const locationLabel = String(data?.location?.label || "").trim();
   const hasFilters = hasActiveDiscoveryFilters(filters, activeTab);
   const visibleCount = people.length;
-  const countValue = data?.location_required || data?.ok === false ? null : (visibleCount || Number(data?.count ?? 0));
+  const countValue = data?.location_required || data?.ok === false ? null : visibleCount;
   let content;
   if (data?.location_required) {
     const actionsHtml = S.nearbyCustomCityEnabled
@@ -20891,10 +21013,10 @@ function discoveryPanelHtml(data, tab) {
         ? '<button type="button" class="btn soft small discovery-reset-btn" data-action="nearby-reset-filters">重置筛选</button>'
         : ""
     }</div></div></div>`;
-  } else if (people.length) {
-    const renderedPeople = people.slice(0, 50);
-    const hasMore = discoveryHasMorePages(data, renderedPeople.length);
-    content = `<div class="people-grid" data-discovery-grid>${renderedPeople
+  } else if (people.length || discoveryHasMorePages(data, visibleCount)) {
+    const hasMore = discoveryHasMorePages(data, visibleCount);
+    const notice = visibleCount ? "" : '<p class="discovery-page-note" role="status">这一页没有符合条件的人</p>';
+    content = `${notice}<div class="people-grid" data-discovery-grid>${people
       .map((item) => discoveryUserCard(item, activeTab))
       .join("")}</div>${discoveryMoreRowHtml(activeTab, 2, hasMore)}`;
   } else {
@@ -20906,13 +21028,13 @@ function discoveryPanelHtml(data, tab) {
     content = `<div class="empty-state discovery-empty-state"><div><strong>${esc(
       isNearby ? "当前条件下没有附近用户" : "当前条件下没有在线用户"
     )}</strong><span>${esc(
-      hasFilters ? "当前筛选范围较窄，可以一键重置筛选条件或刷新重试" : "可以稍后刷新列表再来看看"
+      hasFilters ? "试试放宽筛选条件" : "稍后再试"
     )}</span>${emptyActions}</div></div>`;
   }
   return `<section class="discovery-content">${discoveryFilterFormHtml(activeTab, filters)}
     <div class="discovery-result-head">
       ${locationLabel ? `<span class="discovery-location-pill">${esc(locationLabel)}</span>` : ""}
-      ${countValue != null ? `<span class="discovery-stat-pill" data-discovery-count>${esc(countValue)} 人</span>` : ""}
+      ${countValue != null ? `<span class="discovery-stat-pill" role="status" data-discovery-count>${esc(countValue)} 人</span>` : ""}
     </div>
     <div class="discovery-results">${content}</div>
   </section>`;
@@ -20938,7 +21060,6 @@ async function fetchDiscoveryPeople(tab, { signal, page = 1 } = {}) {
   const activeTab = normalizeDiscoveryTab(tab);
   const filters = discoveryFilterState(activeTab);
   const { data } = await api(discoveryRequestPath(activeTab, filters, page), { signal });
-  applyCapabilities(data?.capabilities);
   return data;
 }
 
@@ -21015,13 +21136,15 @@ function markFriendAppliedInDiscoveryDom(uid) {
   persistLiveDiscoveryPanelSnapshot(S.nearbyTab);
 }
 
-async function loadMoreDiscoveryPeople(button) {
+async function loadMoreDiscoveryPeople(button, keyboard = false) {
   if (!button || S.route !== "nearby") return;
   const panel = $("discovery-panel");
   const grid = panel?.querySelector(".people-grid");
-  if (!panel || !grid) return;
+  if (!panel || !grid || panel.getAttribute("aria-busy") === "true") return;
   const activeTab = normalizeDiscoveryTab(button.dataset.tab || S.nearbyTab);
   if (activeTab !== S.nearbyTab) return;
+  const seq = S.nearbyLoadSeq;
+  const signal = S.routeController?.signal;
   let currentPage = Math.max(2, Number.parseInt(String(button.dataset.page || "2"), 10) || 2);
   const existingIds = new Set(
     [...grid.querySelectorAll(".discovery-user-card[data-uid]")].map((card) => String(card.dataset.uid || "").trim()).filter(Boolean)
@@ -21033,10 +21156,12 @@ async function loadMoreDiscoveryPeople(button) {
   while (attempts < maxAttempts) {
     attempts += 1;
     const data = requireApiSuccess(
-      { ok: true, status: 200, data: await fetchDiscoveryPeople(activeTab, { page: currentPage }) },
+      { ok: true, status: 200, data: await fetchDiscoveryPeople(activeTab, { page: currentPage, signal }) },
       "更多用户暂时无法加载"
     ).data;
-    if (S.route !== "nearby" || activeTab !== S.nearbyTab || !grid.isConnected) return;
+    if (signal?.aborted || seq !== S.nearbyLoadSeq || S.route !== "nearby" ||
+        activeTab !== S.nearbyTab || !grid.isConnected) return;
+    applyCapabilities(data?.capabilities);
     const fetched = itemsOf(data);
     seedEntityPresence(fetched, { assumeOnline: activeTab === "online" });
     const freshItems = fetched.filter((item) => {
@@ -21046,8 +21171,7 @@ async function loadMoreDiscoveryPeople(button) {
       existingIds.add(id);
       return true;
     });
-    const sourceCount = Number(data?.source_count ?? fetched.length) || 0;
-    hasMore = sourceCount >= 10;
+    hasMore = discoveryHasMorePages(data, fetched.length);
     currentPage += 1;
     if (freshItems.length) {
       appended = freshItems;
@@ -21055,15 +21179,21 @@ async function loadMoreDiscoveryPeople(button) {
     }
     if (!hasMore) break;
   }
+  const firstNewCard = grid.childElementCount;
   if (appended.length) {
+    panel.querySelector(".discovery-page-note")?.remove();
     grid.insertAdjacentHTML("beforeend", appended.map((item) => discoveryUserCard(item, activeTab)).join(""));
     const totalCards = grid.querySelectorAll(".discovery-user-card").length;
     const countBadge = panel.querySelector("[data-discovery-count]");
     if (countBadge) countBadge.textContent = `${totalCards} 人`;
   }
   const moreWrap = button.closest("[data-discovery-more]");
-  if (!appended.length || !hasMore) {
-    if (moreWrap) {
+  if (!hasMore) {
+    const empty = panel.querySelector(".discovery-page-note");
+    if (empty) {
+      empty.textContent = "当前条件下暂无匹配结果";
+      moreWrap?.remove();
+    } else if (moreWrap) {
       moreWrap.innerHTML = '<span class="discovery-end-note">已显示全部用户</span>';
     } else {
       button.textContent = "已显示全部用户";
@@ -21073,9 +21203,18 @@ async function loadMoreDiscoveryPeople(button) {
   } else {
     button.dataset.page = String(currentPage);
     button.dataset.locked = "false";
-    button.textContent = "加载更多";
+    button.textContent = appended.length ? "加载更多" : "继续查找";
     clearTransientButtonPendingState(button);
   }
+  if (keyboard) requestAnimationFrame(() => {
+    if (!grid.isConnected || signal?.aborted || seq !== S.nearbyLoadSeq ||
+        (document.activeElement !== button && document.activeElement !== document.body)) return;
+    const card = grid.children[firstNewCard];
+    const target = card?.querySelector('[data-action="open-profile"]')
+      || (button.isConnected ? button : panel.querySelector(".discovery-filters summary"));
+    target?.focus({ preventScroll: true });
+    (card || target)?.scrollIntoView({ block: "nearest" });
+  });
   persistLiveDiscoveryPanelSnapshot(activeTab);
 }
 
@@ -21134,6 +21273,7 @@ async function loadDiscoveryPanel(tab, { force = false, previousCacheKey = disco
   try {
     const data = await fetchDiscoveryPeople(activeTab, { signal: controller.signal });
     if (seq !== S.nearbyLoadSeq || controller.signal.aborted || S.route !== "nearby") return;
+    applyCapabilities(data?.capabilities);
     const nextHtml = discoveryPanelHtml(data, activeTab);
     if (force || !panelDomRestored || cached?.html !== nextHtml) panel.innerHTML = nextHtml;
     clearViewProgress(panel);
@@ -21185,6 +21325,8 @@ async function pageNearby(signal, { force = false } = {}) {
     if (error?.name === "AbortError") throw error;
     peopleData = { ok: false, error: error.message || String(error), items: [], count: 0 };
   }
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  applyCapabilities(peopleData?.capabilities);
   const html = discoveryPanelHtml(peopleData, activeTab);
   rememberPanelSnapshot(cacheKey, html);
   return `<div class="discovery-page">${discoveryTabsHtml(activeTab)}<div id="discovery-panel" class="discovery-panel" role="tabpanel" aria-labelledby="discovery-tab-${activeTab}">${html}</div></div>`;
@@ -21566,7 +21708,7 @@ async function pageMoments(signal, { force = false } = {}) {
       </div>
       <details class="moment-compose"><summary class="btn primary"><span data-compose-title>发布动态</span><span class="compose-collapse">收起编辑</span></summary><form data-form="moment-publish" autocomplete="off">
         <textarea class="ui-scrollbar" name="text" rows="4" maxlength="2000" aria-label="动态内容" placeholder="分享此刻的想法" required></textarea>
-        <div class="moment-compose-hint"><span>草稿仅本页保留，刷新后清空</span><output data-moment-compose-count>0 / 2000</output></div>
+        <div class="moment-compose-hint"><span>刷新将清空草稿</span><output data-moment-compose-count>0 / 2000</output></div>
         <div class="moment-compose-options">
           <label>谁可以看<select name="visibility_scope"><option>公开</option><option>仅好友可见</option><option>好友及粉丝可见</option><option>仅自己可见</option></select></label>
           <label>评论设置<select name="comment_mode"><option value="open">允许评论</option><option value="private">仅双方可见</option><option value="closed">关闭评论</option></select></label>
@@ -21579,7 +21721,7 @@ async function pageMoments(signal, { force = false } = {}) {
       </form></details>
     </section>
     <form class="moment-search" id="community-search" data-form="moment-search" role="search" ${S.momentsSearch && tab !== "我的" ? "" : "hidden"}>
-      <input name="query" type="search" aria-label="搜索动态内容" value="${esc(S.momentsSearch)}" placeholder="搜索当前分类的动态" />
+      <input name="query" type="search" aria-label="搜索动态内容" value="${esc(S.momentsSearch)}" placeholder="搜索动态" enterkeyhint="search" />
       <button type="submit" class="btn secondary small">搜索</button>
       <button type="button" class="btn soft small" data-action="moment-clear-search">取消</button>
     </form>
@@ -21875,18 +22017,20 @@ function wrapFilterRow(item, cardMarkup) {
   return `<div data-friend-row data-row-key="${esc(socialRowKey(item))}" data-search-text="${esc(searchText)}">${cardMarkup}</div>`;
 }
 
-function visitorCountLabel(type, loaded, total) {
-  const known = relationshipCount(total) ?? (type === "seen_me" ? recentVisitorTotal() : null);
+function relationshipCountLabel(type, loaded, total) {
+  const known = relationshipCount(total) ?? recentRelationshipTotal(relationshipStat(type));
   return known != null && known >= loaded ? `共 ${known} 人` : `已加载 ${loaded} 人`;
 }
 
-async function visitorPage(type, page, signal, surface = null) {
-  const { data } = requireApiSuccess(
-    await api(`/api/social/visitors?type=${encodeURIComponent(type)}&page=${page}`, { signal }),
-    "访客记录暂时无法加载"
-  );
+async function relationshipPage(type, page, signal, surface = null) {
+  const visitors = type === "seen_me" || type === "seen_by_me";
+  const stat = relationshipStat(type);
+  const first = page === "0";
+  const path = visitors ? `visitors?type=${type}&page=${page}` : `${type}?page=${page}`;
+  const message = visitors ? "访客记录暂时无法加载" : "关系列表暂时无法加载";
+  const { data } = requireApiSuccess(await api(`/api/social/${path}`, { signal }), message);
   if (signal.aborted || (surface && !surface.isConnected)) throw new DOMException("Aborted", "AbortError");
-  if (!Array.isArray(data.items) && !Array.isArray(data.list)) throw new Error("访客记录暂时无法加载");
+  if (!Array.isArray(data.items) && !Array.isArray(data.list)) throw new Error(message);
   const rows = surface?.querySelectorAll("[data-friend-row]") || [];
   const seen = new Set(Array.from(rows, (row) => row.dataset.rowKey));
   const received = itemsOf(data);
@@ -21898,49 +22042,57 @@ async function visitorPage(type, page, signal, surface = null) {
     return true;
   });
   const loaded = rows.length + items.length;
-  let total = relationshipCount(data.total) ?? relationshipCount(surface?.dataset.visitorTotal);
-  if (type === "seen_me" && !page && data.has_more !== false && data.head_key && data.head_key === S.meStats?.visitorHead) {
-    total ??= recentVisitorTotal();
+  let total = relationshipCount(data.total) ?? relationshipCount(surface?.dataset.listTotal);
+  if (stat && first && data.has_more !== false && data.head_key && data.head_key === S.meStats?.[`${stat}Head`]) {
+    total ??= recentRelationshipTotal(stat);
   }
   if (total != null && total < loaded) total = null;
-  const stalled = received.length > 0 && !items.length;
+  const stalled = data.stalled || (received.length > 0 && !items.length);
   let next = null;
-  if (items.length && data.has_more !== false && total !== loaded) {
-    next = data.next_page == null ? page + 1 : relationshipCount(data.next_page);
-    if (next == null || next <= page) throw new Error("访客页码无效");
+  if (!stalled && items.length && total !== loaded && data.has_more !== false &&
+      (visitors || data.next_page != null || data.has_more)) {
+    const value = visitors && data.next_page == null ? Number(page) + 1 : data.next_page;
+    next = nextRelationshipPage(visitors, page, value);
+    if (next == null) throw new Error(message);
   } else if (total == null && !stalled) {
     total = loaded;
   }
-  if (type === "seen_me") rememberVisitorCount(total ?? loaded, total != null, page ? undefined : data.head_key || "");
+  if (stat) rememberRelationshipCount(stat, total ?? loaded, total != null, first ? data.head_key || "" : undefined);
   seedEntityPresence(items);
   return { items, total, next };
 }
 
-function visitorMoreHtml(next) {
+function relationshipMoreHtml(next, visitors = false) {
   if (next == null) return "";
-  return `<div class="visitor-pagination"><button type="button" class="btn secondary" data-action="visitor-load-more" data-page="${next}">加载更多</button></div>`;
+  const action = visitors ? "visitor-load-more" : "relationship-load-more";
+  return `<div class="relationship-pagination"><button type="button" class="btn secondary" data-action="${action}" data-page="${next}">加载更多</button></div>`;
 }
 
-async function loadMoreVisitors(button, keyboard) {
-  const surface = button.closest("[data-visitor-type]");
-  const type = surface?.dataset.visitorType;
-  const page = relationshipCount(button.dataset.page);
+async function loadMoreRelationships(button, keyboard) {
+  const surface = button.closest("[data-relationship-list]");
+  const type = surface?.dataset.relationshipList;
+  const visitors = type === "seen_me" || type === "seen_by_me";
+  const tab = visitors ? "visitors" : type;
+  const page = nextRelationshipPage(visitors, "0", button.dataset.page);
   const panel = $("social-tab-panel");
   const signal = S.routeController.signal;
-  if (!page || !type || type !== S.visitorTab || panel?.getAttribute("aria-busy") === "true") return;
-  const { items, total, next } = await visitorPage(type, page, signal, surface);
-  if (signal.aborted || !button.isConnected || S.socialTab !== "visitors" || S.visitorTab !== type) return;
+  if (!page || !type || S.route !== "social" || S.socialTab !== tab || (visitors && type !== S.visitorTab) ||
+      panel?.getAttribute("aria-busy") === "true") return;
+  const { items, total, next } = await relationshipPage(type, page, signal, surface);
+  if (signal.aborted || !button.isConnected || S.socialTab !== tab || (visitors && S.visitorTab !== type)) return;
   const list = surface.querySelector(".stack");
   const firstNewRow = list.childElementCount + 1;
-  list.insertAdjacentHTML("beforeend", items.map((item) => wrapFilterRow(item, visitorCard(item, type))).join(""));
-  surface.dataset.visitorTotal = total ?? "";
-  button.closest(".visitor-pagination").outerHTML = visitorMoreHtml(next);
+  list.insertAdjacentHTML("beforeend", items.map((item) => wrapFilterRow(item,
+    visitors ? visitorCard(item, type) : socialCardForTab(item, tab))).join(""));
+  surface.dataset.listTotal = total ?? "";
+  button.closest(".relationship-pagination").outerHTML = relationshipMoreHtml(next, visitors);
   scheduleFriendFilter(surface.querySelector("[data-social-filter]"));
   if (keyboard) requestAnimationFrame(() => {
     if (signal.aborted || !surface.isConnected || document.activeElement !== document.body) return;
     const target = list.querySelector(`[data-friend-row]:nth-child(n+${firstNewRow}):not([hidden]) [data-action="open-profile"]`)
-      || surface.querySelector(".visitor-pagination button") || surface.querySelector("[data-social-filter]");
+      || surface.querySelector(".relationship-pagination button") || surface.querySelector("[data-social-filter]");
     target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "nearest" });
   });
   rememberPanelElementSnapshot(routeCacheKey("social"), panel);
   rememberPanelElementSnapshot(minePanelCacheKey("social"), $("mine-tab-panel"));
@@ -21972,46 +22124,50 @@ async function loadSocialTab(tab, signal) {
     }${friendApplicationsHtml(data)}</section>`;
   } else if (activeTab === "visitors") {
     const type = S.visitorTab === "seen_by_me" ? "seen_by_me" : "seen_me";
-    const { items, total, next } = await visitorPage(type, 0, signal);
+    const { items, total, next } = await relationshipPage(type, "0", signal);
     const visitorTabs = [
       ["seen_me", "谁看过我"],
       ["seen_by_me", "我看过谁"],
     ];
-    body = `<section class="section contact-surface social-filter-surface" data-visitor-type="${type}" data-visitor-total="${total ?? ""}">${
+    body = `<section class="section contact-surface social-filter-surface" data-visitor-type="${type}" data-relationship-list="${type}" data-list-total="${total ?? ""}">${
       socialSubtabs("visitor-tab", "访客记录", visitorTabs, type)
-    }${socialSearchBar(activeTab, items.length, visitorCountLabel(type, items.length, total))}${envelopeHtml(
+    }${socialSearchBar(activeTab, items.length, relationshipCountLabel(type, items.length, total))}${envelopeHtml(
       { items }, (item) => wrapFilterRow(item, visitorCard(item, type)),
       type === "seen_me" ? "暂时还没有访客" : "还没有浏览记录", ""
-    )}<div class="empty-state compact-empty hide" data-social-search-empty><strong>没有找到匹配的访客</strong></div>${visitorMoreHtml(next)}</section>`;
+    )}<div class="empty-state compact-empty hide" data-social-search-empty><strong>没有找到匹配的访客</strong></div>${relationshipMoreHtml(next, true)}</section>`;
   } else {
-    const paths = {
-      follows: "/api/social/follows",
-      fans: "/api/social/fans",
-      black: "/api/social/blacklist",
-    };
     const empty = { follows: "还没有关注任何人", fans: "还没有粉丝", black: "黑名单为空" };
-    const { data } = requireApiSuccess(await api(paths[activeTab], { signal }), "关系列表暂时无法加载");
-    const tabItems = itemsOf(data);
-    if (activeTab === "black") replaceBlockedPrivateMessagePeers(tabItems);
-    else seedEntityPresence(tabItems);
-    body = `<section class="section contact-surface social-filter-surface">${socialSearchBar(activeTab, tabItems.length)}${envelopeHtml(
-      data, (item) => wrapFilterRow(item, socialCardForTab(item, activeTab)), empty[activeTab], ""
-    )}<div class="empty-state compact-empty hide" data-social-search-empty><strong>没有找到匹配的用户</strong></div></section>`;
+    let items, total, next;
+    if (activeTab === "black") {
+      const { data } = requireApiSuccess(await api("/api/social/blacklist", { signal }), "黑名单暂时无法加载");
+      items = itemsOf(data);
+      replaceBlockedPrivateMessagePeers(items);
+      total = items.length;
+    } else {
+      ({ items, total, next } = await relationshipPage(activeTab, "0", signal));
+    }
+    const label = relationshipCountLabel(activeTab, items.length, total);
+    body = `<section class="section contact-surface social-filter-surface" data-relationship-list="${activeTab}" data-list-total="${total ?? ""}">${
+      socialSearchBar(activeTab, items.length, label)
+    }${envelopeHtml(
+      { items }, (item) => wrapFilterRow(item, socialCardForTab(item, activeTab)), empty[activeTab], ""
+    )}<div class="empty-state compact-empty hide" data-social-search-empty><strong>没有找到匹配的用户</strong></div>${relationshipMoreHtml(next)}</section>`;
   }
 
   return { tab: activeTab, body, applyCount, applyHasMore };
 }
 
+const RELATIONSHIP_SECTIONS = [
+  ["friends", "通讯录"],
+  ["apply", "好友申请"],
+  ["visitors", "访客"],
+  ["follows", "关注"],
+  ["fans", "粉丝"],
+  ["black", "黑名单"],
+];
+
 function socialTabsHtml(tab, applyCount = 0, applyHasMore = false) {
-  const tabMeta = [
-    ["friends", "通讯录"],
-    ["apply", "好友申请"],
-    ["visitors", "访客"],
-    ["follows", "关注"],
-    ["fans", "粉丝"],
-    ["black", "黑名单"],
-  ];
-  return tabMeta
+  return RELATIONSHIP_SECTIONS
       .map(([id, label]) => {
         const text = id === "apply" ? applicationTabLabel(applyCount, applyHasMore) : label;
         return `<button type="button" class="tab-chip${tab === id ? " on" : ""}" data-action="social-tab" data-tab="${id}" role="tab" aria-controls="social-tab-panel" aria-selected="${
@@ -22051,6 +22207,7 @@ async function pageSocial(signal, { force = false } = {}) {
 }
 
 function syncSocialTabUI(tab) {
+  syncScreenHeading();
   const activeTab = normalizeSocialTab(tab);
   root().querySelectorAll('.relationship-tabs [data-action="social-tab"]').forEach((item) => {
     const active = item.dataset.tab === activeTab;
@@ -22467,7 +22624,7 @@ async function pageMe(signal) {
       <button type="button" data-action="social-open-tab" data-tab="visitors" data-visitor-tab="seen_me"><strong data-me-stat="visitors">${esc(meStatText("visitors"))}</strong><span>谁看过我</span></button>
     </div><div id="me-stats-retry" role="status" hidden><span>部分数据未更新</span><button type="button" class="utility-btn" data-action="retry-me-stats">重新获取</button></div></section>
     <section class="section" id="profile-editor" hidden><div class="form-grid">
-      <form class="surface-card profile-details-editor" data-form="profile-details"><div class="section-head"><div><h2>基本资料</h2><p>保存后将更新账号资料，只提交有变化的项目。</p></div></div><div class="field"><label for="profile-nickname">昵称</label><input id="profile-nickname" name="nickname" value="${esc(
+      <form class="surface-card profile-details-editor" data-form="profile-details"><div class="section-head"><div><h2>基本资料</h2></div></div><div class="field"><label for="profile-nickname">昵称</label><input id="profile-nickname" name="nickname" value="${esc(
         user.nickname || user.name || ""
       )}" minlength="2" maxlength="32" autocomplete="nickname" required /></div><div class="field"><label for="profile-signature">个性签名</label><textarea id="profile-signature" name="signature" rows="3" maxlength="280" placeholder="可选">${esc(
         user.signature || ""
@@ -22500,9 +22657,9 @@ async function pageMe(signal) {
 async function pageSettings() {
   return `<section class="surface-card" id="message-reminders">${messageReminderHtml()}</section>
     <section class="section surface-card">
-      <label class="check-line setting-range"><input type="checkbox" data-setting="show-all-conversations" ${
+      <label class="check-line setting-range"><input type="checkbox" role="switch" aria-labelledby="conversation-range-title" aria-describedby="conversation-range-help" data-setting="show-all-conversations" ${
         S.showAllConversations ? "checked" : ""
-      } /><span><strong>显示全部会话</strong><small class="field-help">关闭时只显示最近 7 天有消息的会话，不会删除聊天记录。</small></span></label>
+      } /><span><strong id="conversation-range-title">显示全部会话</strong><small class="field-help" id="conversation-range-help">关闭时只显示最近 7 天有消息的会话，不会删除聊天记录。</small></span></label>
     </section>
     <section class="section surface-card sign-out-section"><div><strong>当前账号</strong>
       <p class="field-help">退出后，当前页面的未发送内容不会保留。</p></div>
@@ -23214,16 +23371,16 @@ async function pageAgent(signal, { data: prefetchedData = null } = {}) {
   const connectionState = !connection
     ? { label: "尚未配置", tone: "neutral", detail: "填写服务地址、模型名和密钥" }
     : connection.enabled === false
-      ? { label: "连接已停用", tone: "neutral", detail: "在其他连接设置中重新启用后才能调用" }
+      ? { label: "已停用", tone: "neutral", detail: "可在其他连接设置中启用" }
       : connection.last_test_status === "ok"
-        ? { label: "连接可用", tone: "success", detail: connection.model || "模型连接已通过测试" }
+        ? { label: "可用", tone: "success", detail: connection.model || "模型连接已通过测试" }
         : connection.last_test_status === "failed"
           ? { label: "测试失败", tone: "danger", detail: "更新密钥或连接信息后重新测试" }
           : { label: "等待测试", tone: "warning", detail: connection.model || "保存后完成一次连接测试" };
   const runnerState = ready
-    ? { label: "文字生成已就绪", tone: "success", detail: "可用于上下文回复和自然开场白" }
+    ? { label: "已就绪", tone: "success", detail: "可生成回复和开场白" }
     : settings.user_enabled
-      ? { label: "等待连接通过", tone: "warning", detail: "个人运行器已开启，但模型连接尚未就绪" }
+      ? { label: "等待连接", tone: "warning", detail: "模型连接通过测试后可用" }
       : { label: "未开启", tone: "neutral", detail: "测试通过后可手动开启" };
   const connectionFailure = connection?.last_test_status === "failed"
     ? `<div class="notice error agent-inline-notice"><strong>最近一次连接测试失败</strong><div>请重新填写该模型服务签发的 API Key，并确认模型名称可用。留空会继续使用已保存的旧密钥。</div></div>`
@@ -26212,7 +26369,7 @@ async function handleAction(action, button, activation = null) {
     resetDiscoveryFilters(tab);
     return loadDiscoveryPanel(tab, { previousCacheKey });
   }
-  if (action === "nearby-load-more") return loadMoreDiscoveryPeople(button);
+  if (action === "nearby-load-more") return loadMoreDiscoveryPeople(button, activation?.detail === 0);
   if (action === "nearby-focus-city") {
     const cityInput = root().querySelector('.discovery-filter-form input[name="city"]');
     if (cityInput) {
@@ -26955,7 +27112,9 @@ async function handleAction(action, button, activation = null) {
     const visitorTab = button.dataset.tab === "seen_by_me" ? "seen_by_me" : "seen_me";
     return switchSocialTab("visitors", { visitorTab });
   }
-  if (action === "visitor-load-more") return loadMoreVisitors(button, activation?.detail === 0);
+  if (action === "visitor-load-more" || action === "relationship-load-more") {
+    return loadMoreRelationships(button, activation?.detail === 0);
+  }
   if (action === "social-open-tab") {
     const tab = normalizeSocialTab(button.dataset.tab);
     const visitorTab = button.dataset.visitorTab === "seen_by_me" ? "seen_by_me" : "seen_me";
@@ -27990,7 +28149,7 @@ function startSmsCountdown(button, seconds = 60) {
       clearInterval(S.smsTimer);
       S.smsTimer = null;
       button.dataset.locked = "false";
-      button.disabled = false;
+      button.disabled = $("login-form").dataset.pending === "true";
       button.textContent = original;
       return;
     }
@@ -28003,6 +28162,23 @@ $("login-tabs").addEventListener("click", (event) => {
   if (button) setLoginMode(button.dataset.mode);
 });
 
+$("login-form").addEventListener("input", (event) => {
+  if (event.target.id === $("login-field-error")?.dataset.field) clearLoginFieldError();
+  if (event.target.id === "phone") {
+    loginSecurityFlight = null;
+    if (S.turnstileRequired) resetTurnstileChallenge({ hide: true });
+  }
+});
+
+$("phone").addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.isComposing || event.currentTarget.readOnly) return;
+  const next = $(S.loginMode === "sms" ? "sms-code" : "password");
+  if (!next.value && /^\d{6,18}$/.test(event.currentTarget.value.trim())) {
+    event.preventDefault();
+    next.focus();
+  }
+});
+
 $("phone").addEventListener("blur", () => {
   void refreshLoginSecurity($("phone").value).catch(() => {
     /* Login submission performs the same check and will show a useful error. */
@@ -28011,12 +28187,13 @@ $("phone").addEventListener("blur", () => {
 
 $("send-sms").addEventListener("click", (event) => {
   const button = event.currentTarget;
-  void withPending(button, async () => {
+  void withLoginPending(button, async () => {
+    clearLoginFieldError();
     if (S.inviteLoginAvailable === false) {
       throw new Error("当前启动方式不支持邀请码验证，请启动完整 Web 服务");
     }
     const phone = $("phone").value.trim();
-    if (!/^\d{6,18}$/.test(phone)) throw new Error("请输入有效手机号");
+    if (!/^\d{6,18}$/.test(phone)) return loginFieldError("phone", "请输入有效手机号");
     const security = await refreshLoginSecurity(phone);
     if (security.required && !security.token) throw new Error("请先完成人机验证");
     const { data } = await api("/api/auth/sms-send", {
@@ -28024,7 +28201,11 @@ $("send-sms").addEventListener("click", (event) => {
       body: JSON.stringify({ phone, turnstile_token: security.token || "" }),
       authOptional: true,
     });
-    if (toastEnv(data, "验证码已发送")) startSmsCountdown(button);
+    if (toastEnv(data, "验证码已发送")) {
+      startSmsCountdown(button);
+      $("sms-code").readOnly = false;
+      $("sms-code").focus();
+    }
   });
 });
 
@@ -28083,21 +28264,22 @@ async function submitLoginCredentials() {
   const phone = $("phone").value.trim();
   const password = $("password").value;
   const code = $("sms-code").value.trim();
+  clearLoginFieldError();
   $("login-message").textContent = "";
-  if (!/^\d{6,18}$/.test(phone)) throw new Error("请输入有效手机号");
+  if (!/^\d{6,18}$/.test(phone)) return loginFieldError("phone", "请输入有效手机号");
+  if (S.loginMode === "sms" && !code) return loginFieldError("sms-code", "请输入短信验证码");
+  if (S.loginMode === "password" && !password) return loginFieldError("password", "请输入密码");
   const security = await refreshLoginSecurity(phone);
   if (security.required && !security.token) throw new Error("请先完成人机验证");
   const turnstileToken = security.token || "";
   let result;
   if (S.loginMode === "sms") {
-    if (!code) throw new Error("请输入短信验证码");
     result = await api("/api/auth/sms-login", {
       method: "POST",
       body: JSON.stringify({ phone, code, turnstile_token: turnstileToken }),
       authOptional: true,
     });
   } else {
-    if (!password) throw new Error("请输入密码");
     result = await api("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ phone, password, mode: "password", turnstile_token: turnstileToken }),
@@ -28124,7 +28306,7 @@ async function submitLoginCredentials() {
 async function submitLoginInvite() {
   const inviteCode = $("invite-code").value.trim();
   $("login-message").textContent = "";
-  if (!inviteCode) throw new Error("请输入有效邀请码");
+  if (!inviteCode) return loginFieldError("invite-code", "请输入有效邀请码");
   const result = await api("/api/auth/invite", {
     method: "POST",
     body: JSON.stringify({ invite_code: inviteCode }),
@@ -28183,6 +28365,8 @@ function removeRelationshipRow(button, tab) {
   row.remove();
   const remaining = surface.querySelectorAll("[data-friend-row]").length;
   if (!remaining) return switchSocialTab(tab, { force: true });
+  const listTotal = relationshipCount(surface.dataset.listTotal);
+  if (listTotal != null) surface.dataset.listTotal = String(Math.max(remaining, listTotal - 1));
   const filter = surface.querySelector("[data-social-filter]");
   if (filter) {
     // Removing the only result of a filter must show its empty state,
@@ -28215,12 +28399,13 @@ function scheduleFriendFilter(input) {
       if (group.hidden !== hidden) group.hidden = hidden;
     });
     const count = surface.querySelector("[data-social-count]");
-    const type = surface.dataset.visitorType;
+    const type = surface.dataset.relationshipList;
     if (count) count.textContent = query ? `找到 ${visible} 人`
-      : type ? visitorCountLabel(type, visible, surface.dataset.visitorTotal) : `共 ${visible} 人`;
+      : type ? relationshipCountLabel(type, visible, surface.dataset.listTotal) : `共 ${visible} 人`;
     if (type && !visible) {
-      surface.querySelector("[data-social-search-empty] strong").textContent = surface.querySelector(".visitor-pagination")
-        ? "已加载的访客中暂无匹配" : "没有找到匹配的访客";
+      const noun = surface.dataset.visitorType ? "访客" : "用户";
+      surface.querySelector("[data-social-search-empty] strong").textContent = surface.querySelector(".relationship-pagination")
+        ? `已加载的${noun}中暂无匹配` : `没有找到匹配的${noun}`;
     }
     const total = surface.querySelector(".contact-total");
     if (total) total.textContent = query ? `找到 ${visible} 位` : `${visible} 位好友`;
@@ -28342,16 +28527,20 @@ document.addEventListener("change", (event) => {
   const conversationSetting =
     event.target.closest && event.target.closest('input[data-setting="show-all-conversations"]');
   if (conversationSetting) {
+    const generation = S.sessionGeneration;
     conversationSetting.disabled = true;
+    conversationSetting.setAttribute("aria-busy", "true");
     void setShowAllConversations(conversationSetting.checked)
       .catch((error) => {
+        if (!isCurrentAuthenticatedSession(generation)) return;
+        clearViewCacheKey("settings");
         toast(error?.message || "聊天列表设置未保存", "error", 4200);
       })
       .finally(() => {
-        if (conversationSetting.isConnected) {
-          conversationSetting.checked = S.showAllConversations;
-          conversationSetting.disabled = false;
-        }
+        // A detached settings pane can be restored from the in-memory tab cache.
+        conversationSetting.checked = S.showAllConversations;
+        conversationSetting.disabled = false;
+        conversationSetting.removeAttribute("aria-busy");
       });
     return;
   }
@@ -28400,7 +28589,7 @@ document.addEventListener("change", (event) => {
       if (error?.name !== "AbortError") toast(error?.message || "媒体发送失败", "error", 4200);
     })
     .finally(() => {
-      if (input.isConnected) input.disabled = false;
+      input.disabled = false;
     });
 });
 
@@ -28560,10 +28749,12 @@ document.addEventListener("keydown", (event) => {
       messageSearchBack();
       return;
     }
-    const hadOpenMessageActions = Boolean(document.querySelector(".chat-message-row.is-actions-open"));
-    closeChatMessageActions();
-    if (hadOpenMessageActions) {
+    const openActions = document.querySelector(".chat-message-row.is-actions-open");
+    if (openActions) {
       event.preventDefault();
+      const restore = openActions.contains(event.target);
+      closeChatMessageActions();
+      if (restore) openActions.querySelector("[data-chat-actions-toggle]")?.focus({ preventScroll: true });
       return;
     }
     const flashViewer = $("chat-flash-viewer");
@@ -28591,13 +28782,6 @@ document.addEventListener("keydown", (event) => {
     }
     return;
   }
-  if (event.repeat || ![" ", "Enter"].includes(event.key)) return;
-  const bubble = event.target.closest && event.target.closest("[data-chat-message-bubble]");
-  if (!bubble || event.target !== bubble) return;
-  const row = bubble.closest(".chat-message-row");
-  if (!row?.classList.contains("has-context-actions")) return;
-  event.preventDefault();
-  toggleChatMessageActions(row);
 });
 
 document.addEventListener("focusin", (event) => {
@@ -28610,6 +28794,11 @@ document.addEventListener("focusin", (event) => {
 
 document.addEventListener("click", (event) => {
   const actionButton = event.target.closest && event.target.closest("[data-action]");
+  const toggle = event.target.closest?.("[data-chat-actions-toggle]");
+  if (toggle) {
+    toggleChatMessageActions(toggle.closest(".chat-message-row"));
+    return;
+  }
   const messageBubble = event.target.closest && event.target.closest("[data-chat-message-bubble]");
   const nativeInteractive = event.target.closest && event.target.closest("button, a, input, textarea, select, audio, video");
   if (messageBubble && !actionButton && !nativeInteractive) {
@@ -29015,6 +29204,7 @@ document.addEventListener(
   true
 );
 
+$("skip-content")?.addEventListener("click", () => root().focus());
 $("open-menu").addEventListener("click", openDrawer);
 $("close-menu").addEventListener("click", () => closeDrawer(true));
 $("drawer-mask").addEventListener("click", () => closeDrawer(true));

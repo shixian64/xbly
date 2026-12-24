@@ -262,6 +262,40 @@ class BffEnvelopeTests(unittest.TestCase):
 
         self.assertIsNone(bff_server._fetch_social_profile(app, "9"))
 
+    def test_relationships_keep_cached_names_and_photos_without_refetching(self) -> None:
+        calls = []
+
+        def get_user(uid, **kwargs):
+            calls.append(uid)
+            if uid == "12":
+                return ApiResult(False, 503, "unavailable", data=None)
+            return ApiResult(True, 200, "", data=[{"id": uid, "nickname": "晴天", "avatar": "/sun.jpg"}])
+
+        app = SimpleNamespace(profile=SimpleNamespace(get_user=get_user))
+        rows = ApiResult(True, 200, "", data=[{"you": "11"}, {"you": "12"}])
+        cache = {}
+        first = bff_server.RS(rows, "42", app, cache)["items"]
+        second = bff_server.RS(rows, "42", app, cache)["items"]
+        self.assertEqual(first[0]["nickname"], "晴天")
+        self.assertTrue(first[0]["avatar"].endswith("/sun.jpg"))
+        self.assertEqual(first, second)
+        self.assertCountEqual(calls, ["11", "12"])
+        cache["12"] = (time.monotonic() - bff_server.PROFILE_CACHE_ERROR_TTL_SEC - 1, None)
+        bff_server.RS(rows, "42", app, cache)
+        self.assertEqual(calls.count("12"), 2)
+
+    def test_relationships_use_cached_rows_past_the_fetch_budget(self) -> None:
+        app = SimpleNamespace(profile=SimpleNamespace(get_user=lambda *args, **kwargs: self.fail("unexpected fetch")))
+        items = [{"id": str(i), "nickname": f"成员 {i}"} for i in range(1, 21)]
+        items.extend([{"id": "22", "_needs_profile": True}, {"id": "23", "_needs_profile": True}])
+        cache = {"22": (time.monotonic(), {"id": "22", "nickname": "河边", "avatar": "/river.jpg"})}
+        with patch.object(bff_server, "_fetch_social_profile") as fetch:
+            result = bff_server._enrich_social_profiles(app, items, cache)
+        fetch.assert_not_called()
+        self.assertEqual(result[-2]["nickname"], "河边")
+        self.assertEqual(result[-2]["avatar"], "/river.jpg")
+        self.assertNotIn("_needs_profile", result[-1])
+
     def test_social_profile_fetch_accepts_an_idless_singleton_only(self) -> None:
         app = SimpleNamespace(
             profile=SimpleNamespace(
@@ -1406,6 +1440,7 @@ class SocialBffRoutingTests(unittest.TestCase):
         false_social: set[str] | None = None,
         im_result: ApiResult | None = None,
         visitor_pages: list[ApiResult] | None = None,
+        relation_pages: dict[str, ApiResult] | None = None,
         authorized_peer: bool = True,
     ):
         result = im_result if im_result is not None else ApiResult(True, 200, "[]", data=[])
@@ -1428,6 +1463,14 @@ class SocialBffRoutingTests(unittest.TestCase):
                 return visitor_pages[int(page)]
             return social_result(direction, result)
 
+        def relation_page(action, cursor):
+            calls.append((action, cursor))
+            if relation_pages is not None:
+                return relation_pages[cursor]
+            row = ({"you": "9", "yournickname": "关注用户"} if action == "follow_users"
+                   else {"fansid": "10", "fansnickname": "粉丝用户"})
+            return social_result(action, ApiResult(True, 200, "[]", data=[row]))
+
         app = SimpleNamespace(
             session=SimpleNamespace(uid="42"),
             profile=SimpleNamespace(
@@ -1443,28 +1486,10 @@ class SocialBffRoutingTests(unittest.TestCase):
                 friends=lambda: calls.append(("friends", None)) or social_result("friends", result),
                 friend_apply_list=lambda page: calls.append(("friend_apply", page))
                 or social_result("friend_apply", result),
-                follow_users=lambda _uid, page: calls.append(("follow_users", page))
-                or social_result(
-                    "follow_users",
-                    ApiResult(
-                        True,
-                        200,
-                        "[]",
-                        data=[{"you": "9", "yournickname": "关注用户"}],
-                    ),
-                ),
+                follow_users=lambda _uid, page: relation_page("follow_users", page),
                 follow_list=lambda _uid: calls.append(("follow_list", None))
                 or social_result("follow_list", result),
-                fans_users=lambda _uid, page: calls.append(("fans_users", page))
-                or social_result(
-                    "fans_users",
-                    ApiResult(
-                        True,
-                        200,
-                        "[]",
-                        data=[{"fansid": "10", "fansnickname": "粉丝用户"}],
-                    ),
-                ),
+                fans_users=lambda _uid, page: relation_page("fans_users", page),
                 viewed_me=lambda page: visit_page("seen_me", page),
                 i_viewed=lambda page: visit_page("seen_by_me", page),
                 my_blacklist=lambda: calls.append(("blacklist", None))
@@ -1728,7 +1753,7 @@ class SocialBffRoutingTests(unittest.TestCase):
         self.assertTrue(summary["count_exact"])
 
     def test_visitor_summary_continues_large_histories_in_bounded_batches(self):
-        size = bff_server.VISITOR_SUMMARY_PAGES
+        size = bff_server.RELATIONSHIP_SUMMARY_PAGES
         pages = [self._visitor_result(n, n + 1) for n in range(1, size + 3)]
         pages.append(self._visitor_result())
         path = "/api/social/visitors?summary=1"
@@ -1745,7 +1770,7 @@ class SocialBffRoutingTests(unittest.TestCase):
     def test_visitor_summary_budget_and_first_page_freshness(self):
         path = "/api/social/visitors"
         first = self._visitor_result(1, 2)
-        with patch.object(bff_server, "VISITOR_SUMMARY_BUDGET_SECONDS", 0):
+        with patch.object(bff_server, "RELATIONSHIP_SUMMARY_BUDGET_SECONDS", 0):
             calls, (_, summary) = self._run_get(path + "?summary=1", visitor_pages=[first])
         self.assertEqual(calls, [("seen_me", "0")])
         self.assertEqual(summary["next_page"], 1)
@@ -1767,7 +1792,7 @@ class SocialBffRoutingTests(unittest.TestCase):
             calls, (_, summary) = self._run_get(
                 f"/api/social/visitors?summary=1&page={page}", visitor_pages=pages
             )
-            self.assertLessEqual(len(calls), bff_server.VISITOR_SUMMARY_PAGES)
+            self.assertLessEqual(len(calls), bff_server.RELATIONSHIP_SUMMARY_PAGES)
             keys.update(summary["visitor_keys"])
             if summary["has_more"]:
                 self.assertGreater(summary["next_page"], page)
@@ -2076,18 +2101,107 @@ class SocialBffRoutingTests(unittest.TestCase):
         self.assertEqual(response[1]["unknown_count"], 1)
         self.assertEqual(response[1]["retry_after"], 480)
 
+    def test_relationship_cursors_use_last_raw_subid_not_page_number_or_uid(self):
+        cursor = "9732450012345678991"
+        for path, method, uid in (("follows", "follow_users", "you"), ("fans", "fans_users", "fansid")):
+            pages = {
+                "0": ApiResult(True, 200, "", data=[
+                    {uid: "10", "subid": "99"}, {uid: "11", "subid": "84"},
+                    {uid: "11", "subid": cursor},
+                ]),
+                cursor: ApiResult(True, 200, "", data=[{uid: "11", "subid": "55"}, {uid: "12", "subid": "9"}]),
+                "9": ApiResult(True, 200, "[]", data=[]),
+            }
+            url = f"/api/social/{path}"
+            calls, (_, summary) = self._run_get(url + "?summary=1", relation_pages=pages)
+            self.assertEqual(calls, [(method, "0"), (method, cursor), (method, "9")])
+            self.assertEqual(summary["count"], 3)
+            self.assertTrue(summary["count_exact"])
+            self.assertNotIn("items", summary)
+            calls, (_, first) = self._run_get(url, relation_pages=pages)
+            self.assertEqual(first["next_page"], cursor)
+            self.assertEqual(first["count"], 2)
+            self.assertEqual(first["head_key"], summary["head_key"])
+            calls, (_, last) = self._run_get(url + "?page=9", relation_pages=pages)
+            self.assertEqual(calls, [(method, "9")])
+            self.assertFalse(last["has_more"])
+
+    def test_relationship_cursor_repeat_total_and_failure_do_not_fake_a_complete_list(self):
+        pages = {
+            "0": ApiResult(True, 200, "", data=[{"you": "15", "subid": "888"}]),
+            "888": ApiResult(True, 200, "", data=[{"you": "15", "subid": "888"}]),
+        }
+        path = "/api/social/follows?summary=1"
+        calls, (_, stalled) = self._run_get(path, relation_pages=pages)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(stalled["count_exact"])
+        self.assertFalse(stalled["has_more"])
+        pages["888"] = ApiResult(False, 503, "unavailable", data=None)
+        calls, (_, failed) = self._run_get(path, relation_pages=pages)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(failed["ok"])
+        self.assertNotIn("count", failed)
+        pages["0"].data = {"items": pages["0"].data, "total": 1058}
+        calls, (_, total) = self._run_get(path, relation_pages=pages)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(total["count"], 1058)
+        for value in ("-1", "12.5", "bad", "1" * 130):
+            calls, (status, _) = self._run_get(path + "&page=" + value)
+            self.assertEqual(status, 400)
+            self.assertEqual(calls, [])
+
+    def test_relationships_keep_long_cursors_across_summary_windows(self):
+        path = "/api/social/fans?summary=1"
+        budget = bff_server.RELATIONSHIP_SUMMARY_PAGES
+        cursors = ["0"] + [str(2**63 + i) for i in range(budget)]
+        pages = {
+            value: ApiResult(True, 200, "", data=[{"fansid": str(120 + i), "subid": cursors[i+1]}])
+            for i, value in enumerate(cursors[:-1])
+        }
+        pages[cursors[-1]] = ApiResult(True, 200, "", data=[
+            {"fansid": str(119 + budget)}, {"fansid": "987"},
+        ])
+        calls, (_, first) = self._run_get(path, relation_pages=pages)
+        self.assertEqual(len(calls), budget)
+        self.assertFalse(first["count_exact"])
+        self.assertEqual(first["next_page"], cursors[-1])
+        calls, (_, last) = self._run_get(path + "&page=" + first["next_page"], relation_pages=pages)
+        self.assertEqual(calls, [("fans_users", cursors[-1])])
+        self.assertTrue(last["count_exact"])
+        self.assertEqual(len(set(first["member_keys"] + last["member_keys"])), budget + 1)
+        self.assertNotIn("items", last)
+
+    def test_relationships_distinguish_explicit_empty_metadata_from_an_unreadable_cursor(self):
+        path = "/api/social/follows?summary=1"
+        pages = {"0": ApiResult(True, 200, "", data={"items": [], "total": 0})}
+        calls, (_, empty) = self._run_get(path, relation_pages=pages)
+        self.assertEqual(calls, [("follow_users", "0")])
+        self.assertEqual(empty["count"], 0)
+        self.assertTrue(empty["count_exact"])
+        for data in (
+            {"items": [{"you": "7", "subid": "malformed"}]},
+            {"items": [{"you": "7"}], "hasMore": True},
+            {"items": [], "has_more": True},
+        ):
+            with self.subTest(data=data):
+                pages["0"].data = data
+                calls, (_, response) = self._run_get(path, relation_pages=pages)
+                self.assertEqual(calls, [("follow_users", "0")])
+                self.assertFalse(response["count_exact"])
+                self.assertFalse(response["has_more"])
+
     def test_false_social_lists_render_as_empty_instead_of_errors(self) -> None:
         calls, response = self._run_get(
             "/api/social/follows", false_social={"follow_users"}
         )
-        self.assertEqual(calls, [("follow_users", "1")])
+        self.assertEqual(calls, [("follow_users", "0")])
         self.assertTrue(response[1]["ok"])
         self.assertEqual(response[1]["items"], [])
 
         calls, response = self._run_get(
             "/api/social/fans", false_social={"fans_users"}
         )
-        self.assertEqual(calls, [("fans_users", "1")])
+        self.assertEqual(calls, [("fans_users", "0")])
         self.assertTrue(response[1]["ok"])
         self.assertEqual(response[1]["items"], [])
 
@@ -2100,11 +2214,11 @@ class SocialBffRoutingTests(unittest.TestCase):
 
     def test_social_summary_routes_skip_profile_enrichment_and_duplicate_friend_reads(self) -> None:
         calls, response = self._run_get("/api/social/follows?summary=1")
-        self.assertEqual(calls, [("follow_users", "1")])
+        self.assertEqual(calls, [("follow_users", "0")])
         self.assertEqual(response[1]["count"], 1)
 
         calls, response = self._run_get("/api/social/fans?summary=1")
-        self.assertEqual(calls, [("fans_users", "1")])
+        self.assertEqual(calls, [("fans_users", "0")])
         self.assertEqual(response[1]["count"], 1)
 
         calls, response = self._run_get("/api/social/friend-apply?page=1&summary=1")
@@ -6624,7 +6738,8 @@ class RichMessageFrontendContractTests(unittest.TestCase):
         self.assertIn("function hasOpenDialogSurface()", close_helpers)
         self.assertIn('dialog[open], dialog.is-open, [role="dialog"].is-open', close_helpers)
         self.assertIn("closeActiveMessageConversation()", close_action)
-        self.assertIn("hadOpenMessageActions", escape_handler)
+        self.assertIn("if (openActions)", escape_handler)
+        self.assertIn('openActions.querySelector("[data-chat-actions-toggle]")?.focus', escape_handler)
         self.assertIn("hasOpenDialogSurface()", escape_handler)
         self.assertIn('$("sidebar").classList.contains("open")', escape_handler)
         self.assertIn("S.imComposerPanel", escape_handler)
@@ -6633,10 +6748,10 @@ class RichMessageFrontendContractTests(unittest.TestCase):
         self.assertIn("closeActiveMessageConversation()", escape_handler)
         self.assertLess(
             escape_handler.index("hasOpenDialogSurface()"),
-            escape_handler.index("hadOpenMessageActions"),
+            escape_handler.index("if (openActions)"),
         )
         self.assertLess(
-            escape_handler.index("hadOpenMessageActions"),
+            escape_handler.index("if (openActions)"),
             escape_handler.index("S.imComposerPanel"),
         )
         self.assertLess(
@@ -7832,7 +7947,7 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         )[0]
 
         self.assertIn('data-form="profile-details"', page_me)
-        self.assertIn("保存后将更新账号资料，只提交有变化的项目", page_me)
+        self.assertIn("<h2>基本资料</h2>", page_me)
         self.assertNotIn("原 APK 接口", page_me)
         for field in ("nickname", "signature", "city", "gender"):
             self.assertIn(f'name="{field}"', page_me)

@@ -111,7 +111,7 @@ test('admin: optional unauthorized bootstrap returns null even for an HTML body'
 function listContext() {
   const pending = [];
   const nodes = new Map();
-  const state = { authenticated: true, pageHidden: false, viewGeneration: 1, listRequestGenerations: {}, userPage: 1, invitePage: 1, auditPage: 1 };
+  const state = { authenticated: true, pageHidden: false, viewGeneration: 1, listRequestGenerations: {}, appliedFilters: {}, userPage: 1, invitePage: 1, auditPage: 1 };
   const context = {
     ADMIN_STATE: state, ADMIN_PAGE_LIMIT: 25,
     ADMIN_ENDPOINTS: { users: '/users', invites: '/invites', audits: '/audits' },
@@ -128,11 +128,10 @@ function listContext() {
     renderPagination: (node, meta) => { node.rendered = meta; },
     resultSummaryText: (meta, count, filters) => filters,
     extractItems: (data) => data.items,
-    paginationMeta: (data, page) => ({ page, total: 1 }),
     markPageUpdated: () => {},
   };
   vm.createContext(context);
-  const helpers = ['beginAdminListRequest', 'isCurrentAdminListRequest'];
+  const helpers = ['beginAdminListRequest', 'isCurrentAdminListRequest', 'firstValue', 'paginationMeta', 'readAdminListPage'];
   const code = helpers.filter((name) => admin.includes(`function ${name}(`)).map((name) => fn(admin, name));
   vm.runInContext([...code, ...['queryString', 'loadUsers', 'loadInvites', 'loadAudits'].map((name) => fn(admin, name))].join('\n'), context);
   return { context, state, pending, nodes };
@@ -142,6 +141,24 @@ for (const [method, tableId, paginationId] of [
   ['loadInvites', 'admin-invite-table', 'admin-invite-pagination'],
   ['loadAudits', 'admin-audit-table', 'admin-audit-pagination'],
 ]) {
+  test(`admin ${method}: removing the last item returns to the last valid page without looping`, async () => {
+    const { context, pending, nodes } = listContext();
+    const refresh = context[method](5);
+    pending[0].resolve({ items: [], total: 63, page: 5, limit: 25 });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(pending.length, 2);
+    assert.match(pending[1].url, /[?&]page=3(?:&|$)/);
+    pending[1].resolve({ items: [{ id: 'restored' }], total: 63, page: 3, limit: 25 });
+    await refresh;
+    assert.equal(nodes.get(tableId).rendered[0].id, 'restored');
+    assert.equal(nodes.get(paginationId).rendered.page, 3);
+    const empty = context[method]();
+    assert.match(pending[2].url, /[?&]page=3(?:&|$)/);
+    pending[2].resolve({ items: [], total: 0, page: 3, limit: 25 });
+    await empty;
+    assert.equal(pending.length, 3);
+    assert.equal(nodes.get(paginationId).rendered.page, 1);
+  });
   for (const lateFailure of [false, true]) {
     test(`admin ${method}: old ${lateFailure ? 'error' : 'result'} cannot overwrite newer page`, async () => {
       const { context, pending, nodes } = listContext();
@@ -2946,12 +2963,25 @@ test("discovery nearby UI: active filter highlights, reset action, actionable lo
   assert.doesNotMatch(defaultHtml, /class="filter-summary"/);
   assert.match(defaultHtml, /data-action="nearby-load-more" data-tab="online" data-page="2"/);
 
+  // The badge reflects rendered people, not a raw total, and the previous 50-person cap is gone.
+  const longList = Array.from({ length: 61 }, (_, uid) => ({ uid: String(301 + uid), nickname: `访客${uid}` }));
+  const large = context.discoveryPanelHtml({ ok: true, items: [...longList, longList[0]], has_more: false }, "online");
+  assert.equal((large.match(/discovery-user-card/g) || []).length, 61);
+  assert.match(large, /data-discovery-count>61 人/);
+  assert.doesNotMatch(large, /nearby-load-more/);
+
   // Applying non-default filters highlights active fields, exposes reset button, and empty result provides quick reset
   context.applyDiscoveryFilterValues("online", { gender: "女", property: "不限", age: "25-34" });
   const filteredEmptyHtml = context.discoveryPanelHtml({ ok: true, items: [], source_count: 0, count: 0 }, "online");
   assert.match(filteredEmptyHtml, /class="filter-summary"/);
   assert.match(filteredEmptyHtml, /性别 女 · 年龄 25-34/);
   assert.match(filteredEmptyHtml, /重置筛选条件/);
+  const filtered = context.discoveryPanelHtml({ ok: true, items: [], count: 10, source_count: 10 }, "online");
+  assert.match(filtered, /data-discovery-count>0 人/);
+  assert.match(filtered, /这一页没有符合条件的人/);
+  assert.match(filtered, /data-discovery-grid/);
+  assert.match(filtered, /nearby-load-more/);
+  assert.equal(context.discoveryHasMorePages({ has_more: true, source_count: 2 }, 0), true);
 
   // Location-required state offers direct navigation to profile settings and online fallback
   const locationMissingHtml = context.discoveryPanelHtml({ ok: true, location_required: true, items: [] }, "nearby");
@@ -2984,6 +3014,34 @@ test("discovery nearby UI: active filter highlights, reset action, actionable lo
   assert.match(apiCalls[1], /page=3/);
   assert.equal(countBadge.textContent, "13 人");
   assert.match(moreWrapHtml, /已显示全部用户/);
+
+  // Two entirely filtered pages are not proof of exhaustion. Advancing is always user-triggered.
+  moreWrapHtml = null;
+  state.nearbyTab = moreBtn.dataset.tab = "nearby";
+  moreBtn.dataset.page = "2";
+  context.api = async (url) => {
+    apiCalls.push(url);
+    return { data: { ok: true, source_count: 12, items: [] } };
+  };
+  await context.loadMoreDiscoveryPeople(moreBtn);
+  assert.equal(apiCalls.length, 4);
+  assert.equal(moreBtn.dataset.page, "4");
+  assert.equal(moreBtn.textContent, "继续查找");
+  assert.equal(moreWrapHtml, null);
+
+  // Switching filters or tabs before the old page arrives must not mix results or counters.
+  state.nearbyLoadSeq = 4;
+  const applied = [];
+  context.applyCapabilities = (data) => applied.push(data);
+  context.api = async () => {
+    state.nearbyLoadSeq += 1;
+    return { data: { ok: true, capabilities: { nearby_custom_city: false }, items: [{ uid: "290", nickname: "上轮筛选" }] } };
+  };
+  await context.loadMoreDiscoveryPeople(moreBtn);
+  assert.equal(moreBtn.dataset.page, "4");
+  assert.doesNotMatch(appendedHtml, /上轮筛选/);
+  assert.deepEqual(applied, []);
+  assert.equal(countBadge.textContent, "13 人");
 
   // Reset restores default filters
   context.resetDiscoveryFilters("online");

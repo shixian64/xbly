@@ -733,12 +733,16 @@ class SocialAndImRoutingContractTests(unittest.TestCase):
         client = self.FakeClient()
         api = SocialAPI(client)
 
+        api.follow_users()
+        api.fans_users()
         api.follow_users(page="2")
         api.fans_users("9", page="3")
 
         self.assertEqual(
             client.calls,
             [
+                ("getFollowUser", {"id": "42", "pageindex": "0"}),
+                ("getFansUser", {"id": "42", "pageindex": "0"}),
                 ("getFollowUser", {"id": "42", "pageindex": "2"}),
                 ("getFansUser", {"id": "9", "pageindex": "3"}),
             ],

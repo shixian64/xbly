@@ -46,14 +46,14 @@
     img { display:block; width:100%; height:auto; }
     figcaption { margin-top: 12px; font-size: 14px; color: #606b74; }
     figcaption strong { display:block; color:#383e44; font-size:16px; font-weight:600; margin-bottom:2px; }
-    footer { border-top: 1px solid #dce8ef; display:flex; gap:20px; padding:20px 0 38px; }
+    footer { flex-wrap:wrap; border-top: 1px solid #dce8ef; display:flex; gap:20px; padding:20px 0 38px; }
     @media(max-width:950px) {
       .phones { grid-template-columns: repeat(2,minmax(0,1fr)); }
       .pair { grid-template-columns: minmax(0,1fr); }
       .pair figure:last-child { width:min(100%,350px); justify-self:center; }
     }
     @media(max-width:680px) {
-      nav div { justify-content:space-between; font-size:14px; }
+      nav div { justify-content:space-between; gap:9px; font-size:14px; }
       body { font-size:15px; }
       .phones,.trio {
         display:flex; margin-inline:-4vw; padding: 5px 4vw 14px; overflow-x:auto;
@@ -71,7 +71,7 @@
   </header>
   <nav aria-label="切换预览板块"><div>
     <a href="#messages">消息</a><a href="#people">身边</a><a href="#relationships">关系</a><a href="#community">社区</a>
-    <a href="#account">我的</a><a href="#admin">管理端</a>
+    <a href="#account">我的</a><a href="#admin">管理端</a><a href="#details">细节</a>
   </div></nav>
   <main>
     <section id="messages">
@@ -112,7 +112,7 @@
       <div class="block phones">
         <figure>
           <a href="mobile-nearby.png" aria-label="查看身边原图"><img loading="lazy" width="780" height="1688" src="mobile-nearby.png" alt="身边界面"></a>
-          <figcaption><strong>身边</strong>收起筛选时给名单留出更多空间。</figcaption>
+          <figcaption><strong>身边</strong>常用操作放在资料右侧，窄屏自动换行。</figcaption>
         </figure>
         <figure>
           <a href="mobile-match.png" aria-label="查看匹配原图"><img loading="lazy" width="780" height="1688" src="mobile-match.png" alt="匹配界面"></a>
@@ -136,7 +136,7 @@
     </section>
     <section id="relationships">
       <h2>关系中心</h2>
-      <p>先看人和申请。按编号找人、举报和刷新不再占用列表空间。</p>
+      <p>先看人和申请。关注、粉丝和访客支持继续加载，保留已输入的筛选条件。</p>
       <div class="block phones">
         <figure>
           <a href="mobile-requests.png" aria-label="查看好友申请原图"><img loading="lazy" width="780" height="1688" src="mobile-requests.png" alt="好友申请界面"></a>
@@ -208,7 +208,7 @@
         </figure>
         <figure>
           <a href="mobile-login.png" aria-label="查看登录原图"><img loading="lazy" width="780" height="1688" src="mobile-login.png" alt="登录界面"></a>
-          <figcaption><strong>登录</strong>密码和短信登录共用一张表单。</figcaption>
+          <figcaption><strong>登录</strong>密码和短信登录共用一张表单，填错时就地提示。</figcaption>
         </figure>
       </div>
       <div class="block trio">
@@ -264,7 +264,35 @@
         </figure>
       </div>
     </section>
+    <section id="details">
+      <h2>操作细节</h2>
+      <p>选中的会话、展开的筛选、尚未提交的条件，都能在操作前看清楚。</p>
+      <div class="block phones">
+        <figure>
+          <a href="mobile-batch.png" aria-label="查看会话批量管理原图"><img loading="lazy" width="780" height="1688" src="mobile-batch.png" alt="两个会话被勾选，标题下显示已选数量"></a>
+          <figcaption><strong>批量管理</strong>从列表移除不删除聊天记录。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-filter.png" aria-label="查看身边筛选原图"><img loading="lazy" width="780" height="1688" src="mobile-filter.png" alt="身边的性别、属性和年龄筛选"></a>
+          <figcaption><strong>身边筛选</strong>修改多项条件后一次应用，放大文字时为选项留出空间。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-follows.png" aria-label="查看关注列表原图"><img loading="lazy" width="780" height="1688" src="mobile-follows.png" alt="关注总计七人，首批五人，下方可加载更多"></a>
+          <figcaption><strong>关注列表</strong>已知总数和当前显示人数分开计算，取消关注需要再次确认。</figcaption>
+        </figure>
+        <figure>
+          <a href="mobile-admin-draft.png" aria-label="查看管理端筛选原图"><img loading="lazy" width="780" height="1688" src="mobile-admin-draft.png" alt="用户列表提示筛选未应用，原结果仍在"></a>
+          <figcaption><strong>管理端筛选</strong>翻页或刷新只使用已提交的条件，不丢失正在输入的内容。</figcaption>
+        </figure>
+      </div>
+      <div class="block wide">
+        <figure>
+          <a href="desktop-agent-overview.png" aria-label="查看社交助手概览原图"><img loading="lazy" width="2049" height="1260" src="desktop-agent-overview.png" alt="授权账号可用的助手概览、能力与模型设置"></a>
+          <figcaption><strong>电脑社交助手</strong>三个页签共用同一内容区。此处为已获授权、尚未运行的模拟账号。</figcaption>
+        </figure>
+      </div>
+    </section>
   </main>
-  <footer><a href="#top">返回顶部</a><a href="../../docs/23_WEB_UX_IMPLEMENTATION.md">查看设计与验收说明</a></footer>
+  <footer><a href="#top">返回顶部</a><a href="../../docs/23_WEB_UX_IMPLEMENTATION.md">查看设计与验收说明</a><a href="../../docs/24_WEB_UX_DETAIL_AUDIT.md">体验检查记录</a></footer>
 </body>
 </html>

@@ -8,8 +8,8 @@
   <title>XBLY</title>
   <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/theme.css?v=be0bce2af26656a4" />
-  <link rel="stylesheet" href="/static/app.css?v=b8c2691ea3f7a7f6" />
-  <script defer src="/static/app.js?v=e1de7525551e4bf8"></script>
+  <link rel="stylesheet" href="/static/app.css?v=ccab96cd42f60e78" />
+  <script defer src="/static/app.js?v=c35ab42aa6bb1bf0"></script>
 </head>
 <body>
   <div id="toast" class="toast hide" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -28,7 +28,6 @@
         <div>
           <p class="eyebrow" id="login-eyebrow">XBLY</p>
           <h1 id="login-title">欢迎回来</h1>
-          <p id="login-subtitle" hidden></p>
         </div>
       </div>
 
@@ -41,18 +40,18 @@
 
           <div class="field">
             <label for="phone">手机号</label>
-            <input id="phone" name="phone" type="tel" inputmode="numeric" autocomplete="username" maxlength="18" placeholder="请输入手机号" required />
+            <input id="phone" name="phone" type="tel" inputmode="numeric" enterkeyhint="next" autocomplete="username" maxlength="18" placeholder="请输入手机号" required />
           </div>
 
           <div class="field" id="password-field">
             <label for="password">密码</label>
-            <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入登录密码" />
+            <input id="password" name="password" type="password" enterkeyhint="go" autocomplete="current-password" placeholder="请输入登录密码" />
           </div>
 
           <div class="field hide" id="sms-field">
             <label for="sms-code">短信验证码</label>
             <div class="input-action">
-              <input id="sms-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="请输入验证码" />
+              <input id="sms-code" name="code" inputmode="numeric" enterkeyhint="go" autocomplete="one-time-code" maxlength="8" placeholder="请输入验证码" />
               <button type="button" class="btn secondary" id="send-sms">获取验证码</button>
             </div>
           </div>
@@ -65,13 +64,9 @@
         </div>
 
         <div id="login-invite-step" class="hide">
-          <div class="login-step-copy">
-            <strong>账号验证成功</strong>
-            <p>这是进入前的最后一步，请输入当前有效的邀请码。</p>
-          </div>
           <div class="field">
             <label for="invite-code">邀请码</label>
-            <input id="invite-code" name="invite_code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="64" placeholder="请输入有效邀请码" />
+            <input id="invite-code" name="invite_code" type="text" enterkeyhint="go" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="64" placeholder="请输入邀请码" />
           </div>
         </div>
 
@@ -82,11 +77,12 @@
         <p id="login-message" class="form-message" role="alert"></p>
         <button type="button" class="btn secondary login-recovery-retry hide" id="session-recovery-retry">重新检查登录状态</button>
       </form>
-      <p class="login-note">登录即表示你同意遵守社区礼仪，共同维护友善交流环境。</p>
+      <p class="login-note">登录即表示你同意遵守社区礼仪。</p>
     </section>
   </main>
 
   <div id="screen-app" class="app-shell hide">
+    <button type="button" class="btn soft skip-content" id="skip-content">跳到主要内容</button>
     <aside class="sidebar" id="sidebar" aria-label="主导航">
       <div class="side-brand">
         <div>
@@ -120,7 +116,8 @@
         <button type="button" class="utility-btn mobile-only" id="open-menu" aria-controls="sidebar" aria-expanded="false">菜单</button>
       </header>
 
-      <main id="page-root" class="page-root" tabindex="-1" aria-live="polite"></main>
+      <h1 id="screen-heading" class="sr-only" aria-live="polite" aria-atomic="true">消息</h1>
+      <main id="page-root" class="page-root" tabindex="-1" aria-labelledby="screen-heading"></main>
     </div>
 
     <nav id="bottom-nav" class="bottom-nav mobile-only" aria-label="底部主导航"></nav>

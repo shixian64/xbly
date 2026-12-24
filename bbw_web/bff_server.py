@@ -270,8 +270,8 @@ MESSAGE_BLOCK_SNAPSHOT_RETRY_SEC = 10.0
 SYSTEM_CUSTOMER_SERVICE_UID = "1"
 FRIEND_APPLICATION_PAGE_SIZE = 15
 FRIEND_APPLICATION_SCAN_PAGES = 5
-VISITOR_SUMMARY_PAGES = 4
-VISITOR_SUMMARY_BUDGET_SECONDS = 2.0
+RELATIONSHIP_SUMMARY_PAGES = 4
+RELATIONSHIP_SUMMARY_BUDGET_SECONDS = 2.0
 MOMENT_ID_CURSOR_TABS = frozenset({"推荐", "招募令", "关注"})
 MOMENT_PAGE_CURSOR_TABS = frozenset({"附近", "最新"})
 MOMENT_FEED_TABS = MOMENT_ID_CURSOR_TABS | MOMENT_PAGE_CURSOR_TABS
@@ -553,20 +553,25 @@ def _enrich_social_profiles(
     ] = None,
 ) -> List[Dict[str, Any]]:
     cache = profile_cache if profile_cache is not None else {}
-    pending: List[tuple[Dict[str, Any], str]] = []
-    resolved: Dict[str, Optional[Dict[str, Any]]] = {}
-    for item in items[:20]:
+    targets: List[tuple[Dict[str, Any], str]] = []
+    missing_uids: List[str] = []
+    resolved: Dict[str, Optional[Mapping[str, Any]]] = {}
+    now = time.monotonic()
+    for index, item in enumerate(items):
         needs_profile = bool(item.pop("_needs_profile", False))
-        uid = str(item.get("id") or "")
+        uid = str(item.get("id") or "").strip()
         if not needs_profile or not uid:
             continue
-        profile = _cached_profile(app, uid, cache, fetch_on_miss=False)
+        # The first-20 limit is a network budget, not a display limit.
+        targets.append((item, uid))
+        cached = cache.get(uid)
+        profile = _profile_cache_hit(cached, now, PROFILE_CACHE_TTL_SEC)
         if profile:
             resolved[uid] = profile
-        else:
-            pending.append((item, uid))
+        elif index < 20 and not _profile_recent_miss(cached, now):
+            missing_uids.append(uid)
 
-    missing_uids = list(dict.fromkeys(uid for _item, uid in pending))
+    missing_uids = list(dict.fromkeys(missing_uids))
     if missing_uids:
         workers = min(4, len(missing_uids))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bbw-profile") as pool:
@@ -579,7 +584,7 @@ def _enrich_social_profiles(
             oldest = min(cache, key=lambda key: cache[key][0])
             cache.pop(oldest, None)
 
-    for item, uid in pending:
+    for item, uid in targets:
         profile = resolved.get(uid)
         if not profile:
             continue
@@ -591,8 +596,6 @@ def _enrich_social_profiles(
         item["city"] = profile.get("city") or item.get("city")
         item["signature"] = profile.get("signature") or item.get("signature")
         item["subtitle"] = profile.get("subtitle") or item.get("subtitle")
-    for item in items[20:]:
-        item.pop("_needs_profile", None)
     return items
 
 
@@ -617,7 +620,7 @@ def RS(
     return d
 
 
-def _visitor_page_hints(data: Any) -> Tuple[Optional[int], Optional[bool]]:
+def _relationship_page_hints(data: Any) -> Tuple[Optional[int], Optional[bool]]:
     """Only trust collection-level metadata. 'count' often means this page."""
     if not isinstance(data, dict):
         return None, None
@@ -662,7 +665,7 @@ def _visitor_page(result: Any, page: int) -> Dict[str, Any]:
             item["visitor_key"] = key
         users.setdefault(key, item)
     items = list(users.values())
-    total, more = _visitor_page_hints(data)
+    total, more = _relationship_page_hints(data)
     if total is not None and (total < len(items) or (more and total == len(items))):
         total = None
     if total is not None:
@@ -680,27 +683,95 @@ def _visitor_page(result: Any, page: int) -> Dict[str, Any]:
     return payload
 
 
-def _visitor_summary(fetch: Callable[[str], Any], start: int) -> Dict[str, Any]:
+def _follow_page(
+    user: Any, fans: bool, uid: Optional[str], cursor: str, summary: bool
+) -> Dict[str, Any]:
+    """FollowOrFansFragment starts at 0, then sends the last raw subid."""
+    app = user.app
+    fetch = app.social.fans_users if fans else app.social.follow_users
+    result = fetch(uid, page=cursor)
+    message = "粉丝列表为空" if fans else "关注列表为空"
+    owner = str(app.session.uid or "")
+    cache = getattr(user, "profile_cache", None)
+
+    def normalize(source: Any) -> Dict[str, Any]:
+        return empty_list_envelope(
+            source, RS(source, owner, None if summary else app, cache), message
+        )
+
+    payload = normalize(result)
+    fallback = False
+    if (
+        not fans and cursor == "0" and payload["ok"]
+        and not payload["items"] and payload.get("availability") != "empty"
+        and _relationship_page_hints(getattr(result, "data", None)) == (None, None)
+    ):
+        # The legacy id list is not paginated. Falling back on a continuation
+        # would replay page zero and mask both end-of-list and network errors.
+        result = app.social.follow_list(uid)
+        payload = normalize(result)
+        fallback = True
+    if not payload["ok"]:
+        return payload
+
+    data = getattr(result, "data", None)
+    raw = N.extract_list(data)
+    items = payload["items"]
+    total, more = _relationship_page_hints(data)
+    if total is not None and total >= len(items) and not (more and total == len(items)):
+        payload["total"] = total
+    if cursor == "0" and items:
+        head = [row["id"] for row in items]
+        payload["head_key"] = hashlib.sha256(json.dumps(head).encode()).hexdigest()[:24]
+    next_cursor = None
+    if raw and not fallback and more is not False and not (cursor == "0" and payload.get("total") == len(items)):
+        last = raw[-1]
+        if isinstance(last, str):
+            try:
+                last = json.loads(last)
+            except ValueError:
+                last = None
+        if isinstance(last, dict):
+            subid = str(last.get("subid") or last.get("subId") or "").strip()
+            if subid and subid != "0":
+                if subid == cursor or not re.fullmatch(r"[0-9]{1,32}", subid):
+                    payload["stalled"] = True
+                else:
+                    next_cursor = subid
+    if more and next_cursor is None:
+        payload["stalled"] = True
+    payload.update(page=cursor, has_more=next_cursor is not None, next_page=next_cursor)
+    return payload
+
+
+def _relationship_summary(
+    read_page: Callable, start: int | str, *, key_field: str
+) -> Dict[str, Any]:
     """Read a bounded window. Only a real total or the end completes the count."""
-    deadline = time.monotonic() + VISITOR_SUMMARY_BUDGET_SECONDS
+    deadline = time.monotonic() + RELATIONSHIP_SUMMARY_BUDGET_SECONDS
     seen: Set[str] = set()
     summary: Dict[str, Any] = {"ok": True}
+    visited = set()
     next_page = start
     stalled = False
-    for _ in range(VISITOR_SUMMARY_PAGES):
-        part = _visitor_page(fetch(str(next_page)), next_page)
+    for _ in range(RELATIONSHIP_SUMMARY_PAGES):
+        visited.add(next_page)
+        part = read_page(next_page)
         if not part["ok"]:
-            return {"ok": False, "error": part.get("error") or "访客统计暂时不可用"}
+            return {"ok": False, "error": part.get("error") or "关系统计暂时不可用"}
         if part.get("head_key"):
             summary["head_key"] = part["head_key"]
         before = len(seen)
         for item in part["items"]:
             seen.add(str(item.get("visitor_key") or item["id"]).strip())
         total = part.get("total")
-        if total is not None and total >= len(seen) and (total or not start):
+        if total is not None and total >= len(seen) and (total or start in (0, "0")):
             summary.update(count=total, total=total, count_exact=True, has_more=False, next_page=None)
             return summary
-        stalled = bool(part["items"]) and len(seen) == before
+        stalled = (
+            bool(part.get("stalled")) or part["next_page"] in visited
+            or (bool(part["items"]) and len(seen) == before)
+        )
         next_page = None if stalled else part["next_page"]
         if next_page is None or time.monotonic() >= deadline:
             break
@@ -708,9 +779,9 @@ def _visitor_summary(fetch: Callable[[str], Any], start: int) -> Dict[str, Any]:
         count=len(seen), count_exact=next_page is None and not stalled,
         has_more=next_page is not None, next_page=next_page,
     )
-    if start or next_page is not None:
+    if start not in (0, "0") or next_page is not None:
         # The browser only needs equality across windows, not user cards.
-        summary["visitor_keys"] = sorted(
+        summary[key_field] = sorted(
             hashlib.sha256(key.encode()).hexdigest()[:24] for key in seen
         )
     return summary
@@ -1610,6 +1681,12 @@ def _profile_cache_hit(entry: Any, now: float, ttl: float) -> Optional[Mapping[s
     return profile if isinstance(profile, Mapping) else None
 
 
+def _profile_recent_miss(entry: Any, now: float) -> bool:
+    return (isinstance(entry, tuple) and len(entry) == 2 and entry[1] is None
+            and isinstance(entry[0], (int, float))
+            and 0 <= now - entry[0] < PROFILE_CACHE_ERROR_TTL_SEC)
+
+
 def _profile_hides_presence(profile: Optional[Mapping[str, Any]]) -> bool:
     return bool(profile and any(_as_bool(profile.get(key)) for key in (
         "hideOnlineStatus", "hide_online", "hideOnline",
@@ -2226,9 +2303,7 @@ def _warm_jd_conversation_profiles(
         previous = cache.get(uid)
         if _profile_cache_hit(previous, started, PROFILE_CACHE_TTL_SEC):
             continue
-        if (isinstance(previous, tuple) and len(previous) == 2 and previous[1] is None
-                and isinstance(previous[0], (int, float))
-                and 0 <= started - previous[0] < PROFILE_CACHE_ERROR_TTL_SEC):
+        if _profile_recent_miss(previous, started):
             continue
         missing.append(uid)
         if len(missing) >= 60:
@@ -4826,56 +4901,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.ok(R(app.profile.etiquette(), include_value=True))
 
         # ---- social ----
-        if path == "/api/social/follows":
+        if path in {"/api/social/follows", "/api/social/fans"}:
+            cursor = q("page", q("pageindex", "0"))
+            if not re.fullmatch(r"[0-9]{1,32}", cursor):
+                return self.ok({"ok": False, "error": "关系列表游标无效"}, 400)
             summary = q("summary", "0") == "1"
-            # getFollowUser contains display profiles; getFollowList mostly
-            # contains relationship ids and therefore renders numeric names.
-            primary = app.social.follow_users(q("uid") or None, page=q("page", "1"))
-            payload = RS(
-                primary,
-                str(app.session.uid or ""),
-                None if summary else app,
-                getattr(u, "profile_cache", None),
-            )
-            payload = empty_list_envelope(primary, payload, "关注列表为空")
-            if payload.get("availability") == "empty":
-                return self.ok(
-                    {"ok": True, "count": 0} if summary else payload
-                )
-            if payload.get("items"):
-                return self.ok(
-                    {"ok": payload.get("ok", True), "count": payload.get("count", 0)}
-                    if summary
-                    else payload
-                )
-            fallback = app.social.follow_list(q("uid") or None)
-            payload = RS(
-                fallback,
-                str(app.session.uid or ""),
-                None if summary else app,
-                getattr(u, "profile_cache", None),
-            )
-            payload = empty_list_envelope(fallback, payload, "关注列表为空")
-            return self.ok(
-                {"ok": payload.get("ok", True), "count": payload.get("count", 0)}
-                if summary
-                else payload
-            )
-        if path == "/api/social/fans":
-            summary = q("summary", "0") == "1"
-            result = app.social.fans_users(q("uid") or None, page=q("page", "1"))
-            payload = RS(
-                result,
-                str(app.session.uid or ""),
-                None if summary else app,
-                getattr(u, "profile_cache", None),
-            )
-            payload = empty_list_envelope(result, payload, "粉丝列表为空")
-            return self.ok(
-                {"ok": payload.get("ok", True), "count": payload.get("count", 0)}
-                if summary
-                else payload
-            )
+            target_uid = q("uid") or None
+
+            def read_follow_page(value: str) -> Dict[str, Any]:
+                return _follow_page(u, path == "/api/social/fans", target_uid, value, summary)
+
+            if summary:
+                return self.ok(_relationship_summary(read_follow_page, cursor, key_field="member_keys"))
+            return self.ok(read_follow_page(cursor))
         if path == "/api/social/follow-list":
             result = app.social.follow_list(q("uid") or q("id") or None)
             return self.ok(empty_list_envelope(result, RL(result), "关注列表为空"))
@@ -4946,7 +4984,9 @@ class Handler(BaseHTTPRequestHandler):
                     400,
                 )
             if q("summary", "0") == "1":
-                return self.ok(_visitor_summary(fetch, page))
+                return self.ok(_relationship_summary(
+                    lambda index: _visitor_page(fetch(str(index)), index), page, key_field="visitor_keys"
+                ))
             return self.ok(_visitor_page(fetch(str(page)), page))
         if path == "/api/social/blacklist":
             _stored, payload = Handler._load_message_block_snapshot(

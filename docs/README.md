@@ -20,7 +20,7 @@
 10. 专题：实名 [08](./08_RP_VERIFY_BYPASS_ANALYSIS.md) / 游客 [09](./09_GUEST_CAPABILITY_MATRIX.md) / 覆盖 [11](./11_FEATURE_REALNAME_AND_COVERAGE.md) / 原生 [12](./12_NATIVE_INTEGRATION.md) / v154 [13](./13_APK_V154_DIFF.md)
 11. v162 更新：[20](./20_APK_V162_DIFF.md)
 12. Web 消息、提醒、匹配、动态与入口验收：[21](./21_WEB_EXPERIENCE.md)
-13. 当前 Web 用户端和管理端：[界面与验收](./23_WEB_UX_IMPLEMENTATION.md) · [手机和电脑预览](../output/ux/index.html)
+13. 当前 Web 用户端和管理端：[界面与验收](./23_WEB_UX_IMPLEMENTATION.md) · [全站体验检查](./24_WEB_UX_DETAIL_AUDIT.md) · [手机和电脑预览](../output/ux/index.html)
 
 ---
 
@@ -46,6 +46,7 @@
 | [21_WEB_EXPERIENCE.md](./21_WEB_EXPERIENCE.md) | 现网日志、交互修复、浏览器与网关复验、阿里云候选入口 |
 | [22_WEB_UX_REVIEW.md](./22_WEB_UX_REVIEW.md) | 重构前的问题记录与早期提案，颜色和范围以 23 为准 |
 | [23_WEB_UX_IMPLEMENTATION.md](./23_WEB_UX_IMPLEMENTATION.md) | 当前页面、浏览任务授权、发布顺序与验收场景 |
+| [24_WEB_UX_DETAIL_AUDIT.md](./24_WEB_UX_DETAIL_AUDIT.md) | 用户端和管理端逐项检查、改动取舍、验证范围与限制 |
 | [14_PRODUCTION_DEPLOYMENT.md](./14_PRODUCTION_DEPLOYMENT.md) | Docker、PostgreSQL、Redis、R2、管理端、安全与运维 |
 | [15_APK_SECURITY_AUDIT.md](./15_APK_SECURITY_AUDIT.md) | APK 安全审计补充记录 |
 | [16_PERFORMANCE_OPTIMIZATION.md](./16_PERFORMANCE_OPTIMIZATION.md) | Web 首屏、数据链路、后台任务与流畅度优化 |
