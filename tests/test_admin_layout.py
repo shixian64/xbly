@@ -170,6 +170,50 @@ class AdminLayoutTests(unittest.TestCase):
         self.assertFalse(any(method == "POST" for method, *_ in f.requests))
         self.assert_fits(p)
 
+    def test_restoring_session_skips_login_and_blocks_early_submission(self):
+        f = self.fixture(1366, 820, False)
+        f.paused.add("me")
+        p = f.page
+        with p.expect_request("**/api/admin/me"):
+            p.goto(ORIGIN + "/admin#/users")
+        self.assertFalse(p.locator("#admin-login-form").is_visible())
+        self.assertFalse(p.locator("#admin-shell").is_visible())
+        self.assertFalse(p.locator(".admin-skip-link").is_visible())
+        self.assertEqual(p.get_by_role("heading", level=1).count(), 1)
+        self.assertTrue(p.locator("#admin-boot [role=status]").is_visible())
+        p.locator("#admin-login-form").evaluate("form => form.requestSubmit()")
+        self.assertEqual(p.locator("#admin-login-message").text_content(), "")
+        f.waiting.pop().fulfill(json={"admin": {"username": f.username}})
+        p.locator("#admin-user-table button").first.wait_for()
+        self.assertFalse(p.locator("#admin-boot").is_visible())
+        self.assertFalse(p.locator("#admin-login-form").is_visible())
+        self.assertTrue(p.locator(".admin-skip-link").is_visible())
+        self.assertEqual([key for _, key, _ in f.requests], ["me", "users"])
+        self.assert_fits(p)
+
+    def test_slow_session_check_settles_before_login_becomes_editable(self):
+        for status in (401, 503):
+            with self.subTest(status=status):
+                f = self.fixture(320, 568)
+                f.authenticated = False
+                f.paused.add("me")
+                p = f.page
+                with p.expect_request("**/api/admin/me"):
+                    p.goto(ORIGIN + "/admin")
+                self.assertFalse(p.locator("#admin-username").is_visible())
+                self.assertTrue(p.locator("#admin-boot").is_visible())
+                f.waiting.pop().fulfill(status=status, json={"detail": "测试服务暂不可用"})
+                p.locator("#admin-login-form").wait_for()
+                self.assertFalse(p.locator("#admin-boot").is_visible())
+                self.assertFalse(p.locator("#admin-shell").is_visible())
+                self.assertEqual(bool(p.locator("#admin-login-message").inner_text()), status == 503)
+                p.locator("#admin-username").fill("local-demo")
+                p.locator("#admin-password").fill("synthetic")
+                self.assertEqual(p.locator("#admin-username").input_value(), "local-demo")
+                self.assertTrue(p.locator("#admin-password").input_value())
+                self.assertEqual([key for _, key, _ in f.requests], ["me"])
+                self.assert_fits(p)
+
     def test_drawer_current_item_keyboard_and_skip_link(self):
         f = self.fixture()
         p = f.open("users")

@@ -64,6 +64,12 @@ body {
   color: #7a271a;
 }
 
+@media (scripting: none) {
+  #admin-boot {
+    display: none;
+  }
+}
+
 button,
 input,
 select,

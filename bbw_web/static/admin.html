@@ -11,14 +11,19 @@
   <title>XBLY 管理工作台</title>
   <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/theme.css?v=be0bce2af26656a4" />
-  <link rel="stylesheet" href="/static/admin.css?v=e809e263f8b86e91" />
+  <link rel="stylesheet" href="/static/admin.css?v=6d1de5e166012904" />
 </head>
 <body>
-  <a class="admin-skip-link" href="#admin-content">跳到主要内容</a>
+  <a class="admin-skip-link" href="#admin-content" hidden>跳到主要内容</a>
   <noscript><p class="admin-noscript">管理端需要启用 JavaScript，当前页面不会提交或保存登录信息。</p></noscript>
   <div id="admin-toast" class="admin-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
 
-  <main id="admin-login-screen" class="admin-login-screen">
+  <main id="admin-boot" class="admin-login-screen">
+    <h1 class="admin-visually-hidden">管理工作台</h1>
+    <p role="status">正在检查登录状态…</p>
+  </main>
+
+  <main id="admin-login-screen" class="admin-login-screen" hidden>
     <section class="admin-login-card" aria-labelledby="admin-login-title">
       <header>
         <p class="admin-eyebrow">XBLY 管理工作台</p>
@@ -659,6 +664,6 @@
     </form>
   </dialog>
 
-  <script src="/static/admin.js?v=524c906ac6381cf9"></script>
+  <script src="/static/admin.js?v=b3c2b73466eee915"></script>
 </body>
 </html>

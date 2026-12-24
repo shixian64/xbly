@@ -1217,21 +1217,25 @@ function resetAdminState() {
   applyNavigationState();
 }
 
+// Do not expose the form while /me can still replace it or clear typed credentials.
+function showAdminScreen(id) {
+  $("admin-boot").hidden = true;
+  $("admin-login-screen").hidden = id !== "admin-login-screen";
+  $("admin-shell").hidden = id !== "admin-shell";
+  document.querySelector(".admin-skip-link").hidden = false;
+}
+
 function showLogin(message = "") {
-  $("admin-shell").hidden = true;
-  $("admin-login-screen").hidden = false;
   clearInputValues($("admin-login-form"));
   $("admin-login-message").textContent = message;
-  if (!window.matchMedia("(pointer: coarse)").matches) {
-    setTimeout(() => {
-      if (!$("admin-login-screen").hidden) $("admin-username").focus();
-    }, 0);
+  showAdminScreen("admin-login-screen");
+  if (!document.hidden && !window.matchMedia("(pointer: coarse)").matches) {
+    $("admin-username").focus();
   }
 }
 
 function showApplication() {
-  $("admin-login-screen").hidden = true;
-  $("admin-shell").hidden = false;
+  showAdminScreen("admin-shell");
   $("admin-login-message").textContent = "";
   applyNavigationState();
 }
@@ -4286,6 +4290,7 @@ async function restoreVisiblePage() {
 
 $("admin-login-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  if ($("admin-login-screen").hidden) return;
   const button = $("admin-login-submit");
   void withPending(button, async () => {
     try {
