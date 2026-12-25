@@ -125,6 +125,7 @@ const CHAT_LOG_AUTO_SCROLL_GENERATIONS = new WeakMap();
 const CHAT_LOG_BOTTOM_FOLLOW = new WeakMap();
 const CHAT_LOG_USER_SCROLL_INTENT_UNTIL = new WeakMap();
 const CHAT_LOG_LAST_SCROLL_TOP = new WeakMap();
+const CHAT_LOG_ACTIONS_SCROLL_TOP = new WeakMap();
 const CHAT_LOG_MESSAGE_NODES = new WeakMap();
 const CHAT_LOG_NODE_ALIASES = new WeakMap();
 const CHAT_LOG_SCROLL_FRAMES = new WeakMap();
@@ -12484,10 +12485,8 @@ function chatMessageRowHtml(entry) {
       : ""
   }${
     revokeAction
-      ? `<button type="button" class="chat-message-action${
-          revokeAction.outsideDefaultWindow ? " is-outside-default-window" : ""
-        }" data-action="revoke-chat-message" data-message-id="${esc(entry.id)}" aria-label="${esc(
-          revokeAction.title
+      ? `<button type="button" class="chat-message-action" data-action="revoke-chat-message" data-message-id="${esc(
+          entry.id
         )}" title="${esc(revokeAction.title)}">${esc(revokeAction.label)}</button>`
       : ""
   }`;
@@ -13194,7 +13193,59 @@ function setChatMessageActions(row, expanded) {
 }
 
 function closeChatMessageActions() {
-  document.querySelectorAll(".chat-message-row.is-actions-open").forEach((row) => setChatMessageActions(row, false));
+  const log = $("im-log");
+  if (!CHAT_LOG_ACTIONS_SCROLL_TOP.delete(log)) return;
+  const row = log.querySelector(".chat-message-row.is-actions-open");
+  if (row) setChatMessageActions(row, false);
+}
+
+function chatMessageActionTarget(target) {
+  const bubble = target.closest?.("[data-chat-message-bubble]");
+  if (!bubble || target.closest("button, a, input, textarea, select, audio, video, [data-action]")) return null;
+  return bubble.closest(".chat-message-row.has-context-actions");
+}
+
+function positionChatMessageActions(row, log) {
+  // Keep the bar in its row for tab order, but out of the layout of the bottom-aligned log.
+  const menu = row.querySelector(".chat-message-actions.contextual");
+  const bubble = row.querySelector("[data-chat-message-bubble]").getBoundingClientRect();
+  const track = row.getBoundingClientRect();
+  const mine = row.classList.contains("mine");
+  const bounds = log.getBoundingClientRect();
+  const { width, height } = menu.getBoundingClientRect();
+  const jump = log.parentElement.querySelector("[data-chat-jump-latest]:not([hidden])")?.getBoundingClientRect();
+  const top = bounds.top + 6;
+  const bottomAt = (x) => jump?.height && jump.left < x + width + 6 && jump.right > x - 6
+    ? Math.min(bounds.bottom, jump.top) - 6 : bounds.bottom - 6;
+  const gap = 10;
+
+  // Prefer the empty space beside short messages. Never cover the jump/unread control.
+  let x = mine ? bubble.left - gap - width : bubble.right + gap;
+  let y = bubble.top + (bubble.height - height) / 2;
+  let side = mine ? "left" : "right";
+  if (x < track.left || x + width > track.right || y < top || y + height > bottomAt(x)) {
+    x = mine ? track.right - width : track.left;
+    const bottom = bottomAt(x);
+    const above = bubble.top - gap - height;
+    const below = bubble.bottom + gap;
+    if (above >= top && above + height <= bottom) {
+      y = above;
+      side = "above";
+    } else if (below + height <= bottom) {
+      y = below;
+      side = "below";
+    } else {
+      // A long message can span the viewport. Keep the bar at the less crowded edge.
+      y = bubble.top - top >= bottom - bubble.bottom ? top : Math.max(top, bottom - height);
+      side = "inset";
+    }
+    const tip = Math.min(32, bubble.width / 2);
+    menu.style.setProperty("--chat-actions-tip", `${mine ? width - tip : tip}px`);
+  }
+  CHAT_LOG_ACTIONS_SCROLL_TOP.set(log, log.scrollTop);
+  menu.style.left = `${x - track.left}px`;
+  menu.style.top = `${y - track.top}px`;
+  menu.dataset.side = side;
 }
 
 function toggleChatMessageActions(row) {
@@ -13203,9 +13254,22 @@ function toggleChatMessageActions(row) {
   closeChatMessageActions();
   if (shouldOpen) {
     const log = row.closest("#im-log");
-    if (log && !chatLogIsNearBottom(log, 8)) cancelChatLogAutoScroll(log, { preserveUserIntent: true });
+    if (!log) return false;
+    // The message may have passed the two-minute window while the chat was open.
+    const revoke = row.querySelector('[data-action="revoke-chat-message"]');
+    if (revoke) {
+      const info = revokeActionInfo(findRevocableMessage(revoke.dataset.messageId));
+      revoke.hidden = !info;
+      if (info) {
+        revoke.textContent = info.label;
+        revoke.title = info.title;
+      } else if (!row.querySelector(".chat-message-actions button:not([hidden])")) {
+        return false;
+      }
+    }
+    if (!chatLogIsNearBottom(log, 8)) cancelChatLogAutoScroll(log, { preserveUserIntent: true });
     setChatMessageActions(row, true);
-    row.querySelector(".chat-message-actions.contextual")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    positionChatMessageActions(row, log);
   }
   return shouldOpen;
 }
@@ -15937,7 +16001,9 @@ function chatPaneHtml() {
     </div></div>
     ${chatStatusBannerHtml()}
     <div class="chat-log ui-scrollbar" id="im-log" aria-live="polite">${chatLogHtml()}</div>
-    <button type="button" class="chat-jump-latest" data-chat-jump-latest data-action="scroll-chat-bottom" hidden>回到底部</button>
+    <div class="chat-jump-anchor">
+      <button type="button" class="chat-jump-latest" data-chat-jump-latest data-action="scroll-chat-bottom" hidden>回到底部</button>
+    </div>
     ${
       isSystemCustomerServicePeer(S.activePeer)
         ? '<div class="chat-readonly-notice">系统客服消息无需回复</div>'
@@ -16631,6 +16697,8 @@ function refreshChatComposerKeepingText({ focus = false } = {}) {
 function refreshChatComposerQuote({ focus = false } = {}) {
   const composer = document.querySelector(".chat-composer");
   if (!composer) return false;
+  const log = $("im-log");
+  const pinned = chatLogShouldFollowBottom(log);
   composer.querySelector(".chat-compose-quote")?.remove();
   const main = composer.querySelector(".chat-compose-main");
   const quoteHtml = chatComposerQuoteHtml();
@@ -16638,6 +16706,7 @@ function refreshChatComposerQuote({ focus = false } = {}) {
   const input = $("im-text");
   if (input) syncVoiceInputHint(input, document.activeElement === input);
   if (focus && !S.imVoicePreview && !S.imRecordingState) input?.focus({ preventScroll: true });
+  if (pinned) scrollChatLogToBottom(log);
   return true;
 }
 
@@ -16747,17 +16816,9 @@ function revokeActionInfo(entry) {
       hasRestKey,
     };
   }
-  if (hasRestKey) {
-    return {
-      label: "服务端撤回",
-      title: "已超过客户端默认 2 分钟，将通过服务端尝试撤回；消息需仍在漫游存储期内",
-      outsideDefaultWindow,
-      hasRestKey,
-    };
-  }
   return {
     label: "尝试撤回",
-    title: "已超过客户端默认 2 分钟；若服务端延长了时限，仍可能撤回成功",
+    title: "消息已发出超过 2 分钟，可能无法撤回",
     outsideDefaultWindow,
     hasRestKey,
   };
@@ -17004,7 +17065,8 @@ async function revokeChatMessage(id) {
   const entry = findRevocableMessage(id);
   const actionInfo = revokeActionInfo(entry);
   if (!entry || !actionInfo) throw new Error("这条消息当前无法撤回");
-  if (!window.confirm("确认撤回这条消息？")) return false;
+  const prompt = actionInfo.outsideDefaultWindow ? "消息已发出超过 2 分钟，仍要尝试撤回吗？" : "确认撤回这条消息？";
+  if (!window.confirm(prompt)) return false;
 
   const attempts = actionInfo.outsideDefaultWindow && entry.msgKey ? ["rest", "sdk"] : ["sdk", "rest"];
   const errors = [];
@@ -28424,10 +28486,11 @@ document.addEventListener("input", (event) => {
   }
   const composerInput = event.target.closest && event.target.closest("#im-text");
   if (composerInput) {
+    closeChatMessageActions();
     setChatComposerDraft(composerInput.value);
     const resized = syncChatComposerInput(composerInput);
     if (usesCoarsePointer()) syncVisualViewport();
-    if (resized && S.route === "msg" && S.activePeer) requestAnimationFrame(() => scrollChatLogToBottom());
+    if (resized && S.route === "msg" && S.activePeer) scheduleChatLogBottomMaintenance();
     return;
   }
   const messageSearchInput = event.target.closest && event.target.closest("#message-search-input");
@@ -28466,6 +28529,8 @@ document.addEventListener(
     const log = event.target;
     if (log?.id !== "im-log") return;
     const currentTop = Number(log.scrollTop || 0);
+    const actionsTop = CHAT_LOG_ACTIONS_SCROLL_TOP.get(log);
+    if (actionsTop !== undefined && Math.abs(currentTop - actionsTop) > 1) closeChatMessageActions();
     const previousTop = Number(CHAT_LOG_LAST_SCROLL_TOP.get(log));
     const hasPreviousTop = Number.isFinite(previousTop);
     const hasUserIntent = chatLogHasRecentUserScrollIntent(log);
@@ -28500,7 +28565,7 @@ document.addEventListener("focusin", (event) => {
     if (!usesCoarsePointer()) return;
     syncChatComposerInput(event.target);
     syncChatKeyboardTransition();
-    requestAnimationFrame(() => scrollChatLogToBottom());
+    scheduleChatLogBottomMaintenance();
   }
 });
 
@@ -28627,6 +28692,16 @@ for (const eventName of ["pause", "ended", "timeupdate", "durationchange"]) {
     true
   );
 }
+
+// A tap synthesizes a mousedown before click. Don't blur the mobile editor and
+// collapse its keyboard just to open a menu or quote the selected message.
+document.addEventListener("mousedown", (event) => {
+  if (event.button !== 0 || document.activeElement?.id !== "im-text" || !usesCoarsePointer()) return;
+  if (event.target.closest?.('.chat-message-actions.contextual, [data-action="cancel-chat-quote"]') ||
+      chatMessageActionTarget(event.target)) {
+    event.preventDefault();
+  }
+});
 
 document.addEventListener("pointerdown", (event) => {
   beginConversationSwipe(event);
@@ -28785,6 +28860,8 @@ document.addEventListener("keydown", (event) => {
 });
 
 document.addEventListener("focusin", (event) => {
+  const row = $("im-log")?.querySelector(".chat-message-row.is-actions-open");
+  if (row && !row.contains(event.target) && !event.target.contains(row)) closeChatMessageActions();
   document.querySelectorAll(".action-disclosure[open], .moment-menu[open]").forEach((menu) => {
     // WebKit may focus the surrounding <main> or <dialog> on pointerdown.
     // Don't remove a menu item from under the pointer before its click arrives.
@@ -28799,11 +28876,10 @@ document.addEventListener("click", (event) => {
     toggleChatMessageActions(toggle.closest(".chat-message-row"));
     return;
   }
-  const messageBubble = event.target.closest && event.target.closest("[data-chat-message-bubble]");
-  const nativeInteractive = event.target.closest && event.target.closest("button, a, input, textarea, select, audio, video");
-  if (messageBubble && !actionButton && !nativeInteractive) {
+  const actionRow = chatMessageActionTarget(event.target);
+  if (actionRow) {
     event.preventDefault();
-    toggleChatMessageActions(messageBubble.closest(".chat-message-row"));
+    toggleChatMessageActions(actionRow);
     return;
   }
   closeChatMessageActions();
@@ -29263,6 +29339,7 @@ window.addEventListener("hashchange", () => {
 });
 
 window.addEventListener("resize", syncVisualViewport, { passive: true });
+window.addEventListener("resize", closeChatMessageActions, { passive: true });
 window.addEventListener("resize", syncNavigationMode, { passive: true });
 window.addEventListener("resize", () => {
   if (S.route === "me") syncProfileSignature();

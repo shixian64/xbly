@@ -2,7 +2,7 @@
 
 2026-12-24 · 用户端与管理端 · [全站体验检查与复验记录](24_WEB_UX_DETAIL_AUDIT.md)
 
-[打开 40 张手机和电脑截图](../output/ux/index.html) · [聊天](../output/ux/mobile-chat.png) · [身边](../output/ux/mobile-nearby.png) · [社区](../output/ux/mobile-community.png) · [管理端授权](../output/ux/desktop-admin-permissions.png)
+[打开手机和电脑截图](../output/ux/index.html) · [聊天](../output/ux/mobile-chat.png) · [消息操作](../output/ux/index.html#message-actions) · [身边](../output/ux/mobile-nearby.png) · [社区](../output/ux/mobile-community.png) · [管理端授权](../output/ux/desktop-admin-permissions.png)
 
 进入产品先看到会话。看人、看内容、管理账号是三个并列选择，不要求用户先匹配、关注、发动态或完成任务。**消息、身边、社区、我的**在手机底部和电脑左侧顺序一致。这是当前实现，取代[前期评审](22_WEB_UX_REVIEW.md)中的配色和待定方案。
 
@@ -30,6 +30,7 @@
 | [消息](../output/ux/mobile-messages.png) | 默认会话列表。通讯录、管理靠近标题，搜索记录和只看未读放在列表上方。电脑同时保留导航、会话和对话。 | 未读筛选不改变会话本身；批量管理锁定进入时的范围，不把后来出现的会话纳入。列表只标“有草稿”，不展示草稿正文。 |
 | [查找记录](../output/ux/mobile-search.png) | 可从整个列表或单段对话查找，按文字、类型或日期筛选。 | 从结果返回继续查找；移动端返回先关闭当前层。 |
 | [对话](../output/ux/desktop-chat.png) | 输入区保持在底部，找记录和详情在顶部。没有文字时显示“更多”，有字变“发送”。 | 发送中不重复提交同一草稿，延迟回执不覆盖新输入；历史消息和新消息分开处理。 |
+| [消息操作](../output/ux/index.html#message-actions) | 点气泡显示浮动操作条，再点、点空白、滚动或按 Escape 收起。可撤回的消息超过默认两分钟后显示“尝试撤回”。 | 展开不滚动、不挤动时间、不打断输入。引用旧消息时保留阅读位置；撤回仍需确认，结果以服务实际回执为准。 |
 | [身边](../output/ux/desktop-nearby.png) | 在线、附近和匹配归到同一处。默认收起详细筛选，资料和发起联系是不同操作。 | 已是好友、已申请等标在名字附近，不占用按钮位置。私信入口服从原有权限。 |
 | [匹配](../output/ux/mobile-match.png) | 选择偏好后，在线匹配、同城匹配分别显示免费机会或消耗。 | 进入页面不发起匹配。移除漂流瓶入口；旧 `#/match?tab=bottle` 回到普通匹配，不请求漂流瓶。语音匹配仍按原开关关闭，与录制聊天语音无关。 |
 | [社区](../output/ux/desktop-community.png) | 推荐、附近、最新、关注共用一条阅读流。搜索、我的动态、发布并列；点赞和评论直接可见。 | 去掉招募令入口，公开列表按分类过滤，不按正文关键词误删。本人仍可管理旧内容，不清除服务端记录。 |

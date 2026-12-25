@@ -204,6 +204,7 @@ summary:focus-visible {
 
 .sr-only,
 .skip-content:not(:focus),
+.chat-message-toggle[aria-expanded="true"],
 .chat-message-toggle:not(:focus-visible) {
   position: absolute !important;
   width: 1px !important;
@@ -3226,11 +3227,17 @@ body.has-toast .message-notice {
   cursor: wait;
 }
 
+/* The composer can grow for a quote, a multiline draft, or the More panel. */
+.chat-jump-anchor {
+  position: relative;
+  flex: 0 0 0;
+}
+
 .chat-jump-latest {
   position: absolute;
   z-index: 6;
   right: max(0.85rem, var(--safe-right));
-  bottom: calc(4.55rem + var(--safe-bottom));
+  bottom: 0.55rem;
   border: 1px solid var(--line-strong);
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.96);
@@ -3719,6 +3726,7 @@ body.has-toast .message-notice {
 }
 
 .chat-message-row {
+  position: relative;
   display: flex;
   width: 100%;
   min-width: 0;
@@ -3892,37 +3900,97 @@ body.has-toast .message-notice {
   cursor: pointer;
 }
 
-.chat-message-actions {
-  display: inline-flex;
-  overflow: hidden;
-  align-items: stretch;
-  border: 1px solid var(--line);
-  border-radius: 0.62rem;
-  background: var(--surface-solid);
-  box-shadow: var(--shadow-sm);
+/* The action bar belongs to the bubble, never to the timestamp's line box. */
+.chat-message-actions.contextual,
+.chat-message-actions.contextual::before {
+  /* Even a reduced-motion transition can paint one frame at the old coordinates. */
+  transition-property: none;
 }
 
 .chat-message-actions.contextual {
+  position: absolute;
+  top: 0;
+  left: 0;
   display: none;
+  width: max-content;
+  max-width: 100%;
+  align-items: stretch;
+  padding: 1px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--surface-solid);
+  box-shadow: 0 5px 18px rgba(51, 79, 101, 0.12), 0 1px 3px rgba(51, 79, 101, 0.05);
+}
+
+.chat-message-row.is-actions-open {
+  z-index: 3;
 }
 
 .chat-message-row.is-actions-open .chat-message-actions.contextual {
   display: inline-flex;
-  max-width: 100%;
-  flex-wrap: wrap;
-  /* Keep reply actions above the floating jump-to-latest button. */
-  scroll-margin-block: 0.5rem 4.25rem;
+}
+
+.chat-message-actions[data-side]:not([data-side="inset"])::before {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  background: var(--surface-solid);
+  border-right: 1px solid var(--line-strong);
+  border-bottom: 1px solid var(--line-strong);
+  content: "";
+  pointer-events: none;
+}
+
+.chat-message-actions[data-side="left"]::before {
+  top: calc(50% - 5px);
+  right: -5px;
+  transform: rotate(-45deg);
+}
+
+.chat-message-actions[data-side="right"]::before {
+  top: calc(50% - 5px);
+  left: -5px;
+  transform: rotate(135deg);
+}
+
+.chat-message-actions[data-side="above"]::before {
+  left: calc(var(--chat-actions-tip) - 6px);
+  bottom: -5px;
+  transform: rotate(45deg);
+}
+
+.chat-message-actions[data-side="below"]::before {
+  left: calc(var(--chat-actions-tip) - 6px);
+  top: -5px;
+  transform: rotate(225deg);
 }
 
 .chat-message-actions .chat-message-action {
-  min-height: 36px;
-  min-width: 44px;
-  border-radius: 0;
-  white-space: nowrap;
+  position: relative;
+  min-width: max(48px, 3.25rem);
+  min-height: 44px;
+  padding: 0.35rem 0.5rem;
+  border-radius: 11px;
+  color: var(--action-ink);
+  font-size: 0.875rem;
+  font-weight: 550;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
 }
 
-.chat-message-actions .chat-message-action + .chat-message-action {
-  border-left: 1px solid var(--line);
+.chat-message-actions .chat-message-action:only-child {
+  min-width: max(56px, 3.875rem);
+}
+
+.chat-message-actions .chat-message-action + .chat-message-action::before {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 1px;
+  height: 1em;
+  background: var(--line-strong);
+  transform: translateY(-50%);
+  content: "";
 }
 
 .chat-message-row.has-context-actions .chat-line {
@@ -3930,6 +3998,9 @@ body.has-toast .message-notice {
 }
 
 .chat-message-toggle:focus-visible {
+  position: absolute;
+  right: 0;
+  bottom: 0;
   border: 1px solid var(--line-strong);
   border-radius: 0.5rem;
   padding: 0.25rem 0.5rem;
@@ -3938,55 +4009,38 @@ body.has-toast .message-notice {
   font-size: var(--caption-size);
 }
 
-.chat-message-row:has(.chat-message-toggle:focus-visible) .chat-line,
+.chat-message-row.mine .chat-message-toggle:focus-visible {
+  right: auto;
+  left: 0;
+}
+
 .chat-message-row.is-actions-open .chat-line {
-  outline: 2px solid rgba(var(--brand-rgb), 0.38);
+  box-shadow: 0 0 0 1px rgba(var(--brand-rgb), 0.42), var(--shadow-sm);
+}
+
+.chat-message-row:has(.chat-message-toggle:focus-visible) .chat-line {
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
-.chat-message-action:hover,
-.chat-message-action:focus-visible {
-  background: var(--surface-solid);
+.chat-message-actions [data-action="revoke-chat-message"] {
   color: var(--danger);
-  outline: 1px solid var(--line-strong);
 }
 
-.chat-message-action.pending {
-  color: var(--faint);
-}
-
-.chat-message-action.is-outside-default-window {
-  color: var(--orange);
+.chat-message-actions .chat-message-action:focus-visible {
+  outline-offset: -2px;
 }
 
 .chat-message-action.retry {
   color: var(--brand-dark);
 }
 
-.chat-message-action.retry:hover,
-.chat-message-action.retry:focus-visible {
+.chat-message-action:enabled:is(:hover, :focus-visible, :active) {
   background: var(--brand-soft);
-  color: var(--brand-dark);
 }
 
-.chat-message-action.quote {
-  color: var(--brand-dark);
-}
-
-.chat-message-action.quote:hover,
-.chat-message-action.quote:focus-visible {
-  background: var(--brand-soft);
-  color: var(--brand-dark);
-}
-
-.chat-message-action.voice-text {
-  color: var(--positive);
-}
-
-.chat-message-action.voice-text:hover,
-.chat-message-action.voice-text:focus-visible {
-  background: var(--positive-soft);
-  color: var(--brand-dark);
+.chat-message-actions [data-action="revoke-chat-message"]:is(:hover, :focus-visible, :active) {
+  background: var(--danger-soft);
 }
 
 .chat-message-action.voice-text:disabled {
@@ -8944,8 +8998,7 @@ html.flash-viewing body {
     font-size: 16px;
   }
 
-  .chat-message-action,
-  .chat-message-actions .chat-message-action {
+  .chat-message-action.retry {
     min-width: 44px;
     min-height: 44px;
   }

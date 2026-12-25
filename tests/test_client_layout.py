@@ -1670,6 +1670,157 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertGreater(composer_rect["y"], 700)
         self.assertLessEqual(composer_rect["y"] + composer_rect["height"], 852)
 
+    @staticmethod
+    def chat_geometry(page):
+        # Check the whole conversation, not just the tapped row: a short log is
+        # bottom-aligned and can move even when scrollTop and scrollHeight don't.
+        return page.evaluate("""() => {
+          const log = document.getElementById('im-log');
+          const rect = node => {
+            const r = node.getBoundingClientRect();
+            return [r.x, r.y, r.width, r.height].map(Math.round);
+          };
+          return [scrollY, log.scrollTop, log.scrollHeight, rect(log), rect(document.getElementById('im-text')),
+            ...Array.from(log.querySelectorAll('.chat-message-row, .chat-line, .chat-message-time'), rect)];
+        }""")
+
+    def assert_action_bar(self, page, labels):
+        bar = page.locator("#im-log .is-actions-open .chat-message-actions")
+        bar.wait_for()
+        self.assertEqual(bar.locator("button").all_inner_texts(), labels)
+        self.assertTrue(bar.evaluate("""menu => {
+          const log = menu.closest('#im-log').getBoundingClientRect();
+          const rect = menu.getBoundingClientRect();
+          const bubble = menu.closest('.chat-message-row').querySelector('.chat-line').getBoundingClientRect();
+          return rect.left >= log.left && rect.right <= log.right &&
+            rect.top >= log.top && rect.bottom <= log.bottom &&
+            (rect.bottom < bubble.top || rect.top > bubble.bottom ||
+             rect.left > bubble.right || rect.right < bubble.left) &&
+            [...menu.querySelectorAll('button')].every(button => {
+              const b = button.getBoundingClientRect();
+              return b.height >= 44 && b.width >= 44 &&
+                button.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2));
+            });
+        }"""))
+        return bar
+
+    def test_message_actions_in_short_chat_never_push_messages_or_times(self):
+        now = int(time.time())
+        attempts = []
+
+        def messages(request, url):
+            if url.path == "/api/im/rest/revoke":
+                attempts.append(request.request.method)
+            if url.path != "/api/im/messages":
+                return False
+            items = [
+                {"id": "question", "peer": "88002", "from_user_id": "88002", "to_user_id": "88001",
+                 "type": "text", "text": "出发了吗？", "timestamp": now - 240},
+                {"id": "older", "peer": "88002", "from_user_id": "88001", "to_user_id": "88002",
+                 "type": "text", "text": "路上了", "timestamp": now - 180, "msg_key": "old-key"},
+                {"id": "newer", "peer": "88002", "from_user_id": "88001", "to_user_id": "88002",
+                 "type": "text", "text": "马上到", "timestamp": now - 1, "msg_key": "new-key"},
+            ]
+            request.fulfill(json={"ok": True, "items": [] if "before=" in url.query else items})
+            return True
+
+        p = self.open_page(390, 760, intercept=messages)
+        p.locator(".conversation-card").first.tap()
+        bubbles = p.locator("#im-log [data-chat-message-bubble]")
+        bubbles.nth(2).wait_for()
+        self.assertEqual(bubbles.count(), 3)
+        geometry = self.chat_geometry(p)
+        for i, labels in enumerate((["引用"], ["引用", "尝试撤回"], ["引用", "撤回"])):
+            with self.subTest(actions=labels):
+                bubbles.nth(i).tap()
+                self.assertEqual(self.chat_geometry(p), geometry)
+                bar = self.assert_action_bar(p, labels)
+                bubbles.nth(i).tap()
+                self.assertTrue(bar.is_hidden())
+                self.assertEqual(self.chat_geometry(p), geometry)
+        # Age the last message without re-rendering the conversation.
+        p.evaluate("() => { const now = Date.now(); Date.now = () => now + 121000; }")
+        bubbles.last.tap()
+        bar = self.assert_action_bar(p, ["引用", "尝试撤回"])
+        with p.expect_event("dialog") as confirmation:
+            p.once("dialog", lambda dialog: dialog.dismiss())
+            bar.get_by_role("button", name="尝试撤回", exact=True).tap()
+        self.assertIn("超过 2 分钟", confirmation.value.message)
+        self.assertFalse(attempts)
+        self.assertEqual(self.chat_geometry(p), geometry)
+
+    def test_message_actions_flip_at_top_and_dismiss_on_scroll(self):
+        p, _ = self.open_mobile_chat(320, 480)
+        p.evaluate("""() => {
+            document.documentElement.style.fontSize = '20px';
+            const log = document.getElementById('im-log');
+            cancelChatLogAutoScroll(log);
+            S.imMessages.find(m => m.id === '9905').text = '周末要不要一起到河边的公园走一走？';
+            renderChatLog(log);
+            const row = log.querySelectorAll('.chat-message-row')[5];
+            log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top - 8;
+        }""")
+        bubble = p.locator("#im-log [data-chat-message-bubble]").nth(5)
+        geometry = self.chat_geometry(p)
+        bubble.tap()
+        self.assertEqual(self.chat_geometry(p), geometry)
+        bar = self.assert_action_bar(p, ["引用"])
+        self.assertGreater(bar.bounding_box()["y"], bubble.bounding_box()["y"])
+        p.locator("#im-log").evaluate("log => log.scrollTop += 60")
+        bar.wait_for(state="hidden")
+        self.assertEqual(p.locator('#im-log [aria-expanded="true"]').count(), 0)
+
+    def test_reduced_motion_message_actions_land_at_final_position_on_first_frame(self):
+        p, _ = self.open_mobile_chat(390, 760)
+        p.emulate_media(reduced_motion="reduce")
+        bubble = p.locator("#im-log [data-chat-message-bubble]").last
+        frames = bubble.evaluate("""async bubble => {
+          const menu = bubble.closest('.chat-message-row').querySelector('.chat-message-actions');
+          const measure = () => {
+            const r = menu.getBoundingClientRect();
+            return [r.left, r.top, r.width, r.height];
+          };
+          bubble.click();
+          const frames = [measure()];
+          for (let i = 0; i < 3; i++) {
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            frames.push(measure());
+          }
+          return frames;
+        }""")
+        self.assertEqual(frames, [frames[0]] * 4)
+        self.assert_action_bar(p, ["引用"])
+
+    def test_tapping_message_preserves_mobile_editor_keyboard_and_quote_target(self):
+        p, editor = self.open_mobile_chat(390, 844)
+        editor.tap()
+        editor.fill("还没写完")
+        self.set_keyboard_metrics(p, 440, 5)
+        self.assert_composer_in_view(p, 440, 5)
+        p.evaluate("""() => {
+          cancelChatLogScheduledScroll(document.getElementById('im-log'));
+          window.inputBlurCount = 0;
+          document.getElementById('im-text').addEventListener('blur', () => window.inputBlurCount++);
+        }""")
+        geometry = self.chat_geometry(p)
+        bubble = p.locator("#im-log [data-chat-message-bubble]").last
+        bubble.tap()
+        self.assertEqual(p.evaluate("window.inputBlurCount"), 0)
+        self.assertEqual(self.chat_geometry(p), geometry)
+        bar = self.assert_action_bar(p, ["引用"])
+        bar.locator("button").tap()
+        quote = p.locator(".chat-compose-quote")
+        quote.wait_for()
+        self.assertIn("一条测试消息 14", quote.inner_text())
+        self.assertTrue(bar.is_hidden())
+        self.assertEqual(editor.input_value(), "还没写完")
+        self.assertEqual(p.evaluate("document.activeElement.id"), "im-text")
+        self.assertEqual(p.evaluate("window.inputBlurCount"), 0)
+        self.assert_composer_in_view(p, 440, 5)
+        quote.locator("button").tap()
+        self.assertEqual(p.evaluate("window.inputBlurCount"), 0)
+        self.assertEqual(self.chat_geometry(p), geometry)
+
     def test_jump_to_latest_never_covers_quote_when_opening_an_older_outgoing_message(self):
         page, _ = self.open_mobile_chat(320, 480)
         page.evaluate("""() => {
@@ -1692,7 +1843,9 @@ class ClientLayoutTests(unittest.TestCase):
         }""")
         jump = page.locator("[data-chat-jump-latest]")
         jump.wait_for()
+        geometry = self.chat_geometry(page)
         bubble.tap()
+        self.assertEqual(self.chat_geometry(page), geometry)
         action = page.locator('.is-actions-open [data-action="quote-chat-message"]')
         action.wait_for()
         self.assertTrue(action.evaluate("""e => {
@@ -1701,7 +1854,16 @@ class ClientLayoutTests(unittest.TestCase):
         }"""))
         self.assertIn("2 条新消息", jump.inner_text())
         action.tap()
-        page.locator(".chat-compose-quote").wait_for()
+        cancel = page.locator("[data-action=cancel-chat-quote]")
+        cancel.wait_for()
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        self.assertEqual(page.locator("#im-log").evaluate("log => log.scrollTop"), geometry[1])
+        self.assertTrue(jump.is_visible())
+        self.assertIn("2 条新消息", jump.inner_text())
+        self.assertLessEqual(jump.bounding_box()["y"] + jump.bounding_box()["height"], cancel.bounding_box()["y"])
+        cancel.tap()
+        self.assertTrue(cancel.is_hidden())
+        self.assertEqual(self.chat_geometry(page), geometry)
 
     def test_outgoing_read_labels_jump_latest_pill_incoming_banner_and_mobile_back(self):
         page, _ = self.open_mobile_chat(393, 750)
