@@ -56,6 +56,7 @@ from bbw_prod.services import (
     UserSessionService,
     sanitize_provider_profile,
 )
+from bbw_web.conversation_state import archived_preview
 from bbw_web.match_history import load_match_history, record_match_history_response
 from bbw_web.dependency_health import (
     DependencyCircuitBreakerRegistry,
@@ -462,23 +463,6 @@ def _sanitize_profile(value: Any) -> Any:
     # request/profile redaction tests, while making the production service the
     # authoritative recursive implementation used by every login path.
     return sanitize_provider_profile(value)
-
-
-def _conversation_message_preview(message: Any) -> str:
-    if message is None:
-        return ""
-    body = str(message.body or "").strip()
-    if body:
-        return body[:500]
-    return {
-        "image": "图片",
-        "audio": "语音",
-        "video": "视频",
-        "file": "文件",
-        "location": "位置",
-        "face": "表情",
-        "custom": "消息",
-    }.get(str(message.message_type or "").lower(), "消息")
 
 
 class RuntimePersistence:
@@ -3709,104 +3693,8 @@ return 1
                 if not peer:
                     continue
                 metadata = dict(conversation.extra_data or {})
-                occurred_at = (
-                    getattr(message, "occurred_at", None)
-                    if message is not None
-                    else None
-                )
-                if isinstance(occurred_at, datetime) and occurred_at.tzinfo is None:
-                    occurred_at = occurred_at.replace(tzinfo=UTC)
-                conv_last_at = getattr(conversation, "last_message_at", None)
-                if isinstance(conv_last_at, datetime) and conv_last_at.tzinfo is None:
-                    conv_last_at = conv_last_at.replace(tzinfo=UTC)
-                message_metadata = (
-                    dict(message.extra_data or {})
-                    if message is not None and isinstance(getattr(message, "extra_data", None), dict)
-                    else {}
-                )
-                msg_preview = _conversation_message_preview(message)
-                meta_preview = str(metadata.get("last_message") or "")[:500]
-                raw_meta_ts = str(metadata.get("preview_timestamp") or "").strip()
-                meta_preview_at: datetime | None = None
-                if raw_meta_ts:
-                    try:
-                        num_ts = float(raw_meta_ts)
-                        if abs(num_ts) >= 10**12:
-                            num_ts /= 1000.0
-                        if num_ts > 0:
-                            meta_preview_at = datetime.fromtimestamp(num_ts, tz=UTC)
-                    except (TypeError, ValueError, OverflowError, OSError):
-                        try:
-                            parsed_meta = datetime.fromisoformat(raw_meta_ts.replace("Z", "+00:00"))
-                            meta_preview_at = (
-                                parsed_meta
-                                if parsed_meta.tzinfo is not None
-                                else parsed_meta.replace(tzinfo=UTC)
-                            )
-                        except (TypeError, ValueError, OverflowError):
-                            meta_preview_at = None
-                if meta_preview_at is None:
-                    meta_preview_at = conv_last_at
-                raw_m_seq = str(message_metadata.get("message_sequence") or "").strip()
-                msg_seq_val = int(raw_m_seq) if raw_m_seq.isdigit() and len(raw_m_seq) <= 20 else 0
-                raw_c_seq = str(metadata.get("preview_sequence") or "").strip()
-                meta_seq_val = int(raw_c_seq) if raw_c_seq.isdigit() and len(raw_c_seq) <= 20 else 0
-                use_meta_preview = False
-                if message is None:
-                    use_meta_preview = bool(meta_preview)
-                elif meta_preview:
-                    if meta_seq_val > 0 and msg_seq_val > 0 and meta_seq_val != msg_seq_val:
-                        use_meta_preview = meta_seq_val > msg_seq_val
-                    elif meta_preview_at is not None and occurred_at is not None:
-                        use_meta_preview = meta_preview_at > occurred_at + timedelta(seconds=1)
-                    elif not msg_preview:
-                        use_meta_preview = True
-                if use_meta_preview:
-                    preview = meta_preview
-                    preview_ts_str = (
-                        meta_preview_at.isoformat()
-                        if meta_preview_at is not None
-                        else raw_meta_ts
-                    )
-                    preview_seq_str = str(
-                        metadata.get("preview_sequence")
-                        or message_metadata.get("message_sequence")
-                        or ""
-                    )
-                    preview_authoritative = metadata.get("preview_authoritative") is True
-                    preview_inferred = metadata.get("preview_timestamp_inferred") is True
-                else:
-                    preview = msg_preview or meta_preview
-                    preview_ts_str = (
-                        occurred_at.isoformat()
-                        if occurred_at is not None
-                        else (
-                            meta_preview_at.isoformat()
-                            if meta_preview_at is not None
-                            else raw_meta_ts
-                        )
-                    )
-                    preview_seq_str = str(
-                        message_metadata.get("message_sequence")
-                        or metadata.get("preview_sequence")
-                        or ""
-                    )
-                    preview_authoritative = message is not None or metadata.get(
-                        "preview_authoritative"
-                    ) is True
-                    preview_inferred = (
-                        False
-                        if message is not None
-                        else metadata.get("preview_timestamp_inferred") is True
-                    )
                 summaries[peer] = {
-                    "last_message": preview,
-                    "content": preview,
-                    "preview_timestamp": preview_ts_str,
-                    "preview_sequence": preview_seq_str,
-                    "preview_source": "archive",
-                    "preview_authoritative": preview_authoritative,
-                    "preview_timestamp_inferred": preview_inferred,
+                    **archived_preview(metadata, conversation.last_message_at, message),
                     "read_through_at": str(metadata.get("read_through_at") or ""),
                     "read_through_sequence": str(metadata.get("read_through_sequence") or ""),
                     "dismissed_through_at": str(metadata.get("dismissed_through_at") or ""),
@@ -4378,6 +4266,8 @@ return 1
             ).hexdigest()
             event_payload["idempotency_key"] = digest
             if self._claim_response_digest("product-event", identity, digest):
+                if path == "/api/im/read":
+                    event_payload["read_observed_at"] = utcnow().isoformat()
                 self._queue_product_event(
                     identity=identity,
                     payload=event_payload,

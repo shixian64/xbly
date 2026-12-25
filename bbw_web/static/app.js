@@ -69,6 +69,7 @@ const MESSAGE_COMPATIBILITY_BUCKET_MS = 5 * 1000;
 // repeated text sent later remains two distinct messages.
 const JD_SAME_SOURCE_DEDUPE_WINDOW_MS = 1000;
 const CONVERSATION_REFRESH_MIN_MS = 8 * 1000;
+const CONVERSATION_FIRST_PAINT_GRACE_MS = 300;
 const CONVERSATION_REFRESH_ERROR_MS = 30 * 1000;
 const ARCHIVED_CONVERSATION_TTL_MS = 30 * 1000;
 const CONVERSATION_PROFILE_TTL_MS = 15 * 60 * 1000;
@@ -280,6 +281,7 @@ const S = {
   conversationPreferenceAccount: "",
   conversations: [],
   conversationRefreshPromise: null,
+  conversationFirstPaint: null,
   conversationLastRefreshAt: 0,
   conversationNextRefreshAt: 0,
   conversationArchivePromise: null,
@@ -4022,8 +4024,12 @@ function persistReadConversationPeers() {
   if (!key) return;
   if (!S.readConversationAccount) S.readConversationAccount = account;
   try {
+    // Some provider receipts only carry a sequence. Dropping those on the
+    // next reload lets the same buffered delivery light the badge again.
     const seqMap = S.readConversationSequences;
-    const rows = [...S.readConversationPeers.entries()].slice(-CONVERSATION_READ_LIMIT).map(([peer, ts]) => {
+    const peers = new Set([...(seqMap?.keys?.() || []), ...S.readConversationPeers.keys()]);
+    const rows = [...peers].slice(-CONVERSATION_READ_LIMIT).map((peer) => {
+      const ts = Number(S.readConversationPeers.get(peer) || 0);
       const seq = Number(seqMap?.get?.(peer) || 0);
       return seq > 0 ? [peer, ts, seq] : [peer, ts];
     });
@@ -4104,6 +4110,9 @@ function latestLoadedPeerMessageSequence(peer) {
   for (let i = 0; i < S.imMessages.length; i += 1) {
     const msg = S.imMessages[i];
     if (String(msg?.peer || "") !== target) continue;
+    if (S.conversationAuthorityProvider === "jd-chat" &&
+        ["archive", "tim", "tim_rest"].includes(msg.source) &&
+        !isJdSequenceAuthoritativeMessage(msg)) continue;
     const seq =
       typeof conversationSequenceValue === "function"
         ? conversationSequenceValue(msg?.sequence)
@@ -4434,7 +4443,7 @@ function setConversationAuthorityProvider(provider) {
       const src = String(item.source || "").toLowerCase();
       const prv = String(item.provider || "").toLowerCase();
       if (
-        (src === "tim" || src === "tim_rest" || prv === "tim" || prv === "tim_rest") &&
+        (src === "tim" || src === "tim_rest" || src === "history" || prv === "tim" || prv === "tim_rest") &&
         (conversationUnreadCount(item) > 0 || item.unread_authoritative === true)
       ) {
         sanitized = true;
@@ -4505,6 +4514,14 @@ function applyConversationSummaries(
   const prepared = (Array.isArray(items) ? items : [])
     .map((item) => normalizeConversationSummary(item, { authority, observedAt }))
     .filter(conversationInSelectedRange);
+  for (const item of prepared) {
+    const pending = S.imPendingRevocations?.get(conversationPeer(item));
+    if (item.preview_message_id && !item.preview_revoked &&
+        pending?.some((row) => row.id === item.preview_message_id || row.msgKey === item.preview_message_id)) {
+      item.last_message = item.content = "消息已撤回";
+      item.preview_revoked = true;
+    }
+  }
   S.conversations = mergeConversationSources(prepared, S.conversations);
   const nextActive = activePeer
     ? S.conversations.find((item) => conversationPeer(item) === activePeer)
@@ -4566,6 +4583,7 @@ async function loadConversationPreview(peer, activityTimestamp, { refreshList = 
     const previewTimestamp = Number(latest.timestamp || 0);
     const index = S.conversations.findIndex((item) => conversationPeer(item) === target);
     const current = S.conversations[index];
+    const preview = messagePreview(latest);
     if (
       index < 0 ||
       compareConversationPreviewRevision(
@@ -4575,20 +4593,24 @@ async function loadConversationPreview(peer, activityTimestamp, { refreshList = 
           source: latest.source,
           provider: latest.provider,
           message_id: latest.id,
+          last_message: preview,
+          preview_revoked: latest.revoked === true,
         },
         current
       ) < 0
     ) {
       return false;
     }
-    const preview = messagePreview(latest);
     const updated = {
       ...current,
       last_message: preview,
       content: preview,
       preview_timestamp: previewTimestamp,
       preview_sequence: latest.sequence || "",
-      preview_source: "tim_rest",
+      preview_source: latest.source || "tim_rest",
+      preview_provider: latest.provider || "",
+      preview_message_id: latest.id || "",
+      preview_revoked: latest.revoked === true,
       preview_authoritative: true,
       preview_timestamp_inferred: false,
     };
@@ -4682,8 +4704,9 @@ function loadArchivedConversationSummary({ force = false } = {}) {
   }
   const showAllAtRequest = S.showAllConversations;
   const task = api(`/api/archive/conversations?limit=100${conversationSummaryQuery("&")}`, { timeout: 5000 })
-    .then((result) => {
-      if (showAllAtRequest !== S.showAllConversations) return S.conversations;
+    .then(async (result) => {
+      if (S.conversationFirstPaint && !S.activePeer) await S.conversationFirstPaint;
+      if (S.conversationArchivePromise !== task || showAllAtRequest !== S.showAllConversations) return S.conversations;
       const { data } = requireApiSuccess(result, "归档列表暂时不可用");
       S.conversationArchiveLoadedAt = Date.now();
       const archiveItems = itemsOf(data);
@@ -4726,9 +4749,20 @@ function refreshConversationSummary({ force = false } = {}) {
   const showAllAtRequest = S.showAllConversations;
   // Return chat summaries immediately, including on first entry. Avatars
   // and nicknames are optional and use a separate, bounded batch below.
-  const task = api(`/api/im/conversations?page=1${conversationSummaryQuery("&")}&profiles=cached`, { timeout: 8000 })
+  const request = api(`/api/im/conversations?page=1${conversationSummaryQuery("&")}&profiles=cached`, { timeout: 8000 });
+  if (!S.conversationLastRefreshAt && !S.conversations.length) {
+    // All requests still start in parallel. Let a fast provider snapshot
+    // paint before a stale cache/replay. Release promptly on error, and
+    // never wait for the archive-dependent catch path or a full timeout.
+    S.conversationFirstPaint = new Promise((resolve) => {
+      const timer = setTimeout(resolve, CONVERSATION_FIRST_PAINT_GRACE_MS);
+      const release = () => { clearTimeout(timer); resolve(); };
+      request.then(release, release);
+    });
+  }
+  const task = request
     .then((result) => {
-      if (showAllAtRequest !== S.showAllConversations) return S.conversations;
+      if (S.conversationRefreshPromise !== task || showAllAtRequest !== S.showAllConversations) return S.conversations;
       const { data } = requireApiSuccess(result, "聊天列表暂时不可用");
       const rows = itemsOf(data);
       const providerTag = `${String(data?.provider || "").toLowerCase()}|${String(data?.source || "").toLowerCase()}`;
@@ -4891,6 +4925,7 @@ function refreshConversationSummary({ force = false } = {}) {
     .finally(() => {
       if (S.conversationRefreshPromise !== task) return;
       S.conversationRefreshPromise = null;
+      S.conversationFirstPaint = null;
       if (!S.conversationLastRefreshAt && S.conversations.length) void hydrateConversationProfiles();
       refreshEmptyConversationState();
     });
@@ -4996,10 +5031,15 @@ function applyJdLiveMessages(rows) {
     const conversation = batch.conversation;
     const duplicate = !batch.inserted.has(entry);
     if (conversation) {
-      const priorTimestamp = conversationTimestamp(conversation);
+      // Neither opening an empty row (Date.now()) nor displaying an archive
+      // is evidence that a provider delivery has already been counted.
+      const provisional = conversation.source === "archive" ||
+        (conversation.source === "local" && !conversation.last_message) ||
+        (["tim", "tim_rest", "history"].includes(conversation.source) && !conversation.jd_unread_authoritative);
+      const priorTimestamp = provisional ? 0 : conversationTimestamp(conversation);
       const priorUnread = conversationUnreadCount(conversation);
-      const priorAuthoritativeZero = conversationUnreadAuthoritative(conversation) &&
-        priorUnread === 0 && priorTimestamp > 0;
+      const hadCounter = !provisional && !conversation._missingCounter && conversationUnreadAuthoritative(conversation);
+      const priorAuthoritativeZero = hadCounter && priorUnread === 0 && priorTimestamp > 0;
       const readThrough = Math.max(
         Number(S.readConversationPeers.get(peer) || 0),
         typeof conversationReadThroughTimestamp === "function"
@@ -5008,8 +5048,8 @@ function applyJdLiveMessages(rows) {
         priorAuthoritativeZero ? priorTimestamp : 0
       );
       const entryTimestamp = Number(entry.timestamp || 0);
-      const priorSequence =
-        typeof conversationActivitySequence === "function"
+      const priorSequence = provisional ? 0
+        : typeof conversationActivitySequence === "function"
           ? conversationActivitySequence(conversation)
           : Number(conversation.activity_sequence || 0) || 0;
       const entrySequence =
@@ -5020,32 +5060,29 @@ function applyJdLiveMessages(rows) {
       const rawStatus = String(message?.status || entry?.status || "").trim().toUpperCase();
       const alreadyReadUpstream = rawStatus === "READ";
       const localReadSeq = Number(S.readConversationSequences?.get?.(peer) || 0);
-      const effectiveKnownSeq = Math.max(
-        localReadSeq,
-        priorAuthoritativeZero ? priorSequence : 0
-      );
-      const alreadyReadBySeq =
-        entrySequence > 0 && effectiveKnownSeq > 0 && entrySequence <= effectiveKnownSeq;
-      conversation.source = "jd_chat";
-      conversation.provider = "jd-chat";
-      conversation.jd_unread_authoritative = true;
-      conversation.timestamp = Math.max(priorTimestamp, entryTimestamp);
-      if (
-        entrySequence > 0 &&
-        (priorSequence > 0
-          ? entrySequence >= priorSequence
-          : priorTimestamp <= 0 || entryTimestamp + 1000 >= priorTimestamp)
-      ) {
-        conversation.activity_sequence = String(entrySequence);
+      const sameMessage = !provisional && entryMessageId && entryMessageId === conversation.message_id;
+      const fillsMissingCounter = !hadCounter && (sameMessage || (entrySequence && entrySequence === priorSequence));
+      const distinctLiveMessage = !priorSequence && !entrySequence && entryMessageId &&
+        (conversation._liveActivity || !suppressReplayBanner) && entryTimestamp === priorTimestamp;
+      const advances = !sameMessage && (entrySequence && priorSequence
+        ? entrySequence > priorSequence
+        : !priorTimestamp || entryTimestamp > priorTimestamp || distinctLiveMessage);
+      if (advances) {
+        Object.assign(conversation, {
+          source: "jd_chat", provider: "jd-chat", jd_unread_authoritative: true,
+          _liveActivity: true,
+          timestamp: entryTimestamp,
+          activity_sequence: entrySequence ? String(entrySequence) : "",
+          message_id: entryMessageId, msg_key: entryMessageId, msg_uid: entryMessageId,
+          from_user_id: message.from, to_user_id: message.to,
+        });
       }
-      const newerByJdSequence =
-        entrySequence > 0 &&
-        Math.max(priorSequence, localReadSeq) > 0 &&
-        entrySequence > Math.max(priorSequence, localReadSeq);
-      const staleByJdSequence =
-        entrySequence > 0 &&
-        Math.max(priorSequence, localReadSeq) > 0 &&
-        entrySequence <= Math.max(priorSequence, localReadSeq);
+      // An incomplete snapshot can advance the preview, not the counter.
+      // Use the confirmed sequence instead of a possibly fast device clock.
+      const countedThrough = Math.max(hadCounter ? priorSequence : 0, localReadSeq);
+      const beyondCounter = entrySequence && countedThrough
+        ? entrySequence > countedThrough
+        : entryTimestamp > readThrough;
       if (entry.type === "mine" || alreadyReadUpstream) {
         if (typeof rememberIncomingMessageNotified === "function") {
           rememberIncomingMessageNotified(peer, {
@@ -5072,6 +5109,7 @@ function applyJdLiveMessages(rows) {
           : !priorUnread || entryTimestamp >= priorTimestamp;
         if (active && !coversSummary && priorUnread) S.messageLastPeerSyncAt = 0;
         if (active && coversSummary) {
+          conversation._missingCounter = false;
           conversation.unread_count = 0;
           conversation.unread = 0;
           conversation.unread_observed_at = Date.now();
@@ -5086,10 +5124,7 @@ function applyJdLiveMessages(rows) {
               broadcast: false,
             });
           }
-        } else if (
-          !alreadyReadBySeq &&
-          ((!staleByJdSequence && entryTimestamp > readThrough) || newerByJdSequence)
-        ) {
+        } else if ((advances || fillsMissingCounter) && beyondCounter) {
           if (typeof forgetConversationReadThrough === "function") {
             forgetConversationReadThrough(peer);
           } else {
@@ -5098,6 +5133,23 @@ function applyJdLiveMessages(rows) {
           }
           conversation.read_through_at = "";
           conversation.read_through_sequence = "";
+          // A poll can beat a list response that already contains some,
+          // but not all, of this batch. Keep only the positions still
+          // needed to add deliveries to that response (never their text).
+          const pending = (priorUnread && conversation._pendingUnread) || {
+            sequence: countedThrough,
+            timestamp: Math.max(hadCounter ? priorTimestamp : 0, readThrough),
+            entries: [],
+          };
+          pending.entries.push({ sequence: entrySequence, timestamp: entryTimestamp, id: entryMessageId });
+          if (pending.entries.length > 50) {
+            const floor = pending.entries.shift();
+            pending.sequence = floor.sequence;
+            pending.timestamp = floor.timestamp;
+          }
+          conversation._pendingUnread = pending;
+          conversation._missingCounter = false;
+          conversation._liveActivity = true;
           conversation.unread_count = priorUnread + 1;
           conversation.unread = conversation.unread_count;
           conversation.unread_observed_at = Date.now();
@@ -5192,10 +5244,18 @@ function applyJdLiveControls(data) {
     }
   }
   if (revokedRows.length && Array.isArray(S.imMessages)) {
+    let previewChanged = false;
     revokedRows.slice(0, 50).forEach((row) => {
       const peer = String(row?.peer || "").trim();
       const targetId = String(row?.message_id || row?.id || "").trim();
       if (!peer || !targetId) return;
+      const summary = S.conversations?.find((item) => item.peer_id === peer);
+      if (summary && !summary.preview_revoked &&
+          (summary.preview_message_id ?? summary.message_id) === targetId) {
+        summary.last_message = summary.content = "消息已撤回";
+        summary.preview_revoked = true;
+        previewChanged = true;
+      }
       const existing = S.imMessages.find(
         (entry) =>
           String(entry?.peer || "") === peer &&
@@ -5224,6 +5284,7 @@ function applyJdLiveControls(data) {
         });
       }
     });
+    if (previewChanged) refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   }
 }
 
@@ -5244,7 +5305,10 @@ function pollJdLiveMessages({ force = false, allowHidden = false } = {}) {
     : "";
   let task;
   task = api(`/api/im/live?cursor=${encodeURIComponent(S.jdLiveCursor)}${controlParam}`, { timeout: 8000 })
-    .then(({ data, ok, retryAfterMs }) => {
+    .then(async ({ data, ok, retryAfterMs }) => {
+      if (S.conversationFirstPaint && !S.jdLiveCursor && !S.activePeer && data?.items?.length) {
+        await S.conversationFirstPaint;
+      }
       if (!current()) return false;
       if (!ok || data?.ok !== true) {
         S.jdLiveConnected = false;
@@ -8064,6 +8128,8 @@ function conversationActivitySourceRank(item) {
 
 function isJdConversationRevisionItem(item) {
   if (!item || typeof item !== "object") return false;
+  if (item.provider === "web-local") return false;
+  if (item.source === "archive" && ["jd-chat", "jd_chat"].includes(item.preview_provider)) return true;
   const tag = `${String(item.source || "").toLowerCase()}|${String(item.provider || "").toLowerCase()}|${String(item.preview_source || "").toLowerCase()}`;
   if (tag.includes("jd_chat") || tag.includes("jd-chat") || item.jd_unread_authoritative === true) {
     return true;
@@ -8072,16 +8138,49 @@ function isJdConversationRevisionItem(item) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(mid);
 }
 
+function isJdConversationAuthority(item) {
+  const src = String(item?.source || "").toLowerCase();
+  const provider = String(item?.provider || "").toLowerCase();
+  return src !== "archive" && (
+    src === "jd_chat" || src === "jd-chat" || provider === "jd-chat" ||
+    provider === "jd_chat" || item?.jd_unread_authoritative === true
+  );
+}
+
+function conversationReceiptSequence(item) {
+  if (S.conversationAuthorityProvider === "jd-chat" &&
+      ["archive", "tim", "tim_rest", "history"].includes(item?.source) &&
+      !isJdConversationRevisionItem(item)) return 0;
+  return conversationActivitySequence(item);
+}
+
+function compareJdMessageRevision(leftSeq, rightSeq, leftId, rightId, leftTime, rightTime) {
+  if (leftId && leftId === rightId) return 0;
+  if (leftSeq && rightSeq) return leftSeq - rightSeq;
+  return leftTime - rightTime;
+}
+
 function compareConversationActivityRevision(left, right) {
   const leftSeq = conversationActivitySequence(left);
   const rightSeq = conversationActivitySequence(right);
-  if (
-    leftSeq > 0 &&
-    rightSeq > 0 &&
-    leftSeq !== rightSeq &&
-    (isJdConversationRevisionItem(left) || isJdConversationRevisionItem(right))
-  ) {
-    return leftSeq - rightSeq;
+  const leftJd = isJdConversationAuthority(left);
+  const rightJd = isJdConversationAuthority(right);
+  // The activity and its counter are one snapshot. An archive may supply
+  // a newer preview, never a new position for an older unread=0 receipt.
+  if (leftJd !== rightJd) {
+    const other = leftJd ? right : left;
+    if (["archive", "tim", "tim_rest", "history"].includes(other.source)) return leftJd ? 1 : -1;
+  }
+  if (leftJd && rightJd) {
+    const revision = compareJdMessageRevision(
+      leftSeq, rightSeq, left.message_id, right.message_id,
+      conversationTimestamp(left), conversationTimestamp(right)
+    );
+    if (revision) return revision;
+    // Replayed deliveries are estimates, not later unread observations.
+    const bySnapshot = Number(Boolean(right._liveActivity)) - Number(Boolean(left._liveActivity));
+    if (bySnapshot) return bySnapshot;
+    return conversationUnreadObservedAt(left) - conversationUnreadObservedAt(right);
   }
   const byTime = conversationTimestamp(left) - conversationTimestamp(right);
   if (byTime) return byTime;
@@ -8101,13 +8200,37 @@ function conversationPreviewSequence(item) {
 function compareConversationPreviewRevision(left, right) {
   const leftSeq = conversationPreviewSequence(left);
   const rightSeq = conversationPreviewSequence(right);
-  if (
-    leftSeq > 0 &&
-    rightSeq > 0 &&
-    leftSeq !== rightSeq &&
-    (isJdConversationRevisionItem(left) || isJdConversationRevisionItem(right))
-  ) {
-    return leftSeq - rightSeq;
+  const leftId = left?.preview_message_id ?? left?.message_id;
+  const rightId = right?.preview_message_id ?? right?.message_id;
+  const leftSource = String(left?.preview_source || left?.source || "").toLowerCase();
+  const rightSource = String(right?.preview_source || right?.source || "").toLowerCase();
+  const fallback = (src) => ["archive", "tim", "tim_rest", "history"].includes(src);
+  if (leftId && leftId === rightId) {
+    return Number(Boolean(left.preview_revoked)) - Number(Boolean(right.preview_revoked));
+  }
+  if (fallback(leftSource) !== fallback(rightSource)) {
+    const leftFallback = fallback(leftSource);
+    const cached = leftFallback ? left : right;
+    const direct = leftFallback ? right : left;
+    if (isJdConversationAuthority(direct) && conversationPreview(direct)) {
+      // Legacy TIM ids and clocks cannot be ordered against JD positions.
+      const verified = cached.preview_source === "archive" && leftSeq && rightSeq &&
+        cached.preview_timestamp_inferred !== true && cached.provider !== "web-local" &&
+        (cached.preview_provider === "jd-chat" || isJdConversationRevisionItem({
+          message_id: cached.preview_message_id || cached.message_id,
+        }));
+      if (!verified || leftSeq === rightSeq) return leftFallback ? -1 : 1;
+      return leftSeq - rightSeq;
+    }
+  }
+  if (isJdConversationRevisionItem(left) && isJdConversationRevisionItem(right)) {
+    const revision = compareJdMessageRevision(
+      leftSeq, rightSeq, leftId, rightId, conversationPreviewTimestamp(left), conversationPreviewTimestamp(right)
+    );
+    if (revision) return revision;
+    const byRecall = Number(Boolean(left.preview_revoked)) - Number(Boolean(right.preview_revoked));
+    if (byRecall) return byRecall;
+    return Number(Boolean(right._liveActivity)) - Number(Boolean(left._liveActivity));
   }
   const byTime = conversationPreviewTimestamp(left) - conversationPreviewTimestamp(right);
   if (byTime) return byTime;
@@ -8134,11 +8257,14 @@ function conversationPreviewNeedsRefresh(activityItem, previewItem) {
   const activityTimestamp = conversationTimestamp(activityItem);
   if (!activityTimestamp) return false;
   if (!conversationPreview(previewItem)) return true;
+  const activitySequence = conversationActivitySequence(activityItem);
+  const previewSequence = conversationPreviewSequence(previewItem);
+  if (isJdConversationAuthority(activityItem) && activitySequence && previewSequence) {
+    return previewSequence < activitySequence || !conversationPreviewAuthoritative(previewItem);
+  }
   const previewTimestamp = conversationPreviewTimestamp(previewItem);
   if (!previewTimestamp || activityTimestamp > previewTimestamp) return true;
   if (activityTimestamp < previewTimestamp) return false;
-  const activitySequence = conversationActivitySequence(activityItem);
-  const previewSequence = conversationPreviewSequence(previewItem);
   if (activitySequence && (!previewSequence || activitySequence > previewSequence)) return true;
   return !conversationPreviewAuthoritative(previewItem);
 }
@@ -8153,7 +8279,7 @@ function conversationUnreadAuthoritative(item) {
     const src = String(item?.source || "").toLowerCase();
     const prv = String(item?.provider || "").toLowerCase();
     if (
-      (src === "tim" || src === "tim_rest" || prv === "tim" || prv === "tim_rest") &&
+      (src === "tim" || src === "tim_rest" || src === "history" || prv === "tim" || prv === "tim_rest") &&
       item?.jd_unread_authoritative !== true
     ) {
       return false;
@@ -8173,11 +8299,10 @@ function normalizeConversationSummary(item, { authority = "live", observedAt = D
   const previewTimestamp = conversationPreviewTimestamp(conversation);
   const archive = authority === "archive" || source === "archive";
   const observedUnreadCount = conversationUnreadCount(conversation);
-  const unreadAuthoritative = archive
-    ? false
-    : conversation.unread_authoritative == null
-      ? true
-      : conversation.unread_authoritative === true;
+  const unreadAuthoritative = !archive && conversationUnreadAuthoritative({
+    source, provider: conversation.provider, jd_unread_authoritative: conversation.jd_unread_authoritative,
+    unread_authoritative: conversation.unread_authoritative ?? true,
+  });
   return {
     ...conversation,
     source: conversation.source || authority,
@@ -8185,6 +8310,9 @@ function normalizeConversationSummary(item, { authority = "live", observedAt = D
     content: preview,
     preview_timestamp: preview ? previewTimestamp : 0,
     preview_sequence: preview ? conversation.preview_sequence || conversation.previewSequence || "" : "",
+    preview_message_id: preview ? conversation.preview_message_id ?? conversation.message_id ?? "" : "",
+    preview_provider: conversation.preview_provider || conversation.provider || "",
+    preview_revoked: conversation.preview_revoked === true,
     preview_source: conversation.preview_source || (preview ? source || authority : ""),
     preview_authoritative:
       Boolean(preview) && conversation.preview_authoritative == null
@@ -8231,7 +8359,11 @@ function filterDismissedConversations(items) {
   return visible;
 }
 
-function applyConversationReadOverride(peer, item) {
+function applyConversationReadOverride(peer, item, onChanged = null) {
+  const changed = () => {
+    if (onChanged) onChanged();
+    else if (typeof persistReadConversationPeers === "function") persistReadConversationPeers();
+  };
   const isJdItem =
     typeof isJdConversationRevisionItem === "function" && isJdConversationRevisionItem(item);
   const itemSeq =
@@ -8246,13 +8378,16 @@ function applyConversationReadOverride(peer, item) {
     const seqMap = S.readConversationSequences || (S.readConversationSequences = new Map());
     if (serverReadSeq > Number(seqMap.get(peer) || 0)) {
       seqMap.set(peer, serverReadSeq);
-      if (typeof persistReadConversationPeers === "function") persistReadConversationPeers();
+      changed();
     }
   }
   const localReadSeq = Math.max(
     Number(S.readConversationSequences?.get?.(peer) || 0),
     serverReadSeq
   );
+  // Historical projections have no information about unread state. They
+  // can carry an explicit read watermark but never invalidate one.
+  if (item?.unread_authoritative === false) return item;
   if (isJdItem && itemSeq > 0) {
     const itemUnread =
       typeof conversationUnreadCount === "function"
@@ -8262,7 +8397,7 @@ function applyConversationReadOverride(peer, item) {
       if (itemSeq > localReadSeq) {
         const seqMap = S.readConversationSequences || (S.readConversationSequences = new Map());
         seqMap.set(peer, itemSeq);
-        if (typeof persistReadConversationPeers === "function") persistReadConversationPeers();
+        changed();
       }
       if (typeof rememberIncomingMessageNotified === "function") {
         rememberIncomingMessageNotified(peer, {
@@ -8279,9 +8414,7 @@ function applyConversationReadOverride(peer, item) {
       if (itemSeq > localReadSeq) {
         S.readConversationPeers.delete(peer);
         S.readConversationSequences?.delete?.(peer);
-        if (typeof persistReadConversationPeers === "function") {
-          persistReadConversationPeers();
-        }
+        changed();
         return item.read_through_at || item.read_through_sequence
           ? { ...item, read_through_at: "", read_through_sequence: "" }
           : item;
@@ -8316,12 +8449,27 @@ function applyConversationReadOverride(peer, item) {
   if (latest > readThrough) {
     S.readConversationPeers.delete(peer);
     S.readConversationSequences?.delete?.(peer);
-    if (typeof persistReadConversationPeers === "function") {
-      persistReadConversationPeers();
-    }
+    changed();
     return item.read_through_at ? { ...item, read_through_at: "" } : item;
   }
   return { ...item, unread_count: 0, unread: 0 };
+}
+
+function reconcilePendingUnread(live, snapshot) {
+  const pending = live?._pendingUnread;
+  if (!pending || !conversationUnreadCount(live) || !live._liveActivity ||
+      snapshot._liveActivity || !isJdConversationAuthority(snapshot) ||
+      !conversationUnreadAuthoritative(snapshot)) return live;
+  const sequence = conversationActivitySequence(snapshot);
+  const timestamp = conversationTimestamp(snapshot);
+  if (compareJdMessageRevision(sequence, pending.sequence, "", "", timestamp, pending.timestamp) <= 0) {
+    return live;
+  }
+  const entries = pending.entries.filter((entry) => compareJdMessageRevision(
+    entry.sequence, sequence, entry.id, snapshot.message_id, entry.timestamp, timestamp
+  ) > 0);
+  const unread = conversationUnreadCount(snapshot) + entries.length;
+  return { ...live, unread_count: unread, unread, _pendingUnread: { sequence, timestamp, entries } };
 }
 
 function mergeConversationPair(preferred, fallback) {
@@ -8331,8 +8479,6 @@ function mergeConversationPair(preferred, fallback) {
   const secondary = normalizeConversationSummary(fallback, {
     authority: String(fallback?.source || "live").toLowerCase() === "archive" ? "archive" : "live",
   });
-  const primaryActivity = conversationTimestamp(primary);
-  const secondaryActivity = conversationTimestamp(secondary);
   const activityWinner = compareConversationActivityRevision(primary, secondary) >= 0
     ? primary
     : secondary;
@@ -8344,34 +8490,14 @@ function mergeConversationPair(preferred, fallback) {
       if (byRevision) return byRevision;
       return conversationPreviewSourceRank(b) - conversationPreviewSourceRank(a);
     })[0];
-  const isJdCandidate = (candidate) => {
-    const tag = `${String(candidate?.source || "").toLowerCase()}|${String(candidate?.provider || "").toLowerCase()}`;
-    return (
-      tag.includes("jd_chat") ||
-      tag.includes("jd-chat") ||
-      candidate?.jd_unread_authoritative === true
-    );
-  };
-  const isCompatTimCandidate = (candidate) => {
-    if (isJdCandidate(candidate)) return false;
-    const src = String(candidate?.source || "").toLowerCase();
-    const prv = String(candidate?.provider || "").toLowerCase();
-    return src === "tim" || src === "tim_rest" || prv === "tim" || prv === "tim_rest";
-  };
-  const hasJdAuthority = isJdCandidate(primary) || isJdCandidate(secondary);
+  const hasJdAuthority = isJdConversationAuthority(primary) || isJdConversationAuthority(secondary);
   const unreadCandidates = [primary, secondary].filter(conversationUnreadAuthoritative);
-  const unreadWinner = unreadCandidates
+  const unreadSource = unreadCandidates
     .sort((a, b) => {
-      const aJd = isJdCandidate(a);
-      const bJd = isJdCandidate(b);
-      const aTim = isCompatTimCandidate(a);
-      const bTim = isCompatTimCandidate(b);
-      // JD Chat owns authoritative unread counters in APK v162; legacy TIM SDK
-      // arrivals cannot clear suspended TIM REST state (60020) and must never
-      // overwrite a JD unread snapshot (including unread_count === 0).
-      if ((aJd && bTim) || (bJd && aTim)) {
-        return aJd ? -1 : 1;
-      }
+      const aJd = isJdConversationAuthority(a);
+      const bJd = isJdConversationAuthority(b);
+      if (aJd !== bJd) return aJd ? -1 : 1;
+      if (aJd) return compareConversationActivityRevision(b, a);
       const aCount = conversationUnreadCount(a);
       const bCount = conversationUnreadCount(b);
       // A fresh provider/JD summary carrying unread messages must not be
@@ -8390,6 +8516,7 @@ function mergeConversationPair(preferred, fallback) {
       if (byObserved) return byObserved;
       return conversationActivitySourceRank(b) - conversationActivitySourceRank(a);
     })[0];
+  const unreadWinner = reconcilePendingUnread(unreadSource, unreadSource === primary ? secondary : primary);
   const primaryReadThrough =
     typeof conversationReadThroughTimestamp === "function"
       ? conversationReadThroughTimestamp(primary)
@@ -8410,14 +8537,24 @@ function mergeConversationPair(preferred, fallback) {
           source: "jd_chat",
           provider: "jd-chat",
           jd_unread_authoritative: true,
+          _liveActivity: Boolean(activityWinner._liveActivity),
+          activity_sequence: activityWinner.activity_sequence ?? "",
+          message_id: activityWinner.message_id || "",
         }
       : {}),
     ...(mergedReadThrough ? { read_through_at: mergedReadThrough } : {}),
-    timestamp: Math.max(primaryActivity, secondaryActivity),
+    read_through_sequence: Math.max(
+      conversationSequenceValue(primary.read_through_sequence),
+      conversationSequenceValue(secondary.read_through_sequence)
+    ) || "",
+    timestamp: conversationTimestamp(activityWinner),
     last_message: previewWinner ? conversationPreview(previewWinner) : "",
     content: previewWinner ? conversationPreview(previewWinner) : "",
     preview_timestamp: previewWinner ? conversationPreviewTimestamp(previewWinner) : 0,
     preview_sequence: previewWinner?.preview_sequence || previewWinner?.previewSequence || "",
+    preview_message_id: previewWinner?.preview_message_id || "",
+    preview_provider: previewWinner?.preview_provider || "",
+    preview_revoked: previewWinner?.preview_revoked === true,
     preview_source: previewWinner?.preview_source || previewWinner?.source || "",
     preview_authoritative: previewWinner ? conversationPreviewAuthoritative(previewWinner) : false,
     preview_timestamp_inferred: previewWinner?.preview_timestamp_inferred === true,
@@ -8425,13 +8562,19 @@ function mergeConversationPair(preferred, fallback) {
     unread_count: unreadWinner ? conversationUnreadCount(unreadWinner) : 0,
     unread: unreadWinner ? conversationUnreadCount(unreadWinner) : 0,
     unread_observed_at: unreadWinner?.unread_observed_at || 0,
-    unread_authoritative: Boolean(unreadWinner),
+    unread_authoritative: Boolean(unreadWinner) && (
+      !hasJdAuthority || conversationUnreadAuthoritative(activityWinner) || conversationUnreadCount(unreadWinner) > 0
+    ),
+    // The previous badge is still useful, but a later delivery at the
+    // incomplete snapshot's position has not yet been counted.
+    _missingCounter: Boolean(unreadWinner && conversationUnreadCount(unreadWinner) && (
+      activityWinner._missingCounter || !conversationUnreadAuthoritative(activityWinner)
+    )),
+    _pendingUnread: unreadWinner?._pendingUnread || null,
   };
   let merged = preserveConversationDisplayName(mergedBase, activityFallback);
   merged = preserveConversationAvatar(merged, activityFallback);
   merged = finalizeConversationProfileResolution(merged, activityFallback);
-  const peer = conversationPeer(merged);
-  if (peer) merged = applyConversationReadOverride(peer, merged);
   return merged;
 }
 
@@ -8444,7 +8587,7 @@ function mergeConversationSources(history, cached) {
         authority: String(item?.source || "").toLowerCase() === "archive" ? "archive" : "live",
       });
       const current = byPeer.get(peer);
-      byPeer.set(peer, current ? mergeConversationPair(normalized, current) : applyConversationReadOverride(peer, normalized));
+      byPeer.set(peer, current ? mergeConversationPair(normalized, current) : normalized);
     }
   });
   cached.filter(isC2CConversation).filter(conversationInSelectedRange).forEach((item) => {
@@ -8454,8 +8597,14 @@ function mergeConversationSources(history, cached) {
       authority: String(item?.source || "").toLowerCase() === "archive" ? "archive" : "live",
     });
     const current = byPeer.get(peer);
-    byPeer.set(peer, current ? mergeConversationPair(current, normalized) : applyConversationReadOverride(peer, normalized));
+    byPeer.set(peer, current ? mergeConversationPair(current, normalized) : normalized);
   });
+  // Only the final revision can advance a read watermark. Batch browser
+  // storage writes instead of serializing the whole map once per contact.
+  let readChanged = false;
+  const changed = () => { readChanged = true; };
+  byPeer.forEach((item, peer) => byPeer.set(peer, applyConversationReadOverride(peer, item, changed)));
+  if (readChanged && typeof persistReadConversationPeers === "function") persistReadConversationPeers();
   return filterDismissedConversations(
     [...byPeer.values()]
       .sort((a, b) => {
@@ -12039,7 +12188,8 @@ function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.
   const cloud = messageCloudCustomData(message, payload);
   const canonicalID = canonicalMessageID(message, payload, cloud);
   const source = String(message?.source || "tim");
-  const provider = String(message?.provider || "");
+  const provider = source === "archive" && ["jd_chat", "jd-chat"].includes(message?.message_provider)
+    ? "jd-chat" : String(message?.provider || "");
   const canonicalAuthority = Boolean(
     canonicalID &&
       (message?.canonicalAuthority === true ||
@@ -14101,8 +14251,12 @@ function updateConversationActivity(
   conversation.timestamp = Math.max(nowActivityMs, skewFloorMs);
   if (conversation.last_message) {
     conversation.activity_sequence = "";
+    conversation.message_id = "";
     conversation.preview_timestamp = conversation.timestamp;
     conversation.preview_sequence = "";
+    conversation.preview_message_id = "";
+    conversation.preview_provider = "";
+    conversation.preview_revoked = false;
     conversation.preview_source = "local";
     conversation.preview_authoritative = true;
     conversation.preview_timestamp_inferred = false;
@@ -16452,7 +16606,7 @@ function conversationReadSnapshot(peer) {
   const current = S.conversations.find((item) => conversationPeer(item) === target);
   const readSequence = Math.max(
     Number(S.readConversationSequences?.get?.(target) || 0),
-    typeof conversationActivitySequence === "function" ? conversationActivitySequence(current) : 0,
+    conversationReceiptSequence(current),
     typeof latestLoadedPeerMessageSequence === "function" ? latestLoadedPeerMessageSequence(target) : 0
   );
   return {
@@ -16491,7 +16645,7 @@ async function reportConversationsRead(peers) {
     if (!p) return;
     const seq = Math.max(
       Number(S.readConversationSequences?.get?.(p) || 0),
-      typeof conversationActivitySequence === "function" ? conversationActivitySequence(item) : 0
+      typeof conversationReceiptSequence === "function" ? conversationReceiptSequence(item) : 0
     );
     if (seq > 0) seqByPeer[p] = seq;
   });
@@ -16617,7 +16771,7 @@ function markConversationRead(peer) {
         : 0
     ) || Date.now();
   const readSequence = Math.max(
-    typeof conversationActivitySequence === "function" ? conversationActivitySequence(current) : 0,
+    conversationReceiptSequence(current),
     typeof latestLoadedPeerMessageSequence === "function" ? latestLoadedPeerMessageSequence(target) : 0
   );
   if (typeof advanceConversationReadWatermark === "function") {
@@ -16875,28 +17029,31 @@ function updateConversationPreviewFromMessages(peer) {
   const existingPreview = String(
     conversation.last_message || conversation.content || ""
   ).trim();
-  const fullHistoryLoaded = Boolean(S.imMessageLoadedPeers?.has?.(target));
-  if (existingPreview && !fullHistoryLoaded) {
-    if (convSeq > 0 && latestSeq > 0 && latestSeq < convSeq) {
-      return;
-    }
-    if (
-      (convSeq <= 0 || latestSeq <= 0) &&
-      convTs > 0 &&
-      latestTs > 0 &&
-      latestTs + 1000 < convTs
-    ) {
-      return;
-    }
-  } else if (existingPreview && fullHistoryLoaded) {
-    if (convSeq > 0 && latestSeq > 0 && latestSeq < convSeq) {
-      return;
-    }
+  const preview = messagePreview(latest);
+  if (existingPreview && typeof compareConversationPreviewRevision === "function") {
+    const candidate = {
+      last_message: preview,
+      source: latest.source,
+      provider: latest.provider,
+      preview_timestamp: latestTs,
+      preview_sequence: latestSeq,
+      preview_message_id: latest.id,
+      preview_revoked: latest.revoked === true,
+      _liveActivity: latest._unloadedLiveBuffer === true,
+    };
+    const revision = compareConversationPreviewRevision(candidate, conversation);
+    if (revision < 0 || (revision === 0 && latest._unloadedLiveBuffer && !latest.revoked &&
+        !conversation._liveActivity && conversation.preview_authoritative)) return;
+  } else if (existingPreview && (convSeq && latestSeq ? latestSeq < convSeq : latestTs < convTs)) {
+    return;
   }
-  conversation.last_message = messagePreview(latest);
+  conversation.last_message = preview;
   conversation.content = conversation.last_message;
   conversation.preview_timestamp = latestTs;
-  conversation.preview_sequence = latest.sequence || conversation.preview_sequence || "";
+  conversation.preview_sequence = latest.sequence || "";
+  conversation.preview_provider = latest.provider || "";
+  conversation.preview_message_id = latest.id || "";
+  conversation.preview_revoked = latest.revoked === true;
   conversation.preview_source = latest.source || "message";
   conversation.preview_authoritative = true;
   conversation.preview_timestamp_inferred = false;
@@ -25795,6 +25952,7 @@ function resetMessageSession() {
   clearTimeout(S.presenceScrollTimer);
   S.conversations = [];
   S.conversationRefreshPromise = null;
+  S.conversationFirstPaint = null;
   S.conversationLastRefreshAt = 0;
   S.conversationNextRefreshAt = 0;
   S.conversationArchivePromise = null;
@@ -27336,8 +27494,7 @@ async function handleAction(action, button, activation = null) {
         return item;
       }
       const itemTs = conversationTimestamp(item) || readObservedAt;
-      const itemSeq =
-        typeof conversationActivitySequence === "function" ? conversationActivitySequence(item) : 0;
+      const itemSeq = conversationReceiptSequence(item);
       if (typeof advanceConversationReadWatermark === "function") {
         advanceConversationReadWatermark(peer, {
           timestamp: itemTs,

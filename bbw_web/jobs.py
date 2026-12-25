@@ -98,6 +98,7 @@ from bbw_web.message_quote import (
 )
 from bbw_web.messaging.contracts import TIM_MIRROR_CHANNEL
 from bbw_web.messaging.repository import SqlAlchemyCanonicalMessageStore
+from bbw_web.conversation_state import read_sequences_for_peers, sequence_value
 from bbw_web.normalize import normalize_conversations, normalize_messages
 from bbw_web.r2 import R2Storage
 from bbw_web.transports import (
@@ -161,6 +162,9 @@ CONVERSATION_PREVIEW_METADATA_KEYS = frozenset(
         "last_message",
         "preview_timestamp",
         "preview_sequence",
+        "preview_message_id",
+        "preview_provider",
+        "preview_revoked",
         "preview_authoritative",
         "preview_timestamp_inferred",
         "last_source",
@@ -585,6 +589,23 @@ def _conversation_candidate(
     }
 
 
+def _jd_preview_order(current: Any, incoming: Any) -> int:
+    """Compare confirmed JD positions; a recall wins for the same message."""
+    if not isinstance(current, Mapping) or not isinstance(incoming, Mapping):
+        return 0
+
+    def position(metadata: Any) -> int:
+        if metadata.get("preview_provider") in {"jd_chat", "jd-chat"}:
+            return sequence_value(metadata.get("preview_sequence"))
+        return 0
+
+    before, after = position(current), position(incoming)
+    mid = current.get("preview_message_id")
+    if (mid and mid == incoming.get("preview_message_id")) or (before and before == after):
+        return int(incoming.get("preview_revoked") is True) - int(current.get("preview_revoked") is True)
+    return after - before if before and after else 0
+
+
 def _merge_conversation_candidates(
     current: Mapping[str, Any], incoming: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -597,7 +618,8 @@ def _merge_conversation_candidates(
 
     current_unread_at = current.get("unread_observed_at")
     incoming_unread_at = incoming.get("unread_observed_at")
-    if incoming_unread_at is not None and (
+    order = _jd_preview_order(current.get("extra_data"), incoming.get("extra_data"))
+    if order >= 0 and incoming_unread_at is not None and (
         current_unread_at is None or incoming_unread_at >= current_unread_at
     ):
         merged["unread_count"] = incoming.get("unread_count", 0)
@@ -609,7 +631,7 @@ def _merge_conversation_candidates(
         incoming_last is not None and incoming_last >= current_last
     )
     metadata = dict(incoming.get("extra_data") or {})
-    if not last_message_is_newer:
+    if order < 0 or (order == 0 and not last_message_is_newer):
         metadata = {
             key: value
             for key, value in metadata.items()
@@ -653,7 +675,8 @@ def _conversation_candidate_changes(
     if last_message_is_newer and existing_last != incoming_last:
         return True
     metadata = dict(candidate.get("extra_data") or {})
-    if not last_message_is_newer:
+    order = _jd_preview_order(existing.extra_data, metadata)
+    if order < 0 or (order == 0 and not last_message_is_newer):
         metadata = {
             key: value
             for key, value in metadata.items()
@@ -698,7 +721,14 @@ def _upsert_conversations(
                 if existing_watermark is not None:
                     incoming_last = candidate.get("last_message_at")
                     extra = dict(candidate.get("extra_data") or {})
-                    if incoming_last is None or incoming_last <= existing_watermark:
+                    read_seq = sequence_value(existing_row.extra_data.get("read_through_sequence"))
+                    preview_seq = sequence_value(extra.get("preview_sequence"))
+                    jd_summary = extra.get("preview_provider") in {"jd_chat", "jd-chat"}
+                    covered = (
+                        preview_seq <= read_seq if jd_summary and preview_seq
+                        else incoming_last is None or incoming_last <= existing_watermark
+                    )
+                    if covered:
                         candidate["unread_count"] = 0
                         extra.setdefault(
                             "read_through_at",
@@ -1017,6 +1047,9 @@ def _report_conversation_preview_metadata(
         "last_message": preview,
         "preview_timestamp": occurred_at.isoformat(),
         "preview_sequence": seq,
+        "preview_message_id": _bounded(report.get("upstream_message_id"), 512),
+        "preview_provider": _bounded(report.get("message_provider"), 40),
+        "preview_revoked": revoked,
         "preview_authoritative": True,
         "preview_timestamp_inferred": False,
     }
@@ -1074,6 +1107,7 @@ def _ingest_message(
             report.get("message_key") or report.get("upstream_message_key"), 512
         ),
         "message_sequence": message_sequence,
+        "message_provider": _bounded(report.get("message_provider"), 40),
         "message_random": message_random,
         "client_message_key": _bounded(report.get("client_message_key"), 512),
         "canonical_message_id": _bounded(report.get("canonical_message_id"), 128),
@@ -2477,6 +2511,7 @@ def _history_message_report(
         "idempotency_key": f"history:{_stable_json_digest({'peer': peer, 'id': identity})}",
         "source": "history",
         "direction": direction,
+        "message_provider": _bounded(item.get("provider") or item.get("source"), 40),
         "upstream_message_id": str(item.get("id") or ""),
         "message_key": str(item.get("msg_key") or item.get("MsgKey") or ""),
         "canonical_message_id": local_identity.get("canonical_message_id", ""),
@@ -2569,9 +2604,12 @@ def _ingest_history_response_in_session(
                         80,
                     ),
                     preview_sequence=_bounded(
-                        item.get("preview_sequence") or item.get("activity_sequence"),
+                        item.get("preview_sequence", item.get("activity_sequence")),
                         80,
                     ),
+                    preview_message_id=_bounded(item.get("preview_message_id", item.get("message_id")), 512),
+                    preview_provider=_bounded(item.get("preview_provider", item.get("provider")), 40),
+                    preview_revoked=item.get("preview_revoked") is True,
                     preview_authoritative=item.get("preview_authoritative") is True,
                     preview_timestamp_inferred=item.get("preview_timestamp_inferred") is True,
                 )
@@ -3075,7 +3113,8 @@ def _record_product_event_in_session(
             conversations_marked_read = ConversationRepository(db).mark_peers_read(
                 owner_id,
                 read_peers,
-                observed_at=now,
+                observed_at=_optional_time(event_payload.get("read_observed_at")) or now,
+                read_sequences=read_sequences_for_peers(request_payload, read_peers),
             )
 
     def current_relationship(kind: str) -> Relationship | None:

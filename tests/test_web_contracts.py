@@ -3502,6 +3502,34 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
                 self.assertEqual(response[0], 409)
                 self.assertEqual(response[1]["code"], "IM_READ_SNAPSHOT_STALE")
 
+    def test_reload_never_observes_an_unconfirmed_jd_read(self) -> None:
+        for success in (True, False):
+            with self.subTest(success=success):
+                users = []
+                observed = []
+
+                def capture(_handler, user, _peers):
+                    user.jd_read_sequences = {"9": 80}
+                    users.append(user)
+
+                def read(**_kwargs):
+                    # A list request can arrive before the read request completes.
+                    user = users[0]
+                    rows = [{"source": "jd_chat", "peer_id": "9", "activity_sequence": "81",
+                             "unread_authoritative": True, "unread_count": 1}]
+                    bff_server._apply_conversation_read_watermarks(rows, {}, user.jd_read_sequences)
+                    observed.append(rows[0]["unread_count"])
+                    if not success:
+                        # A newer receipt can complete while this request is pending.
+                        user.jd_read_sequences["9"] = 82
+                    return {"ok": success}
+
+                with patch.object(bff_server.Handler, "acquire_peer_request_gate", capture):
+                    _, _, response = self._run_mark_read(jd_read=read, seen=81, latest={"9": 81})
+                self.assertEqual(observed, [1])
+                self.assertEqual(users[0].jd_read_sequences["9"], 81 if success else 82)
+                self.assertEqual(response[0], 200 if success else 502)
+
     def test_jd_read_failure_does_not_claim_read_success(self) -> None:
         calls, receipt_calls, response = self._run_mark_read(
             jd_read=lambda *, peer_id, **_kwargs: {"ok": False, "status": 503},

@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Generic, TypeVar
 
-from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy import Numeric, and_, case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -305,8 +305,23 @@ class ConversationRepository(Repository[Conversation]):
     def _upsert_statement(values: dict[str, Any] | list[dict[str, Any]]):
         stmt = insert(Conversation).values(values)
         excluded = stmt.excluded
+        # Multiple workers can commit snapshots in either order. Compare JD
+        # positions inside the conflict update, not just before the INSERT.
+        # Keep the activity time monotonic for the archive range/index.
+        current = Conversation.extra_data
+        incoming = excluded.metadata
+        current_seq = current["preview_sequence"].astext
+        incoming_seq = incoming["preview_sequence"].astext
+        comparable = and_(
+            current["preview_provider"].astext.in_(("jd-chat", "jd_chat")),
+            incoming["preview_provider"].astext.in_(("jd-chat", "jd_chat")),
+            current_seq.op("~")("^[1-9][0-9]{0,19}$"),
+            incoming_seq.op("~")("^[1-9][0-9]{0,19}$"),
+        )
+        not_older = incoming_seq.cast(Numeric(20, 0)) >= current_seq.cast(Numeric(20, 0))
         unread_is_newer = and_(
             excluded.unread_observed_at.is_not(None),
+            case((comparable, not_older), else_=True),
             or_(
                 Conversation.unread_observed_at.is_(None),
                 excluded.unread_observed_at >= Conversation.unread_observed_at,
@@ -319,10 +334,26 @@ class ConversationRepository(Repository[Conversation]):
                 excluded.last_message_at >= Conversation.last_message_at,
             ),
         )
+        same_message = or_(
+            and_(
+                current["preview_message_id"].astext != "",
+                current["preview_message_id"].astext == incoming["preview_message_id"].astext,
+            ),
+            and_(comparable, current_seq == incoming_seq),
+        )
+        use_incoming_preview = case(
+            (and_(same_message, current["preview_revoked"].astext == "true"), False),
+            (and_(same_message, incoming["preview_revoked"].astext == "true"), True),
+            (comparable, not_older),
+            else_=last_message_is_newer,
+        )
         metadata_without_preview = (
             excluded.metadata.op("-")("last_message")
             .op("-")("preview_timestamp")
             .op("-")("preview_sequence")
+            .op("-")("preview_message_id")
+            .op("-")("preview_provider")
+            .op("-")("preview_revoked")
             .op("-")("preview_authoritative")
             .op("-")("preview_timestamp_inferred")
             .op("-")("last_source")
@@ -347,7 +378,7 @@ class ConversationRepository(Repository[Conversation]):
                 ),
                 "metadata": case(
                     (
-                        last_message_is_newer,
+                        use_incoming_preview,
                         Conversation.extra_data.op("||")(excluded.metadata),
                     ),
                     else_=Conversation.extra_data.op("||")(metadata_without_preview),
@@ -586,131 +617,103 @@ class ConversationRepository(Repository[Conversation]):
         read_through_at: datetime | None = None,
         read_sequences: Mapping[str, Any] | None = None,
     ) -> int:
-        peers = list(dict.fromkeys(str(peer or "").strip() for peer in peer_upstream_uids if str(peer or "").strip()))
+        # The receipt is a snapshot, not permission to read everything that
+        # happened to arrive by the time this transaction (or a retry) runs.
+        peers = list(dict.fromkeys(
+            str(peer or "").strip() for peer in peer_upstream_uids if str(peer or "").strip()
+        ))[:100]
         if not peers:
             return 0
-        bounded_peers = peers[:100]
         now_ts = observed_at or utcnow()
         watermark_ts = read_through_at or now_ts
-        seq_by_peer: dict[str, int] = {}
-        if isinstance(read_sequences, Mapping):
-            for raw_peer, raw_seq in read_sequences.items():
-                p_key = str(raw_peer or "").strip()
-                seq_val = self._positive_sequence_int(raw_seq)
-                if p_key and seq_val > 0:
-                    seq_by_peer[p_key] = max(seq_by_peer.get(p_key, 0), seq_val)
-        existing_peers: set[str] = set()
-        if hasattr(self.db, "scalars"):
-            try:
-                existing_rows = list(
-                    self.db.scalars(
-                        select(Conversation).where(
-                            Conversation.owner_user_id == owner_user_id,
-                            Conversation.kind == "direct",
-                            Conversation.peer_upstream_uid.in_(bounded_peers),
-                        )
-                    )
-                )
-                for row in existing_rows:
-                    peer_val = str(row.peer_upstream_uid or "").strip()
-                    if peer_val:
-                        existing_peers.add(peer_val)
-                        meta = row.extra_data if isinstance(row.extra_data, dict) else {}
-                        row_seq = max(
-                            self._positive_sequence_int(meta.get("read_through_sequence")),
-                            self._positive_sequence_int(meta.get("preview_sequence")),
-                        )
-                        if row_seq > 0:
-                            seq_by_peer[peer_val] = max(seq_by_peer.get(peer_val, 0), row_seq)
-                    if row.last_message_at is not None and row.last_message_at > watermark_ts:
-                        watermark_ts = row.last_message_at
-            except Exception:
-                existing_peers = set()
-        watermark_iso = watermark_ts.isoformat()
-        result = self.db.execute(
-            update(Conversation)
-            .where(
-                Conversation.owner_user_id == owner_user_id,
-                Conversation.kind == "direct",
-                Conversation.peer_upstream_uid.in_(bounded_peers),
-            )
-            .values(
-                unread_count=0,
-                unread_observed_at=now_ts,
-                extra_data=Conversation.extra_data.op("||")(
-                    func.jsonb_build_object("read_through_at", watermark_iso)
-                ),
-                updated_at=func.now(),
-            )
-        )
-        updated_count = int(result.rowcount or 0)
-        for peer_val, seq_val in seq_by_peer.items():
-            if seq_val <= 0 or peer_val not in existing_peers:
-                continue
-            try:
-                self.db.execute(
-                    update(Conversation)
-                    .where(
-                        Conversation.owner_user_id == owner_user_id,
-                        Conversation.kind == "direct",
-                        Conversation.peer_upstream_uid == peer_val,
-                    )
-                    .values(
-                        extra_data=Conversation.extra_data.op("||")(
-                            func.jsonb_build_object("read_through_sequence", str(seq_val))
-                        ),
-                    )
-                )
-            except Exception:
-                pass
-        missing_peers = [peer for peer in bounded_peers if peer not in existing_peers]
-        if missing_peers and hasattr(self.db, "scalars"):
-            try:
-                upserted = self.upsert_many(
-                    [
-                        {
-                            "owner_user_id": owner_user_id,
-                            "provider": "tim",
-                            "upstream_conversation_id": f"C2C{peer}",
-                            "peer_upstream_uid": peer,
-                            "kind": "direct",
-                            "title": None,
-                            "unread_count": 0,
-                            "unread_observed_at": now_ts,
-                            "last_message_at": None,
-                            "extra_data": (
-                                {
-                                    "read_through_at": watermark_iso,
-                                    "read_through_sequence": str(seq_by_peer[peer]),
-                                }
-                                if seq_by_peer.get(peer, 0) > 0
-                                else {"read_through_at": watermark_iso}
-                            ),
-                        }
-                        for peer in missing_peers
-                    ]
-                )
-                updated_count += len(upserted)
-            except Exception:
-                pass
-        try:
+        requested = read_sequences if isinstance(read_sequences, Mapping) else {}
+        positions = {
+            peer: seq for peer in peers
+            if (seq := self._positive_sequence_int(requested.get(peer)))
+        }
+
+        def locked_rows(targets: list[str]) -> list[Conversation]:
+            # Serialize parallel tabs and the asynchronous copy of a receipt
+            # in the same order as history ingestion. Never replace a newer
+            # confirmed position with an older one.
+            return list(self.db.scalars(
+                select(Conversation).where(
+                    Conversation.owner_user_id == owner_user_id,
+                    Conversation.kind == "direct",
+                    Conversation.peer_upstream_uid.in_(targets),
+                ).order_by(Conversation.upstream_conversation_id, Conversation.id)
+                .with_for_update().execution_options(populate_existing=True)
+            ))
+
+        rows = locked_rows(peers)
+        missing = sorted(set(peers) - {row.peer_upstream_uid for row in rows})
+        if missing:
+            # Archive ingestion can win the insert race. Do not overwrite the
+            # content or watermark of a row created by that transaction.
             self.db.execute(
-                update(Message)
-                .where(
-                    Message.owner_user_id == owner_user_id,
-                    Message.direction == "incoming",
-                    Message.sender_upstream_uid.in_(bounded_peers),
-                    Message.status.in_(("sent", "received")),
-                    Message.occurred_at <= watermark_ts,
-                )
-                .values(
-                    status="read",
-                    updated_at=func.now(),
-                )
+                insert(Conversation).values([
+                    {
+                        "owner_user_id": owner_user_id, "provider": "tim",
+                        "upstream_conversation_id": f"C2C{peer}",
+                        "peer_upstream_uid": peer, "kind": "direct",
+                    }
+                    for peer in missing
+                ]).on_conflict_do_nothing(constraint="uq_conversations_owner_source")
             )
-        except Exception:
-            pass
-        return updated_count
+            rows.extend(locked_rows(missing))
+
+        for row in rows:
+            peer = str(row.peer_upstream_uid or "").strip()
+            meta = dict(row.extra_data or {})
+            previous = self._positive_sequence_int(meta.get("read_through_sequence"))
+            seen = positions.get(peer, 0)
+            if seen and seen < previous:
+                continue
+            preview = self._positive_sequence_int(meta.get("preview_sequence"))
+            newer = (
+                preview > seen if preview and seen
+                else row.last_message_at is not None and row.last_message_at > watermark_ts
+            )
+            if not newer and (row.unread_observed_at is None or row.unread_observed_at <= now_ts):
+                row.unread_count = 0
+                row.unread_observed_at = now_ts
+            prior_time = self._parse_dismissal_datetime(meta.get("read_through_at"))
+            if prior_time is None or (watermark_ts > prior_time and (not seen or seen > previous)):
+                meta["read_through_at"] = watermark_ts.isoformat()
+            if seen > previous:
+                meta["read_through_sequence"] = str(seen)
+            row.extra_data = meta
+
+        covered = Message.occurred_at <= watermark_ts
+        if positions:
+            # Timestamps may be skewed. Prefer a peer-specific numeric
+            # boundary when present; tolerate legacy rows with no sequence.
+            raw = Message.extra_data["message_sequence"].astext
+            seq = case(
+                (raw.op("~")("^[0-9]{1,20}$"), raw.cast(Numeric(20, 0))),
+                else_=0,
+            )
+            seen_seq = case(
+                {peer: str(value) for peer, value in positions.items()},
+                value=Message.sender_upstream_uid, else_="0",
+            ).cast(Numeric(20, 0))
+            covered = case(
+                (and_(seen_seq > 0, seq > 0), seq <= seen_seq),
+                else_=covered,
+            )
+        self.db.execute(
+            update(Message)
+            .where(
+                Message.owner_user_id == owner_user_id,
+                Message.direction == "incoming",
+                Message.sender_upstream_uid.in_(peers),
+                Message.status.in_(("sent", "received")),
+                covered,
+            )
+            .values(status="read", updated_at=func.now())
+            .execution_options(synchronize_session=False)
+        )
+        return len(rows)
 
     def read_watermarks_for_peers(
         self,

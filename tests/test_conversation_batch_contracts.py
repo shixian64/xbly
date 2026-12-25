@@ -183,6 +183,39 @@ class ConversationBatchTests(unittest.TestCase):
         self.assertEqual(merged["extra_data"]["last_message"], "new")
         self.assertEqual(merged["extra_data"]["avatar"], "new-avatar")
 
+    def test_jd_batch_keeps_one_position_despite_sender_clock_skew(self) -> None:
+        owner = uuid.uuid4()
+        now = datetime(2026, 12, 25, tzinfo=UTC)
+
+        def snapshot(seq, timestamp, unread):
+            return _conversation_candidate(
+                owner_user_id=owner, peer_uid="1001", last_message_at=timestamp,
+                unread_count=unread, unread_observed_at=now,
+                metadata={"preview_provider": "jd-chat", "preview_message_id": f"jd-{seq}",
+                          "preview_sequence": str(seq), "last_message": f"text-{seq}"},
+            )
+
+        old = snapshot(10, now, 0)
+        new = snapshot(11, now - timedelta(seconds=120), 1)
+        for a, b in ((new, old), (old, new)):
+            row = _merge_conversation_candidates(a, b)
+            self.assertEqual(row["extra_data"], new["extra_data"])
+            self.assertEqual(row["unread_count"], 1)
+
+    def test_read_positions_only_apply_to_their_confirmed_peer(self) -> None:
+        from bbw_web.conversation_state import read_sequences_for_peers
+
+        self.assertEqual(read_sequences_for_peers(
+            {"peers": ["9"], "read_sequence": "81"}, ["9"],
+        ), {"9": 81})
+        self.assertEqual(read_sequences_for_peers(
+            {"peers": ["9", "10"], "read_sequences": {"9": 81, "10": 82}, "read_sequence": 99},
+            ["9"],
+        ), {"9": 81})
+        self.assertEqual(read_sequences_for_peers(
+            {"peer": "9", "read_sequence": "invalid"}, ["9"],
+        ), {})
+
     def test_placeholder_conversation_title_is_not_persisted(self) -> None:
         owner_id = uuid.uuid4()
 

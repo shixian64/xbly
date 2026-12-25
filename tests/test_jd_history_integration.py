@@ -375,6 +375,133 @@ class JdHistoryPostgresTests(unittest.TestCase):
             self.assertEqual(conversation.peer_upstream_uid, self.peer)
         self.assertEqual(self.remote.call_count, 3)
 
+    def test_read_before_ingestion_and_delayed_legacy_event_do_not_invent_a_position(self):
+        from bbw_prod.repositories import ConversationRepository
+        other = str(int(self.peer) + 1)
+        with self.scope() as db:
+            self.assertEqual(ConversationRepository(db).mark_peers_read(
+                self.owner, [self.peer, other], observed_at=self.now,
+                read_sequences={self.peer: 18, "not-confirmed": 55},
+            ), 2)
+        with self.scope() as db:
+            rows = list(db.scalars(select(Conversation).where(Conversation.owner_user_id == self.owner)))
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                row.unread_count = 1
+                row.last_message_at = self.now + timedelta(seconds=1)
+                row.extra_data = {**row.extra_data, "preview_sequence": "4096"}
+        received_at = self.now
+        self.now += timedelta(minutes=5)
+        jobs.record_product_event(str(self.owner), {
+            "path": "/api/im/read", "status": 200, "read_observed_at": received_at.isoformat(),
+            "request": {"peers": [self.peer, other]}, "response": {"ok": True, "read_peers": [other]},
+        })
+        with self.scope() as db:
+            repo = ConversationRepository(db)
+            self.assertEqual(repo.read_sequence_watermarks_for_peers(
+                self.owner, [self.peer, other, "not-confirmed"]
+            ), {self.peer: 18})
+            rows = list(db.scalars(select(Conversation).where(Conversation.owner_user_id == self.owner)))
+            self.assertEqual([r.unread_count for r in rows], [1, 1])
+            self.assertEqual({r.extra_data["read_through_at"] for r in rows}, {received_at.isoformat()})
+
+    def test_newer_jd_position_beats_clock_skew_and_a_late_archive_write(self):
+        for position, clock, count in ((24, 0, 0), (25, -120, 1), (24, 0, 0)):
+            self.now += timedelta(seconds=1)
+            stamp = int(self.now.timestamp()) + clock
+            jobs.ingest_history_response(
+                str(self.owner), str(self.account), "/api/im/conversations", {},
+                {"ok": True, "items": [{
+                    "source": "jd_chat", "provider": "jd-chat", "peer_id": self.peer,
+                    "message_id": f"jd-{position}", "preview_sequence": str(position),
+                    "timestamp": stamp, "preview_timestamp": stamp, "last_message": f"preview {position}",
+                    "unread_count": count, "unread_observed_at": self.now.isoformat(),
+                }]},
+            )
+        with self.scope() as db:
+            row = db.scalar(select(Conversation).where(Conversation.owner_user_id == self.owner))
+            self.assertEqual(row.extra_data["preview_sequence"], "25")
+            self.assertEqual(row.extra_data["preview_message_id"], "jd-25")
+            self.assertEqual(row.extra_data["last_message"], "preview 25")
+            self.assertEqual(row.unread_count, 1)
+
+    def test_archived_recall_survives_an_older_copy_of_the_same_message(self):
+        def snapshot(position, revoked):
+            return {
+                "source": "jd_chat", "provider": "jd-chat", "peer_id": self.peer,
+                "message_id": f"jd-{position}", "preview_sequence": str(position),
+                "timestamp": self.now.isoformat(), "preview_revoked": revoked,
+                "last_message": "消息已撤回" if revoked else f"preview {position}",
+            }
+
+        def ingest(items, expected):
+            jobs.ingest_history_response(
+                str(self.owner), str(self.account), "/api/im/conversations", {},
+                {"ok": True, "items": items},
+            )
+            with self.scope() as db:
+                row = db.scalar(select(Conversation).where(Conversation.owner_user_id == self.owner))
+                self.assertEqual(row.extra_data["last_message"], expected)
+
+        ingest([snapshot(25, True)], "消息已撤回")
+        self.now += timedelta(seconds=1)
+        ingest([snapshot(25, False)], "消息已撤回")
+        ingest([snapshot(26, True), snapshot(26, False)], "消息已撤回")
+        ingest([snapshot(27, False)], "preview 27")
+
+    def test_delayed_read_and_worker_replay_stop_at_the_seen_message(self):
+        from bbw_prod.repositories import ConversationRepository
+        from bbw_web import bff_server
+
+        # Both messages have already arrived in storage when the read of 81
+        # commits. A slow sender clock puts even 82 before the receipt time.
+        jobs.ingest_history_response(
+            str(self.owner), str(self.account), "/api/im/messages", {"peer": self.peer},
+            {"ok": True, "items": [
+                {"id": str(uuid.uuid4()), "from": self.peer, "to": self.uid,
+                 "provider": "jd-chat", "sequence": str(seq), "text": f"event {seq}",
+                 "timestamp": int(self.now.timestamp()) - 100 + seq, "message_type": "text"}
+                for seq in (81, 82)
+            ]},
+        )
+        with self.scope() as db:
+            conv = db.scalar(select(Conversation).where(Conversation.owner_user_id == self.owner))
+            self.assertEqual(conv.extra_data["preview_sequence"], "82")
+            conv.unread_count = 1
+
+        def check(seen):
+            with self.scope() as db:
+                repo = ConversationRepository(db)
+                marks = repo.read_sequence_watermarks_for_peers(self.owner, [self.peer])
+                self.assertEqual(marks, {self.peer: seen})
+                rows = [{"source": "jd_chat", "peer_id": self.peer, "activity_sequence": "82",
+                         "unread_authoritative": True, "unread_count": 1}]
+                bff_server._apply_conversation_read_watermarks(rows, {}, marks)
+                self.assertEqual(rows[0]["unread_count"], int(seen < 82))
+                conv = db.scalar(select(Conversation).where(Conversation.owner_user_id == self.owner))
+                self.assertEqual(conv.unread_count, int(seen < 82))
+                states = {m.extra_data["message_sequence"]: m.status for m in db.scalars(
+                    select(Message).where(Message.owner_user_id == self.owner)
+                )}
+                self.assertEqual(states, {"81": "read", "82": "received" if seen < 82 else "read"})
+
+        with self.scope() as db:
+            ConversationRepository(db).mark_peers_read(
+                self.owner, [self.peer], observed_at=self.now, read_sequences={self.peer: 81}
+            )
+        check(81)
+        self.now += timedelta(minutes=2)
+        for req, seen in [
+            ({"peer": self.peer, "read_sequence": 81}, 81),
+            ({"peers": [self.peer], "read_sequences": {self.peer: 82}}, 82),
+            ({"peer": self.peer, "read_sequence": 81}, 82),
+        ]:
+            jobs.record_product_event(str(self.owner), {
+                "path": "/api/im/read", "status": 200, "request": req,
+                "response": {"ok": True, "read_peers": [self.peer]},
+            })
+            check(seen)
+
     def test_old_tim_and_imported_jd_history_keep_both_rows_but_show_one_receipt(self):
         from bbw_web import archive_api
 

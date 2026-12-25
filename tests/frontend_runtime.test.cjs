@@ -523,6 +523,132 @@ function liveMessage(overrides = {}) {
   return { id: 'jd-1', message_id: 'jd-1', from: '9', to: '42', text: 'Live message', timestamp: Date.now(), ...overrides };
 }
 
+function summaryHarness(storage = new Map()) {
+  const { state, context } = jdLiveContext();
+  Object.assign(state, {
+    activePeer: '', readConversationAccount: '', readConversationSequences: new Map(),
+    conversationAuthorityProvider: 'jd-chat', dismissedConversationPeers: new Map(),
+  });
+  Object.assign(context, {
+    CONVERSATION_READ_LIMIT: 1000, conversationInSelectedRange: () => true,
+    conversationPeer: item => item?.peer_id || '',
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    preserveConversationDisplayName: item => item, preserveConversationAvatar: item => item,
+    finalizeConversationProfileResolution: item => item, applyCachedConversationProfile: item => item,
+    compareMessageOrder: (a, b) => a.sequence - b.sequence || a.timestamp - b.timestamp,
+    messagePreview: entry => entry.revoked ? '[消息已撤回]' : entry.text,
+    conversationReadReceiptReports: () => [],
+  });
+  vm.runInContext([
+    app.slice(app.indexOf('function isC2CConversation('), app.indexOf('function applyCachedConversationProfile(')),
+    app.slice(app.indexOf('function readConversationStorageKey('), app.indexOf('const INCOMING_NOTIFIED_PEER_LIMIT')),
+    app.slice(app.indexOf('const JD_UUID_MESSAGE_KEY_RE'), app.indexOf('function effectiveJdMessageSequence(')),
+    fn(app, 'conversationReadSnapshot'), fn(app, 'updateConversationPreviewFromMessages'),
+    fn(app, 'applyJdLiveControls'),
+  ].join('\n'), context);
+  context.syncReadConversationAccount();
+  const row = (n, count, extra = {}) => ({
+    source: 'jd_chat', provider: 'jd-chat', peer_id: '9', message_id: 'msg-' + n,
+    activity_sequence: n, preview_sequence: n, timestamp: 1800000000000 + n,
+    preview_timestamp: 1800000000000 + n, last_message: 'message ' + n,
+    preview_authoritative: true, unread_authoritative: true, unread_count: count,
+    unread_observed_at: 1800000000500, ...extra,
+  });
+  const deliver = (...seqs) => context.applyJdLiveMessages(seqs.map(n => liveMessage({
+    id: 'msg-' + n, message_id: 'msg-' + n, sequence: n, text: 'message ' + n,
+    timestamp: 1800000000000 + n, source: 'jd_chat', provider: 'jd-chat',
+  })));
+  const receive = (...items) => {
+    state.conversations = context.mergeConversationSources(items, state.conversations);
+    return state.conversations[0];
+  };
+  return { state, context, receive, deliver, row };
+}
+
+test('conversation refresh: rebase only distinct live deliveries beyond the summary', () => {
+  for (const first of [true, false]) {
+    const { row, receive, deliver, state } = summaryHarness();
+    if (first) receive(row(81, 2));
+    deliver(81, 82, 82, 83);
+    if (!first) receive(row(81, 2));
+    assert.equal(state.conversations[0].unread_count, 4);
+    assert.equal(receive(row(82, 3)).unread_count, 4);
+    assert.equal(receive(row(81, 6, { unread_observed_at: 1800000099999 })).unread_count, 4);
+    assert.equal(receive(row(83, 0)).unread_count, 0);
+    assert.equal(receive(row(82, 2, { timestamp: 1800000030000 })).unread_count, 0);
+    assert.equal(state.readConversationSequences.get('9'), 83);
+    deliver(83, 84);
+    assert.equal(state.conversations[0].unread_count, 1);
+    assert.equal(receive(row(83, 3)).unread_count, 1);
+  }
+});
+
+test('conversation refresh: a cache may fill a verified newer preview but cannot advance a read', () => {
+  const { row, receive, deliver, state, context } = summaryHarness();
+  receive(row(80, 0));
+  const legacy = { source: 'archive', provider: 'tim', unread_authoritative: false };
+  const stale = row(950001, 0, { ...legacy, timestamp: 1800000000001, preview_timestamp: 1800000000001 });
+  assert.equal(receive(stale).last_message, 'message 80');
+  assert.equal(receive(row(79, 0, { ...legacy, preview_sequence: '', preview_timestamp: 1800000900000 })).last_message, 'message 80');
+  const recent = receive(row(81, 0, { ...legacy, preview_provider: 'jd-chat' }));
+  assert.equal(recent.last_message, 'message 81');
+  assert.equal(state.readConversationSequences.get('9'), 80);
+  deliver(81);
+  assert.equal(state.conversations[0].unread_count, 1);
+  state.imMessages.push({ source: 'archive', peer: '9', provider: 'tim', id: 'compat', sequence: 950001 });
+  assert.equal(context.conversationReadSnapshot('9').read_sequence, 81);
+});
+
+test('conversation refresh: confirmed sequence-only reads survive reload, missing counters do not become reads', () => {
+  const storage = new Map();
+  const { row, receive, state } = summaryHarness(storage);
+  receive(row(81, 0));
+  receive(row(82, 0, { unread_authoritative: false }));
+  assert.equal(state.readConversationSequences.get('9'), 81);
+  const restored = summaryHarness(storage);
+  assert.equal(restored.state.readConversationSequences.get('9'), 81);
+  assert.equal(restored.receive(row(81, 3)).unread_count, 0);
+  assert.equal(restored.receive(row(82, 1, { timestamp: 1799999800000 })).unread_count, 1);
+});
+
+test('conversation refresh: a missing count cannot consume a delivery or erase earlier unread messages', () => {
+  for (const previous of [0, 2]) {
+    const { row, receive, deliver, state } = summaryHarness();
+    receive(row(81, previous));
+    if (!previous) state.readConversationPeers.set('9', 1800000100000);
+    receive(row(82, 0, { unread_authoritative: false }));
+    assert.equal(state.conversations[0].unread_count, previous);
+    deliver(82, 82);
+    assert.equal(state.conversations[0].unread_count, previous + 1);
+    assert.equal(receive(row(82, previous + 1)).unread_count, previous + 1);
+  }
+});
+
+test('conversation refresh: a recall control can correct an unopened row without touching a newer preview', () => {
+  const { row, receive, state, context } = summaryHarness();
+  const control = { revoked_messages: [{ peer: '9', message_id: 'msg-82' }] };
+  receive(row(82, 0));
+  context.applyJdLiveControls(control);
+  assert.equal(state.conversations[0].last_message, '消息已撤回');
+  assert.equal(receive(row(82, 0)).last_message, '消息已撤回');
+  receive(row(83, 1));
+  context.applyJdLiveControls(control);
+  assert.equal(state.conversations[0].last_message, 'message 83');
+});
+
+test('conversation refresh: an old replay or delayed history cannot undo a recall or a later reply', () => {
+  const { row, receive, state, context, deliver } = summaryHarness();
+  receive(row(82, 0, { preview_revoked: true, last_message: '对方撤回了一条消息' }));
+  deliver(82);
+  assert.equal(receive(row(82, 0)).last_message, '对方撤回了一条消息');
+  state.imMessageLoadedPeers = new Set(['9']);
+  context.updateConversationPreviewFromMessages('9');
+  assert.equal(state.conversations[0].last_message, '对方撤回了一条消息');
+  receive(row(83, 0, { activity_sequence: '', preview_sequence: '' }));
+  context.updateConversationPreviewFromMessages('9');
+  assert.equal(state.conversations[0].last_message, 'message 83');
+});
+
 test('JD live: an incoming message renders and creates a conversation without HTTP history or TIM', async () => {
   const calls = [];
   const h = jdLiveContext(async url => {

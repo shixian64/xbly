@@ -596,6 +596,109 @@ console.log('FRONTEND_REGRESSION_TESTS_OK');
         self.assertIn("FRONTEND_REGRESSION_TESTS_OK", proc.stdout)
 
 class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
+    def test_jd_duplicate_recall_is_terminal_and_a_missing_count_is_not_a_read(self):
+        from bbw_protocol.adapters.jd_chat import JdChatResult
+        from bbw_web import bff_server
+
+        app = SimpleNamespace(session=SimpleNamespace(uid="42"))
+        raw = {"fromUserId": 9, "toUserId": 42, "messageId": "message-12",
+               "sequence": 12, "timestamp": 1800000001000, "content": "原文"}
+        recalled = {**raw, "status": "RECALLED", "timestamp": 1800000000000}
+        for rows in ([raw], [{**raw, "unreadCount": "invalid"}], [raw, recalled], [recalled, raw]):
+            with self.subTest(rows=rows):
+                jd = SimpleNamespace(conversations=Mock(return_value=JdChatResult(True, 200, rows)))
+                item = bff_server._jd_recent_conversation_envelope(
+                    app, jd, "42", fetch_profiles=False
+                )["items"][0]
+                self.assertFalse(item["unread_authoritative"])
+                self.assertEqual(item["last_message"], "原文" if len(rows) == 1 else "对方撤回了一条消息")
+
+    def test_jd_summary_keeps_current_preview_and_recognizes_history_sequence_aliases(self):
+        from bbw_protocol.adapters.jd_chat import JdChatResult
+        from bbw_web import bff_server
+
+        now = 1800000000000
+        for alias in ("sequence", "msgSequence", "msg_sequence", "MsgSeq", "msgSeq"):
+            with self.subTest(alias=alias):
+                rows = [
+                    {"fromUserId": 9, "toUserId": 42, "messageId": "old", alias: 30,
+                     "timestamp": now + 1000, "content": "设备时钟快的旧消息", "unreadCount": 3},
+                    {"fromUserId": 9, "toUserId": 42, "messageId": "new", alias: 31,
+                     "timestamp": now, "status": "RECALLED", "unreadCount": 0},
+                ]
+                jd = SimpleNamespace(conversations=Mock(return_value=JdChatResult(True, 200, rows)))
+                app = SimpleNamespace(session=SimpleNamespace(uid="42"))
+                item = bff_server._jd_recent_conversation_envelope(
+                    app, jd, "42", fetch_profiles=False
+                )["items"][0]
+                self.assertEqual((item["activity_sequence"], item["unread_count"]), ("31", 0))
+                self.assertEqual(bff_server._jd_message_envelope(
+                    {"data": rows}, "42", "9"
+                )["items"][-1]["sequence"], "31")
+                for seq, ts in (("31", now), ("918273645", now - 1000), ("", now + 5000)):
+                    cached = {
+                        "last_message": "旧缓存不应覆盖撤回状态", "preview_sequence": seq,
+                        "preview_timestamp": ts, "preview_authoritative": True,
+                    }
+                    bff_server._attach_cached_conversation_summaries([item], {"9": cached})
+                    self.assertEqual(item["last_message"], "对方撤回了一条消息")
+                    self.assertEqual(item["preview_sequence"], "31")
+                    self.assertFalse(item["preview_stale"])
+
+    def test_cached_preview_never_borrows_a_sequence_or_resurrects_revoked_text(self):
+        from contextlib import nullcontext
+        from datetime import UTC, datetime, timedelta
+        from bbw_web import archive_api
+
+        now = datetime.now(UTC)
+        identity = SimpleNamespace(user_id="synthetic-owner")
+        conv = SimpleNamespace(
+            id="conversation", peer_upstream_uid="9", provider="tim",
+            title="好友", upstream_conversation_id="C2C9", unread_observed_at=None,
+            unread_count=0, last_message_at=now,
+            extra_data={"last_message": "最新摘要", "preview_timestamp": now.isoformat()},
+        )
+        message = SimpleNamespace(
+            upstream_message_id="older", occurred_at=now - timedelta(minutes=1),
+            body="旧内容", status="received", extra_data={"message_sequence": "81"},
+        )
+        request = SimpleNamespace(
+            cookies={}, app=SimpleNamespace(state=SimpleNamespace(persistence=SimpleNamespace(
+                require_identity=lambda _sid: identity, rate_limit=lambda *_a, **_kw: True,
+            ))),
+        )
+        repo = SimpleNamespace(
+            list_for_owner=lambda *_a, **_kw: [conv],
+            list_for_peers_with_latest=lambda *_a: [(conv, message)],
+        )
+        with (
+            patch("bbw_web.persistence.session_scope", return_value=nullcontext(None)),
+            patch("bbw_web.persistence.ConversationRepository", return_value=repo),
+            patch.object(archive_api, "session_scope", return_value=nullcontext(None)),
+            patch.object(archive_api, "ConversationRepository", return_value=repo),
+            patch.object(archive_api, "MessageRepository") as messages,
+            patch.object(archive_api, "_local_public_profile_map", return_value={}),
+        ):
+            messages.return_value.latest_for_conversations.return_value = {conv.id: message}
+
+            def snapshots():
+                yield RuntimePersistence.conversation_summary_map(None, identity, ["9"])["9"]
+                yield archive_api.archived_conversations(request)["items"][0]
+
+            for row in snapshots():
+                self.assertEqual((row["last_message"], row["preview_sequence"]), ("最新摘要", ""))
+            message.occurred_at = now
+            message.status = "revoked"
+            conv.extra_data["preview_sequence"] = "81"
+            for row in snapshots():
+                self.assertEqual(row["last_message"], "消息已撤回")
+                self.assertTrue(row["preview_revoked"])
+            message.status = "received"
+            message.extra_data.clear()
+            message.occurred_at = now + timedelta(minutes=1)
+            for row in snapshots():
+                self.assertEqual((row["last_message"], row["preview_sequence"]), ("旧内容", ""))
+
     def test_im_summary_does_not_wait_for_brief_profiles_or_pollute_the_cache(self):
         from bbw_protocol.adapters.jd_chat import JdChatResult
         from bbw_web import bff_server

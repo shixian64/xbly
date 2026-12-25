@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,6 +36,7 @@ if str(ROOT) not in sys.path:
 from bbw_prod.telemetry import measure_upstream_call, measured_pool_map, record_gate_wait  # noqa: E402
 from bbw_web import normalize as N  # noqa: E402
 from bbw_web import flash_photo as F  # noqa: E402
+from bbw_web.conversation_state import read_sequences_for_peers  # noqa: E402
 from bbw_web.dependency_health import (  # noqa: E402
     DependencyCircuitOpen,
     DependencyDeadlineExceeded,
@@ -1742,6 +1744,7 @@ def conversation_envelope(
     payload = RE(result, "conversation")
     observed_at = time.time()
     for item in payload["items"]:
+        item.setdefault("source", "history")
         item["unread_observed_at"] = observed_at
         item["unread_authoritative"] = True
         if item.get("last_message") and not item.get("preview_timestamp"):
@@ -2364,6 +2367,19 @@ def _warm_jd_conversation_profiles(
         return
 
 
+def _jd_message_sequence(row: Mapping[str, Any]) -> str:
+    # The list, history and replay endpoints use different spellings for
+    # the same position. Never substitute the message id or a client clock.
+    for key in (
+        "sequence", "activitySequence", "activity_sequence", "msgSequence",
+        "msg_sequence", "MsgSeq", "msgSeq", "msg_seq", "seq",
+    ):
+        value = _conversation_sequence_value(row.get(key))
+        if value:
+            return str(value)
+    return ""
+
+
 def _jd_recent_conversation_envelope(
     app: Any,
     client: Any,
@@ -2454,17 +2470,18 @@ def _jd_recent_conversation_envelope(
         activity_time = _conversation_summary_time(timestamp)
         if normalized_since is not None and activity_time < normalized_since:
             continue
-        sequence_raw = _jd_first(raw, ("sequence", "activitySequence", "activity_sequence", "seq"), "")
+        sequence_raw = _jd_message_sequence(raw)
         sequence = _conversation_sequence_value(sequence_raw)
         message_id = _jd_uid(
             _jd_first(raw, ("messageId", "message_id", "msgUID", "msg_uid", "id"))
         )
         message_type = _jd_first(raw, ("type", "messageType", "message_type"), "TEXT")
         raw_status = str(_jd_first(raw, ("status", "messageStatus", "message_status"), "") or "")
-        if (
+        recalled = (
             raw_status.strip().upper() in {"RECALLED", "USER_RECALLED"}
             or str(message_type or "").strip().upper() == "RECALL_MESSAGE"
-        ):
+        )
+        if recalled:
             text = "你撤回了一条消息" if sender == account else "对方撤回了一条消息"
         else:
             text = _jd_message_text(
@@ -2472,13 +2489,13 @@ def _jd_recent_conversation_envelope(
             )
             if not text:
                 text = _jd_media_preview_label(message_type)
-        unread = max(
-            0,
-            _jd_number(
-                _jd_first(raw, ("unreadCount", "unread_count", "unread", "unreadNum"), 0),
-                0,
-            ),
+        reported_unread = _jd_number(
+            _jd_first(raw, ("unreadCount", "unread_count", "unread", "unreadNum"), None),
+            -1,
         )
+        # An incomplete row is useful for its preview, but a missing counter
+        # is not proof of a read and must never advance the session watermark.
+        unread = max(0, reported_unread)
         if sender == account:
             peer_nick = _jd_message_text(
                 _jd_first(raw, ("peerNickname", "toUserNickname", "partnerNickname"), "")
@@ -2520,8 +2537,10 @@ def _jd_recent_conversation_envelope(
             "message_type": str(message_type or "TEXT"),
             "unread_count": unread,
             "unread_observed_at": observed_at,
-            "unread_authoritative": True,
+            "unread_authoritative": reported_unread >= 0,
             "preview_source": "jd_chat",
+            "preview_revoked": recalled,
+            "preview_message_id": message_id,
             "preview_authoritative": True,
             "preview_timestamp_inferred": False,
             "source": "jd_chat",
@@ -2542,16 +2561,21 @@ def _jd_recent_conversation_envelope(
             str(previous.get("message_id") or ""),
         )
         current_key = (1 if sequence > 0 else 0, sequence, activity_time, message_id)
-        if current_key > previous_key:
+        # Duplicate copies may carry different server timestamps. A recall
+        # for the same message is terminal, regardless of arrival order.
+        same_message = current_key == previous_key or (message_id and message_id == previous["message_id"])
+        if same_message and recalled != previous["preview_revoked"]:
+            if recalled:
+                by_peer[peer] = item
+        elif current_key > previous_key:
             by_peer[peer] = item
         elif current_key == previous_key:
-            # Keep the richer preview and the largest unread snapshot when a
-            # proxy accidentally returns the same row twice.
             if not previous.get("last_message") and text:
                 previous["last_message"] = previous["content"] = text
             previous["unread_count"] = max(
                 int(previous.get("unread_count") or 0), unread
             )
+            previous["unread_authoritative"] |= item["unread_authoritative"]
 
     def _jd_conv_order_key(conv_item: Mapping[str, Any]) -> Tuple[int, int, float, str]:
         seq_val = _conversation_sequence_value(conv_item.get("activity_sequence"))
@@ -2619,29 +2643,32 @@ def _attach_cached_conversation_summaries(
             current_time = _conversation_summary_time(item.get("preview_timestamp"))
             cached_sequence = _conversation_sequence_value(cached.get("preview_sequence"))
             current_sequence = _conversation_sequence_value(item.get("preview_sequence"))
+            cached_id = str(cached.get("preview_message_id") or "")
+            current_id = str(item.get("message_id") or "")
+            same_message = bool(current_id and current_id == cached_id)
             if is_jd_item:
-                if current_sequence > 0 and cached_sequence > 0:
-                    cached_is_newer = (cached_sequence, cached_time) >= (
-                        current_sequence,
-                        current_time,
-                    )
-                elif current_sequence > 0 and cached_sequence == 0 and current_preview:
-                    cached_is_newer = False
-                else:
-                    cached_is_newer = (cached_time, cached_sequence) >= (
-                        current_time,
-                        current_sequence,
-                    )
-            else:
-                cached_is_newer = (cached_time, cached_sequence) >= (
-                    current_time,
-                    current_sequence,
+                # The shared archive also holds TIM mirrors. A large TIM
+                # sequence is not a later JD message. Keep the provider row
+                # intact: verified newer events arrive on the live/archived
+                # paths with their own identity and must not inherit this
+                # row's unread counter or sender.
+                use_cached = (
+                    not item.get("preview_revoked")
+                    and same_message
+                    and (not current_preview or cached.get("preview_revoked") is True)
                 )
-            if cached_preview and (not current_preview or cached_is_newer):
+            else:
+                use_cached = not current_preview or (cached_time, cached_sequence) >= (
+                    current_time, current_sequence
+                )
+            if cached_preview and use_cached:
                 item["last_message"] = cached_preview
                 item["content"] = cached_preview
-                item["preview_timestamp"] = cached.get("preview_timestamp") or ""
-                item["preview_sequence"] = cached.get("preview_sequence") or ""
+                if not is_jd_item:
+                    item["preview_timestamp"] = cached.get("preview_timestamp") or ""
+                    item["preview_sequence"] = cached.get("preview_sequence") or ""
+                item["preview_message_id"] = cached_id
+                item["preview_revoked"] = cached.get("preview_revoked") is True
                 item["preview_source"] = cached.get("preview_source") or "archive"
                 item["preview_authoritative"] = cached.get("preview_authoritative") is True
                 item["preview_timestamp_inferred"] = (
@@ -2711,6 +2738,20 @@ def _user_im_authority_provider(user: Any) -> str:
     if jd_chat is not None and callable(getattr(jd_chat, "conversations", None)):
         return "jd-chat"
     return ""
+
+
+def _remember_jd_reads(user: Any, confirmed: Mapping[str, int]) -> None:
+    """Keep the session monotonic even when list, send and read overlap."""
+    if not confirmed:
+        return
+    with getattr(user, "lock", None) or nullcontext():
+        positions = getattr(user, "jd_read_sequences", None)
+        if not isinstance(positions, dict):
+            positions = {}
+            setattr(user, "jd_read_sequences", positions)
+        for peer, seq in confirmed.items():
+            if seq > _conversation_sequence_value(positions.get(peer)):
+                positions[peer] = seq
 
 
 def _apply_conversation_read_watermarks(
@@ -3338,7 +3379,7 @@ def _jd_message_envelope(
             ("timestamp", "msgTimestamp", "msg_timestamp", "createdAt", "created_at", "time"),
             0,
         )
-        sequence_raw = _jd_first(raw, ("sequence", "msgSequence", "msg_sequence", "seq"), "")
+        sequence_raw = _jd_message_sequence(raw)
         message_type = _jd_first(raw, ("type", "messageType", "message_type"), "TEXT")
         object_name = _jd_message_object_name(message_type)
         text = _jd_message_text(
@@ -6007,25 +6048,28 @@ class Handler(BaseHTTPRequestHandler):
                 payload["list"] = payload["items"]
             if isinstance(payload.get("items"), list):
                 latest_seq_cache = getattr(u, "jd_latest_peer_sequences", None)
+                confirmed_reads: Dict[str, int] = {}
                 if not isinstance(latest_seq_cache, dict):
                     latest_seq_cache = {}
                     setattr(u, "jd_latest_peer_sequences", latest_seq_cache)
                 for conv_item in payload["items"]:
                     if not isinstance(conv_item, Mapping):
                         continue
+                    if not (
+                        str(conv_item.get("source") or "").strip().lower() == "jd_chat"
+                        or str(conv_item.get("provider") or "").strip().lower() == "jd-chat"
+                    ):
+                        continue
                     c_peer = str(conv_item.get("peer_id") or conv_item.get("conversation_user") or "").strip()
                     c_seq = _conversation_sequence_value(conv_item.get("activity_sequence"))
                     if c_peer and c_seq > 0:
                         latest_seq_cache[c_peer] = max(int(latest_seq_cache.get(c_peer) or 0), c_seq)
-                        if int(conv_item.get("unread_count") or 0) == 0 and (
-                            str(conv_item.get("source") or "").strip().lower() == "jd_chat"
-                            or str(conv_item.get("provider") or "").strip().lower() == "jd-chat"
+                        if (
+                            conv_item.get("unread_authoritative") is True
+                            and int(conv_item.get("unread_count") or 0) == 0
                         ):
-                            seq_store = getattr(u, "jd_read_sequences", None)
-                            if not isinstance(seq_store, dict):
-                                seq_store = {}
-                                setattr(u, "jd_read_sequences", seq_store)
-                            seq_store[c_peer] = max(int(seq_store.get(c_peer) or 0), c_seq)
+                            confirmed_reads[c_peer] = max(confirmed_reads.get(c_peer, 0), c_seq)
+                _remember_jd_reads(u, confirmed_reads)
             conversation_peers = getattr(u, "conversation_message_peers", None)
             if conversation_peers is None:
                 conversation_peers = set()
@@ -6620,16 +6664,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not Handler.can_view_message_peer(self, u, peer_uid):
                         return Handler.deny_private_message(self, capabilities)
                 Handler.acquire_peer_request_gate(self, u, peer_uids)
-                raw_sequences = data.get("read_sequences")
-                supplied_read_sequences: Dict[str, int] = {}
+                supplied_read_sequences = read_sequences_for_peers(data, peer_uids)
                 latest = getattr(u, "jd_latest_peer_sequences", None)
                 supports_jd = callable(getattr(getattr(u.native, "jd_chat", None), "mark_conversation_read", None))
                 for peer_uid in peer_uids:
-                    seen = _conversation_sequence_value(
-                        raw_sequences.get(peer_uid) if isinstance(raw_sequences, Mapping) else None
-                    )
-                    if len(peer_uids) == 1:
-                        seen = max(seen, _conversation_sequence_value(data.get("read_sequence")))
+                    seen = supplied_read_sequences.get(peer_uid, 0)
                     cached = _conversation_sequence_value(latest.get(peer_uid)) if isinstance(latest, Mapping) else 0
                     # The provider clears the whole peer, not a specific
                     # sequence. Reject a known-stale snapshot before writing
@@ -6643,8 +6682,6 @@ class Handler(BaseHTTPRequestHandler):
                             },
                             409,
                         )
-                    if seen or cached:
-                        supplied_read_sequences[peer_uid] = seen or cached
                 supplied_receipts = data.get("receipt_messages")
                 receipt_messages = (
                     [
@@ -6737,16 +6774,6 @@ class Handler(BaseHTTPRequestHandler):
                 # JD owns the unread counters returned by the current
                 # conversation endpoint.  TIM read reports are compatibility
                 # work and cannot clear JD's authoritative badge.
-                session_read_seqs = getattr(u, "jd_read_sequences", None)
-                if not isinstance(session_read_seqs, dict):
-                    session_read_seqs = {}
-                    setattr(u, "jd_read_sequences", session_read_seqs)
-                prior_session_read_seqs: Dict[str, Optional[int]] = {}
-                for p_uid, s_val in supplied_read_sequences.items():
-                    if p_uid in peer_uids and s_val > int(session_read_seqs.get(p_uid) or 0):
-                        prior_session_read_seqs[p_uid] = session_read_seqs.get(p_uid)
-                        session_read_seqs[p_uid] = s_val
-
                 jd_read_peers: List[str] = []
                 jd_receipt_peers: List[str] = []
                 jd_chat = getattr(u.native, "jd_chat", None)
@@ -6799,13 +6826,12 @@ class Handler(BaseHTTPRequestHandler):
                             jd_results = measured_pool_map(executor, mark_jd_peer, remote_read_peers)
                     jd_read_peers = [peer_uid for peer_uid, ok in jd_results if ok]
                     jd_failed_peers = [peer_uid for peer_uid, ok in jd_results if not ok]
-                    for failed_uid in jd_failed_peers:
-                        if failed_uid in prior_session_read_seqs:
-                            prev_seq_val = prior_session_read_seqs[failed_uid]
-                            if prev_seq_val is None:
-                                session_read_seqs.pop(failed_uid, None)
-                            else:
-                                session_read_seqs[failed_uid] = prev_seq_val
+                    # Never expose an in-flight read to a concurrent refresh.
+                    # Rolling it back on failure could also erase a newer receipt.
+                    _remember_jd_reads(u, {
+                        peer: supplied_read_sequences[peer]
+                        for peer in jd_read_peers if peer in supplied_read_sequences
+                    })
                     if jd_failed_peers:
                         return self.ok(
                             {
@@ -7410,11 +7436,7 @@ class Handler(BaseHTTPRequestHandler):
                             else ""
                         )
                         if sent_seq > 0:
-                            seq_store = getattr(u, "jd_read_sequences", None)
-                            if not isinstance(seq_store, dict):
-                                seq_store = {}
-                                setattr(u, "jd_read_sequences", seq_store)
-                            seq_store[to_uid] = max(int(seq_store.get(to_uid) or 0), sent_seq)
+                            _remember_jd_reads(u, {to_uid: sent_seq})
                         payload.update(
                             {
                                 "from": from_uid,

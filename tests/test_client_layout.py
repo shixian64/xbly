@@ -3,6 +3,7 @@
 Set XBLY_LAYOUT_ENGINE=webkit or chromium to require a given Playwright engine.
 Requests are fulfilled in an isolated context; no login, server, or live data is needed.
 """
+from itertools import permutations
 import os
 from pathlib import Path
 import time
@@ -144,6 +145,92 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.locator("#mine-tab-agent").count(), 0)
         held["/api/agent/status"].fulfill(json={"ok": True, "available": True})
         page.locator("#mine-tab-agent").wait_for(state="attached")
+
+    def test_conversation_reload_reconciles_replay_archive_and_summary_in_any_order(self):
+        held = {key: [] for key in ("archive", "summary", "live")}
+        reads = []
+        paths = {"/api/archive/conversations": "archive", "/api/im/conversations": "summary",
+                 "/api/im/live": "live"}
+
+        def intercept(request, url):
+            if url.path in paths:
+                held[paths[url.path]].append(request)
+                return True
+            if url.path == "/api/im/read":
+                reads.append(request.request.post_data_json)
+            if url.path == "/api/me":
+                request.fulfill(json={"ok": True, "im_authority_provider": "jd-chat",
+                                      "user": {"uid": "88001", "logged_in": True}})
+                return True
+
+        def event(peer, seq, text, *, outgoing=False):
+            sender, recipient = ("88001", peer) if outgoing else (peer, "88001")
+            return {"peer_id": peer, "from": sender, "to": recipient, "text": text,
+                    "id": f"abcdefab-0000-4000-8000-{seq:012d}", "timestamp": now + seq * 1000,
+                    "sequence": str(seq), "source": "jd_chat", "provider": "jd-chat",
+                    "type": "text", "status": "DELIVERED"}
+
+        def summary(row, unread=0, *, archive=False):
+            return {"peer_id": row["peer_id"], "message_id": row["id"],
+                    "source": "archive" if archive else "jd_chat",
+                    "provider": "tim" if archive else "jd-chat",
+                    "from_user_id": row["from"], "timestamp": row["timestamp"],
+                    "activity_sequence": row["sequence"], "preview_sequence": row["sequence"],
+                    "preview_timestamp": row["timestamp"], "last_message": row["text"],
+                    "preview_authoritative": True, "unread_count": unread,
+                    "unread_authoritative": not archive, "unread_observed_at": now / 1000}
+
+        now = int(time.time() * 1000) - 150_000
+        replay = event("88002", 70, "已看过的消息")
+        reply = event("88002", 71, "我的最新回复", outgoing=True)
+        seen = event("88099", 81, "先前已读", outgoing=True)
+        fresh = event("88099", 82, "刚到的新消息")
+        payloads = {
+            "archive": {"ok": True, "items": [summary(replay, archive=True), summary(fresh, archive=True)]},
+            "live": {"ok": True, "provider": "jd-chat", "connected": True, "cursor": "epoch:2",
+                     "items": [replay, fresh]},
+            "summary": {"ok": True, "provider": "jd-chat", "items": [summary(reply), summary(seen)]},
+        }
+        settled = {
+            "archive": "S.conversationArchiveLoadedAt && !S.conversationArchivePromise",
+            "live": "S.jdLiveCursor && !S.jdLivePollPromise",
+            "summary": "S.conversationLastRefreshAt && !S.conversationRefreshPromise",
+        }
+        page = self.open_page(intercept=intercept)
+        for index, order in enumerate(permutations(held)):
+            with self.subTest(order=order):
+                if index:
+                    # Keep presence online through navigation. WebKit cannot
+                    # route a pagehide keepalive to the offline test host.
+                    page.evaluate("""() => localStorage.setItem(
+                      PRESENCE_TAB_STORAGE_PREFIX + tabCoordinationAccount() + ':other-tab',
+                      JSON.stringify({expiresAt:Date.now() + 60000})
+                    )""")
+                    page.reload()
+                for pending in held.values():
+                    self.wait_for_held(page, pending)
+                for key in order:
+                    held[key].pop().fulfill(json=payloads[key])
+                    page.wait_for_function("() => " + settled[key])
+
+                def assert_list():
+                    self.assertEqual(page.title(), "(1) XBLY")
+                    self.assertEqual(page.locator(".conversation-preview").all_text_contents(),
+                                     ["刚到的新消息", "我的最新回复"])
+                    self.assertEqual(page.evaluate("""() => S.conversations.map(c =>
+                      [conversationPeer(c), conversationActivitySequence(c), conversationUnreadCount(c)]
+                    )"""), [["88099", 82, 1], ["88002", 71, 0]])
+                    self.assertFalse(page.evaluate("S.readConversationSequences.get('88099') >= 82"))
+
+                assert_list()
+                # A later authoritative response at 82 must still be able to report it unread.
+                page.evaluate("() => { void refreshConversationSummary({force:true}); }")
+                self.wait_for_held(page, held["summary"])
+                held["summary"].pop().fulfill(json={"ok": True, "provider": "jd-chat",
+                                                     "items": [summary(reply), summary(fresh, 1)]})
+                page.wait_for_function("() => " + settled["summary"])
+                assert_list()
+                self.assertEqual(reads, [])
 
     def test_history_inflight_failure_and_recovery_keep_authoritative_unread(self):
         paths = []
