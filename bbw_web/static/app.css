@@ -762,6 +762,65 @@ body.has-toast .message-notice {
   line-height: 1;
 }
 
+/* Keep the text and hit areas stationary as the two independent notices
+   appear. Their accessible descriptions live outside cached panels. */
+[aria-describedby~="application-notice"],
+[aria-describedby~="visitor-notice"] {
+  position: relative;
+}
+
+.has-new-applications [aria-describedby~="application-notice"]::before,
+.has-new-visitors [aria-describedby~="visitor-notice"]::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  right: 3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e43551;
+  box-shadow: 0 0 0 1.5px var(--surface-solid);
+  pointer-events: none;
+}
+
+.has-new-visitors [aria-describedby~="visitor-notice"]::after {
+  background: #e27300;
+}
+
+.has-new-applications.has-new-visitors [data-action="open-contacts"]::before {
+  right: 15px;
+}
+
+.has-new-visitors .tab-chip[aria-describedby~="visitor-notice"]::after {
+  top: 4px;
+  right: max(3px, calc(50% - 1.8em));
+}
+
+.has-new-applications .tab-chip[aria-describedby~="application-notice"]::before,
+.has-new-visitors .tab-chip[data-tab="seen_me"]::after {
+  top: 3px;
+  right: max(3px, calc(50% - 3.1em));
+}
+
+.has-new-applications .tab-chip[data-tab="incoming"]::before {
+  right: max(3px, calc(50% - 2.3em));
+}
+
+.has-new-visitors .bottom-item[aria-describedby~="visitor-notice"]::after {
+  top: calc(50% - 0.95em);
+  right: calc(50% - 1.8em);
+}
+
+.has-new-visitors .nav-item[aria-describedby~="visitor-notice"]::after {
+  top: calc(50% - 4px);
+  right: 1rem;
+}
+
+.has-new-visitors .profile-stats [aria-describedby~="visitor-notice"]::after {
+  top: 5px;
+  right: 5px;
+}
+
 .nav-section {
   margin-top: 0.85rem;
   border-top: 1px solid var(--line);

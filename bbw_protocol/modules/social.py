@@ -53,9 +53,10 @@ class SocialAPI:
         )
 
     # ---- friends ----
-    def friend_apply_list(self, page: str = "1") -> ApiResult:
+    def friend_apply_list(self, page: str = "1", *, timeout: Optional[float] = None) -> ApiResult:
         return self.c.call(
-            "Friendsapply0", uid=self.c.session.uid, pageIndex=page
+            "Friendsapply0", uid=self.c.session.uid, pageIndex=page,
+            **({"timeout": timeout} if timeout is not None else {}),
         )
 
     def friends(self, type_: str = "好友") -> ApiResult:
@@ -117,7 +118,7 @@ class SocialAPI:
         return self.c.call("Deletefriend0", params)
 
     # ---- profile visits ----
-    def visits(self, type_: str, page: str = "0") -> ApiResult:
+    def visits(self, type_: str, page: str = "0", *, timeout: Optional[float] = None) -> ApiResult:
         """Read either "谁看过我" or "我看过谁" from the shared APK action."""
         if type_ not in ("谁看过我", "我看过谁"):
             raise ValueError("type_ must be 谁看过我 or 我看过谁")
@@ -125,10 +126,11 @@ class SocialAPI:
             "ISawAndSawMe",
             pageindex=page,
             type=type_,
+            **({"timeout": timeout} if timeout is not None else {}),
         )
 
-    def viewed_me(self, page: str = "0") -> ApiResult:
-        return self.visits("谁看过我", page)
+    def viewed_me(self, page: str = "0", *, timeout: Optional[float] = None) -> ApiResult:
+        return self.visits("谁看过我", page, timeout=timeout)
 
     def i_viewed(self, page: str = "0") -> ApiResult:
         return self.visits("我看过谁", page)

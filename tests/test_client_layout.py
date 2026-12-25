@@ -2886,6 +2886,193 @@ class ClientLayoutTests(unittest.TestCase):
         page.wait_for_function("() => location.hash === '#/moments' && S.route === 'moments'")
         self.assertEqual(page.evaluate("screenLayers.length"), 0)
 
+    def test_contact_dots_are_independent_and_reading_does_not_decide_a_request(self):
+        notices = {"apply": {"revision": 81, "unread": True}, "visitors": {"revision": 61, "unread": True}}
+        checks, reads = [], []
+
+        def intercept(r, url):
+            if url.path == "/api/social/notifications":
+                if r.request.method == "GET":
+                    checks.append(r)
+                    return True
+                body = r.request.post_data_json
+                reads.append(body)
+                kind = body["kind"]
+                notices[kind] = {"revision": body["revision"] + 1, "unread": False}
+                r.fulfill(json={"ok": True, kind: notices[kind]})
+            elif url.path == "/api/social/friend-apply":
+                incoming = {"id": "81", "apply_id": "36", "direction": "incoming",
+                            "status": "pending", "nickname": "小川"}
+                r.fulfill(json={"ok": True, "count": 1, "items": [incoming], "notice": notices["apply"]})
+            elif url.path == "/api/social/visitors":
+                r.fulfill(json={"ok": True, "items": [{"id": "81"}], "total": 1, "notice": notices["visitors"]})
+            elif url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": {"uid": "88001", "nickname": "测试窗口"}})
+            else:
+                return False
+            return True
+
+        page = self.open_page(320, 720, intercept=intercept)
+        contacts = page.locator(".pane-head-actions [data-action=open-contacts]")
+        contacts.wait_for()
+        self.wait_for_held(page, checks)
+        before = contacts.bounding_box()
+        unread = page.evaluate("S.unreadTotal")
+        checks[0].fulfill(json={"ok": True, **notices})
+        page.locator("body.has-new-applications.has-new-visitors").wait_for()
+        self.assertEqual(contacts.bounding_box(), before)
+        self.assertEqual(page.evaluate("S.unreadTotal"), unread)
+        colors = """el => ['::before','::after'].map(p => {
+          const style = getComputedStyle(el, p);
+          return style.content === 'none' ? null : style.backgroundColor;
+        })"""
+        red, orange = contacts.evaluate(colors)
+        self.assertTrue(red and orange and red != orange)
+        mine = page.locator("#bottom-nav [data-route=me]")
+        self.assertEqual(mine.evaluate(colors), [None, orange])
+        contacts.tap()
+        page.locator(".application-count").wait_for()
+        apply = page.locator('[data-action=social-tab][data-tab=apply]')
+        self.assertEqual(apply.evaluate(colors), [red, None])
+        self.assertEqual(page.locator('[data-tab=visitors]').evaluate(colors), [None, orange])
+        self.assertEqual(reads, [])
+        apply.tap()
+        page.locator("body.has-new-visitors:not(.has-new-applications)").wait_for()
+        self.assertEqual(page.locator(".application-count").inner_text(), "1")
+        self.assertTrue(page.locator('[data-action=reject-friend]').is_visible())
+        page.locator("[data-action=mine-return]").tap()
+        contacts.wait_for()
+        self.assertEqual(contacts.evaluate(colors), [None, orange])
+        mine.tap()
+        who = page.locator('[data-visitor-tab=seen_me]')
+        who.wait_for()
+        self.assertEqual(who.evaluate(colors), [None, orange])
+        self.assertEqual(reads, [{"kind": "apply", "revision": 81}])
+        who.tap()
+        page.locator("body:not(.has-new-applications):not(.has-new-visitors)").wait_for()
+        self.assertEqual(reads, [{"kind": "apply", "revision": 81}, {"kind": "visitors", "revision": 61}])
+        self.assertEqual(mine.evaluate(colors), [None, None])
+
+    def test_visitors_require_a_visible_current_page_not_a_stale_response_or_failed_fetch(self):
+        incoming, reads = [], []
+        notice = {"revision": 10, "unread": True}
+
+        def intercept(r, url):
+            if url.path == "/api/social/notifications":
+                if r.request.method == "PUT":
+                    reads.append(r)
+                    return True
+                r.fulfill(json={"ok": True, "visitors": notice})
+            elif url.path == "/api/social/visitors":
+                if parse_qs(url.query)["type"] == ["seen_me"]:
+                    incoming.append(r)
+                    return True
+                r.fulfill(json={"ok": True, "items": [], "total": 0})
+            else:
+                return False
+            return True
+
+        page = self.open_page(1366, 820, mobile=False, route="social?tab=visitors&view=seen_by_me",
+                              intercept=intercept)
+        page.locator("body.has-new-visitors [data-visitor-type=seen_by_me]").wait_for()
+        self.assertEqual(reads, [])
+        page.locator('[data-action=visitor-tab][data-tab=seen_me]').click()
+        self.wait_for_held(page, incoming)
+        incoming[0].fulfill(status=503, json={"ok": False, "error": "访客加载失败"})
+        page.get_by_text("访客加载失败").first.wait_for()
+        parent = page.locator("body.has-new-visitors [data-action=social-tab][data-tab=visitors]")
+        parent.click()
+        self.wait_for_held(page, incoming, 2)
+        rows = {"ok": True, "items": [{"id": "82", "nickname": "访客"}], "total": 1}
+        incoming[1].fulfill(json={**rows, "notice": {"revision": 9, "unread": True}})
+        page.locator("[data-visitor-type=seen_me]").wait_for()
+        self.assertEqual(reads, [])
+        parent.click()
+        self.wait_for_held(page, incoming, 3)
+        incoming[2].fulfill(json={**rows, "notice": notice})
+        self.wait_for_held(page, reads)
+        self.assertEqual(reads[0].request.post_data_json, {"kind": "visitors", "revision": 10})
+        notice["revision"] = 12
+        page.evaluate("() => { S.socialNoticesCheckedAt = 0; return refreshSocialNotices(); }")
+        reads[0].fulfill(json={"ok": True, "visitors": {"unread": False, "revision": 11}})
+        parent.click()
+        self.wait_for_held(page, incoming, 4)
+        self.assertEqual(len(reads), 1)
+        incoming[3].fulfill(json={**rows, "notice": notice})
+        self.wait_for_held(page, reads, 2)
+        self.assertEqual(reads[1].request.post_data_json, {"kind": "visitors", "revision": 12})
+        reads[1].fulfill(json={"ok": True, "visitors": {"unread": False, "revision": 13}})
+        page.locator("body:not(.has-new-visitors)").wait_for()
+
+    def test_new_application_while_viewing_outgoing_waits_for_incoming_to_reload(self):
+        notice = {"revision": 1, "unread": False}
+        held, reads = [], []
+
+        def intercept(r, url):
+            if url.path == "/api/social/notifications":
+                if r.request.method == "PUT":
+                    reads.append(r.request.post_data_json)
+                    notice.update(revision=3, unread=False)
+                r.fulfill(json={"ok": True, "apply": notice})
+            elif url.path == "/api/social/friend-apply":
+                if notice["unread"]:
+                    held.append(r)
+                    return True
+                r.fulfill(json={"ok": True, "items": [], "notice": notice})
+            else:
+                return False
+            return True
+
+        page = self.open_page(390, 720, route="social?tab=apply", intercept=intercept)
+        page.get_by_role("tab", name="已发出").tap()
+        notice.update(revision=2, unread=True)
+        page.evaluate("() => { S.socialNoticesCheckedAt = 0; return refreshSocialNotices(); }")
+        page.locator("body.has-new-applications").wait_for()
+        page.get_by_role("tab", name="收到的").tap()
+        self.wait_for_held(page, held)
+        self.assertEqual(reads, [])
+        held[0].fulfill(json={"ok": True, "notice": notice, "items": [
+            {"id": "81", "apply_id": "61", "direction": "incoming", "status": "pending"},
+        ]})
+        page.locator("body:not(.has-new-applications) .application-count").wait_for()
+        self.assertEqual(reads, [{"kind": "apply", "revision": 2}])
+
+    def test_visible_relationship_counts_follow_new_notices_without_marking_them_read(self):
+        state = {"visitors": {"revision": 5, "unread": False}, "apply": {"revision": 8, "unread": False}}
+        methods = []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": {"uid": "88001", "nickname": "测试窗口"}})
+            elif url.path == "/api/social/notifications":
+                methods.append(r.request.method)
+                r.fulfill(json={"ok": True, **state})
+            elif url.path in ("/api/social/visitors", "/api/social/friend-apply"):
+                kind = "visitors" if url.path.endswith("/visitors") else "apply"
+                count = int(state[kind]["unread"])
+                r.fulfill(json={"ok": True, "count": count, "total": count, "notice": state[kind]})
+            elif url.path.startswith("/api/social/"):
+                r.fulfill(json={"ok": True, "count": 0, "items": []})
+            else:
+                return False
+            return True
+
+        page = self.open_page(390, 740, route="me", intercept=intercept)
+        page.wait_for_function("() => S.meStatsAt > 0 && !S.socialNoticesRequest")
+        stat = page.locator("[data-me-stat=visitors]")
+        self.assertEqual(stat.inner_text(), "0")
+        poll = "() => { S.socialNoticesCheckedAt = 0; return refreshSocialNotices(); }"
+        state["visitors"].update(revision=6, unread=True)
+        page.evaluate(poll)
+        page.locator("body.has-new-visitors [data-me-stat=visitors]").get_by_text("1", exact=True).wait_for()
+        page.locator('[data-action=social-open-tab][data-tab=friends]').tap()
+        page.wait_for_function("() => S.route === 'social' && S.friendSummary?.count === 0")
+        state["apply"].update(revision=9, unread=True)
+        page.evaluate(poll)
+        page.locator("body.has-new-visitors.has-new-applications .application-count").wait_for()
+        self.assertEqual(page.locator(".application-count").inner_text(), "1")
+        self.assertEqual(set(methods), {"GET"})
+
     def test_application_review_decline_cancel_and_accept_are_distinct(self):
         pending = [
             {"id": "11", "apply_id": "91", "direction": "incoming", "status": "pending",

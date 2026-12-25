@@ -763,6 +763,8 @@ def _relationship_summary(
             return {"ok": False, "error": part.get("error") or "关系统计暂时不可用"}
         if part.get("head_key"):
             summary["head_key"] = part["head_key"]
+        if part.get("notice"):
+            summary["notice"] = part["notice"]
         before = len(seen)
         for item in part["items"]:
             seen.add(str(item.get("visitor_key") or item["id"]).strip())
@@ -1013,6 +1015,53 @@ def _friend_application_summary(metadata: Dict[str, Any]) -> Dict[str, Any]:
     summary["total_count"] = int(metadata.get("count") or 0)
     summary["count"] = int(metadata.get("pending_incoming_count") or 0)
     return summary
+
+
+def _observe_social_notice(notices: Any, kind: str, result: Any, rows: List[Dict[str, Any]]) -> Any:
+    if notices is None:
+        return None
+    # Never interpret transport errors or malformed data as an empty inbox.
+    data = getattr(result, "data", None)
+    if _is_false_response(result, "false"):
+        rows = []
+    elif not getattr(result, "ok", False) or not (
+        rows or data == [] or (
+            isinstance(data, dict) and any(data.get(key) == [] for key in (
+                "list", "data", "items", "rows", "applyList", "json_obj"
+            ))
+        )
+    ):
+        return None
+    if kind == "apply":
+        # Use the same leading page for both the full list and the light poll.
+        rows = [row for row in rows if str(row.get("source_page", "1")) == "1"]
+    return notices.observe(kind, rows)
+
+
+def _social_notifications(app: Any, notices: Any) -> Dict[str, Any]:
+    """Two independent first pages, no profile lookups, pagination or archive writes."""
+    if notices is None:
+        return {"ok": False}
+
+    def read(kind: str) -> Any:
+        try:
+            cached = notices.recent(kind)
+            if cached is not None:
+                return cached
+            if kind == "apply":
+                result = app.social.friend_apply_list("1", timeout=2.5)
+                rows = N.normalize_friend_applications(result.data, str(app.session.uid or ""))
+            else:
+                result = app.social.viewed_me("0", timeout=2.5)
+                rows = _visitor_page(result, 0).get("items", [])
+            return _observe_social_notice(notices, kind, result, rows)
+        except Exception:
+            LOGGER.warning("social notice temporarily unavailable: %s", kind, exc_info=True)
+            return None
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="bbw-notices") as pool:
+        applications, visitors = measured_pool_map(pool, read, ("apply", "visitors"))
+    return {"ok": True, "apply": applications, "visitors": visitors}
 
 
 def _presence_uids(values: Any, limit: int = 100) -> List[str]:
@@ -4958,6 +5007,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/social/follow-list":
             result = app.social.follow_list(q("uid") or q("id") or None)
             return self.ok(empty_list_envelope(result, RL(result), "关注列表为空"))
+        notices = getattr(self, "_request_social_notices", None)
+        if path == "/api/social/notifications":
+            return self.ok(_social_notifications(app, notices))
         if path == "/api/social/friend-apply":
             page = str(q("page", "1") or "1").strip()
             if not page.isdigit() or not 1 <= int(page) <= 100000:
@@ -4969,6 +5021,10 @@ class Handler(BaseHTTPRequestHandler):
                 result,
                 start_page=int(page),
             )
+            if int(page) == 1:
+                notice = _observe_social_notice(notices, "apply", result, items)
+                if notice:
+                    metadata["notice"] = notice
             if _is_false_response(result, "false"):
                 payload = empty_list_envelope(
                     result,
@@ -5024,11 +5080,18 @@ class Handler(BaseHTTPRequestHandler):
                     {"ok": False, "error": "type 仅支持 seen_me 或 seen_by_me"},
                     400,
                 )
+            def read_visitors(index: int) -> Dict[str, Any]:
+                result = fetch(str(index))
+                payload = _visitor_page(result, index)
+                if index == 0 and visit_type == "seen_me" and payload.get("ok"):
+                    notice = _observe_social_notice(notices, "visitors", result, payload["items"])
+                    if notice:
+                        payload["notice"] = notice
+                return payload
+
             if q("summary", "0") == "1":
-                return self.ok(_relationship_summary(
-                    lambda index: _visitor_page(fetch(str(index)), index), page, key_field="visitor_keys"
-                ))
-            return self.ok(_visitor_page(fetch(str(page)), page))
+                return self.ok(_relationship_summary(read_visitors, page, key_field="visitor_keys"))
+            return self.ok(read_visitors(page))
         if path == "/api/social/blacklist":
             _stored, payload = Handler._load_message_block_snapshot(
                 self,

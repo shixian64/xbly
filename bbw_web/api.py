@@ -28,13 +28,13 @@ import uuid
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Optional
 from urllib.parse import urlencode, urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
@@ -43,6 +43,7 @@ from bbw_prod.telemetry import request_telemetry_scope, snapshot_request_metrics
 from bbw_web.experience_metrics import ExperienceWindow
 from bbw_web import bff_server as legacy
 from bbw_web.conversation_state import read_sequences_for_peers
+from bbw_web.social_notices import SocialNotices
 from bbw_web.store import SessionStore, close_web_runtime
 
 
@@ -408,6 +409,7 @@ class CapturingHandler(legacy.Handler):
         profile_lookup_coordinator: Any = None,
         presence_coordinator: Any = None,
         read_sync_enqueuer: Optional[Callable[..., Mapping[str, Any]]] = None,
+        social_notices: Optional[SocialNotices] = None,
         moment_view_task_enabled: Optional[bool] = None,
         sent_messages_today: Optional[Callable[[], int]] = None,
     ) -> None:
@@ -446,6 +448,7 @@ class CapturingHandler(legacy.Handler):
         self._request_profile_lookup_coordinator = profile_lookup_coordinator
         self._request_presence_coordinator = presence_coordinator
         self._request_read_sync_enqueuer = read_sync_enqueuer
+        self._request_social_notices = social_notices
         self._request_moment_view_task_enabled = moment_view_task_enabled
         self._request_sent_messages_today = sent_messages_today
         self.request_version = "HTTP/1.1"
@@ -1216,6 +1219,15 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                     {"ok": False, "code": "JD_LIVE_RATE_LIMIT", "retryable": True},
                     status_code=429, headers={"Retry-After": "5"},
                 )
+        elif request.method == "GET" and path == "/api/social/notifications":
+            # Background badge checks should not use the chat/API rate budget.
+            if not persistence.rate_limit(
+                f"social-poll:{limiter_identity}", limit=12, window_seconds=60
+            ):
+                return JSONResponse(
+                    {"ok": False, "retryable": True},
+                    status_code=429, headers={"Retry-After": "60"},
+                )
         elif not persistence.rate_limit(
             f"api:{limiter_identity}", limit=60, window_seconds=60
         ):
@@ -1936,6 +1948,12 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 if identity is not None
                 else None
             ),
+            social_notices=(
+                SocialNotices(persistence, identity)
+                if identity is not None and request.method == "GET"
+                and path in {"/api/social/notifications", "/api/social/friend-apply", "/api/social/visitors"}
+                and getattr(persistence, "redis", None) is not None else None
+            ),
             moment_view_task_enabled=(
                 bool(getattr(identity, "moment_view_task_enabled", False))
                 if identity is not None
@@ -2429,6 +2447,10 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 response_headers, {**response_data, **preferences}
             )
 
+    # The wire response is already serialized. A read marker must not
+    # change the digest of an otherwise identical relationship archive.
+    if path in {"/api/social/friend-apply", "/api/social/visitors"}:
+        response_data.pop("notice", None)
     try:
         archive_accepted = persistence.capture_product_response(
             sid=new_sid or sid,
@@ -2863,6 +2885,28 @@ def resume_after_drain(request: Request) -> dict[str, bool]:
 def public_health() -> dict[str, Any]:
     # Do not expose active session counts, persistence mode or Lab state.
     return {"ok": True, "service": "bbw-web", "version": 1}
+
+
+class SocialNoticeReadBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["apply", "visitors"]
+    revision: StrictInt = Field(gt=0, le=9007199254740991)
+
+
+@app.put("/api/social/notifications", include_in_schema=False)
+def acknowledge_social_notice(request: Request, body: SocialNoticeReadBody) -> JSONResponse:
+    request_error = _auth_json_request_error(request)
+    if request_error is not None:
+        return request_error
+    persistence = request.app.state.persistence
+    identity = persistence.require_identity(str(request.cookies.get(legacy.COOKIE_NAME) or ""))
+    if identity is None:
+        raise HTTPException(status_code=401, detail="请先登录")
+    if not persistence.rate_limit(f"social-notice:user:{identity.user_id}", limit=30, window_seconds=60):
+        raise HTTPException(status_code=429, detail="请稍后重试", headers={"Retry-After": "60"})
+    notice = SocialNotices(persistence, identity).acknowledge(body.kind, body.revision)
+    return JSONResponse({"ok": True, body.kind: notice}, headers={"Cache-Control": "no-store"})
 
 
 class ConversationPreferencesBody(BaseModel):

@@ -56,6 +56,7 @@ const MESSAGE_POLICY_SYNC_MS = 60 * 1000;
 const MESSAGE_PEER_SYNC_REALTIME_MS = 90 * 1000;
 const MESSAGE_PEER_SYNC_FALLBACK_MS = 12 * 1000;
 const MESSAGE_RESUME_COALESCE_MS = 2000;
+const SOCIAL_NOTICE_POLL_MS = 45 * 1000;
 const MESSAGE_PREVIEW_BUDGET = 4;
 // The provider history and the browser archive can describe the same message
 // with different ids (for example the JD message id vs. the legacy mirror
@@ -250,6 +251,9 @@ const S = {
   nearbyController: null,
   friendAppliedPeers: new Set(),
   friendSummary: null,
+  socialNotices: {},
+  socialNoticesCheckedAt: 0,
+  socialNoticesRequest: null,
   applicationTab: "incoming",
   friendDecisions: new Set(),
   momentsTab: "推荐",
@@ -3354,14 +3358,15 @@ function navButton(item, bottom = false) {
   const unread = item.id === "msg" ? `<small class="nav-unread${S.unreadTotal ? "" : " hide"}" data-unread-badge>${esc(
     S.unreadTotal > 99 ? "99+" : S.unreadTotal
   )}</small>` : "";
+  const notice = item.id === "me" ? 'aria-describedby="visitor-notice"' : "";
   if (bottom) {
     return `<button type="button" class="bottom-item${on ? " on" : ""}" data-route="${item.id}" aria-label="${esc(
       item.name
-    )}" ${on ? 'aria-current="page"' : ""}>
+    )}" ${notice} ${on ? 'aria-current="page"' : ""}>
       <span>${item.name}</span>${unread}
     </button>`;
   }
-  return `<button type="button" class="nav-item${item.child ? " child" : ""}${current ? " on" : branchOn ? " branch-on" : ""}" data-route="${item.id}" ${
+  return `<button type="button" class="nav-item${item.child ? " child" : ""}${current ? " on" : branchOn ? " branch-on" : ""}" data-route="${item.id}" ${notice} ${
     current ? 'aria-current="page"' : ""
   }>
     <span>${item.name}</span>${unread}
@@ -4329,6 +4334,10 @@ function ensureMessageSyncChannel() {
   channel.onmessage = (event) => {
     const payload = event?.data;
     if (!S.authenticated || !payload || String(payload.account || "") !== messageSyncAccountId()) {
+      return;
+    }
+    if (payload.type === "social-notice") {
+      applySocialNotice(payload.kind, payload.notice, "channel");
       return;
     }
     if (payload.type === "read-watermark") {
@@ -5556,11 +5565,13 @@ function startMessageSyncTimer() {
   ensureMessageSyncChannel();
   S.messageSyncTimer = setInterval(() => {
     void runMessageSyncCycle();
+    void refreshSocialNotices();
   }, MESSAGE_SYNC_TICK_MS);
 }
 
 function startMessageServices() {
   startMessageSyncTimer();
+  void refreshSocialNotices();
   restorePendingFlashAcknowledgements();
   const tasks = [
     S.messageLastSummarySyncAt ? runMessageSyncCycle() : runMessageSyncCycle({ force: true }),
@@ -5575,6 +5586,8 @@ function resumeVisibleMessages() {
   const now = Date.now();
   if (now - S.messageLastResumeAt < MESSAGE_RESUME_COALESCE_MS) return;
   S.messageLastResumeAt = now;
+  void refreshSocialNotices({ resume: true });
+  acknowledgeVisibleSocialNotice();
   // visibilitychange and focus normally fire together. Catch up with the
   // lightweight cursor first and retain normal policy/history freshness.
   if (S.jdLiveConnected) void pollJdLiveMessages({ force: true });
@@ -6077,6 +6090,8 @@ function isSensitiveRouteCacheKey(key) {
   // Reward eligibility can change in another tab or after the last send.
   // Neither a cached page nor a retained mine panel may restore old controls.
   if (["tasks", "mine:tasks", "social:apply", "mine:social:apply"].includes(normalized)) return true;
+  if (S.socialNotices.visitors?.unread &&
+      ["social:visitors:seen_me", "mine:social:visitors:seen_me"].includes(normalized)) return true;
   return ["agent", "mine:agent", "wallet", "mine:wallet"].includes(normalized);
 }
 
@@ -6395,7 +6410,10 @@ async function hydrateRelationshipCount(key, endpoint, signal, waitNext) {
     if (signal.aborted || S.route !== "me") return;
     const total = relationshipCount(data.total);
     const count = relationshipCount(data.count);
-    if (page === "0") head = data.head_key || "";
+    if (page === "0") {
+      head = data.head_key || "";
+      if (visitors) applySocialNotice("visitors", data.notice);
+    }
     if (total != null || (page === "0" && !data.has_more && count != null)) {
       rememberRelationshipCount(key, total ?? count, total != null || data.count_exact !== false, head);
       updateMeStatsDom();
@@ -9322,6 +9340,103 @@ function syncFriendApplicationCount(count, hasMore = false) {
   tab.setAttribute("aria-label", value ? `好友申请，${value} 条待处理` : "好友申请");
 }
 
+// These are separate from chat unread counts and the number of requests
+// still awaiting a decision. Cached panels and navigation share the same
+// two flags, so a poll never has to rebuild the conversation controls.
+function syncSocialNoticeDots() {
+  const applications = S.socialNotices.apply?.unread === true;
+  const visitors = S.socialNotices.visitors?.unread === true;
+  document.body.classList.toggle("has-new-applications", applications);
+  document.body.classList.toggle("has-new-visitors", visitors);
+  $("application-notice").textContent = applications ? "有新好友申请" : "";
+  $("visitor-notice").textContent = visitors ? "有新访客" : "";
+}
+
+function applySocialNotice(kind, notice, source = "page") {
+  if (!S.authenticated || !["apply", "visitors"].includes(kind) ||
+      !Number.isSafeInteger(notice?.revision) || notice.revision <= 0 ||
+      typeof notice.unread !== "boolean") return 0;
+  const previous = S.socialNotices[kind];
+  if (previous && previous.revision >= notice.revision) {
+    return previous.revision === notice.revision ? notice.revision : 0;
+  }
+  const value = { revision: notice.revision, unread: notice.unread };
+  S.socialNotices[kind] = value;
+  if (notice.unread && kind === "visitors") {
+    clearViewCacheKey("social:visitors:seen_me");
+    S.meStatsAt = 0;
+    if (S.meStats) S.meStats.visitorsAt = 0;
+  }
+  if (notice.unread && kind === "apply" && S.friendSummary) S.friendSummary.time = 0;
+  syncSocialNoticeDots();
+  // Update a visible counter without replacing a list the user is reading.
+  // A list/summary response already carries its own count; never poll it back.
+  const signal = S.routeController?.signal;
+  if (source !== "page" && notice.unread && signal && !signal.aborted && !document.hidden) {
+    if (kind === "visitors" && S.route === "me" && root().querySelector("[data-me-stat=visitors]")) {
+      void hydrateMeStats(signal);
+    }
+    if (kind === "apply" && S.route === "social" && S.socialTab !== "apply") {
+      void hydrateFriendApplicationCount(signal);
+    }
+  }
+  if (source !== "channel") {
+    try {
+      ensureMessageSyncChannel()?.postMessage({
+        type: "social-notice", account: messageSyncAccountId(), kind, notice: value,
+      });
+    } catch {
+      // The next visible poll also synchronizes tabs and devices.
+    }
+  }
+  return notice.revision;
+}
+
+function refreshSocialNotices({ resume = false } = {}) {
+  if (!S.authenticated || document.hidden || navigator.onLine === false) return;
+  if (S.socialNoticesRequest) return S.socialNoticesRequest;
+  const now = Date.now();
+  if (now - S.socialNoticesCheckedAt < (resume ? 20000 : SOCIAL_NOTICE_POLL_MS)) return;
+  S.socialNoticesCheckedAt = now;
+  const generation = S.sessionGeneration;
+  const request = api("/api/social/notifications", { timeout: 6000, authOptional: true })
+    .then(({ ok, data }) => {
+      if (!ok || !data?.ok || !isCurrentAuthenticatedSession(generation)) return;
+      applySocialNotice("apply", data.apply, "poll");
+      applySocialNotice("visitors", data.visitors, "poll");
+      acknowledgeVisibleSocialNotice();
+    })
+    .catch(() => {}) // A transient failure must not clear either reminder.
+    .finally(() => {
+      if (S.socialNoticesRequest === request) S.socialNoticesRequest = null;
+    });
+  S.socialNoticesRequest = request;
+  return request;
+}
+
+function acknowledgeVisibleSocialNotice() {
+  if (!S.authenticated || S.route !== "social" || document.hidden || hasOpenDialogSurface()) return;
+  const kind = S.socialTab;
+  const current = S.socialNotices[kind];
+  if (!current?.unread || current.saving) return;
+  const panel = kind === "apply" && S.applicationTab === "incoming"
+    ? root().querySelector(".friend-application-section")
+    : kind === "visitors" && S.visitorTab === "seen_me"
+      ? root().querySelector('[data-visitor-type="seen_me"]')
+      : null;
+  // Only acknowledge the exact snapshot rendered, never a newer poll,
+  // stale cache, outgoing tab, placeholder or failed request.
+  if (!panel?.getClientRects().length || Number(panel.dataset.noticeRevision) !== current.revision) return;
+  current.saving = true;
+  const generation = S.sessionGeneration;
+  void api("/api/social/notifications", {
+    method: "PUT", timeout: 5000, keepalive: true, authOptional: true,
+    body: JSON.stringify({ kind, revision: current.revision }),
+  }).then(({ ok, data }) => {
+    if (ok && data?.ok && isCurrentAuthenticatedSession(generation)) applySocialNotice(kind, data[kind]);
+  }).catch(() => {}).finally(() => { current.saving = false; });
+}
+
 const FRIEND_COUNT_REQUESTS = new WeakMap();
 
 function hydrateSocialPanel(signal) {
@@ -9329,11 +9444,13 @@ function hydrateSocialPanel(signal) {
   const filter = root().querySelector("#social-tab-panel :is(#friend-filter, [data-social-filter])");
   if (filter) scheduleFriendFilter(filter);
   if (S.socialTab !== "apply") {
+    acknowledgeVisibleSocialNotice();
     void hydrateFriendApplicationCount(signal);
     return;
   }
   const section = root().querySelector(".friend-application-section");
   if (section) syncApplicationGroups(section);
+  acknowledgeVisibleSocialNotice();
 }
 
 async function hydrateFriendApplicationCount(signal) {
@@ -9356,6 +9473,7 @@ async function hydrateFriendApplicationCount(signal) {
   const count = Number(data.count);
   if (!Number.isSafeInteger(count) || count < 0) return;
   const hasMore = data.has_more === true;
+  applySocialNotice("apply", data.notice);
   syncFriendApplicationCount(count, hasMore);
 }
 
@@ -14356,7 +14474,7 @@ function conversationListControlsHtml() {
   const summary = conversationSummary(total, selected);
   const actions = S.conversationBatchMode
     ? '<button type="button" class="btn soft small" data-action="finish-conversation-batch">完成</button>'
-    : `<button type="button" class="utility-btn" data-action="open-contacts">通讯录</button>
+    : `<button type="button" class="utility-btn" data-action="open-contacts" aria-describedby="application-notice visitor-notice">通讯录</button>
        <details class="action-disclosure conversation-manage">
         <summary class="utility-btn">管理</summary>
         <div class="action-popover">
@@ -22202,9 +22320,15 @@ function openRelationshipTool(button, report) {
   });
 }
 
+function socialNoticeAttribute(tab) {
+  if (tab === "apply" || tab === "incoming") return ' aria-describedby="application-notice"';
+  if (tab === "visitors" || tab === "seen_me") return ' aria-describedby="visitor-notice"';
+  return "";
+}
+
 function socialSubtabs(action, label, entries, selected) {
   return `<div class="relationship-bar"><div class="tab-row visitor-tabs" role="tablist" aria-label="${label}">${entries.map(
-    ([id, name]) => `<button type="button" class="tab-chip${id === selected ? " on" : ""}" data-action="${action}" data-tab="${id}" role="tab" aria-selected="${id === selected}" tabindex="${id === selected ? 0 : -1}">${name}</button>`
+    ([id, name]) => `<button type="button" class="tab-chip${id === selected ? " on" : ""}" data-action="${action}" data-tab="${id}" role="tab"${socialNoticeAttribute(id)} aria-selected="${id === selected}" tabindex="${id === selected ? 0 : -1}">${name}</button>`
   ).join("")}</div>${relationshipToolsHtml()}</div>`;
 }
 
@@ -22276,9 +22400,10 @@ async function relationshipPage(type, page, signal, surface = null) {
   } else if (total == null && !stalled) {
     total = loaded;
   }
+  const revision = type === "seen_me" && first ? applySocialNotice("visitors", data.notice) : 0;
   if (stat) rememberRelationshipCount(stat, total ?? loaded, total != null, first ? data.head_key || "" : undefined);
   seedEntityPresence(items);
-  return { items, total, next };
+  return { items, total, next, revision };
 }
 
 function relationshipMoreHtml(next, visitors = false) {
@@ -22335,20 +22460,23 @@ async function loadSocialTab(tab, signal) {
     body = `<section class="section contact-surface">${socialSearchBar("friends", friends.length)}${friendListHtml(friends)}</section>`;
   } else if (activeTab === "apply") {
     const { data } = requireApiSuccess(await api("/api/social/friend-apply", { signal }), "好友申请暂时无法加载");
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    if (!Array.isArray(data.items) && !Array.isArray(data.list)) throw new Error("好友申请暂时无法加载");
+    const revision = applySocialNotice("apply", data.notice);
     seedEntityPresence(itemsOf(data));
     applyCount = Number(data.pending_incoming_count ?? itemsOf(data).filter(isPendingIncoming).length);
     applyHasMore = data.has_more === true;
-    body = `<section class="section contact-surface friend-application-section">${
+    body = `<section class="section contact-surface friend-application-section" data-notice-revision="${revision}">${
       socialSubtabs("application-tab", "好友申请方向", [["incoming", "收到的"], ["outgoing", "已发出"]], S.applicationTab)
     }${friendApplicationsHtml(data)}</section>`;
   } else if (activeTab === "visitors") {
     const type = S.visitorTab === "seen_by_me" ? "seen_by_me" : "seen_me";
-    const { items, total, next } = await relationshipPage(type, "0", signal);
+    const { items, total, next, revision } = await relationshipPage(type, "0", signal);
     const visitorTabs = [
       ["seen_me", "谁看过我"],
       ["seen_by_me", "我看过谁"],
     ];
-    body = `<section class="section contact-surface social-filter-surface" data-visitor-type="${type}" data-relationship-list="${type}" data-list-total="${total ?? ""}">${
+    body = `<section class="section contact-surface social-filter-surface" data-visitor-type="${type}" data-notice-revision="${revision}" data-relationship-list="${type}" data-list-total="${total ?? ""}">${
       socialSubtabs("visitor-tab", "访客记录", visitorTabs, type)
     }${socialSearchBar(activeTab, items.length, relationshipCountLabel(type, items.length, total))}${envelopeHtml(
       { items }, (item) => wrapFilterRow(item, visitorCard(item, type)),
@@ -22389,7 +22517,7 @@ function socialTabsHtml(tab, applyCount = 0, applyHasMore = false) {
   return RELATIONSHIP_SECTIONS
       .map(([id, label]) => {
         const text = id === "apply" ? applicationTabLabel(applyCount, applyHasMore) : label;
-        return `<button type="button" class="tab-chip${tab === id ? " on" : ""}" data-action="social-tab" data-tab="${id}" role="tab" aria-controls="social-tab-panel" aria-selected="${
+        return `<button type="button" class="tab-chip${tab === id ? " on" : ""}" data-action="social-tab" data-tab="${id}" role="tab"${socialNoticeAttribute(id)} aria-controls="social-tab-panel" aria-selected="${
           tab === id
         }">${text}</button>`;
       })
@@ -22840,7 +22968,7 @@ async function pageMe(signal) {
       <button type="button" data-action="social-open-tab" data-tab="friends"><strong data-me-stat="friends">${esc(meStatText("friends"))}</strong><span>好友</span></button>
       <button type="button" data-action="social-open-tab" data-tab="follows"><strong data-me-stat="follows">${esc(meStatText("follows"))}</strong><span>关注</span></button>
       <button type="button" data-action="social-open-tab" data-tab="fans"><strong data-me-stat="fans">${esc(meStatText("fans"))}</strong><span>粉丝</span></button>
-      <button type="button" data-action="social-open-tab" data-tab="visitors" data-visitor-tab="seen_me"><strong data-me-stat="visitors">${esc(meStatText("visitors"))}</strong><span>谁看过我</span></button>
+      <button type="button" data-action="social-open-tab" data-tab="visitors" data-visitor-tab="seen_me" aria-describedby="visitor-notice"><strong data-me-stat="visitors">${esc(meStatText("visitors"))}</strong><span>谁看过我</span></button>
     </div><div id="me-stats-retry" role="status" hidden><span>部分数据未更新</span><button type="button" class="utility-btn" data-action="retry-me-stats">重新获取</button></div></section>
     <section class="section" id="profile-editor" hidden><div class="form-grid">
       <form class="surface-card profile-details-editor" data-form="profile-details"><div class="section-head"><div><h2>基本资料</h2></div></div><div class="field"><label for="profile-nickname">昵称</label><input id="profile-nickname" name="nickname" value="${esc(
@@ -25894,6 +26022,10 @@ function updatePresence(active) {
 function resetMessageSession() {
   S.friendAppliedPeers.clear();
   S.friendSummary = null;
+  S.socialNotices = {};
+  S.socialNoticesCheckedAt = 0;
+  S.socialNoticesRequest = null;
+  syncSocialNoticeDots();
   S.applicationTab = "incoming";
   S.friendDecisions.clear();
   resetScreenLayers();
@@ -27330,7 +27462,8 @@ async function handleAction(action, button, activation = null) {
   }
   if (action === "visitor-tab") {
     const visitorTab = button.dataset.tab === "seen_by_me" ? "seen_by_me" : "seen_me";
-    return switchSocialTab("visitors", { visitorTab });
+    const force = visitorTab === "seen_me" && S.socialNotices.visitors?.unread;
+    return switchSocialTab("visitors", { visitorTab, force });
   }
   if (action === "visitor-load-more" || action === "relationship-load-more") {
     return loadMoreRelationships(button, activation?.detail === 0);
@@ -27419,7 +27552,14 @@ async function handleAction(action, button, activation = null) {
   }
   if (action === "application-tab") {
     S.applicationTab = button.dataset.tab === "outgoing" ? "outgoing" : "incoming";
-    syncApplicationGroups(button.closest(".friend-application-section"));
+    const section = button.closest(".friend-application-section");
+    const notice = S.socialNotices.apply;
+    if (S.applicationTab === "incoming" && notice?.unread &&
+        Number(section.dataset.noticeRevision) !== notice.revision) {
+      return switchSocialTab("apply", { force: true });
+    }
+    syncApplicationGroups(section);
+    acknowledgeVisibleSocialNotice();
     void refreshVisiblePeerPresence();
     return;
   }
@@ -27450,6 +27590,13 @@ async function handleAction(action, button, activation = null) {
     return decideFriendRequest(button, action === "reject-friend");
   }
   if (action === "social-tab") {
+    if (button.dataset.tab === "apply" && S.socialNotices.apply?.unread) {
+      S.applicationTab = "incoming";
+      return switchSocialTab("apply", { force: true });
+    }
+    if (button.dataset.tab === "visitors" && S.socialNotices.visitors?.unread) {
+      return switchSocialTab("visitors", { visitorTab: "seen_me", force: true });
+    }
     return switchSocialTab(normalizeSocialTab(button.dataset.tab));
   }
   if (action === "mark-all-read") {
