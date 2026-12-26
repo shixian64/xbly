@@ -3373,6 +3373,7 @@ def _jd_outgoing_peer_read(
 
 def _jd_message_envelope(
     result: Any, account_uid: str, peer_uid: str, *, require_exact_pair: bool = False,
+    page_size: int = 0,
 ) -> Dict[str, Any]:
     """Normalize v162 JD Chat history rows to the Web message envelope.
 
@@ -3597,6 +3598,10 @@ def _jd_message_envelope(
                     merged["status"] = "READ"
             items_by_id[mid] = merged
     items = sorted(items_by_id.values(), key=_jd_message_sort_key)
+    # Pagination belongs to the provider page, not the deduplicated view.
+    # A full page may shrink after duplicate IDs or non-pair rows are removed.
+    more = _jd_first(payload, ("has_more", "hasMore"), None) if isinstance(payload, Mapping) else None
+    has_more = bool(page_size and items and (more if isinstance(more, bool) else len(rows) >= page_size))
     return {
         "ok": True,
         "items": items,
@@ -3606,7 +3611,7 @@ def _jd_message_envelope(
         "status": 200,
         "source": "jd_chat",
         "provider": "jd-chat",
-        "has_more": False,
+        "has_more": has_more,
         "next_before": "",
     }
 
@@ -6245,7 +6250,10 @@ class Handler(BaseHTTPRequestHandler):
                         request_id=request_id,
                     )
                     if _jd_result_ok(jd_result):
-                        return self.ok(_jd_message_envelope(jd_result, str(app.session.uid or ""), str(peer)))
+                        return self.ok(_jd_message_envelope(
+                            jd_result, str(app.session.uid or ""), str(peer),
+                            page_size=0 if summary_only else jd_hist_kwargs["limit"],
+                        ))
                 payload = _tim_roaming_message_envelope(
                     u.native.tim_rest,
                     str(app.session.uid or ""),

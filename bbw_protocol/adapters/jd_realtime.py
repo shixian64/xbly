@@ -123,6 +123,7 @@ class JdRealtimeReceiver:
         self._last_poll = time.monotonic()
         self._events = deque()
         self._controls = deque()
+        self._recent_recalls = deque(maxlen=128)
         self._control_sequence = 0
         self._bytes = 0
         self._sequence = 0
@@ -130,6 +131,31 @@ class JdRealtimeReceiver:
 
     def matches(self, uid: str, token: str) -> bool:
         return not self._closed and self.uid == str(uid) and self._token == str(token)
+
+    @staticmethod
+    def _recalled_frame(item: dict) -> tuple[str, int]:
+        for field in ('content', 'attachments', 'location', 'quote'):
+            item.pop(field, None)
+        item.update(status='RECALLED', type='TEXT')
+        encoded = json.dumps(item, ensure_ascii=False, separators=(',', ':'))
+        return encoded, len(encoded.encode('utf-8'))
+
+    def _trim_events_locked(self) -> None:
+        while len(self._events) > self.MAX_EVENTS or self._bytes > self.MAX_BUFFER_BYTES:
+            self._bytes -= self._events.popleft()[2]
+
+    def _recall_locked(self, key: tuple[str, str, str]) -> None:
+        # Receipts can evict a recall long before its message leaves the
+        # replay buffer. Redact the buffered rows permanently and remember
+        # just the identities for out-of-order or duplicate deliveries.
+        self._recent_recalls.append(key)
+        for index, (sequence, raw, size, pair_id) in enumerate(self._events):
+            if pair_id != key:
+                continue
+            encoded, new_size = self._recalled_frame(json.loads(raw))
+            self._events[index] = (sequence, encoded, new_size, pair_id)
+            self._bytes += new_size - size
+        self._trim_events_locked()
 
     def _accept(self, raw: str | bytes) -> None:
         if not isinstance(raw, (str, bytes)) or len(raw) > self.MAX_FRAME_BYTES:
@@ -184,6 +210,8 @@ class JdRealtimeReceiver:
             with self._lock:
                 if self._closed:
                     return
+                if frame_type == 'RECALL_MESSAGE' and raw_target:
+                    self._recall_locked((sender, recipient, raw_target))
                 self._control_sequence += 1
                 self._controls.append((self._control_sequence, ctrl_encoded))
                 while len(self._controls) > 128:
@@ -240,11 +268,13 @@ class JdRealtimeReceiver:
         with self._lock:
             if self._closed:
                 return
+            key = (sender, recipient, mid)
+            if key in self._recent_recalls:
+                encoded, size = self._recalled_frame(item)
             self._sequence += 1
-            self._events.append((self._sequence, encoded, size))
+            self._events.append((self._sequence, encoded, size, key))
             self._bytes += size
-            while len(self._events) > self.MAX_EVENTS or self._bytes > self.MAX_BUFFER_BYTES:
-                self._bytes -= self._events.popleft()[2]
+            self._trim_events_locked()
 
     def poll(self, cursor: str = '', *, limit: int = 50) -> dict:
         epoch, separator, raw_sequence = str(cursor or '').partition(':')
@@ -265,6 +295,10 @@ class JdRealtimeReceiver:
             return {
                 'items': [json.loads(entry[1]) for entry in events],
                 'cursor': f'{self._epoch}:{last}', 'connected': self._connected,
+                # Unlike the sticky interruption flag, this only describes
+                # data lost by this cursor. Snapshot the tail under the same
+                # lock to distinguish cold replay from arrivals during paging.
+                'cursor_gap': gap, 'tail': self._sequence,
                 'gap': gap or self._interrupted, 'has_more': bool(self._events and self._events[-1][0] > last),
             }
 
@@ -276,13 +310,16 @@ class JdRealtimeReceiver:
             if self._closed:
                 return {'items': [], 'cursor': ''}
             after = int(raw_sequence) if cursor and epoch == self._epoch else 0
+            reset = bool(cursor and (epoch != self._epoch or after > self._control_sequence))
             if after > self._control_sequence:
                 after = 0
+            gap = reset or bool(self._controls and after < self._controls[0][0] - 1)
             events = [entry for entry in self._controls if entry[0] > after][:max(1, min(int(limit), 50))]
             last = events[-1][0] if events else after
             return {
                 'items': [json.loads(entry[1]) for entry in events],
                 'cursor': f'{self._epoch}:{last}',
+                'cursor_gap': gap, 'has_more': self._control_sequence > last,
             }
 
     def _start_locked(self) -> None:
@@ -372,6 +409,7 @@ class JdRealtimeReceiver:
             self._connected = False
             self._events.clear()
             self._controls.clear()
+            self._recent_recalls.clear()
             self._bytes = 0
             self._token = ''
             loop, task, thread = self._loop, self._task, self._thread

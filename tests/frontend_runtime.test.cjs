@@ -475,11 +475,18 @@ function jdLiveContext(call) {
     authenticated: true, sessionGeneration: 1, messagePolicyReady: true, messagePolicyGeneration: 1,
     jdLiveCursor: '', jdLivePollPromise: null, jdLiveNextPollAt: 0, jdLiveConnected: false,
     jdLiveGap: false, jdLiveGeneration: 0, user: { uid: '42' },
+    imHistoryGapPeers: new Set(), imHistoryRepairs: new Map(), imMessageLoadingPeers: new Set(),
+    imMessageLoadedPeers: new Set(), imMessagePendingForcePeers: new Set(),
+    imPeerReceiptTimes: new Map(),
     imMessages: [], conversations: [], readConversationPeers: new Map(), activePeer: '9',
   };
   const allowed = new Set(['9']);
   const context = {
-    S: state, document: { hidden: false }, Date, Promise,
+    S: state, document: { hidden: false }, Date, Promise, setTimeout, clearTimeout,
+    latestLoadedPeerMessageSequence: peer => Math.max(0, ...state.imMessages.filter(m => m.peer === peer).map(m => Number(m.sequence || 0))),
+    refreshConversationSummary: async () => [],
+    markLocalMessageRevoked: entry => Object.assign(entry, {revoked: true, recalledText: entry.text, text: ''}),
+    dismissIncomingMessageNotice: () => {},
     api: call, isCurrentAuthenticatedSession: generation => state.authenticated && state.sessionGeneration === generation,
     messageSyncAccountId: () => state.user.uid,
     canStartPrivateChat: peer => allowed.has(peer),
@@ -516,7 +523,8 @@ function jdLiveContext(call) {
     refreshMessageConversationRegion: () => { refreshes++; }, updateImConnectionStatus: () => {},
   };
   vm.createContext(context);
-  vm.runInContext(['conversationUnreadAuthoritative', 'resetJdLiveMessages', 'applyJdLiveMessages', 'pollJdLiveMessages'].map(name => fn(app, name)).join('\n'), context);
+  vm.runInContext(['conversationUnreadAuthoritative', 'resetJdLiveMessages', 'applyJdLiveMessages', 'applyJdLiveControls',
+    'cancelWithdrawnNotice', 'messageTimestampMs', 'chatMessageAwaitingDelivery', 'pollJdLiveMessages'].map(name => fn(app, name)).join('\n'), context);
   return { context, state, allowed, rendered, refreshes: () => refreshes };
 }
 function liveMessage(overrides = {}) {
@@ -779,6 +787,116 @@ test('JD live: incoming message notifies only after initial live cursor is estab
   h.state.activePeer = '9';
   h.context.applyJdLiveMessages([liveMessage({ id: 'jd-live-3', message_id: 'jd-live-3', text: 'In active chat' })]);
   assert.equal(notices.length, 1);
+});
+
+test('JD live: drain a cold backlog without silencing genuinely new arrivals on its last page', async () => {
+  const events = [1, 2, 3].map(sequence => liveMessage({
+    sequence, id: "jd-" + sequence, message_id: "jd-" + sequence, timestamp: 1800000000000 + sequence,
+  }));
+  const pages = [
+    { cursor: "epoch:1", tail: 2, live_positions: [1], has_more: true, items: events.slice(0, 1) },
+    { cursor: "epoch:3", tail: 3, live_positions: [2, 3], has_more: false, items: events.slice(1) },
+  ];
+  const notices = [];
+  const h = jdLiveContext(async () => ({ok: true, data: {ok: true, connected: true, ...pages.shift()}}));
+  h.state.activePeer = '';
+  h.context.notifyIncomingMessage = row => notices.push(row.sequence);
+  let drain;
+  h.context.setTimeout = callback => { drain = callback; return 1; };
+  assert.equal(await h.context.pollJdLiveMessages(), true);
+  assert.deepEqual(notices, []);
+  h.state.jdLiveNextPollAt = 0;
+  drain();
+  assert.equal(await h.state.jdLivePollPromise, true);
+  assert.deepEqual(notices, [3]);
+  assert.equal(h.state.conversations[0].unread_count, 3);
+  assert.equal(h.state.jdLiveDrainTimer, null);
+  assert.equal(h.state.jdLiveReplayThrough, 0);
+});
+
+test('JD live: bounded continuation requires cursor progress, a current session and a visible tab', async () => {
+  for (const mode of ['unchanged', 'hidden', 'session', 'steady']) {
+    let calls = 0;
+    const queue = [];
+    const h = jdLiveContext(async () => {
+      calls++;
+      return {ok: true, data: {ok: true, connected: true, has_more: true, cursor: 'e:1',
+        control_cursor: 'e:' + (mode === 'unchanged' ? 1 : calls + 1), items: []}};
+    });
+    h.state.jdLiveCursor = h.state.jdLiveControlCursor = 'e:1';
+    h.context.setTimeout = cb => queue.push(cb);
+    await h.context.pollJdLiveMessages();
+    assert.equal(queue.length, mode === 'unchanged' ? 0 : 1);
+    if (mode === 'session') h.state.sessionGeneration++;
+    if (mode === 'hidden') h.context.document.hidden = true;
+    for (let n = 0; n < 6 && queue.length; n++) {
+      h.state.jdLiveNextPollAt = 0;
+      queue.shift()();
+      await h.state.jdLivePollPromise;
+    }
+    assert.equal(calls, mode === 'steady' ? 4 : 1, mode);
+    assert.equal(queue.length, 0);
+  }
+});
+
+test('JD live: Retry-After survives forced resume and expires normally', async () => {
+  let now = 100000, calls = 0;
+  const h = jdLiveContext(async () => {
+    calls++;
+    return {ok: false, status: 429, data: {ok: false}, retryAfterMs: 30000};
+  });
+  h.context.Date = {now: () => now};
+  await h.context.pollJdLiveMessages();
+  now += 29000;
+  await h.context.pollJdLiveMessages({force: true});
+  assert.equal(calls, 1);
+  now += 1000;
+  await h.context.pollJdLiveMessages({force: true});
+  assert.equal(calls, 2);
+});
+
+test('JD live: same-epoch overflow fences reads before merging and queues repair behind in-flight history', async () => {
+  const h = jdLiveContext(async () => ({ok: true, data: {
+    ok: true, gap: true, cursor_gap: true, cursor: 'epoch:60', connected: true,
+    items: [liveMessage({sequence: 60})],
+  }}));
+  Object.assign(h.state, {route: 'msg', jdLiveConnected: true, jdLiveGap: true, jdLiveCursor: 'epoch:1'});
+  h.state.imMessageLoadingPeers.add('9');
+  assert.equal(await h.context.pollJdLiveMessages(), true);
+  assert.equal(h.state.imHistoryGapPeers.has('9'), true);
+  assert.equal(h.state.imHistoryRepairs.get('9').sequence, 60);
+  assert.equal(h.state.imMessagePendingForcePeers.has('9'), true);
+  assert.equal(h.state.readConversationPeers.has('9'), false);
+  assert.equal(h.state.conversations[0].unread_count, 1);
+});
+
+test('JD live: delayed receipts do not read newer or unsent messages or redraw an unrelated conversation', () => {
+  const h = jdLiveContext();
+  h.context.Date = {now: () => 1800000010000};
+  let redraws = 0;
+  h.context.refreshChatLog = () => { redraws++; };
+  h.state.activePeer = '8';
+  h.state.imMessages = ['sent', 'sent', 'sending', 'failed', 'unconfirmed', 'pending'].map((delivery, i) => ({
+    id: 'out-' + i, peer: '9', type: 'mine', delivery, peerRead: false, timestamp: 1800000000000 + (i === 1 ? 5000 : 0),
+  }));
+  h.context.applyJdLiveControls({read_receipt_peers: ['9'], read_receipt_times: {'9': 1800000002000}});
+  assert.deepEqual(Array.from(h.state.imMessages, m => m.peerRead), [true, false, false, false, false, false]);
+  assert.equal(h.state.imMessages[0].readAt, 1800000002000);
+  assert.equal(redraws, 0);
+});
+
+test('JD live: a recall in the same response never enters the notice or unread path', async () => {
+  const h = jdLiveContext(async () => ({ok: true, data: {
+    ok: true, cursor: 'e:2', items: [liveMessage()], revoked_messages: [{peer: '9', message_id: 'jd-1'}],
+  }}));
+  h.state.activePeer = '';
+  h.state.jdLiveCursor = 'e:1';
+  let notices = 0;
+  h.context.notifyIncomingMessage = () => { notices++; };
+  assert.equal(await h.context.pollJdLiveMessages(), true);
+  assert.equal(h.state.imMessages[0].revoked, true);
+  assert.equal(h.state.conversations[0].unread_count, 0);
+  assert.equal(notices, 0);
 });
 
 test('JD live: sticky gap flag only triggers history backfill on reconnect or epoch rotation', async () => {
@@ -2609,6 +2727,10 @@ test("clicking into conversation after cold live replay: holds partial peer-only
     imMessageLoadedPeers: new Set(),
     imArchiveLoadedPeers: new Set(),
     imArchiveLoadedAt: new Map(),
+    imArchiveLoadingPromises: new Map(),
+    imHistoryPages: new Map(),
+    imHistoryRepairs: new Map(),
+    imMessageHistoryExhaustedPeers: new Set(),
     imMessageArchiveCursors: new Map(),
     imMessageUnavailablePeers: new Set(),
     imHistoryGapPeers: new Set(),
@@ -2683,6 +2805,8 @@ test("clicking into conversation after cold live replay: holds partial peer-only
     scheduleChatAssistRefresh: () => {},
     latestLoadedPeerMessageSequence: () => 101,
     latestLoadedPeerMessageTimestamp: () => 1800000900000,
+    isJdConversationRevisionItem: () => false,
+    messageTimestampMs: (entry) => entry.timestamp,
     isVisibleActiveConversation: () => true,
     activeConversation: () => state.conversations[0],
     markConversationRead: () => {},
@@ -2690,7 +2814,8 @@ test("clicking into conversation after cold live replay: holds partial peer-only
   };
 
   vm.createContext(context);
-  vm.runInContext([fn(app, "requireApiSuccess"), fn(app, "chatLogHtml"), fn(app, "loadConversationMessages")].join("\n"), context);
+  vm.runInContext(["requireApiSuccess", "chatLogHtml", "conversationSequenceValue", "chatHistoryPages",
+    "chatPageBounds", "seedChatHistoryPage", "loadConversationMessages"].map((name) => fn(app, name)).join("\n"), context);
 
   const loadTask = context.loadConversationMessages("9", { force: true });
 

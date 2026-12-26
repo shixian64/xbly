@@ -14,6 +14,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class MessageHistoryPaginationBackendTests(unittest.TestCase):
+    def test_jd_history_uses_raw_page_size_not_deduplicated_count(self):
+        row = {"fromUserId": 9, "toUserId": 42, "messageId": "m1", "content": "test", "timestamp": 1800000000123}
+        payload = bff_server._jd_message_envelope([row, row], "42", "9", page_size=2)
+        self.assertEqual(payload["count"], 1)
+        self.assertTrue(payload["has_more"])
+        for more in (True, False):
+            with self.subTest(more=more):
+                payload = bff_server._jd_message_envelope(
+                    {"data": {"hasMore": more, "items": [row]}}, "42", "9", page_size=20
+                )
+                self.assertIs(payload["has_more"], more)
+
     def test_roaming_history_respects_before_time_and_returns_cursor(self) -> None:
         calls = []
         before_time = int(time.time()) - 100
@@ -92,7 +104,9 @@ class MessageHistoryPaginationFrontendTests(unittest.TestCase):
             "imMessageHistoryExhaustedPeers: new Set()",
             "imMessageArchiveCursors: new Map()",
             "async function loadOlderConversationMessages",
-            "&before=${encodeURIComponent(beforeSeconds)}",
+            "&before=${encodeURIComponent(before)}",
+            "chatPageBounds(entries)",
+            "chatViewportAnchor(log)",
             'archiveParams.set("cursor", archiveCursor)',
             'archiveParams.set("before", beforeIso)',
             "data?.next_cursor",

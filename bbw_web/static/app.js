@@ -322,12 +322,15 @@ const S = {
   conversationAuthorityProvider: "",
   conversationReadReportTimers: new Map(),
   conversationReadReportVersions: new Map(),
+  pendingConversationReads: new Map(),
   sdkMessageReadReceiptTimers: new Map(),
   sdkMessageReadReceiptPending: new Set(),
   sdkMessageReadReceiptReported: new Set(),
   unreadTotal: 0,
   pendingChatScrollUnread: new Map(),
   incomingNoticePeer: "",
+  incomingNoticeMessageId: "",
+  incomingNoticePress: null,
   incomingNoticeTimer: null,
   incomingNotifiedAccount: "",
   incomingNotifiedWatermarks: new Map(),
@@ -352,6 +355,9 @@ const S = {
   backgroundMessageKeepaliveTimer: null,
   jdLivePollPromise: null,
   jdLiveNextPollAt: 0,
+  jdLiveRetryAt: 0,
+  jdLiveDrainTimer: null,
+  jdLiveReplayThrough: 0,
   jdLiveConnected: false,
   jdLiveGap: false,
   jdLiveEpochRotated: false,
@@ -374,7 +380,11 @@ const S = {
   imMessageLoadedPeers: new Set(),
   imMessageUnavailablePeers: new Set(),
   imHistoryGapPeers: new Set(),
+  imHistoryRepairs: new Map(),
+  imPeerReceiptTimes: new Map(),
   imArchiveLoadedPeers: new Set(),
+  imArchiveLoadingPromises: new Map(),
+  imHistoryPages: new Map(),
   imMessageOlderLoadingPeers: new Set(),
   imMessageHistoryExhaustedPeers: new Set(),
   imMessageArchiveCursors: new Map(),
@@ -1176,18 +1186,20 @@ function chatStatusBannerState() {
   if (
     activePeer &&
     S.imHistoryGapPeers?.has?.(activePeer) &&
-    peerChatMessageEntries(activePeer).length > 0 &&
-    !S.imMessageLoadingPeers.has(activePeer)
+    S.imMessages.some((entry) => entry.peer === activePeer)
   ) {
+    const busy = S.imMessageLoadingPeers.has(activePeer);
     return {
-      text: "断线期间可能遗漏部分消息，可手动刷新补齐记录",
-      actionLabel: "刷新记录",
+      text: "部分消息尚未同步",
+      actionLabel: busy ? "同步中…" : "刷新记录",
+      busy,
       warn: true,
     };
   }
   const active = activeConversation();
   if (
-    S.imMessageLoadingPeers.has(String(S.activePeer || "")) &&
+    S.imMessageLoadingPeers.has(activePeer) &&
+    !S.imMessageLoadedPeers.has(activePeer) &&
     peerChatMessageEntries(S.activePeer).length > 0 &&
     conversationUnreadCount(active) > 0
   ) {
@@ -1206,7 +1218,7 @@ function chatStatusBannerHtml() {
     state ? "" : " hidden"
   }><span>${esc(state?.text || "")}</span>${
     state?.actionLabel
-      ? `<button type="button" data-action="reconnect-im">${esc(state.actionLabel)}</button>`
+      ? `<button type="button" data-action="reconnect-im"${state.busy ? " disabled" : ""}>${esc(state.actionLabel)}</button>`
       : `<button type="button" data-action="reconnect-im" hidden>重新同步</button>`
   }</div>`;
 }
@@ -1220,11 +1232,13 @@ function updateImConnectionStatus() {
   banner.hidden = !state;
   banner.classList.toggle("is-warn", Boolean(state?.warn));
   const label = banner.querySelector("span");
-  if (label) label.textContent = state?.text || "";
+  if (label && label.textContent !== (state?.text || "")) label.textContent = state?.text || "";
   const button = banner.querySelector("button");
   if (button) {
     button.hidden = !state?.actionLabel;
-    if (state?.actionLabel) button.textContent = state.actionLabel;
+    button.dataset.locked = String(Boolean(state?.busy));
+    if (button.dataset.pending !== "true") button.disabled = Boolean(state?.busy);
+    if (state?.actionLabel && button.textContent !== state.actionLabel) button.textContent = state.actionLabel;
   }
 }
 
@@ -1290,18 +1304,59 @@ function toast(message, type = "info", ms = 2600) {
   toast._timer = setTimeout(hideToast, ms);
 }
 
-function dismissIncomingMessageNotice({ peer = "" } = {}) {
+function releaseNoticePress(press, delay) {
+  clearTimeout(press.timer);
+  press.timer = setTimeout(() => {
+    if (S.incomingNoticePress !== press) return;
+    S.incomingNoticePress = null;
+    if (!isCurrentAuthenticatedSession(press.generation)) return;
+    // The browser may dispatch a touch click after pointerup. Never put a
+    // different sender under that finger. Recheck read state on release.
+    if (press.pending && canStartPrivateChat(press.pending.peer) && notifyIncomingMessage(press.pending)) return;
+    if (S.incomingNoticePeer) {
+      S.incomingNoticeTimer = setTimeout(() => dismissIncomingMessageNotice(), 3000);
+    }
+  }, delay);
+}
+
+function dismissIncomingMessageNotice({ peer = "", messageId = "" } = {}) {
   const target = String(peer || "").trim();
+  const press = S.incomingNoticePress;
+  if (target && press?.pending?.peer === target && (!messageId || press.pending.messageId === messageId)) {
+    press.pending = null;
+  }
   if (target && S.incomingNoticePeer && S.incomingNoticePeer !== target) return false;
+  if (messageId && S.incomingNoticeMessageId !== messageId) return false;
   clearTimeout(S.incomingNoticeTimer);
   S.incomingNoticeTimer = null;
   S.incomingNoticePeer = "";
+  S.incomingNoticeMessageId = "";
   const notice = $("message-notice");
   if (notice) {
     notice.classList.add("hide");
     notice.replaceChildren();
   }
   return true;
+}
+
+function cancelWithdrawnNotice(peer, messageId) {
+  if (!peer || !messageId) return;
+  dismissIncomingMessageNotice({ peer, messageId });
+  if (S.systemNotice?.peer === peer && S.systemNotice.messageId === messageId) clearSystemNotice();
+}
+
+function clearReadMessageAlerts(peer, sequence, timestamp) {
+  const queued = S.incomingNoticePress?.pending;
+  const pending = queued?.peer === peer ? queued : null;
+  if (S.incomingNoticePeer !== peer && S.systemNotice?.peer !== peer &&
+      !pending && !S.pendingChatScrollUnread?.has(peer)) return;
+  const active = S.activePeer === peer ? activeConversation() : null;
+  const latest = Math.max(S.incomingNotifiedSequences.get(peer) || 0, pending?.sequence || 0, conversationActivitySequence(active));
+  const latestAt = Math.max(S.incomingNotifiedWatermarks.get(peer) || 0, pending?.timestamp || 0, conversationTimestamp(active));
+  if (latest ? sequence < latest : !timestamp || timestamp < latestAt) return;
+  dismissIncomingMessageNotice({ peer });
+  if (S.systemNotice?.peer === peer) clearSystemNotice();
+  if (S.pendingChatScrollUnread.delete(peer) && S.activePeer === peer) syncChatJumpLatestUi();
 }
 
 function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0, sequence = 0, messageId = "" } = {}) {
@@ -1315,7 +1370,7 @@ function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0, s
       : Number(sequence || 0);
   const validSeq = Number.isFinite(rawSeq) && rawSeq > 0 ? rawSeq : 0;
   const cleanMsgId = String(messageId || "").trim();
-  if (isVisibleActiveConversation(target) ||
+  if (isVisibleActiveConversation(target, { forNotice: true }) ||
       (typeof document !== "undefined" && !document.hidden && S.route === "msg" &&
         S.activePeer === target && S.pendingChatScrollUnread?.has(target))) {
     if (typeof rememberIncomingMessageNotified === "function") {
@@ -1347,6 +1402,26 @@ function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0, s
       return false;
     }
   }
+  if (typeof document !== "undefined" && document.hidden && hasOtherVisiblePresenceTab()) {
+    // A summary can finish after its tab was hidden. The visible tab may
+    // already have accepted the summary before receiving the live row.
+    // Forward only its identity, never private text or a "notified" mark.
+    try {
+      ensureMessageSyncChannel()?.postMessage({
+        type: "incoming-hint", account: messageSyncAccountId(),
+        peer: target, sequence: validSeq, messageId: cleanMsgId,
+      });
+    } catch {
+      // The visible tab still has its own live cursor.
+    }
+    return false;
+  }
+  if (S.incomingNoticePress) {
+    S.incomingNoticePress.pending = {
+      peer: target, name, preview, timestamp: validTs, sequence: validSeq, messageId: cleanMsgId,
+    };
+    return false;
+  }
   if (typeof rememberIncomingMessageNotified === "function") {
     rememberIncomingMessageNotified(target, {
       timestamp: validTs || (validSeq > 0 ? 0 : Date.now()),
@@ -1371,9 +1446,10 @@ function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0, s
     "对方";
   const cleanPreview = localizedUiText(String(preview || "发来一条新消息").replace(/\s+/g, " ").trim()).slice(0, 64) || "发来一条新消息";
   S.incomingNoticePeer = target;
-  notice.innerHTML = `<div class="message-notice-copy"><strong>收到 ${esc(
-    cleanName
-  )} 的新消息</strong><span>${esc(
+  S.incomingNoticeMessageId = cleanMsgId;
+  notice.innerHTML = `<div class="message-notice-copy"><strong>${esc(
+    cleanName === "对方" ? "新消息" : cleanName
+  )}</strong><span>${esc(
     cleanPreview
   )}</span></div><div class="message-notice-actions"><button type="button" class="btn primary small" data-action="open-message-notice" data-uid="${esc(
     target
@@ -1385,7 +1461,7 @@ function notifyIncomingMessage({ peer, name = "", preview = "", timestamp = 0, s
   S.incomingNoticeTimer = setTimeout(() => {
     dismissIncomingMessageNotice({ peer: target });
   }, 5200);
-  if (typeof document !== "undefined" && document.hidden) void showSystemNotice(target);
+  if (typeof document !== "undefined" && document.hidden) void showSystemNotice(target, cleanMsgId);
   return true;
 }
 
@@ -1467,10 +1543,10 @@ function openSystemNotice(key) {
   void openPrivateConversation(notice.peer, { chatOrigin: "conversation" }).catch(reportAsyncError);
 }
 
-async function showSystemNotice(peer) {
+async function showSystemNotice(peer, messageId = "") {
   if (!systemNoticeEnabled()) return;
   clearSystemNotice();
-  const notice = { peer, generation: S.sessionGeneration, key: crypto.randomUUID?.() || String(Date.now()) };
+  const notice = { peer, messageId, generation: S.sessionGeneration, key: crypto.randomUUID?.() || String(Date.now()) };
   S.systemNotice = notice;
   try {
     // Do not put account ids, peer ids or message text on the lock screen.
@@ -4055,10 +4131,12 @@ function persistReadConversationPeers() {
     const seqMap = S.readConversationSequences;
     const peers = new Set([...(seqMap?.keys?.() || []), ...S.readConversationPeers.keys()]);
     const rows = [...peers].slice(-CONVERSATION_READ_LIMIT).map((peer) => {
-      const ts = Number(S.readConversationPeers.get(peer) || 0);
-      const seq = Number(seqMap?.get?.(peer) || 0);
+      // Saving another conversation must not commit an optimistic read.
+      const pending = S.pendingConversationReads?.get(peer);
+      const ts = Number((pending ? pending.confirmedAt : S.readConversationPeers.get(peer)) || 0);
+      const seq = Number((pending ? pending.confirmedSequence : seqMap?.get?.(peer)) || 0);
       return seq > 0 ? [peer, ts, seq] : [peer, ts];
-    });
+    }).filter((row) => row[1] > 0 || row[2] > 0);
     localStorage.setItem(key, JSON.stringify(rows));
   } catch {
     // Private browsing can disable localStorage; the in-memory watermark still works.
@@ -4070,6 +4148,7 @@ function syncReadConversationAccount() {
   if (account === S.readConversationAccount) return;
   S.readConversationPeers.clear();
   S.readConversationSequences?.clear?.();
+  S.pendingConversationReads?.clear();
   S.readConversationAccount = account;
   const key = readConversationStorageKey(account);
   if (!key) return;
@@ -4330,8 +4409,8 @@ function advanceConversationReadWatermark(
     persist,
     broadcast: false,
   });
-  if (typeof dismissIncomingMessageNotice === "function") {
-    dismissIncomingMessageNotice({ peer: target });
+  if (typeof clearReadMessageAlerts === "function") {
+    clearReadMessageAlerts(target, seq, ts);
   }
   if (readChanged && broadcast) broadcastConversationRead(target, ts, seq);
   return readChanged;
@@ -4366,6 +4445,21 @@ function ensureMessageSyncChannel() {
       applySocialNotice(payload.kind, payload.notice, "channel");
       return;
     }
+    if (payload.type === "incoming-hint") {
+      if (document.hidden) return;
+      const peer = String(payload.peer || "").trim();
+      const row = S.conversations.find((item) => conversationPeer(item) === peer);
+      if (!row || !conversationUnreadCount(row) || row.preview_revoked ||
+          !canStartPrivateChat(peer) || String(row.from_user_id || "") !== peer) return;
+      const sequence = conversationActivitySequence(row);
+      const messageId = String(row.message_id || row.msg_uid || row.msg_key || "");
+      if (sequence ? sequence !== payload.sequence : !messageId || messageId !== payload.messageId) return;
+      notifyIncomingMessage({
+        peer, sequence, messageId, timestamp: conversationTimestamp(row),
+        name: conversationDisplayName(applyCachedConversationProfile(row)), preview: conversationPreview(row),
+      });
+      return;
+    }
     if (payload.type === "read-watermark") {
       const peer = String(payload.peer || "").trim();
       if (!peer) return;
@@ -4377,19 +4471,37 @@ function ensureMessageSyncChannel() {
       const currentSeq = conversationActivitySequence(current);
       const latest = Math.max(currentSeq, Number(S.incomingNotifiedSequences.get(peer) || 0));
       const latestAt = Math.max(conversationTimestamp(current), Number(S.incomingNotifiedWatermarks.get(peer) || 0));
-      if (seen < latest || (!currentSeq && (!timestamp || timestamp < latestAt))) return;
-      if (S.systemNotice?.peer === peer) clearSystemNotice();
-      if (S.conversationReadReportVersions.has(peer)) {
-        clearTimeout(S.conversationReadReportTimers.get(peer));
-        S.conversationReadReportTimers.delete(peer);
-        S.conversationReadReportVersions.set(peer, S.conversationReadReportVersions.get(peer) + 1);
+      if (seen < latest || (!currentSeq && (!timestamp || timestamp < latestAt))) {
+        // If we still have every delivery since the acknowledged position,
+        // subtract only that prefix. An older/ambiguous read must never
+        // erase a newer badge, notice or in-flight receipt.
+        const pending = current?._pendingUnread;
+        if (!seen || !Array.isArray(pending?.entries) || currentSeq <= seen || currentSeq !== latest ||
+            seen < pending.sequence || (!pending.sequence && pending.entries.length < conversationUnreadCount(current)) ||
+            !pending.entries.every((entry) => entry.sequence > 0)) return;
+        const entries = pending.entries.filter((entry) => entry.sequence > seen);
+        if (!entries.length || !entries.some((entry) => entry.sequence === currentSeq) ||
+            entries.length >= conversationUnreadCount(current)) return;
+        current._pendingUnread = { sequence: seen, timestamp, entries };
+        current.unread_count = current.unread = entries.length;
+        current.unread_observed_at = Date.now();
+        if (S.pendingChatScrollUnread.get(peer) > entries.length) {
+          S.pendingChatScrollUnread.set(peer, entries.length);
+          if (S.activePeer === peer) syncChatJumpLatestUi();
+        }
+        recalculateUnreadTotal();
+        refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+        return;
       }
+      if (S.systemNotice?.peer === peer) clearSystemNotice();
+      const confirmedPending = finishPendingConversationRead(peer);
       advanceConversationReadWatermark(peer, {
         timestamp,
         sequence: seen,
         persist: true,
         broadcast: false,
       });
+      if (confirmedPending) persistReadConversationPeers();
       let cleared = false;
       S.conversations = S.conversations.map((item) => {
         if (conversationPeer(item) !== peer || conversationUnreadCount(item) <= 0) return item;
@@ -4549,19 +4661,56 @@ function applyConversationSummaries(
   const prepared = (Array.isArray(items) ? items : [])
     .map((item) => normalizeConversationSummary(item, { authority, observedAt }))
     .filter(conversationInSelectedRange);
+  let confirmedPending = false;
   for (const item of prepared) {
-    const pending = S.imPendingRevocations?.get(conversationPeer(item));
-    if (item.preview_message_id && !item.preview_revoked &&
-        pending?.some((row) => row.id === item.preview_message_id || row.msgKey === item.preview_message_id)) {
+    const peer = conversationPeer(item);
+    const read = S.pendingConversationReads.get(peer);
+    if (authority === "live" && isJdConversationAuthority(item) && !item._liveActivity &&
+        item.unread_authoritative && !conversationUnreadCount(item)) {
+      const sequence = conversationActivitySequence(item);
+      clearReadMessageAlerts(peer, sequence, conversationTimestamp(item));
+      if (read?.sequence > 0 && sequence >= read.sequence) {
+        // A newer provider confirmation wins over a lost HTTP response.
+        finishPendingConversationRead(peer);
+        confirmedPending = true;
+      }
+    }
+    const pending = S.imPendingRevocations?.get(peer);
+    const previewId = item.preview_message_id || item.message_id;
+    if (previewId && !item.preview_revoked &&
+        pending?.some((row) => row.id === previewId || row.msgKey === previewId)) {
       item.last_message = item.content = "消息已撤回";
       item.preview_revoked = true;
     }
+    if (item.preview_revoked) {
+      cancelWithdrawnNotice(peer, previewId);
+    }
   }
   S.conversations = mergeConversationSources(prepared, S.conversations);
+  if (confirmedPending) persistReadConversationPeers();
   const nextActive = activePeer
     ? S.conversations.find((item) => conversationPeer(item) === activePeer)
     : null;
   const nextRevision = conversationMessageRevision(nextActive);
+  if (authority === "live" && nextActive && conversationUnreadCount(nextActive) > conversationUnreadCount(previousActive) &&
+      peerHistoryCoversSummary(activePeer, nextActive)) {
+    // A late counter may catch up after the matching row was already
+    // displayed. No scroll event or further history response is guaranteed.
+    acknowledgeVisibleChat();
+  }
+  if (authority === "live" && previousActive && nextActive && !nextActive.preview_revoked &&
+      conversationUnreadCount(nextActive) > 0 && nextActive.from_user_id === activePeer &&
+      compareConversationActivityRevision(nextActive, previousActive) > 0) {
+    // A summary can beat the actual delivery. While reading older history
+    // keep a single inline jump indicator, not an overlay on top of the chat.
+    const log = $("im-log");
+    if (log && !chatLogShouldFollowBottom(log)) {
+      const unread = conversationUnreadCount(nextActive);
+      const added = Math.max(1, unread - conversationUnreadCount(previousActive));
+      S.pendingChatScrollUnread.set(activePeer, Math.min(unread, (S.pendingChatScrollUnread.get(activePeer) || 0) + added));
+      syncChatJumpLatestUi(log);
+    }
+  }
   recalculateUnreadTotal();
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   void hydrateConversationProfiles();
@@ -4586,7 +4735,9 @@ function applyConversationSummaries(
         account: messageSyncAccountId(),
         showAll: S.showAllConversations,
         updatedAt: Date.now(),
-        items: S.conversations.slice(0, 200),
+        // Never export a tab's optimistic read or private live buffer as
+        // server truth. Confirmed reads have a separate watermark event.
+        items: prepared.slice(0, 200),
       });
     } catch {
       // This tab still has the authoritative result.
@@ -4884,7 +5035,7 @@ function refreshConversationSummary({ force = false } = {}) {
             : 0;
           const itemMsgId = String(item?.message_id || item?.msg_uid || item?.msg_key || "").trim();
           const fromSelf = Boolean(meUid && String(item?.from_user_id || "").trim() === meUid);
-          if (fromSelf) {
+          if (fromSelf || item.preview_revoked) {
             if (typeof rememberIncomingMessageNotified === "function") {
               rememberIncomingMessageNotified(peer, {
                 timestamp: ts,
@@ -4909,9 +5060,13 @@ function refreshConversationSummary({ force = false } = {}) {
           );
           const newerBySeq = seq > 0 && seq > prevSeqWatermark;
           const staleBySeq = seq > 0 && prevSeqWatermark > 0 && seq <= prevSeqWatermark;
+          // Another device may have read the preceding message. A newer
+          // confirmed incoming revision can leave the total unchanged.
+          const newIncoming = newerBySeq && unread > 0 && item.from_user_id === peer &&
+            isJdConversationAuthority(item) && conversationUnreadAuthoritative(item);
           if (
             !peer ||
-            unread <= prevUnread ||
+            (unread <= prevUnread && !newIncoming) ||
             staleBySeq ||
             (itemMsgId && S.incomingNotifiedMessageIds?.has?.(itemMsgId)) ||
             isVisibleActiveConversation(peer) ||
@@ -4971,6 +5126,10 @@ function refreshConversationSummary({ force = false } = {}) {
 }
 
 function resetJdLiveMessages() {
+  if (S.jdLiveDrainTimer) clearTimeout(S.jdLiveDrainTimer);
+  S.jdLiveDrainTimer = null;
+  S.jdLiveReplayThrough = 0;
+  S.jdLiveRetryAt = 0;
   S.jdLiveGeneration += 1;
   S.jdLiveCursor = "";
   S.jdLiveControlCursor = "";
@@ -4981,6 +5140,7 @@ function resetJdLiveMessages() {
   S.jdLiveEpochRotated = false;
   S.jdLivePolicyRefreshAt = 0;
   S.imHistoryGapPeers?.clear?.();
+  S.imHistoryRepairs?.clear?.();
 }
 
 function mergeJdLiveBatch(peer, entries) {
@@ -4989,41 +5149,37 @@ function mergeJdLiveBatch(peer, entries) {
   const previousEntries = [];
   const changed = mergePeerMessages(peer, entries, (entry, merged, previous) => {
     if (!previous) inserted.add(entry);
+    if (merged.revoked) entry.revoked = true;
     updated.push(merged);
     previousEntries.push(previous);
   });
   const log = changed && S.route === "msg" && peer === S.activePeer ? $("im-log") : null;
-  if (log) {
-    const following = chatLogShouldFollowBottom(log);
-    refreshChatMessageEntries(updated, { previousEntries });
-    if (!following) {
-      const incoming = [...inserted].filter((entry) => entry.type !== "mine").length;
-      if (incoming) {
-        S.pendingChatScrollUnread.set(peer, (S.pendingChatScrollUnread.get(peer) || 0) + incoming);
-        syncChatJumpLatestUi(log);
-      }
-    }
-  }
+  if (log) refreshChatMessageEntries(updated, { previousEntries });
   return inserted;
 }
 
 function applyJdLiveMessages(rows) {
   const me = String(S.user?.uid || S.user?.id || "");
   const hadLiveCursor = Boolean(S.jdLiveCursor);
-  const suppressReplayBanner = !hadLiveCursor || S.jdLiveEpochRotated === true;
+  const coldStart = !hadLiveCursor || S.jdLiveEpochRotated === true;
   const changedPeers = new Set();
-  const activeReadPeers = new Set();
+  const activeReadPeers = new Map();
   const batches = new Map();
   const events = [];
   let latestIncomingNotice = null;
+  let notifiedChanged = false;
+  let readChanged = false;
   (Array.isArray(rows) ? rows : []).slice(0, 50).forEach((message) => {
     const sender = String(message?.from || "");
     const recipient = String(message?.to || "");
     if (!me || (sender !== me && recipient !== me) || sender === recipient) return;
     const peer = sender === me ? recipient : sender;
     if (!canStartPrivateChat(peer)) return;
-    const entry = timMessageEntry(message, peer, me);
-    const active = isVisibleActiveConversation(peer);
+    let entry = timMessageEntry(message, peer, me);
+    if (S.imPendingRevocations?.get(peer)?.length) {
+      [entry] = mergePendingMessageRevocations(peer, [entry], { keepMissing: true });
+    }
+    const active = isVisibleActiveConversation(peer) && !S.imHistoryGapPeers?.has(peer);
     const preEntryTimestamp = Number(entry.timestamp || 0);
     const preEntrySequence =
       typeof conversationSequenceValue === "function"
@@ -5066,6 +5222,8 @@ function applyJdLiveMessages(rows) {
   events.forEach(({ peer, message, entry, active, batch }) => {
     const conversation = batch.conversation;
     const duplicate = !batch.inserted.has(entry);
+    const withdrawn = entry.revoked === true || message._liveWithdrawn === true;
+    const suppressReplayBanner = coldStart || message._liveReplay === true;
     if (conversation) {
       // Neither opening an empty row (Date.now()) nor displaying an archive
       // is evidence that a provider delivery has already been counted.
@@ -5119,25 +5277,29 @@ function applyJdLiveMessages(rows) {
       const beyondCounter = entrySequence && countedThrough
         ? entrySequence > countedThrough
         : entryTimestamp > readThrough;
-      if (entry.type === "mine" || alreadyReadUpstream) {
-        if (typeof rememberIncomingMessageNotified === "function") {
-          rememberIncomingMessageNotified(peer, {
-            timestamp: entryTimestamp,
-            sequence: entrySequence,
-            messageId: entryMessageId,
-            persist: true,
-            broadcast: false,
-          });
-        }
+      const rememberQuietly = () => {
+        if (typeof rememberIncomingMessageNotified !== "function") return;
+        const changed = rememberIncomingMessageNotified(peer, {
+          timestamp: entryTimestamp, sequence: entrySequence, messageId: entryMessageId,
+          persist: false, broadcast: false,
+        });
+        if (changed) notifiedChanged = true;
+      };
+      if (entry.type === "mine" || alreadyReadUpstream || withdrawn) {
+        rememberQuietly();
         if (alreadyReadUpstream && !duplicate && priorUnread === 0 && typeof advanceConversationReadWatermark === "function") {
-          advanceConversationReadWatermark(peer, {
+          if (advanceConversationReadWatermark(peer, {
             timestamp: entryTimestamp,
             sequence: entrySequence,
-            persist: true,
+            persist: false,
             broadcast: false,
-          });
+          })) readChanged = true;
         }
-      } else if (!duplicate) {
+      } else if (!duplicate || ((advances || fillsMissingCounter) && beyondCounter)) {
+        // A fast archive page may already contain this row without ever
+        // having counted the incoming delivery. Identity and unread
+        // authority are separate; do not insert another bubble.
+        changedPeers.add(peer);
         // A delayed replay may trail the unread summary even in a focused
         // chat. Never acknowledge the newer, as yet unseen sequence.
         const coversSummary = priorSequence > 0
@@ -5150,16 +5312,9 @@ function applyJdLiveMessages(rows) {
           conversation.unread = 0;
           conversation.unread_observed_at = Date.now();
           conversation.unread_authoritative = true;
-          activeReadPeers.add(peer);
-          if (typeof rememberIncomingMessageNotified === "function") {
-            rememberIncomingMessageNotified(peer, {
-              timestamp: entryTimestamp,
-              sequence: entrySequence,
-              messageId: entryMessageId,
-              persist: true,
-              broadcast: false,
-            });
-          }
+          const additional = (advances || fillsMissingCounter) && beyondCounter ? 1 : 0;
+          activeReadPeers.set(peer, (activeReadPeers.get(peer) ?? priorUnread) + additional);
+          rememberQuietly();
         } else if ((advances || fillsMissingCounter) && beyondCounter) {
           if (typeof forgetConversationReadThrough === "function") {
             forgetConversationReadThrough(peer);
@@ -5191,6 +5346,7 @@ function applyJdLiveMessages(rows) {
           conversation.unread_observed_at = Date.now();
           conversation.unread_authoritative = true;
           if (!suppressReplayBanner) {
+            batch.newUnread = (batch.newUnread || 0) + 1;
             latestIncomingNotice = {
               peer,
               name: String(conversation.nickname || ""),
@@ -5199,14 +5355,8 @@ function applyJdLiveMessages(rows) {
               sequence: entrySequence,
               messageId: entryMessageId,
             };
-          } else if (typeof rememberIncomingMessageNotified === "function") {
-            rememberIncomingMessageNotified(peer, {
-              timestamp: entryTimestamp,
-              sequence: entrySequence,
-              messageId: entryMessageId,
-              persist: true,
-              broadcast: false,
-            });
+          } else {
+            rememberQuietly();
           }
         }
       }
@@ -5217,14 +5367,25 @@ function applyJdLiveMessages(rows) {
   });
   batches.forEach((batch, peer) => {
     if (batch.conversation) updateConversationPreviewFromMessages(peer);
+    if (batch.newUnread && S.pendingChatScrollUnread && peer === S.activePeer && S.route === "msg") {
+      const log = $("im-log");
+      if (log && !chatLogShouldFollowBottom(log)) {
+        S.pendingChatScrollUnread.set(peer, (S.pendingChatScrollUnread.get(peer) || 0) + batch.newUnread);
+        syncChatJumpLatestUi(log);
+      }
+    }
     if (changedPeers.has(peer)) {
       invalidateChatAssistSuggestion(peer);
       scheduleChatAssistRefresh(peer, 800);
     }
   });
-  activeReadPeers.forEach((peer) => {
+  // localStorage is synchronous; replaying a page must not serialize the
+  // account's complete notification history fifty times.
+  if (notifiedChanged && typeof persistIncomingNotifiedState === "function") persistIncomingNotifiedState();
+  if (readChanged && typeof persistReadConversationPeers === "function") persistReadConversationPeers();
+  activeReadPeers.forEach((count, peer) => {
     if (typeof markConversationRead === "function") {
-      markConversationRead(peer);
+      markConversationRead(peer, count);
     } else {
       const current = S.conversations.find((item) => String(item?.peer_id || item?.conversation_user || "") === peer);
       rememberConversationReadThrough(peer, Math.max(conversationTimestamp(current), latestLoadedPeerMessageTimestamp(peer)));
@@ -5259,17 +5420,30 @@ function applyJdLiveControls(data) {
     );
     if (peerSet.size) {
       const observedAt = Date.now();
+      for (const peer of peerSet) {
+        const receipt = Number(data?.read_receipt_times?.[peer] || 0);
+        if (receipt > 0 && Number.isFinite(receipt) && receipt <= observedAt + 300000) {
+          S.imPeerReceiptTimes.set(peer, Math.max(receipt, S.imPeerReceiptTimes.get(peer) || 0));
+        } else if (data?.read_receipt_times?.[peer] != null) {
+          peerSet.delete(peer);
+        }
+      }
       const changedEntries = [];
       S.imMessages = S.imMessages.map((entry) => {
         if (entry?.type !== "mine" || !peerSet.has(String(entry?.peer || ""))) return entry;
-        if (entry.peerRead === true) return entry;
+        if (entry.peerRead === true || entry.revoked || chatMessageAwaitingDelivery(entry)) return entry;
+        // A delayed receipt is evidence only up to the provider's event
+        // time, never for a message sent afterwards or still in the outbox.
+        const receiptAt = S.imPeerReceiptTimes.get(entry.peer) || 0;
+        const sentAt = messageTimestampMs(entry);
+        if (receiptAt && (!sentAt || sentAt > receiptAt)) return entry;
         const next = {
           ...entry,
           peerRead: true,
           readState: "read",
-          readAt: Number(entry.readAt || 0) || observedAt,
+          readAt: Number(entry.readAt || 0) || receiptAt || observedAt,
         };
-        changedEntries.push(next);
+        if (entry.peer === S.activePeer) changedEntries.push(next);
         return next;
       });
       if (changedEntries.length) {
@@ -5281,13 +5455,30 @@ function applyJdLiveControls(data) {
   }
   if (revokedRows.length && Array.isArray(S.imMessages)) {
     let previewChanged = false;
+    let unreadChanged = false;
     revokedRows.slice(0, 50).forEach((row) => {
       const peer = String(row?.peer || "").trim();
       const targetId = String(row?.message_id || row?.id || "").trim();
       if (!peer || !targetId) return;
+      cancelWithdrawnNotice(peer, targetId);
       const summary = S.conversations?.find((item) => item.peer_id === peer);
+      // Only undo an increment we actually own. A provider snapshot can
+      // count recalls differently and must not be decremented a second time.
+      const pending = summary?._pendingUnread?.entries;
+      const position = pending?.findIndex((entry) => entry.id === targetId) ?? -1;
+      if (position >= 0 && conversationUnreadCount(summary) > 0) {
+        const scrolled = S.pendingChatScrollUnread.get(peer) || 0;
+        if (position >= pending.length - scrolled) {
+          if (scrolled > 1) S.pendingChatScrollUnread.set(peer, scrolled - 1);
+          else S.pendingChatScrollUnread.delete(peer);
+          if (S.activePeer === peer) syncChatJumpLatestUi();
+        }
+        pending.splice(position, 1);
+        summary.unread_count = summary.unread = conversationUnreadCount(summary) - 1;
+        unreadChanged = true;
+      }
       if (summary && !summary.preview_revoked &&
-          (summary.preview_message_id ?? summary.message_id) === targetId) {
+          (summary.preview_message_id || summary.message_id) === targetId) {
         summary.last_message = summary.content = "消息已撤回";
         summary.preview_revoked = true;
         previewChanged = true;
@@ -5301,10 +5492,11 @@ function applyJdLiveControls(data) {
         if (!existing.revoked && typeof markLocalMessageRevoked === "function") {
           markLocalMessageRevoked(existing);
         }
-      } else if (!S.imMessageLoadedPeers?.has?.(peer) && typeof queuePendingMessageRevocation === "function") {
+      } else if (typeof queuePendingMessageRevocation === "function") {
         queuePendingMessageRevocation({
           id: targetId,
           msgKey: targetId,
+          awaitingOriginal: true,
           peer,
           type: String(row?.from || "") === String(S.user?.uid || S.user?.id || "") ? "mine" : "other",
           kind: "text",
@@ -5320,14 +5512,18 @@ function applyJdLiveControls(data) {
         });
       }
     });
-    if (previewChanged) refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+    if (unreadChanged) recalculateUnreadTotal();
+    if (previewChanged || unreadChanged) refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   }
 }
 
-function pollJdLiveMessages({ force = false, allowHidden = false } = {}) {
+function pollJdLiveMessages({ force = false, allowHidden = false, drain = 3 } = {}) {
   if (!S.authenticated || !S.messagePolicyReady || (document.hidden && !allowHidden)) return Promise.resolve(false);
   if (S.jdLivePollPromise) return S.jdLivePollPromise;
+  if (Date.now() < S.jdLiveRetryAt) return Promise.resolve(false);
   if (!force && Date.now() < S.jdLiveNextPollAt) return Promise.resolve(false);
+  if (S.jdLiveDrainTimer) clearTimeout(S.jdLiveDrainTimer);
+  S.jdLiveDrainTimer = null;
   const session = S.sessionGeneration;
   const policy = S.messagePolicyGeneration;
   const generation = S.jdLiveGeneration;
@@ -5348,7 +5544,9 @@ function pollJdLiveMessages({ force = false, allowHidden = false } = {}) {
       if (!current()) return false;
       if (!ok || data?.ok !== true) {
         S.jdLiveConnected = false;
-        S.jdLiveNextPollAt = Date.now() + Math.max(15000, Number(retryAfterMs || 0), Number(data?.retry_after || 0) * 1000);
+        const retry = Math.max(0, Number(retryAfterMs) || 0, (Number(data?.retry_after) || 0) * 1000);
+        S.jdLiveRetryAt = Date.now() + retry;
+        S.jdLiveNextPollAt = Date.now() + Math.max(15000, retry);
         updateImConnectionStatus();
         return false;
       }
@@ -5360,107 +5558,97 @@ function pollJdLiveMessages({ force = false, allowHidden = false } = {}) {
         }
       }
       const previousCursor = String(S.jdLiveCursor || "");
-      const previousEpoch = previousCursor.split(":", 1)[0];
-      const incomingCursor = String(data.cursor || S.jdLiveCursor || "");
-      const incomingEpoch = incomingCursor.split(":", 1)[0];
-      const wasConnected = S.jdLiveConnected === true;
-      S.jdLiveEpochRotated = Boolean(
-        previousCursor && previousEpoch && incomingEpoch && previousEpoch !== incomingEpoch
-      );
+      const previousControl = String(S.jdLiveControlCursor || "");
+      const nextCursor = String(data.cursor || previousCursor);
+      const nextControl = String(data.control_cursor || previousControl);
+      const nextConnected = data.connected === true;
+      const rotated = Boolean(previousCursor && nextCursor && previousCursor.split(":")[0] !== nextCursor.split(":")[0]);
+      // _interrupted is sticky for the receiver's lifetime. A cursor gap,
+      // however, can recur in the very same epoch after a buffer overflow.
+      const interrupted = Boolean(previousCursor) && (rotated || data.cursor_gap === true ||
+        (data.gap === true && (!S.jdLiveGap || (!S.jdLiveConnected && nextConnected))));
+      const active = S.route === "msg" ? S.activePeer : "";
+      if (interrupted) {
+        // Fence acknowledgements *before* merging. Otherwise seeing only
+        // the tail of a lost batch can mark all intervening messages read.
+        const peers = new Set(S.imMessageLoadedPeers);
+        if (active) peers.add(active);
+        for (const peer of peers) {
+          S.imHistoryGapPeers.add(peer);
+          S.imHistoryRepairs.set(peer, { sequence: 0 });
+        }
+      }
+      const cold = !previousCursor || rotated;
+      const replayThrough = cold ? Number(data.tail) || Infinity : S.jdLiveReplayThrough;
+      const revoked = Array.isArray(data.revoked_messages) ? data.revoked_messages.slice(0, 50) : [];
+      const rows = Array.isArray(data.items) ? data.items.slice(0, 50) : [];
+      const batch = rows.map((row, index) => {
+        const pos = Number(data.live_positions?.[index] || 0);
+        const replay = replayThrough > 0 && (!pos || pos <= replayThrough);
+        const withdrawn = revoked.some((ctrl) =>
+          (ctrl?.peer === row?.from || ctrl?.peer === row?.to) &&
+          ctrl?.message_id && (ctrl.message_id === row?.id || ctrl.message_id === row?.message_id));
+        return replay || withdrawn ? { ...row, _liveReplay: replay, _liveWithdrawn: withdrawn } : row;
+      });
+      S.jdLiveEpochRotated = rotated;
       try {
-        applyJdLiveMessages(data.items);
+        applyJdLiveMessages(batch);
       } finally {
         S.jdLiveEpochRotated = false;
       }
-      if (typeof applyJdLiveControls === "function") {
-        applyJdLiveControls(data);
-      } else if (data && (Array.isArray(data.read_receipt_peers) || Array.isArray(data.revoked_messages))) {
-        const rcptPeers = Array.isArray(data.read_receipt_peers) ? data.read_receipt_peers : [];
-        if (rcptPeers.length && Array.isArray(S.imMessages)) {
-          const peerSet = new Set(rcptPeers.map((p) => String(p || "").trim()).filter(Boolean));
-          const nowTs = Date.now();
-          S.imMessages = S.imMessages.map((entry) =>
-            entry?.type === "mine" && peerSet.has(String(entry?.peer || "")) && entry.peerRead !== true
-              ? { ...entry, peerRead: true, readState: "read", readAt: Number(entry.readAt || 0) || nowTs }
-              : entry
-          );
-        }
-        const revRows = Array.isArray(data.revoked_messages) ? data.revoked_messages : [];
-        if (revRows.length && Array.isArray(S.imMessages)) {
-          revRows.slice(0, 50).forEach((row) => {
-            const peer = String(row?.peer || "").trim();
-            const targetId = String(row?.message_id || row?.id || "").trim();
-            if (!peer || !targetId) return;
-            const idx = S.imMessages.findIndex(
-              (entry) =>
-                String(entry?.peer || "") === peer &&
-                (String(entry?.id || "") === targetId || String(entry?.msgKey || "") === targetId)
-            );
-            if (idx >= 0 && !S.imMessages[idx].revoked) {
-              if (typeof markLocalMessageRevoked === "function") {
-                markLocalMessageRevoked(S.imMessages[idx]);
-              } else {
-                const prev = S.imMessages[idx];
-                S.imMessages[idx] = {
-                  ...prev,
-                  recalledText: prev.recalledText || (prev.kind === "text" ? String(prev.text || "") : ""),
-                  text: "",
-                  media: {},
-                  revoked: true,
-                  preview: "[消息已撤回]",
-                };
-              }
-            }
-          });
-        }
-      }
-      // Commit the browser cursor only after merging the whole response.
-      const nextCursor = String(data.cursor || S.jdLiveCursor);
-      const nextEpoch = nextCursor.split(":", 1)[0];
-      const nextConnected = data.connected === true;
+      applyJdLiveControls(data);
+      // Commit both cursors only after applying messages and controls.
       S.jdLiveCursor = nextCursor;
-      if (data.control_cursor) {
-        S.jdLiveControlCursor = String(data.control_cursor);
-      }
+      S.jdLiveControlCursor = nextControl;
       S.jdLiveConnected = nextConnected;
       S.jdLiveGap = data.gap === true;
-      // Server JdRealtimeReceiver._interrupted stays true across the lifetime of
-      // a receiver after any idle timeout. Only trigger automatic HTTP history
-      // reconciliation on an actual reconnect or receiver-epoch rotation.
-      const freshLiveInterruption =
-        Boolean(previousCursor) &&
-        data.gap === true &&
-        ((!wasConnected && nextConnected) ||
-          (Boolean(previousEpoch) && Boolean(nextEpoch) && previousEpoch !== nextEpoch));
-      if (freshLiveInterruption) {
+      S.jdLiveReplayThrough = (data.message_has_more ?? data.has_more) ? replayThrough : 0;
+      if (interrupted) {
+        for (const [peer, repair] of S.imHistoryRepairs) {
+          repair.sequence = latestLoadedPeerMessageSequence(peer);
+        }
         S.messageLastPeerSyncAt = 0;
-        if (S.route === "msg" && S.activePeer && typeof loadConversationMessages === "function") {
-          void loadConversationMessages(S.activePeer, { force: true, automatic: true });
-        }
-      }
-      if (
-        data.refresh_conversations === true &&
-        Date.now() - Number(S.jdLivePolicyRefreshAt || 0) >= 8000
-      ) {
-        S.jdLivePolicyRefreshAt = Date.now();
         S.messageLastSummarySyncAt = 0;
-        if (typeof refreshConversationSummary === "function") {
-          void Promise.resolve(refreshConversationSummary({ force: true })).then(() => {
-            if (typeof refreshMessagePolicy === "function") void refreshMessagePolicy();
-          });
-        } else if (typeof refreshMessagePolicy === "function") {
-          void refreshMessagePolicy();
+        if (active && !document.hidden) {
+          if (S.imMessageLoadingPeers.has(active)) S.imMessagePendingForcePeers.add(active);
+          else void loadConversationMessages(active, { force: true, automatic: true });
         }
       }
-      // The foreground clock ticks every 3s. Don't wait an extra tick just
-      // because this response spent a second in transit.
-      S.jdLiveNextPollAt = Date.now() + (data.has_more ? 1000 : S.route === "msg" && nextConnected ? 1500 : 5000);
+      const hint = data.refresh_conversations === true;
+      if ((hint || (interrupted && !document.hidden)) && Date.now() - Number(S.jdLivePolicyRefreshAt || 0) >= 8000) {
+        S.jdLivePolicyRefreshAt = Date.now();
+        S.messageLastSummarySyncAt = Date.now();
+        // An already running list request predates the hint. Reconcile once
+        // after it completes, then update permissions for verified new peers.
+        const refresh = async () => {
+          if (S.conversationRefreshPromise) await S.conversationRefreshPromise;
+          if (!current()) return;
+          await refreshConversationSummary({ force: true });
+          if (hint && current()) await refreshMessagePolicy();
+        };
+        void refresh().catch(() => {});
+      }
+      // Drain only while foregrounded and advancing. Limit each burst to
+      // four pages so a busy account cannot monopolise the live rate bucket.
+      const more = data.has_more === true && (nextCursor !== previousCursor || nextControl !== previousControl);
+      if (more && !document.hidden && drain > 0) {
+        S.jdLiveNextPollAt = Date.now() + 120;
+        const timer = setTimeout(() => {
+          if (S.jdLiveDrainTimer !== timer) return;
+          S.jdLiveDrainTimer = null;
+          if (current() && !document.hidden) void pollJdLiveMessages({ drain: drain - 1 });
+        }, 150);
+        S.jdLiveDrainTimer = timer;
+      } else {
+        S.jdLiveNextPollAt = Date.now() + (more ? 1000 : S.route === "msg" && nextConnected ? 1500 : 5000);
+      }
       updateImConnectionStatus();
       return true;
     })
     .catch((error) => {
       if (!current()) return false;
       S.jdLiveConnected = false;
+      S.jdLiveRetryAt = Date.now() + Math.max(0, Number(error?.retryAfterMs) || 0);
       S.jdLiveNextPollAt = Date.now() + Math.max(15000, Number(error?.retryAfterMs || 0));
       updateImConnectionStatus();
       return false;
@@ -5507,6 +5695,8 @@ function startBackgroundMessageKeepaliveTimer() {
 function stopMessageSyncTimer() {
   clearInterval(S.messageSyncTimer);
   S.messageSyncTimer = null;
+  if (S.jdLiveDrainTimer) clearTimeout(S.jdLiveDrainTimer);
+  S.jdLiveDrainTimer = null;
   stopBackgroundMessageKeepaliveTimer();
 }
 
@@ -12435,6 +12625,17 @@ function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.
     tim_mirror_status: String(message?.tim_mirror_status || message?.timMirrorStatus || ""),
   };
   hydrateVoiceTranscript(entry, message, payload);
+  // Controls and HTTP history are independent streams. A history row may
+  // arrive after its receipt even when the conversation was not open yet.
+  const receiptAt = outgoing ? S.imPeerReceiptTimes?.get(target) : 0;
+  if (receiptAt && !entry.revoked && entry.delivery === "sent" && isJdSequenceAuthoritativeMessage(entry)) {
+    const sentAt = messageTimestampMs(entry);
+    if (sentAt > 0 && sentAt <= receiptAt) {
+      entry.peerRead = true;
+      entry.readState = "read";
+      entry.readAt = Number(entry.readAt || 0) || receiptAt;
+    }
+  }
   entry.preview = String(message?.preview || messagePreview(entry));
   return entry;
 }
@@ -12755,6 +12956,11 @@ function chatHistoryStatusHtml(hiddenCount = hiddenChatMessageCount()) {
   }
   if (S.imMessageHistoryExhaustedPeers.has(peer)) {
     return '<div class="chat-history-status">没有更早的消息</div>';
+  }
+  const pages = S.imHistoryPages.get(peer);
+  if (pages?.manual) {
+    const label = pages.failed ? "重试加载更早消息" : "加载更早消息";
+    return `<div class="chat-history-status"><button type="button" class="btn small soft" data-action="load-older-messages">${label}</button></div>`;
   }
   return "";
 }
@@ -13281,7 +13487,7 @@ function syncChatJumpLatestUi(log = $("im-log")) {
   button.hidden = false;
   button.classList.toggle("has-unread", unread > 0);
   button.textContent =
-    unread > 0 ? `有 ${unread > 99 ? "99+" : unread} 条新消息 · 查看最新` : "回到底部";
+    unread > 0 ? `查看 ${unread > 99 ? "99+" : unread} 条新消息` : "回到底部";
 }
 
 function scrollChatLogToBottom(log = $("im-log")) {
@@ -13441,9 +13647,14 @@ function evictChatMessages(removed) {
   S.imMessages = S.imMessages.filter((entry) => !removed.has(entry));
   const evictedPeers = new Set([...removed].map((entry) => entry.peer).filter(Boolean));
   evictedPeers.forEach((peer) => {
+    S.imHistoryPages.delete(peer);
     S.imMessageArchiveCursors.delete(peer);
     S.imMessageHistoryExhaustedPeers.delete(peer);
     if (peer === S.activePeer && S.imMessages.some((entry) => entry.peer === peer)) return;
+    S.imHistoryRepairs.delete(peer);
+    S.imHistoryGapPeers.delete(peer);
+    S.imHistoryRetryAt.delete(peer);
+    S.imArchiveLoadingPromises.delete(peer);
     S.imMessageLoadedPeers.delete(peer);
     S.imMessageRenderLimits.delete(peer);
     S.imArchiveLoadedPeers.delete(peer);
@@ -13459,13 +13670,46 @@ function evictChatMessages(removed) {
   });
 }
 
+// Snapshot the row the reader is actually looking at, immediately before
+// changing the DOM. New arrivals, a keyboard resize or a scroll can all have
+// happened since the request started. A height delta alone also counts rows
+// appended below the viewport, and a delayed second write can undo a gesture.
+function chatViewportAnchor(log) {
+  const top = log.getBoundingClientRect().top;
+  const rows = log.getElementsByClassName("chat-message-row");
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (rows[mid].getBoundingClientRect().bottom <= top) low = mid + 1;
+    else high = mid;
+  }
+  const row = rows[low];
+  const aliases = chatMessageRowAliases(row);
+  const offset = row ? row.getBoundingClientRect().top - top : 0;
+  const previousTop = log.scrollTop;
+  const previousHeight = log.scrollHeight;
+  return () => {
+    if (!log.isConnected) return;
+    const index = CHAT_LOG_MESSAGE_NODES.get(log);
+    const current = row?.isConnected ? row : aliases.map((key) => index?.get(key)).find((node) => node?.isConnected);
+    const nextTop = current
+      ? log.scrollTop + current.getBoundingClientRect().top - log.getBoundingClientRect().top - offset
+      : previousTop + log.scrollHeight - previousHeight;
+    log.scrollTop = Math.max(0, nextTop);
+    CHAT_LOG_LAST_SCROLL_TOP.set(log, log.scrollTop);
+  };
+}
+
 function refreshChatLog({ forceBottom = false, suppressBottom = false } = {}) {
   const log = $("im-log");
   if (!log) return;
   if (suppressBottom) cancelChatLogAutoScroll(log);
-  const shouldStickToBottom = forceBottom || chatLogShouldFollowBottom(log);
+  const shouldStickToBottom = !suppressBottom && (forceBottom || chatLogShouldFollowBottom(log));
+  const restore = shouldStickToBottom ? null : chatViewportAnchor(log);
   renderChatLog(log);
-  if (!suppressBottom && shouldStickToBottom) scrollChatLogToBottom(log);
+  if (shouldStickToBottom) scrollChatLogToBottom(log);
+  else restore();
 }
 
 function refreshChatMessageEntries(
@@ -13480,6 +13724,7 @@ function refreshChatMessageEntries(
     .filter(({ entry }) => entry && String(entry.peer || "") === activePeer);
   if (!activeEntries.length) return false;
   const shouldStickToBottom = forceBottom || chatLogShouldFollowBottom(log);
+  const restore = shouldStickToBottom ? null : chatViewportAnchor(log);
   const incrementallyRendered =
     activeEntries.length <= incrementalLimit &&
     activeEntries.every(({ entry, previousEntry }) =>
@@ -13487,6 +13732,7 @@ function refreshChatMessageEntries(
     );
   if (!incrementallyRendered) renderChatLog(log);
   if (shouldStickToBottom) scrollChatLogToBottom(log);
+  else restore();
   return true;
 }
 
@@ -13875,6 +14121,53 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
   return !peerMessageRevisionEquals(previousRevision, peerMessageRevision(target));
 }
 
+function chatHistoryPages(peer) {
+  if (!S.imHistoryPages.has(peer)) S.imHistoryPages.set(peer, {});
+  return S.imHistoryPages.get(peer);
+}
+
+function chatPageBounds(entries) {
+  let timestamp = 0;
+  let sequence = 0;
+  let newestSequence = 0;
+  let newestAt = 0;
+  for (const entry of entries) {
+    const time = messageTimestampMs(entry);
+    const seq = conversationSequenceValue(entry.sequence);
+    if (time > 0 && (!timestamp || time < timestamp)) timestamp = time;
+    if (seq > 0 && (!sequence || seq < sequence)) sequence = seq;
+    newestSequence = Math.max(newestSequence, seq);
+    newestAt = Math.max(newestAt, time);
+  }
+  return { timestamp, sequence, newestAt, newestSequence };
+}
+
+function seedChatHistoryPage(peer, pages, source, entries, data) {
+  if (S.imHistoryPages.get(peer) !== pages) return;
+  const archive = source === "archive";
+  const cursor = archive ? String(data?.next_cursor || "").trim() : "";
+  const more = Boolean(cursor || data?.has_more === true || entries.length >= 200);
+  const bounds = chatPageBounds(entries);
+  const useSequence = !archive && bounds.sequence && S.conversationAuthorityProvider === "jd-chat";
+  const newest = useSequence ? bounds.newestSequence : bounds.newestAt;
+  const oldest = useSequence ? bounds.sequence : bounds.timestamp;
+  const latestKey = archive ? "archiveNewest" : "providerNewest";
+  const previous = pages[latestKey] || 0;
+  pages[latestKey] = Math.max(previous, newest);
+  // A full fresh page that no longer overlaps the last snapshot (e.g.
+  // after a long disconnect) must reopen the interval between the two.
+  // Ordinary overlapping refreshes never rewind a reader's progress.
+  if (pages[source] && !(more && previous && oldest > previous)) return;
+  if (!archive && !entries.length) return;
+  pages[source] = bounds;
+  S.imMessageHistoryExhaustedPeers.delete(peer);
+  if (archive) {
+    if (cursor) S.imMessageArchiveCursors.set(peer, cursor);
+    else S.imMessageArchiveCursors.delete(peer);
+  }
+  if (more && entries.length < 10) pages.manual = true;
+}
+
 function peerHistoryCoversSummary(peer, item) {
   if (!item || !S.imMessageLoadedPeers.has(peer) || S.imHistoryGapPeers.has(peer)) return false;
   const seq = conversationActivitySequence(item);
@@ -13893,9 +14186,11 @@ async function loadConversationMessages(peer, { force = false, automatic = false
   }
   if (automatic && Date.now() < Number(S.imHistoryRetryAt.get(target) || 0)) return false;
   const targetConversation = S.conversations.find((item) => conversationPeer(item) === target);
-  if (!force && S.imMessageLoadedPeers.has(target) && conversationUnreadCount(targetConversation) <= 0) return true;
+  if (!force && S.imMessageLoadedPeers.has(target) && !S.imHistoryGapPeers.has(target) &&
+      conversationUnreadCount(targetConversation) <= 0) return true;
   const sessionGeneration = S.sessionGeneration;
   const wasLoaded = S.imMessageLoadedPeers.has(target);
+  const requestedRepair = S.imHistoryRepairs.get(target);
   const shouldLoadArchive = force || !S.imArchiveLoadedPeers.has(target);
   const archiveLoadedAtMap = S.imArchiveLoadedAt || (S.imArchiveLoadedAt = new Map());
   const archiveFresh =
@@ -13911,7 +14206,8 @@ async function loadConversationMessages(peer, { force = false, automatic = false
   const me = String(S.user?.uid || S.user?.id || "");
   const runPromise = (async () => {
     let historyAccepted = false;
-    let earlyHistory = null;
+    let compatibilityOnly = false;
+    const pages = chatHistoryPages(target);
     const tasks = [
       api(`/api/im/messages?peer=${encodeURIComponent(target)}`, { timeout: 8000 }).then((result) => {
         const { data } = requireApiSuccess(result, "服务器聊天记录暂时不可用");
@@ -13919,54 +14215,37 @@ async function loadConversationMessages(peer, { force = false, automatic = false
         const entries = itemsOf(data).map((item) =>
           timMessageEntry({ ...item, source: item?.source || "http" }, target, me)
         );
-        if (
-          shouldLoadArchive &&
-          !archiveFresh &&
-          sessionGeneration === S.sessionGeneration &&
-          !(S.imPendingRevocations?.get?.(target)?.length)
-        ) {
-          const earlyChanged = mergePeerMessages(target, entries);
-          earlyHistory = entries;
-          S.imMessageLoadedPeers.add(target);
-          S.imMessageUnavailablePeers.delete(target);
-          if (S.activePeer === target && (earlyChanged || !wasLoaded)) {
-            refreshChatLog();
-            acknowledgeVisibleChat();
-          }
+        compatibilityOnly = S.conversationAuthorityProvider === "jd-chat" && data.source === "tim_rest";
+        if (sessionGeneration === S.sessionGeneration && !compatibilityOnly) {
+          seedChatHistoryPage(target, pages, "provider", entries, data);
         }
         return entries;
       }),
     ];
-    if (shouldLoadArchive) {
-      if (!archiveFresh) {
-        tasks.push(
-          api(`/api/archive/messages?peer=${encodeURIComponent(target)}&limit=200`, { timeout: 6000 }).then(
-            ({ data, ok }) => {
-              if (!ok || data?.ok === false) throw new Error("归档聊天记录暂时不可用");
-              S.imArchiveLoadedPeers.add(target);
-              archiveLoadedAtMap.set(target, Date.now());
-              if (!S.imMessageArchiveCursors.has(target)) {
-                const nextCursor = String(data?.next_cursor || "").trim();
-                if (nextCursor) S.imMessageArchiveCursors.set(target, nextCursor);
-              }
-              const archivedEntries = itemsOf(data).map((item) =>
-                timMessageEntry({ ...item, source: "archive" }, target, me)
-              );
-              if (
-                !S.imMessageLoadedPeers.has(target) &&
-                sessionGeneration === S.sessionGeneration &&
-                !(S.imPendingRevocations?.get?.(target)?.length)
-              ) {
-                const earlyArchiveChanged = mergePeerMessages(target, archivedEntries);
-                if (S.activePeer === target && (earlyArchiveChanged || !wasLoaded)) {
-                  refreshChatLog();
-                }
-              }
-              return archivedEntries;
-            }
-          )
-        );
-      }
+    // The archive can paint first, but it is not a lock on the next live
+    // request. Reuse an outstanding lookup and never rewind its older cursor.
+    let archiveTask = S.imArchiveLoadingPromises.get(target);
+    if (shouldLoadArchive && !archiveFresh && !archiveTask) {
+      archiveTask = api(`/api/archive/messages?peer=${encodeURIComponent(target)}&limit=200`, { timeout: 6000 })
+        .then((result) => {
+          if (sessionGeneration !== S.sessionGeneration ||
+              S.imArchiveLoadingPromises.get(target) !== archiveTask) return false;
+          const { data } = requireApiSuccess(result, "归档聊天记录暂时不可用");
+          const entries = itemsOf(data).map((item) =>
+            timMessageEntry({ ...item, source: "archive" }, target, me)
+          );
+          S.imArchiveLoadedPeers.add(target);
+          archiveLoadedAtMap.set(target, Date.now());
+          seedChatHistoryPage(target, pages, "archive", entries, data);
+          if (entries.length && mergePeerMessages(target, mergePendingMessageRevocations(target, entries, { keepMissing: true })) &&
+              S.activePeer === target) refreshChatLog();
+          return true;
+        })
+        .catch(() => false)
+        .finally(() => {
+          if (S.imArchiveLoadingPromises.get(target) === archiveTask) S.imArchiveLoadingPromises.delete(target);
+        });
+      S.imArchiveLoadingPromises.set(target, archiveTask);
     }
     let sdkTaskIndex = -1;
     if (
@@ -13991,15 +14270,28 @@ async function loadConversationMessages(peer, { force = false, automatic = false
     try {
       const results = await Promise.allSettled(tasks);
       if (sessionGeneration !== S.sessionGeneration) return false;
-      const liveLoaded = results[0]?.status === "fulfilled" ||
+      const liveLoaded = (results[0]?.status === "fulfilled" && !compatibilityOnly) ||
         (sdkTaskIndex >= 0 && results[sdkTaskIndex]?.status === "fulfilled");
       const fulfilled = results
         .filter((result) => result.status === "fulfilled")
         .map((result) => result.value);
+      if (archiveTask && !fulfilled.some((entries) => entries.length)) {
+        await archiveTask;
+        if (sessionGeneration !== S.sessionGeneration) return false;
+      }
       if (liveLoaded) {
         S.imHistoryRetryAt?.delete(target);
         S.imMessageUnavailablePeers.delete(target);
-        S.imHistoryGapPeers?.delete?.(target);
+        // Neither an older in-flight request nor the locally buffered tail
+        // proves that the provider has filled a lost interval.
+        const repair = S.imHistoryRepairs.get(target);
+        const coversGap = repair && requestedRepair === repair && results[0].status === "fulfilled" &&
+          (!repair.sequence || results[0].value.some((entry) =>
+            isJdSequenceAuthoritativeMessage(entry) && conversationSequenceValue(entry.sequence) >= repair.sequence));
+        if (!repair || coversGap) {
+          S.imHistoryRepairs.delete(target);
+          S.imHistoryGapPeers.delete(target);
+        }
       } else {
         const retryAfter = Number(results[0]?.reason?.retryAfterMs || 0);
         S.imHistoryRetryAt?.set(target, Date.now() + Math.max(12000, retryAfter));
@@ -14011,9 +14303,7 @@ async function loadConversationMessages(peer, { force = false, automatic = false
         target,
         fulfilled.flat()
       );
-      const unchanged = earlyHistory && earlyHistory.length === incoming.length &&
-        incoming.every((entry, index) => entry === earlyHistory[index]);
-      const changed = !unchanged && mergePeerMessages(target, incoming);
+      const changed = incoming.length > 0 && mergePeerMessages(target, incoming);
       const archiveCandidates = new Map();
       // Keep SDK-only messages and fall back for HTTP if the queue was
       // unavailable or the older server did not acknowledge ownership.
@@ -14033,10 +14323,11 @@ async function loadConversationMessages(peer, { force = false, automatic = false
       );
       if (liveLoaded) {
         S.imMessageLoadedPeers.add(target);
-        // A 200 can still be an older replica snapshot than the unread card.
-        // Do not treat that as a successful reconciliation or wait 90s.
+        // A 200 may be older than the card, even for sent or already-read
+        // messages. Never wait the full healthy interval on a stale replica.
         const summary = S.conversations.find((item) => conversationPeer(item) === target);
-        if (conversationUnreadCount(summary) > 0 && isJdConversationRevisionItem(summary) &&
+        if ((S.conversationAuthorityProvider === "jd-chat" || conversationUnreadCount(summary) > 0) &&
+            isJdConversationRevisionItem(summary) &&
             conversationActivitySequence(summary) > latestLoadedPeerMessageSequence(target)) {
           S.imHistoryGapPeers.add(target);
           if (!latestLoadedPeerMessageTimestamp(target)) S.imMessageUnavailablePeers.add(target);
@@ -14085,10 +14376,6 @@ async function loadConversationMessages(peer, { force = false, automatic = false
               broadcast: false,
             });
           }
-        } else if (!liveLoaded && !wasLoaded) {
-          toast(S.jdLiveConnected
-            ? "历史消息暂不可用，实时新消息仍可接收"
-            : "最新消息暂不可用，当前仅显示已归档记录", "error", 4000);
         }
       }
       return liveLoaded;
@@ -14150,30 +14437,29 @@ function revealOlderRenderedMessages(
   if (!target || !log || String(S.activePeer || "") !== target) return false;
   const hiddenCount = hiddenChatMessageCount(target);
   if (!hiddenCount) return false;
-  const previousHeight = log.scrollHeight;
-  const previousTop = log.scrollTop;
+  const restore = chatViewportAnchor(log);
   expandChatMessageRenderLimit(target, Math.min(hiddenCount, count));
   renderChatLog(log);
-  const restorePosition = () => {
-    if (!log.isConnected || String(S.activePeer || "") !== target) return;
-    log.scrollTop = Math.max(
-      0,
-      previousTop + log.scrollHeight - previousHeight
-    );
-  };
-  restorePosition();
-  requestAnimationFrame(restorePosition);
+  restore();
   return true;
+}
+
+function syncChatHistoryStatus(log) {
+  const restore = log.scrollTop > 0 ? chatViewportAnchor(log) : null;
+  log.querySelector(".chat-history-status")?.remove();
+  log.insertAdjacentHTML("afterbegin", chatHistoryStatusHtml());
+  restore?.();
 }
 
 async function loadOlderConversationMessages(peer, log = $("im-log")) {
   const target = String(peer || "").trim();
+  const providerReady = S.imMessageLoadedPeers.has(target);
   if (
     !target ||
     !log ||
     String(S.activePeer || "") !== target ||
-    !S.imMessageLoadedPeers.has(target) ||
-    S.imMessageLoadingPeers.has(target) ||
+    (!providerReady && !S.imArchiveLoadedPeers.has(target)) ||
+    (providerReady && S.imMessageLoadingPeers.has(target)) ||
     S.imMessageOlderLoadingPeers.has(target)
   ) {
     return false;
@@ -14184,119 +14470,107 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
   const oldestTimestamp = oldestPeerMessageTimestamp(target);
   if (!oldestTimestamp) return false;
 
-  const previousHeight = log.scrollHeight;
-  const previousTop = log.scrollTop;
   const me = String(S.user?.uid || S.user?.id || "");
   const generation = S.sessionGeneration;
-  const beforeSeconds = Math.max(1, Math.floor(oldestTimestamp / 1000));
-  const oldestSequence = typeof oldestPeerMessageSequence === "function" ? oldestPeerMessageSequence(target) : 0;
-  const beforeSeqQuery = oldestSequence > 0 ? `&before_seq=${encodeURIComponent(oldestSequence)}` : "";
-  const beforeIso = new Date(oldestTimestamp).toISOString();
-  const previousKeys = new Set(
-    S.imMessages
-      .filter((entry) => String(entry.peer || "") === target)
-      .map((entry) => messageIdentityKey(entry))
-  );
-  S.imMessageOlderLoadingPeers.add(target);
-  log.querySelector(".chat-history-status")?.remove();
-  log.insertAdjacentHTML("afterbegin", chatHistoryStatusHtml());
-
+  const pages = chatHistoryPages(target);
   const pageSize = 200;
-  const tasks = [
-    api(
-      `/api/im/messages?peer=${encodeURIComponent(target)}&before=${encodeURIComponent(beforeSeconds)}${beforeSeqQuery}`,
+  // Archive and provider pages may overlap only partially. Pin each boundary
+  // before starting I/O so a failed source retries the very same page.
+  if (!providerReady && pages.archive?.done) return false;
+  if (providerReady && !pages.provider) {
+    pages.provider = { timestamp: oldestTimestamp, sequence: oldestPeerMessageSequence(target) };
+  }
+  S.imMessageOlderLoadingPeers.add(target);
+  syncChatHistoryStatus(log);
+
+  const tasks = [];
+  if (providerReady && !pages.provider.done) {
+    const boundary = pages.provider;
+    const beforeMs = boundary.timestamp || oldestTimestamp;
+    const before = S.conversationAuthorityProvider === "jd-chat" ? beforeMs : Math.max(1, Math.floor(beforeMs / 1000));
+    const beforeSeqQuery = boundary.sequence > 0 ? `&before_seq=${encodeURIComponent(boundary.sequence)}` : "";
+    tasks.push(api(
+      `/api/im/messages?peer=${encodeURIComponent(target)}&before=${encodeURIComponent(before)}${beforeSeqQuery}`,
       { timeout: 8000 }
-    ).then(({ data, ok }) => {
-      if (!ok || data?.ok === false) throw new Error("服务器聊天记录暂时不可用");
-      const items = itemsOf(data);
-      return {
-        entries: items.map((item) =>
-          timMessageEntry({ ...item, source: item?.source || "http" }, target, me)
-        ),
-        hasMore: data?.has_more === true || items.length >= pageSize,
-      };
-    }),
-  ];
-  const archiveParams = new URLSearchParams({
-    peer: target,
-    limit: String(pageSize),
-  });
-  const archiveCursor = String(S.imMessageArchiveCursors.get(target) || "").trim();
-  if (archiveCursor) archiveParams.set("cursor", archiveCursor);
-  else archiveParams.set("before", beforeIso);
-  tasks.push(
-    api(
-      `/api/archive/messages?${archiveParams.toString()}`,
-      { timeout: 8000 }
-    ).then(({ data, ok }) => {
-      if (!ok || data?.ok === false) throw new Error("归档聊天记录暂时不可用");
-      const items = itemsOf(data);
+    ).then((result) => {
+      const { data } = requireApiSuccess(result, "服务器聊天记录暂时不可用");
+      if (S.conversationAuthorityProvider === "jd-chat" && data.source === "tim_rest") {
+        throw new Error("服务器聊天记录暂时不可用");
+      }
+      const entries = itemsOf(data).map((item) => timMessageEntry({ ...item, source: item?.source || "http" }, target, me));
+      const next = chatPageBounds(entries);
+      const progressed = boundary.sequence && next.sequence
+        ? next.sequence < boundary.sequence
+        : next.timestamp > 0 && next.timestamp < beforeMs;
+      const more = data?.has_more === true || entries.length >= pageSize;
+      return { source: "provider", boundary, entries, next: { ...next, done: !progressed || !more } };
+    }));
+  }
+  if (!pages.archive?.done) {
+    tasks.push((async () => {
+      const pending = S.imArchiveLoadingPromises.get(target);
+      if (pending) await pending;
+      if (!isCurrentAuthenticatedSession(generation) || S.imHistoryPages.get(target) !== pages) return null;
+      const archiveParams = new URLSearchParams({ peer: target, limit: String(pageSize) });
+      const boundary = pages.archive;
+      const archiveCursor = String(S.imMessageArchiveCursors.get(target) || "").trim();
+      const beforeMs = pages.archive?.timestamp || oldestTimestamp;
+      const beforeIso = new Date(beforeMs).toISOString();
+      if (archiveCursor) archiveParams.set("cursor", archiveCursor);
+      else if (pages.archive) archiveParams.set("before", beforeIso);
+      const { data } = requireApiSuccess(
+        await api(`/api/archive/messages?${archiveParams.toString()}`, { timeout: 8000 }),
+        "归档聊天记录暂时不可用"
+      );
+      const entries = itemsOf(data).map((item) => timMessageEntry({ ...item, source: "archive" }, target, me));
       const nextCursor = String(data?.next_cursor || "").trim();
-      if (nextCursor) S.imMessageArchiveCursors.set(target, nextCursor);
-      else S.imMessageArchiveCursors.delete(target);
-      return {
-        entries: items.map((item) => timMessageEntry({ ...item, source: "archive" }, target, me)),
-        hasMore:
-          data?.has_more === true ||
-          (typeof data?.has_more !== "boolean" && items.length >= pageSize),
-      };
-    })
-  );
+      const next = chatPageBounds(entries);
+      const progressed = nextCursor ? nextCursor !== archiveCursor : next.timestamp > 0 && next.timestamp < beforeMs;
+      const more = data?.has_more === true ||
+        (typeof data?.has_more !== "boolean" && (nextCursor || entries.length >= pageSize));
+      return { source: "archive", boundary, entries, nextCursor, next: { ...next, done: !progressed || !more } };
+    })());
+  }
 
   try {
     const results = await Promise.allSettled(tasks);
-    if (!isCurrentAuthenticatedSession(generation)) return false;
-    const fulfilled = results
-      .filter((result) => result.status === "fulfilled")
-      .map((result) => result.value);
-    if (!fulfilled.length) throw new Error("更早的聊天记录暂时无法加载");
-    const incoming = fulfilled.flatMap((result) => result.entries);
-    mergePeerMessages(target, incoming);
-    const newCount = S.imMessages.filter(
-      (entry) =>
-        String(entry.peer || "") === target &&
-        !previousKeys.has(messageIdentityKey(entry))
-    ).length;
-    const failedSourceCount = results.filter((result) => result.status === "rejected").length;
-    if (!newCount && failedSourceCount) {
-      throw new Error("部分聊天记录来源暂时不可用，请稍后重试");
+    if (!isCurrentAuthenticatedSession(generation) || S.imHistoryPages.get(target) !== pages) return false;
+    const incoming = [];
+    pages.failed = results.some((result) => result.status === "rejected");
+    for (const { value } of results) {
+      if (!value || value.boundary !== pages[value.source]) continue;
+      pages[value.source] = value.next;
+      if (value.source === "archive") {
+        if (value.nextCursor && !value.next.done) S.imMessageArchiveCursors.set(target, value.nextCursor);
+        else S.imMessageArchiveCursors.delete(target);
+      }
+      incoming.push(...value.entries);
     }
-    const allSourcesCompleted = results.every((result) => result.status === "fulfilled");
-    const mayHaveMore = fulfilled.some((result) => result.hasMore);
-    if (allSourcesCompleted && (!newCount || !mayHaveMore)) {
+    // Count only this merge, not messages delivered while the request was pending.
+    const peerCount = () => S.imMessages.reduce((count, entry) => count + (entry.peer === target ? 1 : 0), 0);
+    const previousCount = peerCount();
+    const changed = incoming.length && mergePeerMessages(
+      target, mergePendingMessageRevocations(target, incoming, { keepMissing: true })
+    );
+    const newCount = Math.max(0, peerCount() - previousCount);
+    // A page of duplicates is not the end if a cursor advanced. Offer a
+    // deliberate continuation instead of automatically looping on scroll.
+    pages.manual = pages.failed || (!newCount && (providerReady || !pages.archive?.done));
+    if (pages.provider?.done && pages.archive?.done && S.imHistoryPages.get(target) === pages) {
       S.imMessageHistoryExhaustedPeers.add(target);
-    } else {
-      S.imMessageHistoryExhaustedPeers.delete(target);
     }
-    if (String(S.activePeer || "") === target && log.isConnected) {
+    if (String(S.activePeer || "") === target && log.isConnected && changed) {
       expandChatMessageRenderLimit(target, newCount);
-      renderChatLog(log);
-      const restorePosition = () => {
-        if (!log.isConnected || String(S.activePeer || "") !== target) return;
-        if (chatLogShouldFollowBottom(log)) {
-          scrollChatLogToBottom(log);
-          return;
-        }
-        log.scrollTop = Math.max(0, previousTop + log.scrollHeight - previousHeight);
-      };
-      restorePosition();
-      requestAnimationFrame(restorePosition);
+      refreshChatLog();
     }
     return newCount > 0;
   } catch (error) {
-    if (isCurrentAuthenticatedSession(generation) && String(S.activePeer || "") === target) {
-      toast(error?.message || "更早的聊天记录暂时无法加载", "error", 3600);
-    }
+    pages.failed = pages.manual = true;
     return false;
   } finally {
     if (generation === S.sessionGeneration) S.imMessageOlderLoadingPeers.delete(target);
-    if (generation === S.sessionGeneration && String(S.activePeer || "") === target && log.isConnected) {
-      const status = log.querySelector(".chat-history-status.is-loading");
-      if (status) {
-        const nextStatus = chatHistoryStatusHtml();
-        if (nextStatus) status.outerHTML = nextStatus;
-        else status.remove();
-      }
+    if (generation === S.sessionGeneration && String(S.activePeer || "") === target && $("im-log")) {
+      syncChatHistoryStatus($("im-log"));
     }
   }
 }
@@ -15719,6 +15993,10 @@ function removeConversationListItems(peers) {
     S.imQuoteDrafts.delete(peer);
     S.imMessageOlderLoadingPeers.delete(peer);
     S.imMessageHistoryExhaustedPeers.delete(peer);
+    S.imHistoryPages.delete(peer);
+    S.imHistoryRepairs.delete(peer);
+    S.imHistoryGapPeers.delete(peer);
+    S.imArchiveLoadingPromises.delete(peer);
     S.imMessageArchiveCursors.delete(peer);
     S.imMessageRenderLimits.delete(peer);
     clearChatAssistRefreshTimer(peer);
@@ -16907,14 +17185,14 @@ async function reportConversationsRead(peers) {
   return true;
 }
 
-function isVisibleActiveConversation(peer) {
+function isVisibleActiveConversation(peer, { forNotice = false } = {}) {
   const target = String(peer || "").trim();
   const log = document.getElementById?.("im-log");
   return Boolean(
     target && S.route === "msg" && String(S.activePeer || "") === target &&
     !document.hidden && !S.messageSearchOpen && !document.querySelector?.("dialog[open]") &&
-    (!S.imMessageLoadingPeers?.has(target) || S.imMessageLoadedPeers?.has(target)) &&
-    !S.imHistoryGapPeers?.has(target) &&
+    (forNotice || ((!S.imMessageLoadingPeers?.has(target) || S.imMessageLoadedPeers?.has(target)) &&
+      !S.imHistoryGapPeers?.has(target))) &&
     log?.isConnected && log.clientHeight > 0 && chatLogShouldFollowBottom(log) &&
     (typeof document.hasFocus !== "function" || document.hasFocus())
   );
@@ -16929,6 +17207,14 @@ function acknowledgeVisibleChat() {
   }
 }
 
+function finishPendingConversationRead(peer) {
+  if (!S.pendingConversationReads.delete(peer)) return false;
+  clearTimeout(S.conversationReadReportTimers.get(peer));
+  S.conversationReadReportTimers.delete(peer);
+  S.conversationReadReportVersions.set(peer, (S.conversationReadReportVersions.get(peer) || 0) + 1);
+  return true;
+}
+
 function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
   const target = String(peer || "").trim();
   if (!target) return;
@@ -16941,13 +17227,36 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
   // during this debounce window after the reader left the conversation.
   const snapshot = conversationReadSnapshot(target);
   const seenAt = Number(S.readConversationPeers.get(target) || 0);
+  const pending = S.pendingConversationReads?.get(target);
+  const total = pending?.total || fallbackUnread;
+  const current = () => isCurrentAuthenticatedSession(generation) &&
+    S.conversationReadReportVersions.get(target) === version &&
+    (!pending || S.pendingConversationReads.get(target) === pending);
   const timer = setTimeout(async () => {
-    if (!isCurrentAuthenticatedSession(generation)) return;
+    if (!current()) return;
     S.conversationReadReportTimers.delete(target);
-    const reported = await reportConversationRead(snapshot).catch((error) => error?.status === 409 ? "stale" : false);
-    if (!isCurrentAuthenticatedSession(generation) || S.conversationReadReportVersions.get(target) !== version) return;
+    // Same-tab bursts must not contend with our own cross-tab lock. Wait
+    // for its owner, then only the newest debounced snapshot may proceed.
+    if (pending?.inFlight) {
+      await pending.inFlight;
+      if (!current()) return;
+    }
+    const task = reportConversationRead(snapshot).catch((error) => error?.status === 409 ? "stale" : false);
+    if (pending) pending.inFlight = task;
+    const reported = await task;
+    if (!isCurrentAuthenticatedSession(generation) ||
+        (pending && S.pendingConversationReads.get(target) !== pending)) return;
+    if (pending) pending.inFlight = null;
+    const latest = current();
+    if (!latest && (!pending || reported !== true)) return;
+    if (pending && latest) S.pendingConversationReads.delete(target);
     if (reported === true) {
       // Only a confirmed receipt may clear another tab's unread badge.
+      if (pending) {
+        pending.confirmedAt = seenAt;
+        pending.confirmedSequence = Number(snapshot.read_sequence || 0);
+        pending.reported = total;
+      }
       persistReadConversationPeers();
       persistIncomingNotifiedState();
       broadcastConversationRead(target, seenAt, Number(snapshot.read_sequence || 0));
@@ -16955,14 +17264,19 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
     }
     // Do not leave an optimistic zero badge in place after a failed or
     // non-durable report. A later explicit open can retry the read operation.
-    S.readConversationPeers.delete(target);
-    S.readConversationSequences?.delete?.(target);
+    if (pending?.confirmedAt) S.readConversationPeers.set(target, pending.confirmedAt);
+    else S.readConversationPeers.delete(target);
+    if (pending?.confirmedSequence) S.readConversationSequences.set(target, pending.confirmedSequence);
+    else S.readConversationSequences?.delete?.(target);
     if (typeof persistReadConversationPeers === "function") {
       persistReadConversationPeers();
     }
     S.conversations = S.conversations.map((item) => {
       if (conversationPeer(item) !== target) return item;
-      const unread = Math.max(conversationUnreadCount(item), fallbackUnread);
+      const later = item._pendingUnread?.entries?.filter((entry) =>
+        entry.sequence && snapshot.read_sequence ? entry.sequence > snapshot.read_sequence : entry.timestamp > seenAt
+      ).length || 0;
+      const unread = Math.max(conversationUnreadCount(item), total - (pending?.reported || 0) + later);
       return { ...item, unread_count: unread, unread, unread_observed_at: Date.now() };
     });
     recalculateUnreadTotal();
@@ -16980,12 +17294,12 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
   S.conversationReadReportTimers.set(target, timer);
 }
 
-function markConversationRead(peer) {
+function markConversationRead(peer, liveUnread = 0) {
   const target = String(peer || "").trim();
   if (!isVisibleActiveConversation(target)) return false;
   if (S.systemNotice?.peer === target) clearSystemNotice();
   const current = S.conversations.find((item) => conversationPeer(item) === target);
-  const fallbackUnread = Math.max(1, conversationUnreadCount(current));
+  const fallbackUnread = Math.max(1, liveUnread, conversationUnreadCount(current));
   const readWatermark =
     Math.max(
       conversationTimestamp(current),
@@ -17000,6 +17314,20 @@ function markConversationRead(peer) {
     conversationReceiptSequence(current),
     typeof latestLoadedPeerMessageSequence === "function" ? latestLoadedPeerMessageSequence(target) : 0
   );
+  let pending = S.pendingConversationReads.get(target);
+  if (!pending) {
+    pending = {
+      confirmedAt: Number(S.readConversationPeers.get(target) || 0),
+      confirmedSequence: Number(S.readConversationSequences.get(target) || 0),
+      total: fallbackUnread,
+      reported: 0,
+    };
+    S.pendingConversationReads.set(target, pending);
+  } else if (readSequence && pending.sequence ? readSequence > pending.sequence : readWatermark > pending.timestamp) {
+    pending.total = liveUnread ? pending.total + liveUnread : Math.max(pending.total + 1, pending.reported + fallbackUnread);
+  }
+  pending.sequence = readSequence;
+  pending.timestamp = readWatermark;
   if (typeof advanceConversationReadWatermark === "function") {
     advanceConversationReadWatermark(target, {
       timestamp: readWatermark,
@@ -17288,6 +17616,7 @@ function updateConversationPreviewFromMessages(peer) {
 
 function markLocalMessageRevoked(entry, serverEntry = null) {
   if (!entry) return null;
+  cancelWithdrawnNotice(entry.peer, entry.id);
   releaseMessageLocalMedia(entry);
   const next = {
     ...entry,
@@ -17310,7 +17639,7 @@ function markLocalMessageRevoked(entry, serverEntry = null) {
   const index = S.imMessages.indexOf(entry);
   if (index >= 0) S.imMessages[index] = next;
   updateConversationPreviewFromMessages(next.peer);
-  if (!refreshChatMessageEntry(next)) refreshChatLog();
+  if (next.peer === S.activePeer && !refreshChatMessageEntry(next)) refreshChatLog();
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   return next;
 }
@@ -25285,7 +25614,7 @@ function queuePendingMessageRevocation(revoked) {
   return true;
 }
 
-function mergePendingMessageRevocations(peer, incoming) {
+function mergePendingMessageRevocations(peer, incoming, { keepMissing = false } = {}) {
   const target = String(peer || "").trim();
   const pending = [...(S.imPendingRevocations.get(target) || [])];
   if (!pending.length) return Array.isArray(incoming) ? incoming : [];
@@ -25310,7 +25639,10 @@ function mergePendingMessageRevocations(peer, incoming) {
       S.imMessages[existingIndex] = mergeRevokedMessage(previous, revoked);
       return;
     }
-    merged.push(revoked);
+    // A sparse archive is only a preview. It cannot establish that an
+    // unmatched recall should become a standalone row in the chat.
+    if (keepMissing || revoked.awaitingOriginal) queuePendingMessageRevocation(revoked);
+    else merged.push(revoked);
   });
   return merged;
 }
@@ -25331,6 +25663,7 @@ function applyMessageRevokedEvent(event, me = String(S.user?.uid || S.user?.id |
     if (!message || typeof message !== "object") return;
     const peer = timMessagePeer(message, me);
     const revoked = timMessageEntry(message, peer, me);
+    cancelWithdrawnNotice(peer, revoked.id);
     revoked.recalledText = revoked.kind === "text" ? String(revoked.text || "") : "";
     revoked.revoked = true;
     revoked.text = "";
@@ -26162,6 +26495,9 @@ function resetMessageSession() {
   S.imArchiveLoadedAt?.clear?.();
   S.imMessageOlderLoadingPeers.clear();
   S.imMessageHistoryExhaustedPeers.clear();
+  S.imHistoryPages.clear();
+  S.imPeerReceiptTimes.clear();
+  S.imArchiveLoadingPromises.clear();
   S.imMessageArchiveCursors.clear();
   S.imMessageRenderLimits.clear();
   resetMessageSearchState();
@@ -26216,12 +26552,15 @@ function resetMessageSession() {
   S.conversationReadReportTimers.forEach((timer) => clearTimeout(timer));
   S.conversationReadReportTimers.clear();
   S.conversationReadReportVersions.clear();
+  S.pendingConversationReads.clear();
   S.sdkMessageReadReceiptTimers.forEach((timer) => clearTimeout(timer));
   S.sdkMessageReadReceiptTimers.clear();
   S.sdkMessageReadReceiptPending.clear();
   S.sdkMessageReadReceiptReported.clear();
   S.unreadTotal = 0;
   S.pendingChatScrollUnread.clear();
+  clearTimeout(S.incomingNoticePress?.timer);
+  S.incomingNoticePress = null;
   dismissIncomingMessageNotice();
   updateDocumentUnreadTitle();
   S.messageLastPolicySyncAt = 0;
@@ -27520,6 +27859,10 @@ async function handleAction(action, button, activation = null) {
     openMessageSearch("conversation");
     return;
   }
+  if (action === "load-older-messages") {
+    void loadOlderConversationMessages(S.activePeer);
+    return;
+  }
   if (action === "message-search-back") {
     messageSearchBack();
     return;
@@ -27755,6 +28098,7 @@ async function handleAction(action, button, activation = null) {
       }
       const itemTs = conversationTimestamp(item) || readObservedAt;
       const itemSeq = conversationReceiptSequence(item);
+      finishPendingConversationRead(peer);
       if (typeof advanceConversationReadWatermark === "function") {
         advanceConversationReadWatermark(peer, {
           timestamp: itemTs,
@@ -28965,7 +29309,7 @@ document.addEventListener(
       // The keyboard can clamp scrollTop without a user gesture.
       scheduleChatLogBottomMaintenance(log);
     }
-    if (currentTop <= 72) {
+    if (currentTop <= 72 && (!S.imHistoryPages.get(S.activePeer)?.manual || log.querySelector("[data-chat-window-hidden]"))) {
       void loadOlderConversationMessages(S.activePeer, log);
     }
     syncChatJumpLatestUi(log);
@@ -29114,13 +29458,20 @@ for (const eventName of ["pause", "ended", "timeupdate", "durationchange"]) {
 // collapse its keyboard just to open a menu or quote the selected message.
 document.addEventListener("mousedown", (event) => {
   if (event.button !== 0 || document.activeElement?.id !== "im-text" || !usesCoarsePointer()) return;
-  if (event.target.closest?.('.chat-message-actions.contextual, [data-action="cancel-chat-quote"]') ||
+  if (event.target.closest?.('.chat-message-actions.contextual, [data-action="cancel-chat-quote"], [data-action="dismiss-message-notice"]') ||
       chatMessageActionTarget(event.target)) {
     event.preventDefault();
   }
 });
 
 document.addEventListener("pointerdown", (event) => {
+  if (event.isPrimary !== false && event.button === 0 && event.target.closest?.("#message-notice button")) {
+    clearTimeout(S.incomingNoticeTimer);
+    const press = S.incomingNoticePress || { generation: S.sessionGeneration };
+    press.pointerId = event.pointerId;
+    S.incomingNoticePress = press;
+    releaseNoticePress(press, 4000);
+  }
   beginConversationSwipe(event);
   const card = event.target.closest?.('[data-action="select-conversation"]');
   if (card) conversationActivation.set(card, event.pointerType);
@@ -29178,11 +29529,13 @@ document.addEventListener("pointerup", (event) => {
     syncChatKeyboardTransition();
   }
   finishConversationSwipe(event);
+  if (S.incomingNoticePress && S.incomingNoticePress.pointerId === event.pointerId) releaseNoticePress(S.incomingNoticePress, 450);
   finishVoiceRecording(event);
   if (S.imFlashHold) closeFlashViewer();
 });
 document.addEventListener("pointercancel", (event) => {
   finishConversationSwipe(event, true);
+  if (S.incomingNoticePress && S.incomingNoticePress.pointerId === event.pointerId) releaseNoticePress(S.incomingNoticePress, 0);
   finishVoiceRecording(event, true);
   if (S.imFlashHold) closeFlashViewer();
 });

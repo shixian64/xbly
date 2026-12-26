@@ -49,15 +49,19 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
         with user.lock:
             batch = poll(cursor, limit=50)
             groups = defaultdict(list)
+            positions = {}
             allowed = {}
             refresh_conversations = False
-            for raw in batch.get('items', [])[:50]:
+            rows = batch.get('items', [])[:50]
+            last = str(batch.get('cursor') or '').partition(':')[2]
+            offset = max(0, int(last) - len(rows)) if last.isdecimal() else 0
+            for position, raw in enumerate(rows, start=offset + 1):
                 sender = str(raw.get('fromUserId') or '')
                 recipient = str(raw.get('toUserId') or '')
                 if account not in {sender, recipient} or sender == recipient:
                     continue
                 peer = recipient if sender == account else sender
-                if not peer or peer == legacy.SYSTEM_CUSTOMER_SERVICE_UID:
+                if not peer or peer == legacy.SYSTEM_CUSTOMER_SERVICE_UID or peer in blocked_peers:
                     continue
                 if peer not in allowed:
                     allowed[peer] = persistence.can_message_peer(identity, peer)
@@ -67,22 +71,42 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
                     # and grants the upstream conversation, but hinting the browser
                     # to refresh its conversation summary immediately eliminates the
                     # 25-60s polling delay without leaking sender identity or text.
-                    if sender == peer and peer not in blocked_peers:
+                    if sender == peer:
                         refresh_conversations = True
                     continue
                 groups[peer].append(raw)
-            envelopes = []
+                positions[peer, str(raw.get('messageId') or '')] = position
+
+            def position_of(item):
+                peer = item.get('to') if item.get('from') == account else item.get('from')
+                return positions.get((str(peer), str(item.get('id') or '')), 0)
+
             items = []
             for peer, rows in groups.items():
                 payload = legacy._jd_message_envelope({'ok': True, 'data': rows}, account, peer)
                 items.extend(payload['items'])
             if items:
+                if len(groups) > 1:
+                    # Normalizing by peer must not turn A1, B2, A3 into
+                    # A1, A3, B2 and pick B2 as the newest notification.
+                    items.sort(key=lambda item: (*legacy._jd_message_sort_key(item)[:3], position_of(item)))
                 envelopes = [{'path': '/api/im/messages', 'query': {}, 'response_data': {'ok': True, 'items': items}}]
                 # Synchronous DB commit, not an in-memory/best-effort queue.
                 # Replay is safe because archive ingestion is idempotent.
                 result = persistence.archive_jd_live_messages(identity, envelopes)
                 if result.get('ok') is not True:
                     raise RuntimeError('JD live archive did not commit')
+                # The read endpoint clears a whole conversation upstream.
+                # Its existing stale-snapshot guard must also know about
+                # deliveries newer than the last HTTP conversation list.
+                latest = getattr(user, 'jd_latest_peer_sequences', None)
+                if not isinstance(latest, dict):
+                    latest = user.jd_latest_peer_sequences = {}
+                for item in items:
+                    peer = str(item['peer_id'])
+                    seq = legacy._conversation_sequence_value(item.get('sequence'))
+                    if seq > legacy._conversation_sequence_value(latest.get(peer)):
+                        latest[peer] = seq
                 try:
                     live_peers = list(groups.keys())
                     merged_dismissed = {}
@@ -124,8 +148,10 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
                 except Exception:
                     LOGGER.warning('jd live dismiss filter skipped', exc_info=True)
             read_receipt_peers = []
+            read_receipt_times = {}
             revoked_messages = []
             next_control_cursor = ''
+            ctrl_batch = {}
             poll_controls = getattr(client, 'poll_live_controls', None)
             if callable(poll_controls):
                 ctrl_batch = poll_controls(control_cursor, limit=50)
@@ -144,9 +170,14 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
                     if not allowed[c_peer]:
                         continue
                     c_type = str(ctrl.get('type') or '').upper()
-                    if c_type == 'READ_RECEIPT' and c_sender == c_peer and c_peer not in seen_rcpt:
-                        seen_rcpt.add(c_peer)
-                        read_receipt_peers.append(c_peer)
+                    if c_type == 'READ_RECEIPT' and c_sender == c_peer:
+                        if c_peer not in seen_rcpt:
+                            seen_rcpt.add(c_peer)
+                            read_receipt_peers.append(c_peer)
+                        stamp = ctrl.get('timestamp')
+                        if type(stamp) in (int, float) and 0 < stamp < 10**14:
+                            stamp_ms = int(stamp * 1000 if stamp < 10**11 else stamp)
+                            read_receipt_times[c_peer] = max(stamp_ms, read_receipt_times.get(c_peer, 0))
                     elif c_type == 'RECALL_MESSAGE':
                         target_mid = str(ctrl.get('targetMessageId') or '').strip()
                         if target_mid:
@@ -159,14 +190,24 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
                 'ok': True, 'items': items, 'count': len(items), 'provider': 'jd-chat',
                 'cursor': str(batch.get('cursor') or ''),
                 'connected': batch.get('connected') is True,
-                'gap': batch.get('gap') is True, 'has_more': batch.get('has_more') is True,
+                'gap': batch.get('gap') is True,
+                'cursor_gap': batch.get('cursor_gap') is True or ctrl_batch.get('cursor_gap') is True,
+                'has_more': batch.get('has_more') is True or ctrl_batch.get('has_more') is True,
+                'message_has_more': batch.get('has_more') is True,
                 'refresh_conversations': bool(refresh_conversations or revoked_messages),
                 'history_complete': False,
             }
+            if isinstance(batch.get('tail'), int):
+                # Positions are receiver-local, not provider message IDs.
+                # Expose only positions of authorized, non-dismissed messages.
+                response_payload['tail'] = batch['tail']
+                response_payload['live_positions'] = [position_of(item) for item in items]
             if next_control_cursor:
                 response_payload['control_cursor'] = next_control_cursor
             if read_receipt_peers:
                 response_payload['read_receipt_peers'] = read_receipt_peers
+            if read_receipt_times:
+                response_payload['read_receipt_times'] = read_receipt_times
             if revoked_messages:
                 response_payload['revoked_messages'] = revoked_messages
             return 200, response_payload

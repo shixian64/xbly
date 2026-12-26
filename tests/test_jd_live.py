@@ -59,9 +59,61 @@ class ReceiverBufferTests(unittest.TestCase):
         for i in range(7):self.accept(mid=f'event-{i}')
         page = self.receiver.poll(limit=2)
         self.assertTrue(page['gap'])
+        self.assertTrue(page['cursor_gap'])
+        self.assertEqual(page['tail'], 7)
         self.assertTrue(page['has_more'])
         self.assertEqual([x['messageId'] for x in page['items']], ['event-4', 'event-5'])
         self.assertEqual(self.receiver.poll(page['cursor'])['items'][0]['messageId'], 'event-6')
+
+    def test_interruption_is_sticky_but_cursor_loss_is_not(self):
+        self.receiver._interrupted = True
+        self.receiver.MAX_EVENTS = 2
+        cursor = self.receiver.poll()['cursor']
+        for i in range(3):
+            self.accept(mid=str(i))
+        lost = self.receiver.poll(cursor)
+        self.assertTrue(lost['cursor_gap'])
+        steady = self.receiver.poll(lost['cursor'])
+        self.assertTrue(steady['gap'])
+        self.assertFalse(steady['cursor_gap'])
+
+    def test_control_overflow_and_paging_are_independent_of_message_cursor(self):
+        cursor = self.receiver.poll_controls()['cursor']
+        for i in range(130):
+            self.accept(mid=str(i), type='READ_RECEIPT')
+        for count in (50, 50, 28):
+            page = self.receiver.poll_controls(cursor)
+            self.assertEqual(len(page['items']), count)
+            self.assertEqual(page['cursor_gap'], cursor.endswith(':0'))
+            self.assertEqual(page['has_more'], count == 50)
+            cursor = page['cursor']
+        self.assertFalse(self.receiver.poll()['has_more'])
+
+    def test_recall_beyond_control_page_redacts_only_matching_pair_on_replay(self):
+        self.accept(mid='shared', sender=9, content='withdrawn', quote={'content': 'old'})
+        self.accept(mid='shared', sender=8, content='still visible')
+        for i in range(50):
+            self.accept(mid=str(i), type='READ_RECEIPT')
+        self.accept(type='RECALL_MESSAGE', targetMessageId='shared', sender=9)
+        self.assertTrue(self.receiver.poll_controls()['has_more'])
+        recalled, ordinary = self.receiver.poll()['items']
+        self.assertEqual(recalled['status'], 'RECALLED')
+        self.assertNotIn('content', recalled)
+        self.assertNotIn('quote', recalled)
+        self.assertEqual(ordinary['content'], 'still visible')
+
+    def test_replays_stay_redacted_when_receipts_evict_the_recall_control(self):
+        self.accept(mid='before', content='withdrawn before')
+        for mid in ('before', 'after'):
+            self.accept(type='RECALL_MESSAGE', targetMessageId=mid)
+        for i in range(130):
+            self.accept(mid=str(i), type='READ_RECEIPT')
+        self.accept(mid='after', content='withdrawn after')
+        self.assertTrue(self.receiver.poll_controls()['cursor_gap'])
+        for item in self.receiver.poll()['items']:
+            self.assertEqual(item.get('status'), 'RECALLED')
+            self.assertNotIn('content', item)
+        self.assertEqual(self.receiver._bytes, sum(event[2] for event in self.receiver._events))
 
     def test_byte_bound_and_returned_data_are_isolated(self):
         self.receiver.MAX_BUFFER_BYTES = 600
@@ -231,6 +283,52 @@ class LiveApiTests(unittest.TestCase):
         self.assertEqual(body['items'], [])
         self.assertFalse(body['refresh_conversations'])
         self.persistence.archive_jd_live_messages.assert_not_called()
+
+    def test_current_block_snapshot_wins_even_if_cached_grant_still_allows(self):
+        self.persistence.trusted_message_block_snapshot.return_value = {'blacklisted_by': [9]}
+        self.persistence.can_message_peer.return_value = True
+        status, body = self.call()
+        self.assertEqual(status, 200)
+        self.assertEqual(body['items'], [])
+        self.assertFalse(body['refresh_conversations'])
+        self.persistence.can_message_peer.assert_not_called()
+        self.persistence.archive_jd_live_messages.assert_not_called()
+
+    def test_interleaved_peers_keep_sequence_and_tail_after_filtering(self):
+        self.poll.return_value.update(
+            cursor='a'*32 + ':55', tail=57, has_more=True,
+            items=[event(mid='first', sequence=201), event(mid='hidden', sender=8, sequence=202),
+                   event(mid='middle', sender=7, sequence=203), event(mid='last', sequence=204)],
+        )
+        self.persistence.trusted_message_block_snapshot.return_value = {'blacklist': ['8']}
+        status, body = self.call()
+        self.assertEqual(status, 200)
+        self.assertEqual([m['id'] for m in body['items']], ['first', 'middle', 'last'])
+        self.assertEqual(body['live_positions'], [52, 54, 55])
+        self.assertEqual(body['tail'], 57)
+        self.assertTrue(body['message_has_more'])
+        self.assertEqual(self.user.jd_latest_peer_sequences, {'9': 204, '7': 203})
+        self.poll.return_value['items'] = [event(mid='old', sequence=1)]
+        self.call()
+        self.assertEqual(self.user.jd_latest_peer_sequences['9'], 204)
+
+    def test_control_continuation_and_latest_receipt_cutoff_use_authorized_rows_only(self):
+        self.poll.return_value['items'] = []
+        self.user.native.jd_chat.poll_live_controls = Mock(return_value={
+            'items': [event(type='READ_RECEIPT', timestamp=1792800001),
+                      event(type='READ_RECEIPT', timestamp=1792800000500),
+                      event(type='READ_RECEIPT', sender=7, timestamp=1792800099)],
+            'cursor': 'a'*32 + ':3', 'has_more': True, 'cursor_gap': True,
+        })
+        self.persistence.trusted_message_block_snapshot.return_value = {'blacklist': ['7']}
+        status, body = self.call()
+        self.assertEqual(status, 200)
+        self.assertTrue(body['has_more'])
+        self.assertTrue(body['cursor_gap'])
+        self.assertFalse(body['message_has_more'])
+        self.assertEqual(body['read_receipt_peers'], ['9'])
+        self.assertEqual(body['read_receipt_times'], {'9': 1792800001000})
+        self.assertNotIn('test-only text', json.dumps(body))
 
     def test_foreign_pair_is_rejected_even_if_an_injected_adapter_returns_it(self):
         self.poll.return_value['items'] = [event(sender=7, recipient=8)]

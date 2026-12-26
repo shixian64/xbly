@@ -6098,7 +6098,8 @@ if (merged.profile_resolved !== false) throw new Error("partial merged profile m
         )
         self.assertIn("imArchiveLoadedPeers: new Set()", app_js)
         self.assertIn("const shouldLoadArchive = force || !S.imArchiveLoadedPeers.has(target)", app_js)
-        self.assertIn("if (shouldLoadArchive)", app_js)
+        self.assertIn("if (shouldLoadArchive && !archiveFresh && !archiveTask)", app_js)
+        self.assertIn("S.imArchiveLoadingPromises.set(target, archiveTask)", app_js)
         self.assertIn("S.imArchiveLoadedPeers.add(target)", app_js)
         self.assertIn("function chatLogIsNearBottom", app_js)
         self.assertIn("const shouldStickToBottom = forceBottom || chatLogShouldFollowBottom(log)", app_js)
@@ -6690,11 +6691,15 @@ class RichMessageFrontendContractTests(unittest.TestCase):
         self.assertIn("mergePendingMessageRevocations(", message_loader)
         self.assertIn('requireApiSuccess(result, "服务器聊天记录暂时不可用")', message_loader)
         self.assertIn("results[0]?.reason?.retryAfterMs", message_loader)
-        self.assertIn('if (!ok || data?.ok === false) throw new Error("归档聊天记录暂时不可用")', message_loader)
+        self.assertIn('requireApiSuccess(result, "归档聊天记录暂时不可用")', message_loader)
+        self.assertLess(
+            message_loader.index('requireApiSuccess(result, "归档聊天记录暂时不可用")'),
+            message_loader.index("mergePendingMessageRevocations(target, entries, { keepMissing: true })"),
+        )
         self.assertIn("if (!fulfilled.length) return false;", message_loader)
         self.assertLess(
             message_loader.index("if (!fulfilled.length) return false;"),
-            message_loader.index("mergePendingMessageRevocations("),
+            message_loader.index("const incoming = mergePendingMessageRevocations("),
         )
         self.assertIn(
             'if (!wasLoaded && S.activePeer === target && document.querySelector("#im-log .chat-line.system.is-loading")) {',
