@@ -279,6 +279,7 @@ const S = {
   visitorTab: "seen_me",
   activePeer: "",
   chatOpenSeq: 0,
+  openingConversationPeer: "",
   activePeerName: "",
   conversationListCollapsed: false,
   showAllConversations: false,
@@ -433,6 +434,8 @@ const S = {
   authenticatedServicesTimer: null,
   messagePolicyRefreshPromise: null,
   messageLastPolicySyncAt: 0,
+  messagePolicyRetryAt: 0,
+  messagePolicyFailures: 0,
   messageLastSummarySyncAt: 0,
   messageLastResumeAt: 0,
   messageLastPeerSyncAt: 0,
@@ -1250,7 +1253,7 @@ function hideToast() {
 function syncDialogToast(text, type) {
   document.querySelectorAll(".dialog-toast").forEach((node) => node.remove());
   const openDialogs = [...(document.querySelectorAll?.("dialog[open]") || [])];
-  const topDialog = openDialogs.at(-1);
+  const topDialog = openDialogs[openDialogs.length - 1];
   if (!topDialog) return;
   const layer = document.createElement("div");
   layer.className = `dialog-toast${type === "error" ? " error" : type === "warn" ? " warn" : ""}`;
@@ -1810,19 +1813,34 @@ function tabCoordinationAccount() {
   return archiveHash(String(S.user?.uid || S.user?.id || "anonymous"));
 }
 
+async function requestTabLock(name, onLock, fallback) {
+  // A restricted browser may expose Web Locks but reject the request.
+  // Fall back only on acquisition failure, never replay a task that ran.
+  let invoked = false;
+  try {
+    if (navigator.locks?.request) {
+      return await navigator.locks.request(name, { ifAvailable: true, mode: "exclusive" }, (lock) => {
+        invoked = true;
+        return onLock(lock);
+      });
+    }
+  } catch (error) {
+    if (invoked) throw error;
+  }
+  return fallback();
+}
+
 async function runCrossTabOperation(
   scope,
   task,
   { leaseMs = 4000, retainLease = false } = {}
 ) {
   const operation = `${String(scope || "operation")}-${tabCoordinationAccount()}`;
-  if (navigator.locks?.request) {
-    return navigator.locks.request(
-      `bbw-${operation}`,
-      { ifAvailable: true, mode: "exclusive" },
-      (lock) => (lock ? task() : null)
-    );
-  }
+  return requestTabLock(`bbw-${operation}`, (lock) => lock ? task() : null,
+    () => runWithTabLease(operation, task, leaseMs, retainLease));
+}
+
+async function runWithTabLease(operation, task, leaseMs, retainLease) {
   const key = `${TAB_OPERATION_STORAGE_PREFIX}${archiveHash(operation)}`;
   const now = Date.now();
   try {
@@ -3504,14 +3522,25 @@ function resumeMessageChannelAfterPolicyReady() {
 function refreshMessagePolicy() {
   if (!S.authenticated) return Promise.resolve({});
   if (S.messagePolicyRefreshPromise) return S.messagePolicyRefreshPromise;
+  if (Date.now() < S.messagePolicyRetryAt) return Promise.resolve({});
   const sessionGeneration = S.sessionGeneration;
+  const failed = (retryAfterMs = 0) => {
+    if (!isCurrentAuthenticatedSession(sessionGeneration)) return {};
+    S.messageLastPolicySyncAt = Date.now();
+    S.messagePolicyRetryAt = S.messageLastPolicySyncAt + retryAfterMs;
+    if (!S.messagePolicyReady) {
+      S.messagePolicyFailures += 1;
+      setMessagePolicyReady(false);
+    }
+    return {};
+  };
   const task = api("/api/im/message-policy", { timeout: 6000 })
-    .then(({ data }) => {
+    .then(({ ok, data, retryAfterMs }) => {
       if (!isCurrentAuthenticatedSession(sessionGeneration)) return {};
-      if (data?.ok !== true) {
-        if (!S.messagePolicyReady) setMessagePolicyReady(false);
-        return {};
-      }
+      if (ok === false || data?.ok !== true) return failed(retryAfterMs);
+      S.messagePolicyRetryAt = 0;
+      S.messagePolicyFailures = 0;
+      S.messageLastPolicySyncAt = Date.now();
       if (data?.im_authority_provider && typeof setConversationAuthorityProvider === "function") {
         setConversationAuthorityProvider(data.im_authority_provider);
       }
@@ -3534,15 +3563,7 @@ function refreshMessagePolicy() {
       }
       return data.capabilities || {};
     })
-    .catch(() => {
-      if (
-        isCurrentAuthenticatedSession(sessionGeneration) &&
-        !S.messagePolicyReady
-      ) {
-        setMessagePolicyReady(false);
-      }
-      return {};
-    })
+    .catch((error) => failed(error?.retryAfterMs))
     .finally(() => {
       if (S.messagePolicyRefreshPromise === task) {
         S.messagePolicyRefreshPromise = null;
@@ -4149,7 +4170,6 @@ function incomingNotifiedStorageKey(account = messageSyncAccountId()) {
 }
 
 function persistIncomingNotifiedState() {
-  if (typeof localStorage === "undefined") return;
   const account = S.incomingNotifiedAccount || messageSyncAccountId();
   const key = incomingNotifiedStorageKey(account);
   if (!key) return;
@@ -4177,7 +4197,6 @@ function syncIncomingNotifiedAccount() {
   S.incomingNotifiedSequences?.clear?.();
   S.incomingNotifiedMessageIds?.clear?.();
   S.incomingNotifiedAccount = account;
-  if (typeof localStorage === "undefined") return;
   const key = incomingNotifiedStorageKey(account);
   if (!key) return;
   try {
@@ -4329,8 +4348,15 @@ function broadcastConversationRead(peer, timestamp, sequence) {
 }
 
 function ensureMessageSyncChannel() {
-  if (S.messageSyncChannel || typeof BroadcastChannel === "undefined") return S.messageSyncChannel;
-  const channel = new BroadcastChannel("bbw-message-summary");
+  if (S.messageSyncChannel) return S.messageSyncChannel;
+  let channel;
+  try {
+    if (typeof BroadcastChannel === "undefined") return null;
+    channel = new BroadcastChannel("bbw-message-summary");
+  } catch {
+    // Storage restrictions can also deny cross-tab channels. Keep syncing this tab.
+    return null;
+  }
   channel.onmessage = (event) => {
     const payload = event?.data;
     if (!S.authenticated || !payload || String(payload.account || "") !== messageSyncAccountId()) {
@@ -4585,7 +4611,7 @@ async function loadConversationPreview(peer, activityTimestamp, { refreshList = 
     const latest = itemsOf(data)
       .map((item) => timMessageEntry({ ...item, source: item?.source || "http" }, target, me))
       .sort(compareMessageOrder)
-      .at(-1);
+      .pop();
     if (!S.authenticated || generation !== S.sessionGeneration) return false;
     S.conversationPreviewFetchedAt.set(target, Date.now());
     if (!latest) return false;
@@ -4696,12 +4722,13 @@ async function hydrateStaleConversationPreviews() {
 
 function refreshEmptyConversationState() {
   if (S.route !== "msg" || !S.authenticated) return;
+  const list = $("conversation-list");
+  if (deferPressedConversationList(list)) return;
   if (S.conversations.length) {
     const stale = $("conversation-sync-warning");
     if (stale) stale.hidden = !S.conversationNextRefreshAt;
     return;
   }
-  const list = $("conversation-list");
   if (list) renderConversationList(list);
 }
 
@@ -5522,7 +5549,12 @@ function syncMessagesInBackground({ force = false } = {}) {
       updateImConnectionStatus();
     }
   }
-  if (force || now - S.messageLastPolicySyncAt >= MESSAGE_POLICY_SYNC_MS) {
+  // Recover an unavailable first policy on the visible sync tick, not a
+  // minute later. Manual taps join the same request and respect Retry-After.
+  const policyInterval = S.messagePolicyFailures
+    ? Math.min(MESSAGE_POLICY_SYNC_MS, MESSAGE_SYNC_TICK_MS * 2 ** Math.min(5, S.messagePolicyFailures - 1))
+    : MESSAGE_POLICY_SYNC_MS;
+  if (now >= S.messagePolicyRetryAt && (force || now - S.messageLastPolicySyncAt >= policyInterval)) {
     S.messageLastPolicySyncAt = now;
     tasks.push(refreshMessagePolicy());
   }
@@ -5549,13 +5581,7 @@ function runMessageSyncCycle({ force = false } = {}) {
   const common = syncMessagesInBackground({ force });
   const runSummary = () => syncConversationSummaryInBackground({ force });
   const account = messageSyncAccountId() || "anonymous";
-  const summary = navigator.locks?.request
-    ? navigator.locks.request(
-        `bbw-message-summary-${account}`,
-        { ifAvailable: true, mode: "exclusive" },
-        (lock) => (lock ? runSummary() : [])
-      )
-    : runSummary();
+  const summary = requestTabLock(`bbw-message-summary-${account}`, (lock) => lock ? runSummary() : [], runSummary);
   return Promise.allSettled([common, summary]);
 }
 
@@ -5835,6 +5861,10 @@ let screenLayerSequence = Number(history.state?.bbwLayer) || 0;
 // Keep only the last choice; resetting the session discards it without replay.
 let pendingScreenChange = null;
 
+function topScreenLayer(depth = 1) {
+  return screenLayers[screenLayers.length - depth];
+}
+
 function settleScreenChange(continueNavigation = false) {
   pendingScreenChange?.(continueNavigation);
   pendingScreenChange = null;
@@ -5854,7 +5884,7 @@ function recordScreenLayer(layer) {
 }
 
 function pushScreenLayer(name, dismiss, hash = location.hash, origin = null) {
-  if (screenLayers.at(-1)?.name === name) return;
+  if (topScreenLayer()?.name === name) return;
   settleScreenChange();
   const layer = { id: ++screenLayerSequence, name, dismiss, origin, hash: hash || location.href };
   // history.back() is asynchronous. Show the new layer immediately, but don't
@@ -5864,11 +5894,11 @@ function pushScreenLayer(name, dismiss, hash = location.hash, origin = null) {
 }
 
 function finishScreenLayer(name) {
-  const top = screenLayers.at(-1);
+  const top = topScreenLayer();
   if (top?.name !== name) return;
   screenLayers.pop();
   // A layer opened and closed while waiting never acquired a history entry.
-  if (top.parentId == null || (pendingLayerReturns.at(-1) ?? history.state?.bbwLayer) !== top.id) return;
+  if (top.parentId == null || (pendingLayerReturns[pendingLayerReturns.length - 1] ?? history.state?.bbwLayer) !== top.id) return;
   pendingLayerReturns.push(top.parentId);
   if (pendingLayerReturns.length === 1) history.back();
 }
@@ -5905,7 +5935,7 @@ function backThroughScreenLayer(event) {
     pendingLayerReturns.length = 0;
     settleScreenChange();
   }
-  const top = screenLayers.at(-1);
+  const top = topScreenLayer();
   if (!top) return false;
   if (top.id === event.state?.bbwLayer) return true;
   screenLayers.pop();
@@ -6548,6 +6578,7 @@ async function activateRoute(id, { force = false } = {}) {
   }
   if (target !== "msg" && S.messageSearchOpen) closeMessageSearch();
   if (target !== "msg" && S.route === "msg") {
+    cancelOpeningConversation();
     resetVoiceComposer();
     clearConversationBatchDeleteConfirmation();
     root().querySelectorAll(".conversation-item.is-delete-revealed").forEach((row) => setConversationDeleteRevealed(row, false));
@@ -7318,23 +7349,27 @@ function hasExistingConversation(uid) {
 
 function canStartPrivateChat(uid) {
   const target = String(uid || "").trim();
-  const currentUid = String(S.user?.uid || S.user?.id || "").trim();
-  if (
-    !S.messagePolicyReady ||
-    !target ||
-    ["0", "none", "null"].includes(target.toLowerCase()) ||
-    target === currentUid ||
-    isSystemCustomerServicePeer(target) ||
-    S.blockedPrivateMessagePeers.has(target)
-  ) {
-    return false;
-  }
+  if (!S.messagePolicyReady || isSystemCustomerServicePeer(target) || !validPrivateChatPeer(target)) return false;
   return (
     S.proactivePrivateMessageEnabled ||
     S.privateMessagePeers.has(target) ||
     S.matchMessagePeers.has(target) ||
     hasExistingConversation(target)
   );
+}
+
+function validPrivateChatPeer(target) {
+  const currentUid = String(S.user?.uid || S.user?.id || "").trim();
+  return Boolean(target) && !["0", "none", "null"].includes(target.toLowerCase()) &&
+    target !== currentUid && !S.blockedPrivateMessagePeers.has(target);
+}
+
+// The list can arrive before its policy. A tap can request a check, never
+// grant access: opening the pane and loading its history still await permission.
+function canSelectConversation(uid) {
+  const target = String(uid || "").trim();
+  return canOpenPrivateChatEntry(target, "conversation") ||
+    (S.authenticated && !S.messagePolicyReady && validPrivateChatPeer(target));
 }
 
 async function ensurePrivateChatPermission(uid) {
@@ -7445,8 +7480,14 @@ function syncPrivateMessageControls({ refreshChat = true } = {}) {
     button.setAttribute("aria-disabled", String(!allowed));
   });
   document.querySelectorAll('[data-action="select-conversation"]').forEach((button) => {
-    const allowed = canOpenPrivateChatEntry(button.dataset.uid, "conversation");
+    const allowed = canSelectConversation(button.dataset.uid);
+    const wasDisabled = button.disabled;
     button.disabled = !S.conversationBatchMode && !allowed;
+    if (!S.conversationBatchMode && wasDisabled !== button.disabled) {
+      const name = button.dataset.name;
+      button.title = allowed ? name : "当前私聊权限不可用";
+      button.setAttribute("aria-label", allowed ? `打开与 ${name} 的聊天` : `当前无法打开与 ${name} 的聊天`);
+    }
     button.setAttribute("aria-disabled", String(button.disabled));
   });
   if (refreshChat && S.route === "msg") {
@@ -8982,7 +9023,7 @@ function conversationCard(item) {
   const unread = conversationUnreadCount(conversation);
   const active = peer && peer === S.activePeer;
   const hasDraft = Boolean(S.imComposerDrafts?.get(peer)?.trim());
-  const chatAllowed = canOpenPrivateChatEntry(peer, "conversation");
+  const chatAllowed = canSelectConversation(peer);
   const chatDisabled = !S.conversationBatchMode && !chatAllowed;
   const batchSelected = S.conversationBatchMode && S.selectedConversationPeers.has(peer);
   const selectionLabel = `${batchSelected ? "取消选择" : "选择"}与 ${name} 的聊天`;
@@ -9017,7 +9058,8 @@ function conversationCard(item) {
     )}" data-chat-origin="conversation" aria-label="${esc(cardLabel)}" ${
       presence && onlineLabel.isOnline != null ? `aria-description="在线状态：${esc(onlineLabel.label)}"` : ""
     } ${
-      S.conversationBatchMode ? `aria-pressed="${String(batchSelected)}"` : ""
+      S.conversationBatchMode ? `aria-pressed="${String(batchSelected)}"` :
+        peer === S.openingConversationPeer ? 'aria-busy="true"' : ""
     } aria-disabled="${String(chatDisabled)}"${chatDisabled ? " disabled" : ""} title="${esc(
       chatAllowed ? name : "当前私聊权限不可用"
     )}">
@@ -14595,6 +14637,7 @@ function openMessageSearch(scope = "global") {
   if (normalizedScope === "conversation" && !S.activePeer) {
     throw new Error("请先打开一个聊天");
   }
+  cancelOpeningConversation();
   stopMessageSearchRequest();
   pushScreenLayer("message-search", messageSearchBack);
   S.messageSearchOpen = true;
@@ -15152,6 +15195,21 @@ function openMessageSearchGroup(peer, name = "", avatar = "", avatarFallback = "
   return true;
 }
 
+function setOpeningConversation(peer = "") {
+  if (peer === S.openingConversationPeer) return;
+  S.openingConversationPeer = peer;
+  document.querySelectorAll(".conversation-card[data-uid]").forEach((card) => {
+    if (peer && card.dataset.uid === peer) card.setAttribute("aria-busy", "true");
+    else card.removeAttribute("aria-busy");
+  });
+}
+
+function cancelOpeningConversation() {
+  if (!S.openingConversationPeer) return;
+  S.chatOpenSeq += 1;
+  setOpeningConversation();
+}
+
 async function openPrivateConversation(
   uid,
   {
@@ -15170,11 +15228,20 @@ async function openPrivateConversation(
   const request = ++S.chatOpenSeq;
   const generation = S.sessionGeneration;
   const { routeSeq, profileSeq, messageSearchSeq } = S;
-  const allowed = await ensurePrivateChatEntryPermission(uid, chatOrigin);
+  const waiting = chatOrigin === "conversation" && !S.messagePolicyReady && !isSystemCustomerServicePeer(uid);
+  setOpeningConversation(waiting ? uid : "");
+  let allowed;
+  try {
+    allowed = await ensurePrivateChatEntryPermission(uid, chatOrigin);
+  } finally {
+    if (request === S.chatOpenSeq) setOpeningConversation();
+  }
   if (!isCurrentAuthenticatedSession(generation) || request !== S.chatOpenSeq ||
       routeSeq !== S.routeSeq || profileSeq !== S.profileSeq || messageSearchSeq !== S.messageSearchSeq) return false;
   if (!allowed) {
-    toast("当前无法打开与该用户的私聊", "error", 4200);
+    const seconds = Math.ceil((S.messagePolicyRetryAt - Date.now()) / 1000);
+    const retry = seconds > 0 ? `请在 ${seconds} 秒后重试` : "请再点一次";
+    toast(S.messagePolicyReady ? "当前无法打开与该用户的私聊" : `暂时无法打开会话，${retry}`, "error", 3600);
     return false;
   }
   const hadActivePeer = Boolean(S.activePeer);
@@ -15218,7 +15285,12 @@ async function openPrivateConversation(
     if (singlePane && !S.messageSearchOpen && !hadActivePeer && history.state?.bbwChatSubstate !== "peer") {
       afterLayerReturns(() => {
         if (S.route !== "msg" || S.activePeer !== uid || history.state?.bbwChatSubstate === "peer") return;
-        history.pushState({ ...(history.state || {}), bbwChatSubstate: "peer", peer: uid }, "", location.hash);
+        try {
+          history.pushState({ ...(history.state || {}), bbwChatSubstate: "peer", peer: uid }, "", location.hash);
+        } catch {
+          // Some embedded browsers disallow adding history entries. The
+          // in-page Back button still works without a browser Back step.
+        }
       });
     }
     resetMobileChatDocumentScroll();
@@ -15382,6 +15454,7 @@ function clearConversationBatchDeleteConfirmation() {
 }
 
 function setConversationBatchMode(enabled) {
+  cancelOpeningConversation();
   const peers = enabled ? conversationSelectionPeers() : [];
   clearConversationBatchDeleteConfirmation();
   S.conversationBatchPeers = peers;
@@ -15476,43 +15549,79 @@ function setConversationDeleteRevealed(item, revealed) {
   }
 }
 
+// A summary, avatar or unread update can replace the pressed button, or
+// even put another person under the finger. Merge into state immediately,
+// but keep the hit targets still through the browser's native click.
+function deferPressedConversationList(list) {
+  const press = S.conversationSwipeGesture;
+  if (!list || press?.list !== list || press.activated) return false;
+  press.dirty = true;
+  return true;
+}
+
+function releaseConversationPress(press, delay = 0) {
+  clearTimeout(press.timer);
+  press.timer = setTimeout(() => {
+    if (S.conversationSwipeGesture !== press) return;
+    S.conversationSwipeGesture = null;
+    if (!press.dirty || !press.list.isConnected || S.route !== "msg") return;
+    const revealed = press.swiped && press.item.classList.contains("is-delete-revealed");
+    refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+    if (revealed && !S.conversationBatchMode) {
+      const row = [...press.list.querySelectorAll("[data-conversation-item]")]
+        .find((item) => item.dataset.uid === press.item.dataset.uid);
+      if (row) setConversationDeleteRevealed(row, true);
+    }
+  }, delay);
+}
+
 function beginConversationSwipe(event) {
-  const item = event.target.closest && event.target.closest("[data-conversation-item]");
-  if (
-    S.conversationBatchMode ||
-    !item ||
-    event.target.closest('[data-action="delete-conversation"]') ||
-    (event.pointerType === "mouse" && event.button !== 0)
-  ) {
-    return;
-  }
-  S.conversationSwipeGesture = {
+  if (event.isPrimary === false || event.button > 0) return;
+  // A second press (including scrolling or swiping) supersedes the pending tap
+  // before a late permission response can navigate underneath the new gesture.
+  if (S.openingConversationPeer && event.target.closest?.(".conversation-list-pane")) cancelOpeningConversation();
+  const item = event.target.closest?.("[data-conversation-item]");
+  const list = item?.closest("#conversation-list");
+  if (!list) return;
+  const previous = S.conversationSwipeGesture;
+  clearTimeout(previous?.timer);
+  const press = {
     pointerId: event.pointerId,
     item,
+    list,
+    dirty: previous?.list === list && previous.dirty,
+    canSwipe: !S.conversationBatchMode && !event.target.closest('[data-action="delete-conversation"]'),
     startX: event.clientX,
     startY: event.clientY,
     dx: 0,
     dy: 0,
     axis: "",
   };
+  S.conversationSwipeGesture = press;
+  releaseConversationPress(press, 4000); // lost pointerup or interrupted long press
 }
 
 function moveConversationSwipe(event) {
   const gesture = S.conversationSwipeGesture;
-  if (!gesture || gesture.pointerId !== event.pointerId) return;
+  if (!gesture?.canSwipe || gesture.ended || gesture.pointerId !== event.pointerId) return;
   gesture.dx = event.clientX - gesture.startX;
   gesture.dy = event.clientY - gesture.startY;
   if (!gesture.axis) {
     if (Math.max(Math.abs(gesture.dx), Math.abs(gesture.dy)) < CONVERSATION_SWIPE_LOCK_PX) return;
     gesture.axis = Math.abs(gesture.dx) > Math.abs(gesture.dy) ? "horizontal" : "vertical";
   }
-  if (gesture.axis === "horizontal") event.preventDefault();
+  if (gesture.axis === "horizontal" && Math.abs(gesture.dx) >= CONVERSATION_SWIPE_THRESHOLD_PX) {
+    event.preventDefault();
+  }
 }
 
 function finishConversationSwipe(event, cancelled = false) {
   const gesture = S.conversationSwipeGesture;
   if (!gesture || gesture.pointerId !== event.pointerId) return;
-  S.conversationSwipeGesture = null;
+  gesture.ended = true;
+  // Most taps release on click. Scrolling, a disabled control or a browser
+  // gesture may cancel or omit the click altogether.
+  releaseConversationPress(gesture, cancelled ? 0 : 450);
   if (cancelled || gesture.axis !== "horizontal") return;
   const item = gesture.item;
   if (!item.isConnected) return;
@@ -15523,10 +15632,7 @@ function finishConversationSwipe(event, cancelled = false) {
   } else {
     return;
   }
-  item.dataset.suppressConversationClick = "true";
-  setTimeout(() => {
-    if (item.isConnected) delete item.dataset.suppressConversationClick;
-  }, 350);
+  gesture.swiped = true;
 }
 
 function startConversationDeleteConfirmation(button) {
@@ -15553,6 +15659,7 @@ function startConversationDeleteConfirmation(button) {
 
 function closeActiveConversationForRemoval() {
   S.chatOpenSeq += 1;
+  setOpeningConversation();
   if (!S.activePeer) return;
   const previousPeer = String(S.activePeer || "");
   S.pendingChatScrollUnread.delete(previousPeer);
@@ -15605,6 +15712,7 @@ function removeConversationListItems(peers) {
   );
   const conversations = S.conversations.filter((item) => targets.has(conversationPeer(item)));
   if (!conversations.length) return { count: 0, wasActive: false };
+  if (targets.has(S.openingConversationPeer)) cancelOpeningConversation();
   dismissConversationPeers(conversations);
   targets.forEach((peer) => {
     clearConversationDeleteTimer(peer);
@@ -16431,14 +16539,14 @@ function refreshMessageConversationRegion({
   layout.classList.toggle("has-active", Boolean(S.activePeer));
   layout.classList.toggle("is-list-collapsed", S.conversationListCollapsed);
   document.body.classList.toggle("chat-conversation-open", Boolean(S.activePeer));
-  if (refreshList) {
+  if (refreshList && !deferPressedConversationList(list)) {
     const nextControlsHtml = conversationListControlsHtml();
     if (CONVERSATION_CONTROLS_HTML.get(controls) !== nextControlsHtml) {
       controls.innerHTML = nextControlsHtml;
       CONVERSATION_CONTROLS_HTML.set(controls, nextControlsHtml);
     }
     renderConversationList(list);
-  } else {
+  } else if (!refreshList) {
     CONVERSATION_LIST_RENDER_HTML.delete(list);
     list.querySelectorAll(".conversation-card").forEach((card) => {
       const active = String(card.dataset.uid || "") === String(S.activePeer || "");
@@ -22026,7 +22134,7 @@ function momentsTabsHtml(tab) {
 
 function personalMomentsAction(tab) {
   if (tab !== "我的") return "我的动态";
-  const layer = screenLayers.at(-1);
+  const layer = topScreenLayer();
   return layer?.name === "community-personal" && layer.origin?.route === "me" ? "返回我的" : "返回社区";
 }
 
@@ -22079,7 +22187,7 @@ function showCommunitySearch(open) {
     toggle.hidden = S.momentsTab === "我的" || Boolean(open && S.momentsSearch);
   }
   const back = form.querySelector('[data-action="moment-clear-search"]');
-  if (back) back.textContent = screenLayers.at(-2)?.name === "profile" ? "返回资料" : "取消";
+  if (back) back.textContent = topScreenLayer(2)?.name === "profile" ? "返回资料" : "取消";
   const query = form.elements.namedItem("query");
   if (query && query.value !== S.momentsSearch) query.value = S.momentsSearch;
 }
@@ -22115,7 +22223,7 @@ function visitCommunity({ personal = false, search = "", topicButton = null } = 
   const name = personal ? "community-personal" : "community-search";
   const tab = personal ? "我的" : S.momentsTab === "我的" ? "推荐" : S.momentsTab;
   const dialog = topicButton?.closest("#profile-dialog");
-  if (!dialog && screenLayers.at(-1)?.name === name) {
+  if (!dialog && topScreenLayer()?.name === name) {
     return switchMomentsTab(tab, { search, force: true });
   }
   const previous = { route: S.route, tab: S.momentsTab, search: S.momentsSearch, scroll: window.scrollY };
@@ -22161,7 +22269,7 @@ function visitCommunity({ personal = false, search = "", topicButton = null } = 
 }
 
 function clearCommunitySearch() {
-  if (screenLayers.at(-1)?.name === "community-search") return history.back();
+  if (topScreenLayer()?.name === "community-search") return history.back();
   showCommunitySearch(false);
   root().querySelector('[data-action="moment-search-toggle"]')?.focus({ preventScroll: true });
   if (S.momentsSearch) return switchMomentsTab(S.momentsTab, { search: "" });
@@ -22248,7 +22356,7 @@ async function switchMomentsTab(tab, { force = false, search = S.momentsSearch }
     syncMomentsTabUI(previousTab);
     syncVisibleTabs();
     observeMomentCards(panel);
-    const origin = screenLayers.at(-1)?.origin;
+    const origin = topScreenLayer()?.origin;
     if (origin?.route === "moments" && previousTab === origin.tab && previousSearch === origin.search &&
         (search !== previousSearch || activeTab !== previousTab)) history.back();
     toast(error?.message || "动态加载失败，请稍后重试", "error", 4200);
@@ -26117,6 +26225,10 @@ function resetMessageSession() {
   dismissIncomingMessageNotice();
   updateDocumentUnreadTitle();
   S.messageLastPolicySyncAt = 0;
+  S.messagePolicyRetryAt = 0;
+  S.messagePolicyFailures = 0;
+  S.openingConversationPeer = "";
+  S.conversationSwipeGesture = null;
   S.messageLastSummarySyncAt = 0;
   S.messageLastPeerSyncAt = 0;
   S.messageLastPeerSyncPeer = "";
@@ -26739,7 +26851,7 @@ async function handleAction(action, button, activation = null) {
   }
   if (action === "community-personal") {
     if (S.momentsTab !== "我的") return visitCommunity({ personal: true });
-    if (screenLayers.at(-1)?.name === "community-personal") return history.back();
+    if (topScreenLayer()?.name === "community-personal") return history.back();
     return switchMomentsTab("推荐", { search: "" });
   }
   if (action === "moment-search-toggle") {
@@ -27150,6 +27262,7 @@ async function handleAction(action, button, activation = null) {
   if (action === "toggle-message-reminders") return toggleSystemNotice();
   if (action === "toggle-unread-only") {
     if (S.conversationBatchMode) return;
+    cancelOpeningConversation();
     S.unreadOnly = !S.unreadOnly;
     refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     const list = $("conversation-list");
@@ -29175,6 +29288,18 @@ document.addEventListener("focusin", (event) => {
 
 document.addEventListener("click", (event) => {
   const actionButton = event.target.closest && event.target.closest("[data-action]");
+  const press = S.conversationSwipeGesture;
+  if (press?.ended) {
+    releaseConversationPress(press);
+    const row = event.target.closest?.("[data-conversation-item]");
+    if (event.detail !== 0 && row && (press.swiped || row !== press.item)) {
+      event.preventDefault();
+      return;
+    }
+    // The action now owns its target. Allow synchronous updates, notably the
+    // checkbox click dispatched by a label before its default action ends.
+    if (actionButton && row === press.item) press.activated = true;
+  }
   const toggle = event.target.closest?.("[data-chat-actions-toggle]");
   if (toggle) {
     toggleChatMessageActions(toggle.closest(".chat-message-row"));
@@ -29198,11 +29323,6 @@ document.addEventListener("click", (event) => {
       except: insideMomentMenu || insideMomentCompose || null,
       includeCompose: !insideMomentCompose,
     });
-  }
-  const swipedCard = event.target.closest && event.target.closest(".conversation-card");
-  if (swipedCard?.closest("[data-conversation-item]")?.dataset.suppressConversationClick === "true") {
-    event.preventDefault();
-    return;
   }
   const routeButton = event.target.closest("[data-route]");
   if (routeButton) {
@@ -29239,6 +29359,14 @@ document.addEventListener("click", (event) => {
     return;
   }
   event.preventDefault();
+  if (actionButton.dataset.action === "select-conversation") {
+    // Navigation is latest-tap-wins, not a form submission. Leave every
+    // row available while a shared policy request is in flight.
+    if (!actionButton.disabled) {
+      void handleAction("select-conversation", actionButton, event).catch(reportAsyncError);
+    }
+    return;
+  }
   // Tab panels already show progress. Disabling the tab drops keyboard focus and
   // can persist a disabled control in the next cached page.
   if (actionButton.matches('[role="tab"]')) {
@@ -29741,6 +29869,7 @@ window.addEventListener("storage", (event) => {
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    cancelOpeningConversation();
     pauseVoicePreview();
     finishVoiceRecording(null, true);
     closeFlashViewer();

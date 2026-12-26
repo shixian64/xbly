@@ -35,13 +35,15 @@ class ClientLayoutTests(unittest.TestCase):
 
     def open_page(
         self, width=375, height=667, *, route="msg", mobile=True, login=False,
-        fail=None, hold_list=None, hold_older=None, intercept=None,
+        fail=None, hold_list=None, hold_older=None, intercept=None, init_script=None,
     ):
         context = self.browser.new_context(
             viewport={"width": width, "height": height}, is_mobile=mobile,
             has_touch=mobile, locale="zh-CN", service_workers="block",
         )
         self.addCleanup(context.close)
+        if init_script:
+            context.add_init_script(init_script)
         page = context.new_page()
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
@@ -145,6 +147,195 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.locator("#mine-tab-agent").count(), 0)
         held["/api/agent/status"].fulfill(json={"ok": True, "available": True})
         page.locator("#mine-tab-agent").wait_for(state="attached")
+
+    @staticmethod
+    def tap_visible_card(page, card):
+        # Locator.tap waits for disabled buttons, masking a lost first tap.
+        box = card.bounding_box()
+        page.touchscreen.tap(box["x"] + box["width"] * 0.45, box["y"] + box["height"] / 2)
+
+    def test_conversation_tap_waits_for_policy_and_only_opens_the_last_choice(self):
+        held, history = [], []
+
+        def intercept(request, url):
+            if url.path == "/api/im/message-policy":
+                held.append(request)
+                return True
+            if url.path == "/api/im/messages" and "summary=" not in url.query:
+                history.append(parse_qs(url.query)["peer"][0])
+            if url.path == "/api/im/conversations":
+                request.fulfill(json={"ok": True, "items": [
+                    {"peer_id": uid, "nickname": name, "last_message": "新消息", "timestamp": int(time.time()) - 50}
+                    for uid, name in [("88002", NAME), ("88099", "春日")]
+                ]})
+                return True
+
+        page = self.open_page(intercept=intercept)
+        self.wait_for_held(page, held)
+        for uid in ("88002", "88099", "88002"):
+            card = page.locator(f'.conversation-card[data-uid="{uid}"]')
+            self.tap_visible_card(page, card)
+            self.assertEqual(page.locator('.conversation-card[aria-busy=true]').get_attribute("data-uid"), uid)
+            self.assertEqual(page.evaluate("S.activePeer"), "")
+            self.assertEqual(history, [])
+        held[0].fulfill(json={"ok": True, "allowed_peers": ["88002", "88099"]})
+        page.locator("#im-log").get_by_text("一条测试消息 14", exact=True).wait_for()
+        self.assertEqual(page.evaluate("S.activePeer"), "88002")
+        self.assertEqual(history, ["88002"])
+        self.assertEqual(len(held), 1)
+        self.assertEqual(page.locator(".conversation-card[aria-busy=true]").count(), 0)
+
+    def test_conversation_tap_cannot_bypass_block_or_reopen_after_leaving(self):
+        for leave in (False, True):
+            with self.subTest(leave=leave):
+                held, history = [], []
+
+                def intercept(request, url):
+                    if url.path == "/api/im/message-policy":
+                        held.append(request)
+                        return True
+                    if url.path == "/api/im/messages" and "summary=" not in url.query:
+                        history.append(url.path)
+
+                page = self.open_page(intercept=intercept)
+                self.wait_for_held(page, held)
+                card = page.locator(".conversation-card").first
+                self.tap_visible_card(page, card)
+                self.assertEqual(card.get_attribute("aria-busy"), "true")
+                if leave:
+                    page.locator('[data-route="me"]:visible').first.tap()
+                    page.locator(".profile-summary-card").wait_for()
+                held[0].fulfill(json={"ok": True, "allowed_peers": ["88002"],
+                                      "blocked_peers": [] if leave else ["88002"]})
+                page.wait_for_function("S.messagePolicyReady && !S.openingConversationPeer")
+                if leave:
+                    self.assertEqual(page.evaluate("S.route"), "me")
+                else:
+                    self.assertTrue(card.is_disabled())
+                    self.assertIn("当前无法打开", page.locator("#toast").inner_text())
+                self.assertEqual(page.evaluate("S.activePeer"), "")
+                self.assertEqual(history, [])
+
+    def test_conversation_tap_retries_failed_policy_without_spamming_or_opening_late(self):
+        calls = []
+
+        def intercept(request, url):
+            if url.path == "/api/im/message-policy":
+                calls.append(url.path)
+                if len(calls) <= 2:
+                    request.fulfill(status=503, headers={} if len(calls) == 1 else {"Retry-After": "10"},
+                                    json={"ok": False, "code": "MESSAGE_BLOCK_POLICY_UNAVAILABLE"})
+                    return True
+
+        page = self.open_page(intercept=intercept)
+        page.wait_for_function("S.messagePolicyFailures === 1 && !S.messagePolicyRefreshPromise")
+        card = page.locator(".conversation-card").first
+        self.tap_visible_card(page, card)
+        page.wait_for_function("S.messagePolicyFailures === 2 && !S.openingConversationPeer")
+        self.assertRegex(page.locator("#toast").inner_text(), r"\d+ 秒后重试")
+        self.tap_visible_card(page, card)
+        page.evaluate("() => runMessageSyncCycle({force:true})")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(page.evaluate("S.activePeer"), "")
+        # Advance just beyond the server cooldown, well short of the normal minute.
+        page.evaluate("""() => {
+          S.messagePolicyRetryAt = Date.now() - 1;
+          S.messageLastPolicySyncAt = Date.now() - 10001;
+          return runMessageSyncCycle();
+        }""")
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(page.evaluate("S.messagePolicyReady && !S.messagePolicyFailures && !S.activePeer"))
+        self.tap_visible_card(page, card)
+        page.locator("#im-text").wait_for()
+        self.assertEqual(page.evaluate("S.activePeer"), "88002")
+
+    def test_conversation_tap_pins_the_hit_target_across_list_reordering(self):
+        page = self.open_page()
+        first = page.locator(".conversation-card").first
+        first.wait_for()
+        page.wait_for_function("S.messagePolicyReady")
+        page.evaluate("""() => {
+          document.addEventListener('pointerdown', e => {
+            const card = e.target.closest('.conversation-card');
+            applyConversationSummaries([{peer_id:'88099', nickname:'春日', last_message:'插队的新消息',
+                                         unread:1, timestamp:Date.now()}]);
+            window.pinned = card.isConnected && card === document.querySelector('.conversation-card');
+          }, {once:true});
+        }""")
+        self.tap_visible_card(page, first)
+        self.assertTrue(page.evaluate("window.pinned"))
+        page.locator("#im-log").get_by_text("一条测试消息 14", exact=True).wait_for()
+        self.assertEqual(page.evaluate("S.activePeer"), "88002")
+        page.wait_for_function("document.querySelector('.conversation-card').dataset.uid === '88099'")
+        self.assertEqual(page.locator('.conversation-card[data-uid="88099"] .unread-badge').text_content(), "1")
+
+    def test_conversation_swipe_reveals_remove_without_swallowing_the_next_tap(self):
+        held = []
+
+        def intercept(request, url):
+            if url.path == "/api/im/message-policy":
+                held.append(request)
+                return True
+
+        page = self.open_page(intercept=intercept)
+        self.wait_for_held(page, held)
+        card = page.locator(".conversation-card").first
+        self.tap_visible_card(page, card)
+        self.assertEqual(card.get_attribute("aria-busy"), "true")
+        box = card.bounding_box()
+        x, y = box["x"] + box["width"] * 0.65, box["y"] + box["height"] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x - 66, y, steps=4)
+        page.evaluate("""() => {
+          S.conversations[0].nickname = '新昵称';
+          refreshMessageConversationRegion({refreshList:true, refreshPane:false});
+        }""")
+        page.mouse.up()
+        held[0].fulfill(json={"ok": True, "allowed_peers": ["88002"]})
+        page.wait_for_function("S.messagePolicyReady && !S.conversationSwipeGesture")
+        page.locator(".conversation-item.is-delete-revealed").wait_for()
+        self.assertEqual(page.evaluate("S.activePeer"), "")
+        self.tap_visible_card(page, card)
+        page.locator("#im-text").wait_for()
+        self.assertEqual(page.evaluate("S.activePeer"), "88002")
+
+    def test_conversation_tap_works_with_restricted_storage_history_and_older_array_api(self):
+        page = self.open_page(init_script="""
+          delete Array.prototype.at;
+          const denied = () => {throw new DOMException("Restricted", "SecurityError")};
+          Object.defineProperty(window, "localStorage", {get: denied});
+          Object.defineProperty(navigator, "locks", {value: {request: async () => denied()}});
+          window.BroadcastChannel = class {constructor() {denied()}};
+          history.pushState = denied;
+        """)
+        card = page.locator(".conversation-card").first
+        self.tap_visible_card(page, card)
+        page.locator("#im-log").get_by_text("一条测试消息 14", exact=True).wait_for()
+        self.assertEqual(page.evaluate("S.activePeer"), "88002")
+        page.locator("[data-action=close-conversation]").first.tap()
+        card.wait_for()
+        self.assertEqual(page.evaluate("S.activePeer"), "")
+
+    def test_tab_lock_failure_never_repeats_a_started_task(self):
+        page = self.open_page()
+        page.locator(".conversation-card").first.wait_for()
+        outcome = page.evaluate("""async () => {
+          let runs = 0;
+          const task = () => {
+            runs++;
+            throw new DOMException('Task failed', 'SecurityError');
+          };
+          Object.defineProperty(navigator, 'locks', {
+            value: {request: async (name, opts, fn) => fn({name})}
+          });
+          try {
+            await runCrossTabOperation('test', task);
+          } catch (error) {
+            return [error.message, runs];
+          }
+        }""")
+        self.assertEqual(outcome, ["Task failed", 1])
 
     def test_conversation_reload_reconciles_replay_archive_and_summary_in_any_order(self):
         held = {key: [] for key in ("archive", "summary", "live")}

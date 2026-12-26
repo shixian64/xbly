@@ -5373,13 +5373,19 @@ class Handler(BaseHTTPRequestHandler):
         # ---- im ----
         if path == "/api/im/message-policy":
             if not Handler.ensure_message_blocks_loaded(self, u):
+                # A partial block snapshot is never permission to enter. Tell
+                # the client when this account can actually be checked again.
+                retry_at = float(getattr(u, "message_blocks_retry_at", 0.0) or 0.0)
+                retry_seconds = max(1, math.ceil(retry_at - time.monotonic()))
                 return self.ok(
                     {
                         "ok": False,
                         "code": "MESSAGE_BLOCK_POLICY_UNAVAILABLE",
                         "error": "黑名单状态暂时无法确认，私聊功能已临时关闭",
+                        "retryable": True,
                     },
                     503,
+                    extra_headers={"Retry-After": str(retry_seconds)},
                 )
             durable_blocked_peers = (
                 ()

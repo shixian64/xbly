@@ -469,6 +469,7 @@ class AdminLayoutTests(unittest.TestCase):
         p.locator(".admin-user-profile-header").wait_for()
         picker = p.locator("#admin-user-section")
         picker.select_option("messages")
+        p.locator("#admin-user-detail-content").get_by_text("查看消息", exact=True).wait_for()
         self.assertTrue(picker.evaluate("""e => {
             const style = getComputedStyle(e);
             const ctx = document.createElement('canvas').getContext('2d');

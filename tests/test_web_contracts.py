@@ -4108,11 +4108,13 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
                 return web_user
 
             def ok(self, obj, status=200, **_kwargs):
+                self.headers = _kwargs.get("extra_headers", {})
                 self.response = (status, obj)
                 return self.response
 
         harness = Harness()
-        bff_server.Handler.do_GET(harness)
+        with patch.object(bff_server.time, "monotonic", return_value=100.0):
+            bff_server.Handler.do_GET(harness)
 
         self.assertEqual(harness.response[0], 503)
         self.assertFalse(harness.response[1]["ok"])
@@ -4120,6 +4122,15 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
             harness.response[1]["code"],
             "MESSAGE_BLOCK_POLICY_UNAVAILABLE",
         )
+        self.assertTrue(harness.response[1]["retryable"])
+        self.assertEqual(int(harness.headers["Retry-After"]), bff_server.MESSAGE_BLOCK_SNAPSHOT_RETRY_SEC)
+        # A second tab hitting the same cooldown must not start a fresh one.
+        later = Harness()
+        with patch.object(bff_server.time, "monotonic", return_value=web_user.message_blocks_retry_at - 2.3):
+            bff_server.Handler.do_GET(later)
+        self.assertEqual(later.response[0], 503)
+        self.assertEqual(later.headers["Retry-After"], "3")
+        self.assertNotIn("allowed_peers", later.response[1])
 
     def test_tim_credentials_require_global_proactive_private_message_permission(self) -> None:
         tim_calls = []
@@ -5120,9 +5131,9 @@ class SocialFrontendContractTests(unittest.TestCase):
             app_js,
         )
         self.assertIn("if (!readyChanged && !policyChanged)", app_js)
-        self.assertIn(
-            "if (!S.messagePolicyReady) setMessagePolicyReady(false)",
+        self.assertRegex(
             app_js,
+            r"if \(!S\.messagePolicyReady\) \{\s*S\.messagePolicyFailures \+= 1;\s*setMessagePolicyReady\(false\)",
         )
         self.assertIn("currentMessagePolicyFingerprint()", app_js)
         self.assertIn(
