@@ -51,14 +51,22 @@ class AuthAPI:
             call_options["timeout"] = timeout
         if deadline is not None:
             call_options["deadline"] = deadline
-        # login often without prior token
+        # A rejected login is not an expired session. Never resend the
+        # password through the refresh hook or a 307/308 redirect.
         r = self.c.request(
             self.c.url("signin0"),
             body,
             uid="0",
             token="0",
+            _allow_reauth=False,
+            follow_redirects=False,
             **call_options,
         )
+        remaining = ProtocolClient._deadline_remaining(deadline)
+        if remaining is not None and remaining <= 0:
+            # httpx read timeouts are per read; a late response must not
+            # replace the caller's current authenticated identity.
+            return ApiResult(False, -1, "", kind="error", message="password login deadline exceeded")
         self._apply_login_result(r, phone=phone, password=password)
         return r
 

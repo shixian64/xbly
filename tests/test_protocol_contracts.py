@@ -87,6 +87,50 @@ class ParseResultContractTests(unittest.TestCase):
 
 
 class InteractiveProtocolBudgetTests(unittest.TestCase):
+    def test_password_is_not_replayed_by_redirect_or_expired_session_hook(self) -> None:
+        import httpx
+
+        for status in (307, 308, 401, 502):
+            with self.subTest(status=status):
+                calls = []
+                refreshes = []
+
+                def respond(request):
+                    calls.append(request.method)
+                    return httpx.Response(status, headers={"Location": "https://example.invalid/other"})
+
+                client = ProtocolClient()
+                client._http.close()
+                client._http = httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True)
+                self.addCleanup(client.close)
+                client.reauth_callback = lambda **kw: refreshes.append(kw) or True
+                result = AuthAPI(client).login_password("13800138000", "test")
+                self.assertFalse(result.ok)
+                self.assertEqual(result.status, status)
+                self.assertEqual(calls, ["POST"])
+                self.assertEqual(refreshes, [])
+                self.assertFalse(client.session.logged_in)
+
+    def test_late_password_success_never_overwrites_an_existing_session(self) -> None:
+        import httpx
+
+        left = [45]
+        deadline = SimpleNamespace(remaining=lambda: left[0])
+
+        def respond(_request):
+            left[0] = -1
+            return httpx.Response(200, json={"code": "200", "id": "77", "token": "late"})
+
+        client = ProtocolClient(Session(uid="42", token="original"))
+        client._http.close()
+        client._http = httpx.Client(transport=httpx.MockTransport(respond))
+        self.addCleanup(client.close)
+        result = AuthAPI(client).login_password("13800138000", "test", deadline=deadline)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.status, -1)
+        self.assertEqual((client.session.uid, client.session.token), ("42", "original"))
+        self.assertEqual(client.session.password, "")
+
     def test_reauthentication_receives_the_original_timeout_and_deadline(self) -> None:
         class FakeHttp:
             def __init__(self) -> None:

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +22,7 @@ from bbw_prod.config import ConfigurationError, Settings  # noqa: E402
 from bbw_web import api as web_api  # noqa: E402
 from bbw_web import bff_server  # noqa: E402
 from bbw_web.persistence import RuntimePersistence  # noqa: E402
-from bbw_web.providers import ProviderRuntime, ProviderUnavailable  # noqa: E402
+from bbw_web.providers import ProviderAuthenticationRejected, ProviderRuntime, ProviderUnavailable  # noqa: E402
 from bbw_web.store import SessionStore  # noqa: E402
 
 
@@ -98,8 +100,10 @@ class _TimeoutAuth:
     def __init__(self, client: _TimeoutClient) -> None:
         self.client = client
         self.observed_timeouts: list[float] = []
+        self.deadline: float | None = None
 
-    def login_password(self, _phone: str, _password: str) -> object:
+    def login_password(self, _phone: str, _password: str, *, deadline: float | None = None) -> object:
+        self.deadline = deadline
         self.observed_timeouts.append(float(self.client.timeout))
         return SimpleNamespace(
             ok=False,
@@ -142,6 +146,62 @@ class _TimeoutProvider:
 
 
 class UpstreamLoginBudgetTests(unittest.TestCase):
+    def test_web_post_shares_one_deadline_and_restores_provider_default(self) -> None:
+        request, body, persistence = _login_request()
+        request._body = body
+        provider = _TimeoutProvider()
+        store = SessionStore(runtime_provider=provider, auto_heartbeat=False)
+        self.addCleanup(store.close)
+        with patch.object(bff_server, "STORE", store), patch.object(bff_server, "RATE_LIMIT_BUCKETS", {}):
+            start = time.monotonic()
+            response = asyncio.run(web_api._legacy_dispatch(request))
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(persistence.login_failures, [])
+        self.assertEqual(store.users, {})
+        assert provider.application is not None
+        auth = provider.application.auth
+        self.assertEqual(len(auth.observed_timeouts), 1)
+        self.assertGreater(auth.observed_timeouts[0], 40)
+        self.assertLessEqual(auth.observed_timeouts[0], 45)
+        self.assertAlmostEqual(auth.deadline - start, 45, delta=1)
+        self.assertEqual(provider.application.client.timeout, 30)
+        self.assertEqual(provider.application.client.close_calls, 1)
+
+    def test_expired_budget_does_not_start_a_password_request(self) -> None:
+        provider = _TimeoutProvider()
+        store = SessionStore(runtime_provider=provider, auto_heartbeat=False)
+        self.addCleanup(store.close)
+        with self.assertRaises(ProviderUnavailable):
+            store.login_password(None, "13800138000", "test", deadline=time.monotonic() - 1)
+        self.assertIsNone(provider.application)
+        self.assertFalse(store.users)
+
+    def test_password_capacity_never_queues_or_blocks_other_routes_and_releases_on_error(self) -> None:
+        request, body, persistence = _login_request()
+        request._body = body
+        slots = threading.BoundedSemaphore(1)
+        with patch.object(web_api, "_PASSWORD_LOGIN_SLOTS", slots), patch.object(
+            web_api, "_legacy_dispatch_sync", side_effect=RuntimeError("stub dispatch")
+        ) as dispatch:
+            with slots:
+                response = asyncio.run(web_api._legacy_dispatch(request))
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(json.loads(response.body)["code"], "LOGIN_BUSY")
+                dispatch.assert_not_called()
+                self.assertEqual(persistence.precheck_calls, 0)
+                self.assertEqual(persistence.login_failures, [])
+                sms, _, _ = _login_request()
+                sms.scope.update(path="/api/auth/sms-login", raw_path=b"/api/auth/sms-login")
+                sms._body = b"{}"
+                with self.assertRaisesRegex(RuntimeError, "stub dispatch"):
+                    asyncio.run(web_api._legacy_dispatch(sms))
+                self.assertFalse(hasattr(sms.state, "password_login_deadline"))
+            with self.assertRaisesRegex(RuntimeError, "stub dispatch"):
+                asyncio.run(web_api._legacy_dispatch(request))
+            self.assertTrue(slots.acquire(blocking=False))
+            slots.release()
+
     def test_provider_login_uses_short_budget_and_restores_client_timeout(self) -> None:
         provider = _TimeoutProvider()
         store = SessionStore(
@@ -279,6 +339,20 @@ class LoginChallengeTests(unittest.TestCase):
 
 
 class ProviderOnlyAuthenticationDispatchTests(unittest.TestCase):
+    def test_password_redirect_is_not_a_credentials_rejection(self) -> None:
+        for status in (302, 307, 308):
+            with self.subTest(status=status):
+                request, body, persistence = _login_request()
+                store = Mock()
+                store.login_password.side_effect = ProviderAuthenticationRejected(upstream_status=status)
+                with patch.object(bff_server, "STORE", store), patch.object(bff_server, "RATE_LIMIT_BUCKETS", {}):
+                    response = web_api._legacy_dispatch_sync(request, body)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(json.loads(response.body)["code"], "UPSTREAM_AUTH_INTERRUPTED")
+                self.assertEqual(store.login_password.call_count, 1)
+                self.assertEqual(persistence.login_failures, [])
+                self.assertNotIn("set-cookie", response.headers)
+
     def test_sms_login_counts_rejection_but_not_provider_faults_or_request_throttling(self) -> None:
         import httpx
 

@@ -6451,14 +6451,18 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if not password:
                     return self.ok({"ok": False, "error": "请输入密码"}, 400)
+                budget = getattr(self, "_request_budget_config", None) or {}
                 user = STORE.login_password(
-                    sid, phone, password, label=str(data.get("label") or "")
+                    sid, phone, password, label=str(data.get("label") or ""),
+                    deadline=budget.get("password_login_deadline"),
                 )
             except ProviderUnavailable as e:
                 return self.ok(*_login_service_error(e.upstream_status))
             except ProviderAuthenticationRejected as e:
-                if e.upstream_status in (408, 429):
-                    return self.ok(*_login_service_error(e.upstream_status, interrupted=e.upstream_status == 408))
+                if 300 <= e.upstream_status < 400 or e.upstream_status == 408:
+                    return self.ok(*_login_service_error(e.upstream_status, interrupted=True))
+                if e.upstream_status == 429:
+                    return self.ok(*_login_service_error(e.upstream_status))
                 return self.ok(
                     {
                         "ok": False,

@@ -29080,6 +29080,45 @@ function clearPendingCredentialInputs() {
   $("invite-code").value = "";
 }
 
+// Match the Web password POST budget; SMS, security checks and other APIs
+// retain their own shorter timeouts. Nothing here retries a password.
+const PASSWORD_LOGIN_TIMEOUT_MS = 45000;
+
+async function requestPasswordLogin(phone, password, turnstileToken) {
+  const button = $("login-submit");
+  const progress = $("login-progress");
+  const label = button.textContent;
+  const generation = S.sessionGeneration;
+  const showProgress = (text) => {
+    button.textContent = text;
+    progress.textContent = text;
+  };
+  showProgress("登录中…");
+  const slow = setTimeout(() => {
+    if (generation === S.sessionGeneration && S.loginStage === "credentials") {
+      showProgress("等待账号服务…");
+    }
+  }, 4000);
+  try {
+    return await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ phone, password, mode: "password", turnstile_token: turnstileToken }),
+      authOptional: true,
+      timeout: PASSWORD_LOGIN_TIMEOUT_MS,
+      redirect: "error",
+    });
+  } catch (error) {
+    // Even a lost response may have consumed a single-use challenge token.
+    if (generation === S.sessionGeneration && turnstileToken) resetTurnstileChallenge();
+    if (error?.kind === "timeout") throw new Error("账号服务响应超时，请稍后重试");
+    throw error;
+  } finally {
+    clearTimeout(slow);
+    progress.textContent = "";
+    if (generation === S.sessionGeneration && S.loginStage === "credentials") button.textContent = label;
+  }
+}
+
 async function submitLoginCredentials() {
   if (S.inviteLoginAvailable === false) {
     throw new Error("当前启动方式不支持邀请码验证，请启动完整 Web 服务");
@@ -29103,11 +29142,7 @@ async function submitLoginCredentials() {
       authOptional: true,
     });
   } else {
-    result = await api("/api/auth/login", {
-      method: "POST",
-      body: JSON.stringify({ phone, password, mode: "password", turnstile_token: turnstileToken }),
-      authOptional: true,
-    });
+    result = await requestPasswordLogin(phone, password, turnstileToken);
   }
   if (!result.data.ok) {
     const info = errorInfo(result.data, "登录失败");

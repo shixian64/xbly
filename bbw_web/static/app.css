@@ -606,6 +606,12 @@ body.chat-conversation-open .message-notice {
   transform: none;
 }
 
+.btn.login-submit.pending {
+  background: var(--brand-soft);
+  opacity: 1;
+  cursor: progress;
+}
+
 .btn.pending::before,
 .utility-btn.pending::before {
   width: 0.85rem;

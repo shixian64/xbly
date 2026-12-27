@@ -597,8 +597,11 @@ class SessionStore:
         *,
         label: str = "",
         start_hb: Optional[bool] = None,
+        deadline: Optional[float] = None,
     ) -> WebUser:
         """Log in, then rotate the browser SID before returning it."""
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ProviderUnavailable("password login deadline exceeded", upstream_status=-1)
         user = self.get(web_sid) if web_sid else None
         created = user is None
         if not user:
@@ -611,21 +614,30 @@ class SessionStore:
                 user.app.set_device(seed=phone)
                 client = getattr(user.app, "client", None)
                 previous_timeout = getattr(client, "timeout", None)
+                # Only the interactive password POST has a longer, absolute
+                # deadline. Deduct prechecks and lock wait; never extend other
+                # calls or leave the override on the per-user client.
+                remaining = deadline - time.monotonic() if deadline is not None else None
+                if remaining is not None and remaining <= 0:
+                    raise ProviderUnavailable("password login deadline exceeded", upstream_status=-1)
                 timeout_changed = False
                 if previous_timeout is not None:
                     try:
-                        client.timeout = min(
-                            float(previous_timeout),
-                            self.upstream_auth_timeout_sec,
+                        client.timeout = (
+                            remaining if remaining is not None
+                            else min(float(previous_timeout), self.upstream_auth_timeout_sec)
                         )
                         timeout_changed = True
                     except (TypeError, ValueError, OverflowError, AttributeError):
                         timeout_changed = False
                 try:
-                    r = user.app.auth.login_password(phone, password)
+                    options = {"deadline": deadline} if deadline is not None else {}
+                    r = user.app.auth.login_password(phone, password, **options)
                 finally:
                     if timeout_changed:
                         client.timeout = previous_timeout
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ProviderUnavailable("password login deadline exceeded", upstream_status=-1)
                 authenticated = bool(r.ok) and bool(user.app.session.logged_in)
             except httpx.TransportError as e:
                 # 协议层已把超时/网络/代理故障折算为 status=-1（走

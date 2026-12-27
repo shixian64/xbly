@@ -1843,6 +1843,73 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator("#invite-code[aria-invalid=true]").wait_for()
         self.assertTrue(page.locator("#invite-code").is_editable())
 
+    def open_pending_password_login(self, *, mobile=True):
+        attempts = []
+
+        def intercept(request, url):
+            if url.path == "/api/features":
+                request.fulfill(json={"ok": True, "capabilities": {"invite_login": True}})
+                return True
+            if url.path == "/api/auth/login":
+                attempts.append(request)
+                return True
+
+        width, height = (320, 568) if mobile else (1280, 800)
+        page = self.open_page(width, height, login=True, mobile=mobile, intercept=intercept)
+        page.locator("#phone").fill("18800000000")
+        page.locator("#password").fill("offline-test")
+        page.clock.install()
+        page.locator("#login-submit").click()
+        self.wait_for_held(page, attempts)
+        return page, attempts
+
+    def test_slow_password_login_waits_in_place_and_accepts_a_single_late_response(self):
+        page, attempts = self.open_pending_password_login()
+        button = page.locator("#login-submit")
+        self.assertEqual(button.inner_text(), "登录中…")
+        initial = button.bounding_box()
+        page.clock.fast_forward(41000)
+        self.assertEqual(button.inner_text(), "等待账号服务…")
+        self.assertEqual(page.locator("#login-progress").text_content(), button.inner_text())
+        self.assertEqual(button.evaluate("el => getComputedStyle(el).opacity"), "1")
+        self.assertTrue(button.is_disabled())
+        self.assertTrue(page.locator('[data-mode="sms"]').is_disabled())
+        self.assertFalse(page.locator("#password").is_editable())
+        self.assertEqual(button.bounding_box(), initial)
+        page.evaluate("document.querySelector('#login-form').requestSubmit()")
+        attempts[0].fulfill(status=202, json={"ok": True, "requires_invite": True})
+        page.locator("#invite-code").wait_for()
+        page.clock.fast_forward(5000)
+        self.assertEqual(button.inner_text(), "验证并进入")
+        self.assertEqual(page.locator("#login-progress").text_content(), "")
+        self.assertEqual(page.locator("#password").input_value(), "")
+        self.assertEqual(len(attempts), 1)
+
+    def test_password_timeout_recovers_without_replay_and_releases_the_submit_button(self):
+        page, attempts = self.open_pending_password_login(mobile=False)
+        page.clock.fast_forward(44000)
+        self.assertTrue(page.locator("#login-submit").is_disabled())
+        page.clock.fast_forward(1100)
+        button = page.locator("#login-submit:enabled")
+        button.wait_for()
+        self.assertEqual(button.inner_text(), "登录")
+        self.assertIn("账号服务响应超时", page.locator("#login-message").inner_text())
+        self.assertTrue(page.locator("#password").is_editable())
+        self.assertTrue(page.locator('[data-mode="sms"]').is_enabled())
+        self.assertEqual(page.locator("#login-progress").text_content(), "")
+        attempts[0].fulfill(status=202, json={"ok": True, "requires_invite": True})
+        page.clock.fast_forward(60000)
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(page.locator("#invite-code").is_visible())
+        button.click()
+        self.wait_for_held(page, attempts, 2)
+        attempts[1].fulfill(status=503, json={"ok": False, "error": "账号服务暂不可用"})
+        button.wait_for()
+        page.clock.fast_forward(6000)
+        self.assertEqual(page.locator("#login-message").inner_text(), "账号服务暂不可用")
+        self.assertEqual(button.inner_text(), "登录")
+        self.assertEqual(len(attempts), 2)
+
     def test_login_recovers_from_a_failed_check_or_widget_without_submitting(self):
         scripts, attempts, checks = [], [], []
 

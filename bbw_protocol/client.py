@@ -386,6 +386,7 @@ class ProtocolClient:
         timeout: Optional[float] = None,
         deadline: Any = None,
         _allow_reauth: bool = True,
+        follow_redirects: Optional[bool] = None,
     ) -> ApiResult:
         blocked_target = disabled_commerce_target(url)
         candidate_fields = multipart if multipart is not None else body
@@ -444,6 +445,9 @@ class ProtocolClient:
                         content=data if method != "GET" else None,
                         headers=hdrs,
                         timeout=self._split_timeout(effective_timeout),
+                        follow_redirects=(
+                            httpx.USE_CLIENT_DEFAULT if follow_redirects is None else follow_redirects
+                        ),
                     )
                 raw = response.content.decode("utf-8", errors="replace")
                 rh = {k: v for k, v in response.headers.items()}
@@ -509,6 +513,7 @@ class ProtocolClient:
                     timeout=timeout,
                     deadline=deadline,
                     _allow_reauth=False,
+                    follow_redirects=follow_redirects,
                 )
         return result
 

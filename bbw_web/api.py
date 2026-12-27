@@ -51,6 +51,10 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 LOGGER = logging.getLogger(__name__)
 SLOW_HTTP_REQUEST_MS = 1000.0
 EXPERIENCE_WINDOW = ExperienceWindow()
+# This is the entire interactive password POST, not a per-attempt retry budget.
+PASSWORD_LOGIN_BUDGET_SECONDS = 45.0
+# Leave the shared thread pool available for chat even during an account outage.
+_PASSWORD_LOGIN_SLOTS = threading.BoundedSemaphore(8)
 LOGIN_START_PATHS = frozenset(
     {
         "/api/auth/login",
@@ -1096,6 +1100,9 @@ def _login_precheck_unavailable() -> JSONResponse:
 
 async def _legacy_dispatch(request: Request) -> Response:
     """Restore durable state, execute one product route, then persist effects."""
+    password_login = request.method == "POST" and request.url.path == "/api/auth/login"
+    if password_login:
+        request.state.password_login_deadline = time.monotonic() + PASSWORD_LOGIN_BUDGET_SECONDS
     max_body = int(
         getattr(request.app.state.settings, "max_request_body_bytes", 32 * 1024 * 1024)
     )
@@ -1109,7 +1116,17 @@ async def _legacy_dispatch(request: Request) -> Response:
         raw_body = await request.body()
     except ClientDisconnect:
         return Response(status_code=499)
-    return await run_in_threadpool(_legacy_dispatch_sync, request, raw_body)
+    if not password_login:
+        return await run_in_threadpool(_legacy_dispatch_sync, request, raw_body)
+    if not _PASSWORD_LOGIN_SLOTS.acquire(blocking=False):
+        return JSONResponse(
+            {"ok": False, "code": "LOGIN_BUSY", "error": "登录请求较多，请稍后重试", "retryable": True},
+            status_code=503,
+        )
+    try:
+        return await run_in_threadpool(_legacy_dispatch_sync, request, raw_body)
+    finally:
+        _PASSWORD_LOGIN_SLOTS.release()
 
 
 def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
@@ -1870,6 +1887,7 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
             local_read_marker=None,
             request_id=str(getattr(request.state, "request_id", "") or ""),
             budget_config={
+                "password_login_deadline": getattr(request.state, "password_login_deadline", None),
                 "im_budget_seconds": float(
                     getattr(
                         request.app.state.settings,
