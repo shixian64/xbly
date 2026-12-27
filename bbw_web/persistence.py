@@ -1361,14 +1361,16 @@ return 1
             f"{identity.user_id}:{digest}"
         )
 
+    def _login_challenge_required(self, phone: str, client_ip: str) -> bool:
+        # Failure history can require proof of a human, never lock an account
+        # or everyone behind the same IP. Request rate limits are independent.
+        return bool(phone and self.turnstile.enabled and self._login_failure_count(phone, client_ip) >= 2)
+
     def login_security_state(self, *, phone: str, client_ip: str) -> dict[str, Any]:
         """Return only the browser-facing Turnstile state, never failure counts."""
-        failures = 0
-        if phone:
-            failures = self._login_failure_count(phone, client_ip)
         return {
             "enabled": bool(self.turnstile.enabled),
-            "required": bool(self.turnstile.enabled and failures >= 2),
+            "required": self._login_challenge_required(phone, client_ip),
             "site_key": self.turnstile.site_key if self.turnstile.enabled else "",
         }
 
@@ -1576,10 +1578,7 @@ return 1
     ) -> None:
         if not phone:
             raise PermissionError("请输入手机号")
-        failures = self._login_failure_count(phone, client_ip)
-        if failures >= 5:
-            raise RuntimeError("登录失败次数过多，请在 15 分钟后重试")
-        if failures >= 2 and self.turnstile.enabled:
+        if self._login_challenge_required(phone, client_ip):
             if not self.turnstile.verify(turnstile_token, remote_ip=client_ip):
                 raise PermissionError("需要完成人机验证后才能继续登录")
 

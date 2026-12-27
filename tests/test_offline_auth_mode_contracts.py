@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +19,7 @@ from starlette.requests import Request  # noqa: E402
 from bbw_prod.config import ConfigurationError, Settings  # noqa: E402
 from bbw_web import api as web_api  # noqa: E402
 from bbw_web import bff_server  # noqa: E402
+from bbw_web.persistence import RuntimePersistence  # noqa: E402
 from bbw_web.providers import ProviderRuntime, ProviderUnavailable  # noqa: E402
 from bbw_web.store import SessionStore  # noqa: E402
 
@@ -253,7 +255,66 @@ def _login_request(*, upstream_auth_mode: str = "provider-only") -> tuple[Reques
     return request, raw_body, persistence
 
 
+class LoginChallengeTests(unittest.TestCase):
+    def test_history_requires_a_challenge_not_a_timed_account_lock(self) -> None:
+        persistence = object.__new__(RuntimePersistence)
+        persistence.turnstile = SimpleNamespace(enabled=True, site_key="test-site", verify=Mock(return_value=True))
+        persistence.precheck_account = Mock(return_value=object())
+        options = {"phone": "13800138000", "client_ip": "127.0.0.1"}
+        for count in (0, 1, 2, 5, 30):
+            with self.subTest(count=count):
+                persistence._login_failure_count = Mock(return_value=count)
+                persistence.turnstile.verify.reset_mock()
+                state = persistence.login_security_state(**options)
+                self.assertEqual(state["required"], count >= 2)
+                result = persistence.precheck_login_credentials(**options, turnstile_token="verified")
+                self.assertIs(result, persistence.precheck_account.return_value)
+                self.assertEqual(persistence.turnstile.verify.call_count, int(count >= 2))
+
+        persistence.turnstile.verify.return_value = False
+        persistence.precheck_account.reset_mock()
+        with self.assertRaisesRegex(PermissionError, "人机验证"):
+            persistence.precheck_login_credentials(**options, turnstile_token="")
+        persistence.precheck_account.assert_not_called()
+
+
 class ProviderOnlyAuthenticationDispatchTests(unittest.TestCase):
+    def test_sms_login_counts_rejection_but_not_provider_faults_or_request_throttling(self) -> None:
+        import httpx
+
+        for upstream, expected in ((-1, 503), (502, 503), (429, 429), (408, 503), (200, 401), (401, 401),
+                                   (httpx.ReadError("private-transport-error"), 503)):
+            with self.subTest(upstream=upstream):
+                request, _, persistence = _login_request()
+                request.scope.update(path="/api/auth/sms-login", raw_path=b"/api/auth/sms-login")
+                body = json.dumps({"phone": "13800138000", "code": "test-code"}).encode()
+                store = Mock()
+                store.get.return_value = None
+                user = store.create.return_value
+                user.lock = threading.RLock()
+                sms_login = user.app.auth.sms_login
+                if isinstance(upstream, Exception):
+                    sms_login.side_effect = upstream
+                else:
+                    sms_login.return_value = SimpleNamespace(ok=False, status=upstream, message="private-provider-error")
+                with patch.object(bff_server, "STORE", store), patch.object(bff_server, "RATE_LIMIT_BUCKETS", {}):
+                    response = web_api._legacy_dispatch_sync(request, body)
+                self.assertEqual(response.status_code, expected)
+                self.assertEqual(len(persistence.login_failures), int(expected == 401))
+                self.assertNotIn(b"private-", response.body)
+                self.assertNotIn("set-cookie", response.headers)
+                store.drop.assert_called_once_with(user.web_sid)
+
+    def test_request_throttle_is_independent_from_credential_rejections(self) -> None:
+        request, body, persistence = _login_request()
+        store = Mock()
+        store.login_password.side_effect = ProviderUnavailable("timeout", upstream_status=-1)
+        with patch.object(bff_server, "STORE", store), patch.object(bff_server, "RATE_LIMIT_BUCKETS", {}):
+            results = [web_api._legacy_dispatch_sync(request, body).status_code for _ in range(9)]
+        self.assertEqual(results, [503] * 8 + [429])
+        self.assertEqual(store.login_password.call_count, 8)
+        self.assertEqual(persistence.login_failures, [])
+
     def test_upstream_unavailable_never_falls_back_to_local_password(self) -> None:
         request, raw_body, persistence = _login_request()
         _UnavailableLoginHandler.calls = 0
@@ -268,10 +329,21 @@ class ProviderOnlyAuthenticationDispatchTests(unittest.TestCase):
         self.assertEqual(_UnavailableLoginHandler.calls, 1)
         self.assertEqual(persistence.precheck_calls, 1)
         self.assertEqual(persistence.local_login_calls, 0)
-        self.assertEqual(
-            persistence.login_failures,
-            [{"phone": "13800138000", "client_ip": "127.0.0.1"}],
-        )
+        self.assertEqual(persistence.login_failures, [])
+
+    def test_precheck_errors_do_not_leak_details_or_invent_a_15_minute_lock(self) -> None:
+        for path in ("/api/auth/login", "/api/auth/sms-login", "/api/auth/sms-send"):
+            with self.subTest(path=path):
+                request, raw_body, persistence = _login_request()
+                request.scope.update(path=path, raw_path=path.encode())
+                persistence.precheck_login_credentials = Mock(side_effect=RuntimeError("private-internal-error"))
+                with patch.object(web_api, "CapturingHandler") as handler:
+                    response = web_api._legacy_dispatch_sync(request, raw_body)
+                handler.assert_not_called()
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn("retry-after", response.headers)
+                self.assertNotIn(b"private-internal-error", response.body)
+                self.assertEqual(persistence.login_failures, [])
 
     def test_runtime_defensively_rejects_retired_local_only_mode(self) -> None:
         request, raw_body, persistence = _login_request(

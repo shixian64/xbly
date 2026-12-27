@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
+import httpx
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -299,6 +301,22 @@ class RequestBodyError(ValueError):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+def _login_service_error(status: int, *, interrupted: bool = False) -> Tuple[Dict[str, Any], int]:
+    """Never expose provider details or classify a service fault as a bad password/code."""
+    if status == 429:
+        return {
+            "ok": False, "code": "UPSTREAM_AUTH_THROTTLED",
+            "error": "账号服务请求较频繁，请稍后重试", "retryable": True,
+        }, 429
+    LOGGER.warning("login provider unavailable: status=%d interrupted=%s", status, interrupted)
+    return {
+        "ok": False,
+        "code": "UPSTREAM_AUTH_INTERRUPTED" if interrupted else "UPSTREAM_AUTH_UNAVAILABLE",
+        "error": "账号服务连接中断，请稍后重试" if interrupted else "账号服务暂不可用，本次不计入登录失败",
+        "retryable": True,
+    }, 503
 
 
 def _rate_allowed(key: str, limit: int, window_sec: float) -> Tuple[bool, int]:
@@ -6437,19 +6455,10 @@ class Handler(BaseHTTPRequestHandler):
                     sid, phone, password, label=str(data.get("label") or "")
                 )
             except ProviderUnavailable as e:
-                return self.ok(
-                    {
-                        "ok": False,
-                        "code": "UPSTREAM_AUTH_UNAVAILABLE",
-                        "error": _safe_error(
-                            e,
-                            "登录服务暂时不可用，请稍后重试",
-                        ),
-                        "retryable": True,
-                    },
-                    503,
-                )
+                return self.ok(*_login_service_error(e.upstream_status))
             except ProviderAuthenticationRejected as e:
+                if e.upstream_status in (408, 429):
+                    return self.ok(*_login_service_error(e.upstream_status, interrupted=e.upstream_status == 408))
                 return self.ok(
                     {
                         "ok": False,
@@ -6459,22 +6468,8 @@ class Handler(BaseHTTPRequestHandler):
                     },
                     401,
                 )
-            except ProviderUpstreamInterrupted as e:
-                # 上游连接中途被打断（如陈旧 keep-alive 被对端关闭）。
-                # 给出可重试信号；code 刻意区别于 UPSTREAM_AUTH_UNAVAILABLE，
-                # 确保 api.py 的本地密码回退闸门不被瞬态连接中断触发。
-                return self.ok(
-                    {
-                        "ok": False,
-                        "code": "UPSTREAM_AUTH_INTERRUPTED",
-                        "error": _safe_error(
-                            e,
-                            "登录服务连接中断，请稍后重试",
-                        ),
-                        "retryable": True,
-                    },
-                    503,
-                )
+            except ProviderUpstreamInterrupted:
+                return self.ok(*_login_service_error(-1, interrupted=True))
             except Exception as e:
                 return self.ok({"ok": False, "error": _safe_error(e, "登录失败")}, 400)
             # Login response latency must depend only on authentication and
@@ -6531,13 +6526,22 @@ class Handler(BaseHTTPRequestHandler):
                     user = STORE.create(label=phone)
                 with user.lock:
                     user.app.set_device(seed=phone)
-                    r = user.app.auth.sms_login(phone, code)
+                    try:
+                        r = user.app.auth.sms_login(phone, code)
+                    except httpx.TransportError:
+                        if created:
+                            STORE.drop(user.web_sid)
+                        return self.ok(*_login_service_error(-1, interrupted=True))
                     if not r.ok or not user.app.session.logged_in:
                         if created:
                             STORE.drop(user.web_sid)
+                        upstream_status = int(getattr(r, "status", 0) or 0)
+                        if upstream_status < 0 or upstream_status in (408, 429) or 500 <= upstream_status < 600:
+                            return self.ok(*_login_service_error(upstream_status, interrupted=upstream_status == 408))
                         return self.ok(
-                            {**R(r), "ok": False, "error": r.message or "登录失败"},
-                            400,
+                            {"ok": False, "code": "UPSTREAM_AUTH_REJECTED",
+                             "error": "短信登录验证失败，请核对手机号和验证码", "retryable": False},
+                            401,
                         )
                     user.app.session.password = ""
                     STORE.rotate_sid(user)

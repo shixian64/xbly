@@ -579,6 +579,7 @@ class ApiLocalFallbackBoundaryTests(unittest.TestCase):
         payload = json.loads(bytes(response.body).decode("utf-8"))
         self.assertEqual(response.status_code, 401)
         self.assertEqual(payload["code"], "UPSTREAM_AUTH_REJECTED")
+        self.assertEqual(persistence.login_failures, [{"phone": "13800138000", "client_ip": "127.0.0.1"}])
         self.assertEqual(len(persistence.public_precheck_calls), 1)
         self.assertEqual(persistence.account_precheck_calls, ["13800138000"])
         self.assertEqual(persistence.local_precheck_calls, [])
@@ -594,6 +595,7 @@ class ApiLocalFallbackBoundaryTests(unittest.TestCase):
 
         payload = json.loads(bytes(response.body).decode("utf-8"))
         self.assertEqual(response.status_code, 400)
+        self.assertEqual(persistence.login_failures, [])
         self.assertNotEqual(payload.get("code"), "UPSTREAM_AUTH_UNAVAILABLE")
         self.assertEqual(len(persistence.public_precheck_calls), 1)
         self.assertEqual(persistence.account_precheck_calls, ["13800138000"])
@@ -623,6 +625,7 @@ class ApiLocalFallbackBoundaryTests(unittest.TestCase):
         self.assertEqual(payload["code"], "UPSTREAM_AUTH_INTERRUPTED")
         self.assertNotEqual(payload["code"], "UPSTREAM_AUTH_UNAVAILABLE")
         self.assertIs(payload["retryable"], True)
+        self.assertEqual(persistence.login_failures, [])
         # 未进入本地密码回退，也未留下会话或 cookie。
         self.assertEqual(persistence.local_login_calls, [])
         self.assertEqual(len(persistence.public_precheck_calls), 1)

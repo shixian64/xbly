@@ -1087,6 +1087,13 @@ def _local_password_login_response(
     return response
 
 
+def _login_precheck_unavailable() -> JSONResponse:
+    return JSONResponse(
+        {"ok": False, "code": "LOGIN_PRECHECK_UNAVAILABLE", "error": "登录验证暂不可用，请稍后重试", "retryable": True},
+        status_code=503,
+    )
+
+
 async def _legacy_dispatch(request: Request) -> Response:
     """Restore durable state, execute one product route, then persist effects."""
     max_body = int(
@@ -1318,12 +1325,8 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
             )
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
-        except RuntimeError as exc:
-            return JSONResponse(
-                {"ok": False, "error": str(exc)},
-                status_code=429,
-                headers={"Retry-After": "900"},
-            )
+        except RuntimeError:
+            return _login_precheck_unavailable()
         sms_limits = (
             persistence.rate_limit(
                 f"sms-send-phone:{normalized_phone}", limit=3, window_seconds=10 * 60
@@ -1365,12 +1368,8 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
             return JSONResponse(
                 {"ok": False, "error": "手机号格式无效"}, status_code=400
             )
-        except RuntimeError as exc:
-            return JSONResponse(
-                {"ok": False, "error": str(exc)},
-                status_code=429,
-                headers={"Retry-After": "900"},
-            )
+        except RuntimeError:
+            return _login_precheck_unavailable()
     if (
         identity is not None
         and request.method == "POST"
@@ -2365,7 +2364,14 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 )
 
     is_login_path = path in {"/api/auth/login", "/api/auth/sms-login"}
-    if is_login_path and not response_data.get("ok"):
+    # Only a credential rejection counts toward the login challenge. Upstream
+    # outages, interruptions and rate limits say nothing about the credentials.
+    if (
+        is_login_path
+        and status == 401
+        and response_data.get("ok") is False
+        and response_data.get("code") == "UPSTREAM_AUTH_REJECTED"
+    ):
         persistence.record_login_failure(
             phone=str(request_json.get("phone") or "").strip(),
             client_ip=client_ip,
