@@ -283,6 +283,7 @@ const S = {
   activePeerName: "",
   conversationListCollapsed: false,
   showAllConversations: false,
+  previewAllConversations: false,
   conversationPreferenceAccount: "",
   conversations: [],
   conversationRefreshPromise: null,
@@ -291,6 +292,7 @@ const S = {
   conversationNextRefreshAt: 0,
   conversationArchivePromise: null,
   conversationArchiveLoadedAt: 0,
+  conversationArchiveFailed: false,
   conversationProfilesByUid: new Map(),
   conversationProfileFetchedAt: new Map(),
   conversationProfileLoadingUids: new Set(),
@@ -709,6 +711,7 @@ function syncVisualViewport() {
     }
 
     const rootClasses = document.documentElement.classList;
+    rootClasses.toggle("short-viewport", viewportHeight < 430);
     const keyboardChanged = keyboardVisible !== rootClasses.contains("keyboard-visible");
     if (chatLog && heightChanged && (keyboardVisible || rootClasses.contains("keyboard-visible"))) {
       const settlingUntil = CHAT_LOG_KEYBOARD_SETTLING_UNTIL.get(chatLog) || 0;
@@ -1248,7 +1251,9 @@ function setImConnectingUi(active, detail = "") {
   if (detail) S.imLastError = detail;
   updateImConnectionStatus();
   const sendButton = document.querySelector(".chat-send-button");
-  if (sendButton && sendButton.dataset.pending !== "true") sendButton.disabled = S.imConnecting;
+  if (sendButton && sendButton.dataset.pending !== "true") {
+    sendButton.disabled = S.imConnecting || !$("im-text")?.value.trim();
+  }
 }
 
 function hideToast() {
@@ -1487,11 +1492,10 @@ function messageReminderHtml() {
   const detail = !supported ? "当前浏览器不支持系统提醒，仍可使用页面内提醒。"
     : blocked ? "此站点的通知被阻止，请在浏览器的网站设置中允许通知。"
     : "页面在后台运行时提醒，不显示昵称和消息内容。关闭页面或系统暂停网页后无法提醒。";
-  return `<div class="notice-preference"><div><strong>系统消息提醒</strong><p>${esc(detail)}</p></div>${
-    supported && !blocked
-      ? `<button type="button" class="btn secondary small" data-action="toggle-message-reminders" aria-pressed="${enabled}">${enabled ? "关闭提醒" : "开启提醒"}</button>`
-      : ""
-  }</div>`;
+  const copy = `<span><strong id="notice-title">系统消息提醒</strong><small class="field-help" id="notice-help">${esc(detail)}</small></span>`;
+  if (!supported || blocked) return `<div class="notice-preference">${copy}</div>`;
+  return `<label class="check-line setting-range"><input type="checkbox" role="switch"
+    aria-labelledby="notice-title" aria-describedby="notice-help" data-setting="message-reminders" ${enabled ? "checked" : ""} />${copy}</label>`;
 }
 
 function refreshMessageReminderSetting() {
@@ -1499,11 +1503,10 @@ function refreshMessageReminderSetting() {
   if (slot && !slot.querySelector('[data-pending="true"]')) slot.innerHTML = messageReminderHtml();
 }
 
-async function toggleSystemNotice() {
+async function setSystemNoticeEnabled(enable) {
   const generation = S.sessionGeneration;
   const key = noticePreferenceKey();
   if (!key || typeof Notification !== "function") return;
-  const enable = !systemNoticeEnabled();
   const permission = enable && Notification.permission === "default"
     ? await Notification.requestPermission() : Notification.permission;
   if (!isCurrentAuthenticatedSession(generation) || key !== noticePreferenceKey()) return;
@@ -1519,8 +1522,6 @@ async function toggleSystemNotice() {
     toast(enable ? "已开启系统消息提醒" : "已关闭系统消息提醒");
   }
   clearViewCacheKey("settings");
-  const slot = $("message-reminders");
-  if (slot) slot.innerHTML = messageReminderHtml();
 }
 
 function clearSystemNotice() {
@@ -2863,42 +2864,46 @@ function syncAiAgentReadyControls(page, ready) {
 }
 
 function aiAgentAutonomyPresentation(autonomy) {
-  const title = autonomy.halted
-    ? "自动社交助手已安全暂停"
-    : autonomy.effective_enabled
-      ? "自动社交助手正在运行"
-      : autonomy.user_enabled && !autonomy.background_enabled
-        ? "已保存，后台服务尚未开启调度"
-        : autonomy.user_enabled
-          ? "已开启，正在等待运行条件"
-          : "由你决定何时开始";
-  const missing = [];
-  if (!autonomy.system_enabled) missing.push("系统能力未开启");
-  if (!autonomy.user_authorized) missing.push("尚未获得管理授权");
-  if (!autonomy.background_enabled) missing.push("后台调度未开启");
-  if (!S.aiAgentModelReady) missing.push("模型连接未就绪");
-  const detail = autonomy.effective_enabled
-    ? autonomy.auto_reply_effective
-      ? "低风险私聊自动回复已全局生效；新消息优先于发现和主动私信。"
-      : "会按已开启能力运行，每次实际操作都会写入对应记录。"
-    : missing.length
-      ? missing.join("；")
-      : "开启后会在安全间隔内自动发现用户并处理互动。";
+  const running = autonomy.effective_enabled && !autonomy.halted;
   const state = autonomy.halted
     ? "已自动停机"
-    : autonomy.effective_enabled
+    : running
       ? "正在运行"
       : autonomy.user_enabled
         ? "等待运行"
         : "未开启";
-  return { title, detail, state, warning: autonomy.halted || !autonomy.effective_enabled };
+  if (autonomy.halted) {
+    return { title: "助手已暂停自动发送", detail: "请先检查暂停原因和最近的执行记录。", state, warning: true };
+  }
+  if (running) {
+    const reply = autonomy.auto_reply_effective
+      ? "自动回复已开启，只回复符合条件的文字私信。"
+      : autonomy.auto_reply_enabled ? "自动回复暂未生效。" : "自动回复已关闭。";
+    const outreach = !autonomy.proactive_message_enabled
+      ? "主动私信已关闭。"
+      : autonomy.allowed_actions.includes("send_private_message")
+        ? "主动私信已开启，助手可能先发消息。"
+        : "主动私信尚未获得授权。";
+    return { title: "自动社交助手正在运行", detail: reply + outreach, state, warning: false };
+  }
+  const missing = [];
+  if (!autonomy.system_enabled || !autonomy.background_enabled) missing.push("后台服务未开启");
+  if (!autonomy.user_authorized) missing.push("账号尚未获得授权");
+  if (!S.aiAgentModelReady) missing.push("请在「模型与表达」中检查连接和文字生成设置");
+  const waiting = autonomy.user_enabled;
+  return {
+    title: waiting ? "已保存，尚未开始自动发送" : "自动社交助手未开启",
+    detail: "助手当前不会自动发私信。" + (missing.length ? missing.join("；") + "。" : ""),
+    state,
+    warning: waiting,
+  };
 }
 
 function syncAiAgentAutonomyStatusUi(page, autonomy = S.aiAgentAutonomyStatus) {
   const section = page?.querySelector?.("#agent-autonomy-section");
   if (!section || !autonomy) return;
   const presentation = aiAgentAutonomyPresentation(autonomy);
-  const state = section.querySelector("[data-agent-autonomy-state]");
+  const state = page.querySelector("[data-agent-autonomy-state]");
   const notice = section.querySelector("[data-agent-autonomy-notice]");
   const title = section.querySelector("[data-agent-autonomy-title]");
   const detail = section.querySelector("[data-agent-autonomy-detail]");
@@ -3149,15 +3154,15 @@ function normalizedAiAgentAutonomyStatus(status) {
     source.usage_today && typeof source.usage_today === "object" ? source.usage_today : null;
   const usageToday = usageSource
     ? Object.freeze({
-        total_actions: boundedInteger(usageSource.total_actions, 0, 0, 1000000),
-        reply_actions: boundedInteger(usageSource.reply_actions, 0, 0, 1000000),
-        outreach_actions: boundedInteger(usageSource.outreach_actions, 0, 0, 1000000),
-        post_actions: boundedInteger(usageSource.post_actions, 0, 0, 1000000),
-        relationship_actions: boundedInteger(usageSource.relationship_actions, 0, 0, 1000000),
-        browse_actions: boundedInteger(usageSource.browse_actions, 0, 0, 1000000),
-        match_actions: boundedInteger(usageSource.match_actions, 0, 0, 1000000),
-        failed_actions: boundedInteger(usageSource.failed_actions, 0, 0, 1000000),
-        outcome_unknown_actions: boundedInteger(usageSource.outcome_unknown_actions, 0, 0, 1000000),
+        total_actions: knownCount(usageSource.total_actions),
+        reply_actions: knownCount(usageSource.reply_actions),
+        outreach_actions: knownCount(usageSource.outreach_actions),
+        post_actions: knownCount(usageSource.post_actions),
+        relationship_actions: knownCount(usageSource.relationship_actions),
+        browse_actions: knownCount(usageSource.browse_actions),
+        match_actions: knownCount(usageSource.match_actions),
+        failed_actions: knownCount(usageSource.failed_actions),
+        outcome_unknown_actions: knownCount(usageSource.outcome_unknown_actions),
       })
     : null;
   const legacyDiscoveryIntervalMinutes = boundedInteger(
@@ -3663,6 +3668,7 @@ function syncConversationPreferenceAccount() {
   if (account && account === S.conversationPreferenceAccount) return;
   S.conversationPreferenceAccount = account;
   S.showAllConversations = false;
+  S.previewAllConversations = false;
   const key = conversationPreferenceStorageKey(account);
   if (!key) return;
   try {
@@ -3720,13 +3726,18 @@ function conversationActivityCutoff(now = Date.now()) {
   return Math.max(0, Number(now || Date.now()) - CONVERSATION_RECENT_WINDOW_MS);
 }
 
+// A wider range opened from the list belongs to this tab, not the saved setting.
+function includesOlderConversations() {
+  return Boolean(S.showAllConversations || S.previewAllConversations);
+}
+
 function conversationSummaryQuery(prefix = "&") {
-  if (S.showAllConversations) return "";
+  if (includesOlderConversations()) return "";
   return `${prefix}since=${encodeURIComponent(new Date(conversationActivityCutoff()).toISOString())}`;
 }
 
 function conversationInSelectedRange(item) {
-  if (S.showAllConversations) return true;
+  if (includesOlderConversations()) return true;
   const timestamp = conversationTimestamp(item);
   return timestamp > 0 && timestamp >= conversationActivityCutoff();
 }
@@ -4559,7 +4570,7 @@ function ensureMessageSyncChannel() {
     }
     if (
       payload.type !== "conversations" ||
-      Boolean(payload.showAll) !== S.showAllConversations ||
+      Boolean(payload.showAll) !== includesOlderConversations() ||
       !Array.isArray(payload.items)
     ) {
       return;
@@ -4733,7 +4744,7 @@ function applyConversationSummaries(
       channel?.postMessage({
         type: "conversations",
         account: messageSyncAccountId(),
-        showAll: S.showAllConversations,
+        showAll: includesOlderConversations(),
         updatedAt: Date.now(),
         // Never export a tab's optimistic read or private live buffer as
         // server truth. Confirmed reads have a separate watermark event.
@@ -4889,13 +4900,14 @@ function loadArchivedConversationSummary({ force = false } = {}) {
   if (!force && now - S.conversationArchiveLoadedAt < ARCHIVED_CONVERSATION_TTL_MS) {
     return Promise.resolve(S.conversations);
   }
-  const showAllAtRequest = S.showAllConversations;
+  const showAllAtRequest = includesOlderConversations();
   const task = api(`/api/archive/conversations?limit=100${conversationSummaryQuery("&")}`, { timeout: 5000 })
     .then(async (result) => {
       if (S.conversationFirstPaint && !S.activePeer) await S.conversationFirstPaint;
-      if (S.conversationArchivePromise !== task || showAllAtRequest !== S.showAllConversations) return S.conversations;
+      if (S.conversationArchivePromise !== task || showAllAtRequest !== includesOlderConversations()) return S.conversations;
       const { data } = requireApiSuccess(result, "归档列表暂时不可用");
       S.conversationArchiveLoadedAt = Date.now();
+      S.conversationArchiveFailed = false;
       const archiveItems = itemsOf(data);
       if (S.conversationLastRefreshAt <= 0 && typeof rememberIncomingMessageNotified === "function") {
         archiveItems.forEach((item) => {
@@ -4915,7 +4927,12 @@ function loadArchivedConversationSummary({ force = false } = {}) {
       }
       return applyConversationSummaries(archiveItems, { authority: "archive" });
     })
-    .catch(() => S.conversations)
+    .catch(() => {
+      if (S.conversationArchivePromise === task && showAllAtRequest === includesOlderConversations()) {
+        S.conversationArchiveFailed = true;
+      }
+      return S.conversations;
+    })
     .finally(() => {
       if (S.conversationArchivePromise !== task) return;
       S.conversationArchivePromise = null;
@@ -4933,7 +4950,7 @@ function refreshConversationSummary({ force = false } = {}) {
   if (!force && now - S.conversationLastRefreshAt < CONVERSATION_REFRESH_MIN_MS) {
     return Promise.resolve(S.conversations);
   }
-  const showAllAtRequest = S.showAllConversations;
+  const showAllAtRequest = includesOlderConversations();
   // Return chat summaries immediately, including on first entry. Avatars
   // and nicknames are optional and use a separate, bounded batch below.
   const request = api(`/api/im/conversations?page=1${conversationSummaryQuery("&")}&profiles=cached`, { timeout: 8000 });
@@ -4949,7 +4966,7 @@ function refreshConversationSummary({ force = false } = {}) {
   }
   const task = request
     .then((result) => {
-      if (S.conversationRefreshPromise !== task || showAllAtRequest !== S.showAllConversations) return S.conversations;
+      if (S.conversationRefreshPromise !== task || showAllAtRequest !== includesOlderConversations()) return S.conversations;
       const { data } = requireApiSuccess(result, "聊天列表暂时不可用");
       const rows = itemsOf(data);
       const providerTag = `${String(data?.provider || "").toLowerCase()}|${String(data?.source || "").toLowerCase()}`;
@@ -5105,7 +5122,7 @@ function refreshConversationSummary({ force = false } = {}) {
     })
     .catch((error) => {
       if (S.conversationRefreshPromise !== task || error?.name === "AbortError" ||
-          !S.authenticated || showAllAtRequest !== S.showAllConversations) return S.conversations;
+          !S.authenticated || showAllAtRequest !== includesOlderConversations()) return S.conversations;
       S.conversationNextRefreshAt = Date.now() + Math.max(
         CONVERSATION_REFRESH_ERROR_MS,
         Number(error?.retryAfterMs || 0)
@@ -5771,7 +5788,9 @@ function runMessageSyncCycle({ force = false } = {}) {
   const common = syncMessagesInBackground({ force });
   const runSummary = () => syncConversationSummaryInBackground({ force });
   const account = messageSyncAccountId() || "anonymous";
-  const summary = requestTabLock(`bbw-message-summary-${account}`, (lock) => lock ? runSummary() : [], runSummary);
+  // Tabs with different ranges cannot share the same summary response.
+  const range = includesOlderConversations() ? "all" : "recent";
+  const summary = requestTabLock(`bbw-message-summary-${account}-${range}`, (lock) => lock ? runSummary() : [], runSummary);
   return Promise.allSettled([common, summary]);
 }
 
@@ -6545,14 +6564,14 @@ function rememberPanelElementSnapshot(key, panel) {
 
 const ME_STATS_REQUESTS = new WeakMap();
 
-function relationshipCount(value) {
+function knownCount(value) {
   if (typeof value !== "number" && !(typeof value === "string" && /^\d+$/.test(value))) return null;
   const count = Number(value);
   return Number.isSafeInteger(count) && count >= 0 ? count : null;
 }
 
 function meStatText(key) {
-  const value = relationshipCount(S.meStats?.[key]);
+  const value = knownCount(S.meStats?.[key]);
   if (value == null) return "—";
   return S.meStats[`${key}Exact`] === false ? `${value}+` : String(value);
 }
@@ -6597,7 +6616,7 @@ function updateMeStatsDom() {
 function nextRelationshipPage(visitors, current, value) {
   const cursor = String(value ?? "");
   if (!/^[0-9]{1,32}$/.test(cursor) || cursor === "0" || cursor === String(current)) return null;
-  if (visitors && (relationshipCount(cursor) ?? 0) <= Number(current)) return null;
+  if (visitors && (knownCount(cursor) ?? 0) <= Number(current)) return null;
   return cursor;
 }
 
@@ -6628,8 +6647,8 @@ async function hydrateRelationshipCount(key, endpoint, signal, waitNext) {
     const url = visitors ? `${endpoint}&page=${page}&summary=1` : `${endpoint}&page=${page}`;
     const { data } = requireApiSuccess(await api(url, { signal, timeout: 6000 }));
     if (signal.aborted || S.route !== "me") return;
-    const total = relationshipCount(data.total);
-    const count = relationshipCount(data.count);
+    const total = knownCount(data.total);
+    const count = knownCount(data.count);
     if (page === "0") {
       head = data.head_key || "";
       if (visitors) applySocialNotice("visitors", data.notice);
@@ -6683,7 +6702,7 @@ async function hydrateMeStats(signal, { force = false } = {}) {
     }
     const { data } = requireApiSuccess(await api(endpoints[key], { signal, timeout: 6000 }));
     if (signal.aborted || S.route !== "me") return;
-    const count = relationshipCount(data.count);
+    const count = knownCount(data.count);
     if (count == null) throw new Error("暂无统计");
     S.meStats = { ...S.meStats, [key]: count };
     updateMeStatsDom();
@@ -7002,8 +7021,7 @@ function avatarSources(url, fallbackUrl, peer = "") {
 
 function avatarHtml(url, fallbackUrl = "", { peer = "", eager = false } = {}) {
   const { src, fallback } = avatarSources(url, fallbackUrl, peer);
-  // The default is painted by CSS only. It must never become a peer's photo,
-  // enter a profile cache, or stop a future retry of a real photo.
+  // Keep a hidden mount point so a later photo can appear without a full redraw.
   if (!src) return '<span class="avatar avatar-empty" aria-hidden="true"></span>';
   const fallbackMarkup = fallback ? ` data-avatar-fallback="${esc(fallback)}"` : "";
   const priority = eager ? 'loading="eager" fetchpriority="high"' : 'loading="lazy" fetchpriority="low"';
@@ -7712,10 +7730,11 @@ function userCard(item, options = {}) {
     } else {
       actions.push(`<button type="button" class="btn soft small" data-action="add-friend" data-uid="${esc(
         id
-      )}">申请好友</button>`);
+      )}" data-name="${esc(user.nickname || user.name || `用户 ${id}`)}" aria-haspopup="dialog">申请好友</button>`);
     }
   }
   const chatOrigin = String(options.chatOrigin || "").trim();
+  const discoveryProfile = options.className === "discovery-user-card" && options.profile !== false && id;
   const renderChatAction = options.chat !== false && options.profile !== false;
   if (renderChatAction && id) {
     const chatAllowed = canOpenPrivateChatEntry(id, chatOrigin);
@@ -7736,10 +7755,10 @@ function userCard(item, options = {}) {
   if (options.unblock && id) {
     actions.push(`<button type="button" class="btn secondary small" data-action="unblock-user" data-uid="${esc(id)}">移出黑名单</button>`);
   }
-  if (options.profile !== false && id) {
+  if (options.profile !== false && id && !discoveryProfile) {
     actions.push(`<button type="button" class="btn soft small" data-action="open-profile" data-uid="${esc(id)}"${
       chatOrigin ? ` data-chat-origin="${esc(chatOrigin)}"` : ""
-    }>资料</button>`);
+    } aria-haspopup="dialog" title="查看资料可能留下访客记录">资料</button>`);
   }
   if (options.decision && id) {
     const target = `data-id="${esc(user.apply_id)}" data-uid="${esc(id)}"`;
@@ -7767,19 +7786,12 @@ function userCard(item, options = {}) {
     }
     return "location";
   };
-  const detailsHtml =
-    metaItems.length || description
-      ? `${
-          metaItems.length
-            ? `<div class="card-meta-list">${metaItems
-                .map(
-                  (value) =>
-                    `<span class="card-meta-item" data-meta-kind="${classifyMetaKind(value)}">${esc(value)}</span>`
-                )
-                .join("")}</div>`
-            : ""
-        }${description ? `<p class="card-description">${esc(description)}</p>` : ""}`
-      : `<span${options.subtitleTitle ? ` title="${esc(options.subtitleTitle)}"` : ""}>${esc(subtitle)}</span>`;
+  const descriptionHtml = description ? `<p class="card-description">${esc(description)}</p>` : "";
+  const metaHtml = metaItems.length
+    ? `<span class="card-meta-list">${metaItems.map((value) =>
+        `<span class="card-meta-item" data-meta-kind="${classifyMetaKind(value)}">${esc(value)}</span>`
+      ).join("")}</span>`
+    : "";
   const cardAttrs = [
     `class="${esc(cardClass)}"`,
     id ? `data-uid="${esc(id)}"` : "",
@@ -7787,10 +7799,29 @@ function userCard(item, options = {}) {
   ]
     .filter(Boolean)
     .join(" ");
+  const actionsHtml = actions.length || actionHint ? `<div class="card-actions">${actionHint}${actions.join("")}</div>` : "";
+  if (discoveryProfile) {
+    // Only the identity opens a profile. Reading or selecting a bio must not register a visit.
+    return `<article ${cardAttrs}>
+      <button type="button" class="discovery-person" data-action="open-profile" data-uid="${esc(id)}"
+        data-chat-origin="${esc(chatOrigin)}" aria-haspopup="dialog" title="查看资料可能留下访客记录">
+        ${avatar}
+        <span class="card-copy">
+          <span class="card-title-line"><span class="card-identity"><strong>${esc(name)}</strong>${presence}</span>${relation}</span>
+          ${metaHtml}
+        </span>
+        <span class="sr-only">查看资料，可能留下访客记录</span>
+      </button>
+      ${descriptionHtml}${actionsHtml}
+    </article>`;
+  }
+  const detailsHtml = descriptionHtml || metaHtml
+    ? descriptionHtml + metaHtml
+    : `<span${options.subtitleTitle ? ` title="${esc(options.subtitleTitle)}"` : ""}>${esc(subtitle)}</span>`;
   return `<article ${cardAttrs}>
     ${avatar}
     <div class="card-copy"><div class="card-title-line"><div class="card-identity"><strong>${esc(name)}</strong>${presence}</div>${titleMetaHtml}${relation}</div>${detailsHtml}</div>
-    ${actions.length || actionHint ? `<div class="card-actions">${actionHint}${actions.join("")}</div>` : ""}
+    ${actionsHtml}
   </article>`;
 }
 
@@ -9156,38 +9187,61 @@ async function setShowAllConversations(
     }
   }
   S.showAllConversations = next;
+  S.previewAllConversations = false;
   persistConversationPreference();
   clearViewCacheKey("settings");
   if (S.route === "settings") {
     const checkbox = document.querySelector('input[data-setting="show-all-conversations"]');
     if (checkbox) checkbox.checked = next;
   }
+  await refreshConversationRange();
+  if (sessionGeneration !== S.sessionGeneration || S.showAllConversations !== next) return;
+  if (notify) toast(next ? "已显示全部会话" : "已隐藏一周前未联系的会话");
+}
+
+async function refreshConversationRange() {
+  const sessionGeneration = S.sessionGeneration;
+  const next = includesOlderConversations();
   S.conversationLastRefreshAt = 0;
   S.conversationNextRefreshAt = 0;
   S.conversationArchiveLoadedAt = 0;
+  S.conversationArchiveFailed = false;
   S.messageLastSummarySyncAt = 0;
+  let closed = false;
   if (!next) {
     S.conversations = S.conversations.filter(conversationInSelectedRange);
     if (S.activePeer && !S.conversations.some((item) => conversationPeer(item) === S.activePeer)) {
       closeActiveConversationForRemoval();
+      closed = true;
     }
     recalculateUnreadTotal();
-    refreshMessageConversationRegion({ refreshList: true, refreshPane: true });
   }
+  refreshMessageConversationRegion({ refreshList: true, refreshPane: closed });
   const pendingRequests = [
     S.conversationRefreshPromise,
     S.conversationArchivePromise,
   ].filter(Boolean);
   if (pendingRequests.length) await Promise.allSettled(pendingRequests);
-  if (sessionGeneration !== S.sessionGeneration || S.showAllConversations !== next) return;
+  if (sessionGeneration !== S.sessionGeneration || includesOlderConversations() !== next) return;
   await Promise.allSettled([
     refreshConversationSummary({ force: true }),
     loadArchivedConversationSummary({ force: true }),
   ]);
-  if (sessionGeneration !== S.sessionGeneration || S.showAllConversations !== next) return;
-  const checkbox = document.querySelector('input[data-setting="show-all-conversations"]');
-  if (checkbox) checkbox.checked = S.showAllConversations;
-  if (notify) toast(next ? "已显示全部会话" : "已隐藏一周前未联系的会话");
+}
+
+function conversationTimeHtml(item) {
+  const stamp = conversationPreviewTimestamp(item) || conversationTimestamp(item);
+  if (!stamp) return "";
+  const date = new Date(stamp);
+  if (!Number.isFinite(date.getTime())) return "";
+  const today = new Date();
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  const formats = messageDateFormats();
+  const label = date.toDateString() === today.toDateString() ? formats.clock.format(date)
+    : date.toDateString() === yesterday.toDateString() ? "昨天"
+    : date.getFullYear() === today.getFullYear() ? formats.shortDate.format(date)
+    : formats.fullDate.format(date);
+  return `<time datetime="${date.toISOString()}" title="${esc(formats.tooltip.format(date))}">${esc(label)}</time>`;
 }
 
 function conversationCard(item) {
@@ -9255,11 +9309,11 @@ function conversationCard(item) {
     )}">
       ${avatarMarkup}
       <span class="conversation-copy">
-        <span class="conversation-title-line"><strong>${esc(name)}</strong><span class="conversation-draft" ${hasDraft ? "" : "hidden"}>有草稿</span></span>
+        <span class="conversation-title-line"><strong>${esc(name)}</strong>${presence}<span class="conversation-draft" ${hasDraft ? "" : "hidden"}>有草稿</span></span>
         <span class="conversation-preview">${esc(preview)}</span>
       </span>
       <span class="conversation-meta">
-        ${presence}
+        ${conversationTimeHtml(conversation)}
         ${unread > 0 ? `<span class="unread-badge" aria-label="${esc(unread)} 条未读">${esc(unread > 99 ? "99+" : unread)}</span>` : ""}
       </span>
     </button>
@@ -9293,7 +9347,13 @@ function visitorCard(item, visitType = "seen_me") {
 
 function friendListHtml(items) {
   if (!items.length) {
-    return `<div class="empty-state"><div><strong>通讯录还是空的</strong><span>同意好友申请后，对方会出现在这里</span><button type="button" class="btn soft small" data-action="social-open-tab" data-tab="apply">查看好友申请</button></div></div>`;
+    return `<div class="empty-state welcome-state"><div><strong>还没有好友</strong>
+      <span>成为好友后，就能在这里找到对方。</span>
+      <div class="welcome-actions" data-empty-contacts>
+        <button type="button" class="btn primary" data-route="nearby">去身边看看</button>
+        <button type="button" class="btn quiet" data-action="social-open-tab" data-tab="apply" hidden>查看好友申请</button>
+        <button type="button" class="btn quiet" data-route="moments">逛逛社区</button>
+      </div></div></div>`;
   }
   const groups = new Map();
   items.forEach((item) => {
@@ -9507,6 +9567,13 @@ async function decideFriendRequest(button, reject) {
         S.privateMessagePeers.add(uid);
         S.friendAppliedPeers.delete(uid);
         syncPrivateMessageControls({ refreshChat: false });
+        // A policy snapshot requested before acceptance can arrive after it.
+        // Recheck a missing peer once; never override a block or a later policy.
+        void S.messagePolicyRefreshPromise?.then(() => {
+          if (isCurrentAuthenticatedSession(session) && !S.privateMessagePeers.has(uid) && validPrivateChatPeer(uid)) {
+            return refreshMessagePolicy();
+          }
+        });
       }
       const section = root().querySelector(".friend-application-section");
       const target = section && [...section.querySelectorAll('[data-application-status="pending"]')].find(
@@ -9570,6 +9637,20 @@ function syncFriendApplicationCount(count, hasMore = false) {
   tab.innerHTML = applicationTabLabel(summary?.count, summary?.hasMore);
   const value = friendApplicationCountText(summary?.count, summary?.hasMore);
   tab.setAttribute("aria-label", value ? `好友申请，${value} 条待处理` : "好友申请");
+  // Counts may arrive after an empty list or a cached panel. Keep the main
+  // discovery action stationary while updating just the secondary choice.
+  const choices = root().querySelector("[data-empty-contacts]");
+  if (choices) {
+    const pending = summary && Date.now() - summary.time < 30000
+      ? summary.count > 0
+      : Boolean(S.socialNotices.apply?.unread);
+    const apply = choices.querySelector('[data-tab="apply"]');
+    const community = choices.querySelector('[data-route="moments"]');
+    const wasFocused = document.activeElement === (pending ? community : apply);
+    apply.hidden = !pending;
+    community.hidden = pending;
+    if (wasFocused) (pending ? apply : community).focus({ preventScroll: true });
+  }
 }
 
 // These are separate from chat unread counts and the number of requests
@@ -10118,10 +10199,10 @@ function momentMediaHtml(post) {
 function momentOwnershipMenu(post) {
   const id = esc(post.id || "");
   if (!post.is_self) {
-    return `<details class="moment-menu"><summary>更多</summary><div class="moment-menu-panel"><button type="button" data-action="moment-report" data-id="${id}">举报动态</button></div></details>`;
+    return `<details class="moment-menu"><summary class="utility-btn">更多</summary><div class="moment-menu-panel"><button type="button" data-action="moment-report" data-id="${id}">举报动态</button></div></details>`;
   }
   const currentScope = String(post.visibility_scope || "").trim() || "公开";
-  return `<details class="moment-menu"><summary>管理</summary><div class="moment-menu-panel">
+  return `<details class="moment-menu"><summary class="utility-btn">管理</summary><div class="moment-menu-panel">
       <strong>谁可以看</strong>
       ${["公开", "仅好友可见", "好友及粉丝可见", "仅自己可见"]
         .map(
@@ -10136,6 +10217,15 @@ function momentOwnershipMenu(post) {
       }</button>
       <button type="button" class="danger-text" data-action="moment-delete" data-id="${id}">删除动态</button>
     </div></details>`;
+}
+
+function momentReactionContent(kind, count, label) {
+  const like = kind === "like";
+  const path = like
+    ? "M21.5 9.1c0 4.2-4.6 8.2-9.5 11.7C7.1 17.3 2.5 13.3 2.5 9.1a5.4 5.4 0 0 1 9.5-3.5 5.4 5.4 0 0 1 9.5 3.5Z"
+    : "M21.5 11.5c0 4.9-4.2 8.7-9.5 8.7a10 10 0 0 1-3.9-.8L3 21l1.5-4.6a8.1 8.1 0 0 1-2-4.9c0-4.8 4.2-8.7 9.5-8.7s9.5 3.9 9.5 8.7ZM8.5 11.5h7";
+  return `<svg class="moment-reaction-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="${path}"/></svg>
+    <span class="sr-only">${esc(label)}</span><span ${like ? "data-like-count" : "data-comment-count"}>${esc(count || 0)}</span>`;
 }
 
 function renderMomentCard(item, { showAuthor = true } = {}) {
@@ -10156,7 +10246,7 @@ function renderMomentCard(item, { showAuthor = true } = {}) {
   ]
     .filter(Boolean)
     .join("");
-  const canComment = !post.comment_forbid;
+  const commentLabel = post.comment_forbid ? "查看评论" : "评论";
   const trimmedContent = String(post.content || "").trim();
   const rawContent = String(post.content || "");
   const collapseChars = typeof MOMENT_CONTENT_COLLAPSE_CHARS === "number" ? MOMENT_CONTENT_COLLAPSE_CHARS : 180;
@@ -10169,7 +10259,7 @@ function renderMomentCard(item, { showAuthor = true } = {}) {
     : shouldCollapseContent
       ? `<div class="moment-content-wrap is-collapsed" data-moment-content-wrap><p class="moment-content">${esc(
           rawContent
-        )}</p><button type="button" class="moment-content-toggle" data-action="moment-toggle-content" aria-expanded="false">展开全文</button></div>`
+        )}</p><button type="button" class="utility-btn moment-content-toggle" data-action="moment-toggle-content" aria-expanded="false">展开全文</button></div>`
       : `<p class="moment-content">${esc(rawContent)}</p>`;
   return `<article class="moment-card" data-post-card data-post-id="${esc(id)}" data-author-id="${esc(authorId)}" data-hide-comment="${
     post.hide_comment ? "1" : "0"
@@ -10177,7 +10267,7 @@ function renderMomentCard(item, { showAuthor = true } = {}) {
     <header class="moment-card-head">
       ${
         showAuthor
-          ? `<button type="button" class="moment-author" data-action="open-profile" data-uid="${esc(authorId)}">
+          ? `<button type="button" class="moment-author" data-action="open-profile" data-uid="${esc(authorId)}" aria-haspopup="dialog" title="查看资料可能留下访客记录">
         ${avatarHtml(post.avatar, post.avatar_fallback || post.avatarFallback)}
         <span><strong>${esc(name)}</strong><small>${esc(meta)}</small></span>
       </button>`
@@ -10188,30 +10278,22 @@ function renderMomentCard(item, { showAuthor = true } = {}) {
     ${flags ? `<div class="moment-flags">${flags}</div>` : ""}
     ${post.title ? `<h3 class="moment-title">${esc(post.title)}</h3>` : ""}
     ${contentHtml}
-    ${
-      topics.length
-        ? `<div class="moment-topics">${topics
-            .map(
-              (topic) =>
-                `<button type="button" data-action="moment-topic-search" data-topic="${esc(topic)}">话题 ${esc(
-                  topic
-                )}</button>`
-            )
-            .join("")}</div>`
-        : ""
-    }
     ${momentMediaHtml(post)}
     <footer class="moment-actions">
-      <button type="button" data-action="moment-like" data-id="${esc(id)}" data-liked="${
-        post.is_liked ? "1" : "0"
-      }" aria-pressed="${post.is_liked ? "true" : "false"}" class="${post.is_liked ? "on" : ""}">点赞 <span data-like-count>${esc(
-        post.like_count || 0
-      )}</span></button>
-      <button type="button" data-action="moment-toggle-comments" data-id="${esc(id)}" data-author-id="${esc(authorId)}" data-hide-comment="${
-    post.hide_comment ? "1" : "0"
-  }" data-comment-forbid="${post.comment_forbid ? "1" : "0"}" aria-expanded="false">${canComment ? "评论" : "查看评论"} <span data-comment-count>${esc(
-    post.comment_count || 0
-  )}</span></button>
+      ${topics.length ? `<div class="moment-topics">${topics.map((topic) =>
+        `<button type="button" class="utility-btn" data-action="moment-topic-search" data-topic="${esc(topic)}">话题 ${esc(topic)}</button>`
+      ).join("")}</div>` : ""}
+      <div class="moment-reactions">
+        <button type="button" class="utility-btn${post.is_liked ? " on" : ""}" data-action="moment-like"
+          data-id="${esc(id)}" data-liked="${post.is_liked ? "1" : "0"}" aria-pressed="${Boolean(post.is_liked)}" title="点赞">
+          ${momentReactionContent("like", post.like_count, "点赞")}
+        </button>
+        <button type="button" class="utility-btn" data-action="moment-toggle-comments" data-id="${esc(id)}"
+          data-author-id="${esc(authorId)}" data-hide-comment="${post.hide_comment ? "1" : "0"}"
+          data-comment-forbid="${post.comment_forbid ? "1" : "0"}" aria-expanded="false" title="${commentLabel}">
+          ${momentReactionContent("comment", post.comment_count, commentLabel)}
+        </button>
+      </div>
     </footer>
     <section class="moment-comments hide" data-comment-panel aria-label="评论区"></section>
   </article>`;
@@ -10248,7 +10330,7 @@ function momentCommentCard(item, postOwnerId, options = {}) {
     avatar && authorId
       ? `<button type="button" class="moment-comment-avatar" data-action="open-profile" data-uid="${esc(
           authorId
-        )}" aria-label="查看${esc(name)}的资料">${avatar}</button>`
+        )}" aria-label="查看${esc(name)}的资料" title="查看资料可能留下访客记录">${avatar}</button>`
       : avatar;
   const repliesHtml = Array.isArray(options.replies) && options.replies.length
     ? `<div class="moment-comment-replies">${options.replies.join("")}</div>`
@@ -10257,16 +10339,18 @@ function momentCommentCard(item, postOwnerId, options = {}) {
     ${avatarControl}
     <div class="moment-comment-body"><div class="moment-comment-head"><div class="moment-comment-title"><button type="button" data-action="open-profile" data-uid="${esc(
       authorId
-    )}">${esc(name)}</button>${isPostAuthor ? '<span class="comment-author-tag">作者</span>' : ""}${
+    )}" title="查看资料可能留下访客记录">${esc(name)}</button>${isPostAuthor ? '<span class="comment-author-tag">作者</span>' : ""}${
       replyToName ? `<span class="moment-comment-reply-to">回复 <strong>${esc(replyToName)}</strong></span>` : ""
     }</div><time>${esc(comment.time || "")}</time></div>
       <p>${esc(comment.content || (comment.is_forbidden ? "该评论已隐藏" : ""))}</p>
-      <div class="moment-comment-actions"><button type="button" class="${comment.is_liked ? "on" : ""}" data-action="moment-comment-like" aria-pressed="${Boolean(comment.is_liked)}" data-id="${esc(commentId)}" data-liked="${
-    comment.is_liked ? "1" : "0"
-  }">点赞 <span>${esc(comment.like_count || 0)}</span></button>
+      <div class="moment-comment-actions">
+        <button type="button" class="utility-btn${comment.is_liked ? " on" : ""}" data-action="moment-comment-like"
+          data-id="${esc(commentId)}" data-liked="${comment.is_liked ? "1" : "0"}" aria-pressed="${Boolean(comment.is_liked)}" title="点赞">
+          ${momentReactionContent("like", comment.like_count, "点赞")}
+        </button>
       ${
         canReply
-          ? `<button type="button" data-action="moment-comment-reply" data-id="${esc(commentId)}" data-main-id="${esc(
+          ? `<button type="button" class="utility-btn" data-action="moment-comment-reply" data-id="${esc(commentId)}" data-main-id="${esc(
               rootId
             )}" data-main-owner="${esc(rootOwner)}" data-sub-id="${esc(
               isReply ? commentId : "0"
@@ -10275,8 +10359,8 @@ function momentCommentCard(item, postOwnerId, options = {}) {
             )}">回复</button>`
           : ""
       }
-      ${comment.is_self ? `<button type="button" data-action="moment-comment-delete" data-id="${esc(commentId)}">删除</button>` : ""}
-      ${canModerate ? `<button type="button" data-action="moment-comment-forbid" data-id="${esc(commentId)}">隐藏评论</button>` : ""}</div>
+      ${comment.is_self ? `<button type="button" class="utility-btn" data-action="moment-comment-delete" data-id="${esc(commentId)}">删除</button>` : ""}
+      ${canModerate ? `<button type="button" class="utility-btn" data-action="moment-comment-forbid" data-id="${esc(commentId)}">隐藏评论</button>` : ""}</div>
       ${repliesHtml}
     </div>
   </article>`;
@@ -10820,37 +10904,43 @@ function matchQuota(data = {}) {
 function matchCost(data, mode) {
   const count = matchCount(matchQuota(data)[mode]);
   const cards = mode === "online" ? 1 : 2;
-  if (count === null) return { known: false, label: "次数未知，先核对" };
-  return { known: true, label: count > 0 ? "使用 1 次免费机会" : `消耗 ${cards} 张匹配卡` };
+  if (count === null) return { known: false, free: false, label: "次数未知，先核对" };
+  return { known: true, free: count > 0, label: count > 0 ? `本次免费 · 可用 ${count} 次` : `消耗 ${cards} 张匹配卡` };
 }
 
 function matchSubmitHtml(data, mode) {
-  const { known, label } = matchCost(data, mode);
+  const { known, free, label } = matchCost(data, mode);
   const online = mode === "online";
   return `<button type="submit" class="match-submit ${online ? "primary" : "secondary"}" name="intent" value="${mode}">
     <strong>${online ? "在线匹配" : "同城匹配"}</strong>
-    <span data-match-cost="${mode}" data-known="${known}">${label}</span>
+    <span data-match-cost="${mode}" data-known="${known}" data-free="${free}">${label}</span>
   </button>`;
 }
 
 function updateMatchQuota(data) {
+  const expanded = $("match-stats")?.querySelector("details")?.open;
   setPanel("match-stats", matchStatsHtml(data));
+  if (expanded) $("match-stats").querySelector("details").open = true;
   document.querySelectorAll("[data-match-cost]").forEach((label) => {
     const cost = matchCost(data, label.dataset.matchCost);
     label.textContent = cost.label;
     label.dataset.known = String(cost.known);
+    label.dataset.free = String(cost.free);
   });
 }
 
 function matchStatsHtml(data = {}) {
   const { online, local, cards, money } = matchQuota(data);
   const incomplete = [online, local, cards].some((item) => matchCount(item) === null);
-  return `${matchQuotaCard(online, "在线")}${matchQuotaCard(local, "同城")}${statCard(
-    matchCount(cards) ?? "—",
-    "匹配卡"
-  )}${statCard(money ?? "—", "乐园币")}${incomplete
-    ? '<div class="match-quota-retry" role="status">部分次数未知，建议先核对<button type="button" class="btn secondary small" data-action="match-stats-refresh">刷新次数</button></div>'
-    : ""}`;
+  return `<details class="match-balance">
+    <summary class="btn quiet small">次数与余额</summary>
+    <div class="stats-grid match-stats-grid">
+      ${matchQuotaCard(online, "在线")}${matchQuotaCard(local, "同城")}
+      ${statCard(matchCount(cards) ?? "—", "匹配卡")}${statCard(money ?? "—", "乐园币")}
+    </div>
+  </details>
+  <button type="button" class="btn quiet small match-quota-retry" data-action="match-stats-refresh">刷新次数</button>
+  ${incomplete ? '<span class="match-quota-note" role="status">部分数据未更新</span>' : ""}`;
 }
 
 function voiceMatchStatsHtml(status = {}, display = {}) {
@@ -12965,7 +13055,12 @@ function chatHistoryStatusHtml(hiddenCount = hiddenChatMessageCount()) {
   return "";
 }
 
-function chatMessageRowHtml(entry) {
+function sameChatMinute(entry, previous) {
+  const stamp = messageTimestampMs(entry);
+  return stamp > 0 && Math.floor(stamp / 60000) === Math.floor(messageTimestampMs(previous) / 60000);
+}
+
+function chatMessageRowHtml(entry, previous = null) {
   const state = chatMessageState(entry);
   const mineClass = entry.type === "mine" ? " mine" : "";
   const revokeAction = revokeActionInfo(entry);
@@ -13014,13 +13109,12 @@ function chatMessageRowHtml(entry) {
     retryReasonText && !["发送失败", "消息发送失败", "媒体发送失败"].includes(retryReasonText)
   );
   const showStateText = Boolean(state && !(state.className === "is-read" && readTime));
+  const sentLabel = sentTime
+    ? `<time class="chat-message-time chat-sent-time"${sentTime.datetime ? ` datetime="${esc(sentTime.datetime)}"` : ""} title="${esc(
+        `消息发出时间：${sentTime.title}`
+      )}">${esc(sentTime.label)}</time>`
+    : "";
   const metaHtml = `${
-    sentTime
-      ? `<time class="chat-message-time"${sentTime.datetime ? ` datetime="${esc(sentTime.datetime)}"` : ""} title="${esc(
-          `消息发出时间：${sentTime.title}`
-        )}">${esc(sentTime.label)}</time>`
-      : ""
-  }${
     readTime
       ? `<time class="chat-message-time is-read-time"${readTime.datetime ? ` datetime="${esc(readTime.datetime)}"` : ""} title="${esc(
           `消息已读时间：${readTime.title}`
@@ -13037,11 +13131,11 @@ function chatMessageRowHtml(entry) {
   }${
     contextualActionsHtml
       ? `<button type="button" class="chat-message-toggle" data-chat-actions-toggle aria-expanded="false">消息操作</button>
-         <span class="chat-message-actions contextual" role="group" aria-label="消息操作">${contextualActionsHtml}</span>`
+         <span class="chat-message-actions contextual" role="group" aria-label="消息操作" data-clock="${esc(sentTime?.clock || "")}">${contextualActionsHtml}</span>`
       : ""
   }`;
   const hasContextActions = Boolean(contextualActionsHtml);
-  return `<div class="chat-message-row${mineClass}${hasContextActions ? " has-context-actions" : ""}" data-message-id="${esc(
+  return `<div class="chat-message-row${mineClass}${hasContextActions ? " has-context-actions" : ""}${sameChatMinute(entry, previous) ? " same-minute" : ""}" data-message-id="${esc(
     entry.id
   )}" data-message-random="${esc(
     entry.messageRandom || timMessageRandom(entry)
@@ -13051,7 +13145,7 @@ function chatMessageRowHtml(entry) {
     entry.timestamp
   )}" data-message-key="${esc(entry.msgKey || "")}" data-message-identity="${esc(
     messageIdentityKey(entry)
-  )}"><div class="chat-message-main${mineClass}">${stateIndicator}<div class="chat-line${mineClass}${
+  )}">${sentLabel}<div class="chat-message-main${mineClass}">${stateIndicator}<div class="chat-line${mineClass}${
     entry.revoked ? ` is-revoked${canEditRevoked ? " can-edit" : ""}` : ""
   } chat-kind-${esc(entry.kind || "text")}" data-message-id="${esc(entry.id)}" data-chat-message-bubble>${chatMessageContentHtml(entry)}${
     entry.delivery === "sending" && entry.kind !== "text"
@@ -13094,7 +13188,7 @@ function chatLogHtml() {
   const renderLimit = chatMessageRenderLimit(activePeer);
   const hiddenCount = Math.max(0, allEntries.length - renderLimit);
   const visibleEntries = hiddenCount ? allEntries.slice(hiddenCount) : allEntries;
-  return `${chatHistoryStatusHtml(hiddenCount)}${visibleEntries.map(chatMessageRowHtml).join("")}`;
+  return `${chatHistoryStatusHtml(hiddenCount)}${visibleEntries.map((entry, i) => chatMessageRowHtml(entry, visibleEntries[i - 1])).join("")}`;
 }
 
 /* APK 162 parity: export the currently loaded conversation as CSV. */
@@ -13310,9 +13404,9 @@ function findRenderedChatMessageNode(log, entry) {
   return null;
 }
 
-function createChatMessageNode(entry) {
+function createChatMessageNode(entry, previousRow) {
   const template = document.createElement("template");
-  template.innerHTML = chatMessageRowHtml(entry);
+  template.innerHTML = chatMessageRowHtml(entry, renderedChatMessageOrderEntry(previousRow));
   return template.content.firstElementChild;
 }
 
@@ -13413,19 +13507,24 @@ function renderChatMessageIncrementally(log, entry, previousEntry = null) {
   if (entryRow && previousEntryRow && entryRow !== previousEntryRow) return false;
   const previousRow = entryRow || previousEntryRow;
   if (previousRow && !chatMessageFitsRenderedOrder(entry, previousRow)) return false;
-  const nextRow = createChatMessageNode(entry);
+  const precedingRow = previousRow
+    ? adjacentRenderedChatMessageRow(previousRow, "previousElementSibling")
+    : lastRenderedChatMessageRow(log);
+  const nextRow = createChatMessageNode(entry, precedingRow);
   if (!nextRow) return false;
   if (previousRow) {
     const reusableMedia = captureReusableChatMedia(previousRow);
     unregisterChatMessageNode(log, previousRow);
     previousRow.replaceWith(nextRow);
+    // Acknowledgements can correct the sent time without changing row order.
+    const following = adjacentRenderedChatMessageRow(nextRow, "nextElementSibling");
+    if (following) following.classList.toggle("same-minute", sameChatMinute(renderedChatMessageOrderEntry(following), entry));
     restoreReusableChatMedia(nextRow, reusableMedia);
     registerChatMessageNode(log, nextRow);
     return true;
   }
 
-  const lastRow = lastRenderedChatMessageRow(log);
-  if (lastRow && compareMessageOrder(entry, renderedChatMessageOrderEntry(lastRow)) < 0) {
+  if (precedingRow && compareMessageOrder(entry, renderedChatMessageOrderEntry(precedingRow)) < 0) {
     return false;
   }
   [...log.children].forEach((child) => {
@@ -14736,9 +14835,8 @@ function conversationListHtml() {
   const visible = visibleConversations();
   if (visible.length) return visible.map(conversationCard).join("");
   if (S.conversationBatchMode) return emptyState("列表已更新", "退出管理后可查看最新会话");
-  if (S.unreadOnly && S.conversations.length) {
-    return '<div class="empty-state" role="status"><div><strong>没有未读消息</strong><button type="button" class="btn secondary small" data-action="toggle-unread-only">显示全部会话</button></div></div>';
-  }
+  const noUnread = '<div class="empty-state" role="status"><div><strong>没有未读消息</strong><span>取消筛选即可回到会话列表。</span></div></div>';
+  if (S.unreadOnly && S.conversations.length) return noUnread;
   if (S.conversationNextRefreshAt) {
     return `<div class="empty-state" role="status"><div><strong>聊天列表暂时无法加载</strong><span>稍后会自动重试，也可以立即重新请求</span><button type="button" class="btn secondary small" data-action="retry-conversation-list">立即重试</button></div></div>`;
   }
@@ -14747,7 +14845,26 @@ function conversationListHtml() {
   if (!S.conversationLastRefreshAt || (!S.conversationArchiveLoadedAt && S.conversationArchivePromise)) {
     return `<div class="loading-state" role="status"><span>正在加载聊天列表…</span></div>`;
   }
-  return `<div class="empty-state"><div><strong>还没有聊天记录</strong><span>可以从通讯录或身边的人开始一段对话</span><button type="button" class="btn soft small" data-action="open-contacts">打开通讯录</button></div></div>`;
+  if (S.conversationArchiveFailed) {
+    return `<div class="empty-state" role="status"><div><strong>历史会话暂时无法加载</strong>
+      <span>列表可能不完整，请稍后重试。</span>
+      <button type="button" class="btn soft" data-action="retry-conversation-list">立即重试</button></div></div>`;
+  }
+  if (S.unreadOnly) return noUnread;
+  if (!includesOlderConversations()) {
+    return `<div class="empty-state welcome-state" role="status"><div>
+      <strong>最近 7 天没有会话</strong><span>查看更早的消息，<wbr>不会更改设置。</span>
+      <div class="welcome-actions">
+        <button type="button" class="btn primary" data-action="preview-all-conversations">查看全部会话</button>
+        <button type="button" class="btn quiet" data-route="nearby">去身边看看</button>
+      </div></div></div>`;
+  }
+  return `<div class="empty-state welcome-state" role="status"><div>
+    <strong>先认识一个人吧</strong><span>聊过的人<wbr>会出现在这里。</span>
+    <div class="welcome-actions">
+      <button type="button" class="btn primary" data-route="nearby">去身边看看</button>
+      <button type="button" class="btn quiet" data-route="moments">逛逛社区</button>
+    </div></div></div>`;
 }
 
 function conversationSelectionPeers() {
@@ -14794,6 +14911,7 @@ function conversationListControlsHtml() {
        <details class="action-disclosure conversation-manage">
         <summary class="utility-btn">管理</summary>
         <div class="action-popover">
+          ${includesOlderConversations() ? "" : '<button type="button" data-action="preview-all-conversations">临时查看全部会话</button>'}
           <button type="button" data-action="start-conversation-batch" ${total ? "" : "disabled"}>批量管理${S.unreadOnly ? "未读会话" : ""}</button>
           <button type="button" id="mark-all-read-list" data-action="mark-all-read" ${
             S.conversations.some((item) => conversationUnreadCount(item) > 0) ? "" : "disabled"
@@ -14818,13 +14936,19 @@ function conversationListControlsHtml() {
     : "";
   const searchTrigger = S.conversationBatchMode
     ? ""
-    : `<div class="conversation-search-row"><button type="button" class="message-search-trigger" data-action="open-global-message-search">搜索聊天记录</button><button type="button" class="btn secondary small unread-filter" data-action="toggle-unread-only" aria-pressed="${S.unreadOnly}">${S.unreadOnly ? "显示全部" : "只看未读"}</button></div>`;
+    : `<div class="conversation-search-row">
+        <button type="button" class="message-search-trigger" data-action="open-global-message-search" aria-label="搜索聊天记录">搜索<span>聊天记录</span></button>
+        <button type="button" class="btn quiet small unread-filter" data-action="toggle-unread-only" aria-pressed="${S.unreadOnly}">${S.unreadOnly ? "取消未读筛选" : "只看未读"}</button>
+      </div>`;
+  const range = S.previewAllConversations && !S.conversationBatchMode
+    ? '<div class="conversation-range"><span>临时显示全部会话</span><button type="button" class="btn quiet" data-action="return-recent-conversations">返回近 7 天</button></div>'
+    : "";
   const warning = `<div id="conversation-sync-warning" role="status" ${S.conversations.length && S.conversationNextRefreshAt ? "" : "hidden"}><span>列表未更新，已保留现有会话</span><button type="button" class="utility-btn" data-action="retry-conversation-list">重试</button></div>`;
   return `<div class="pane-head"><div class="pane-head-copy"><h2>${
     S.conversationBatchMode ? "批量管理" : "消息"
   }</h2><p class="${S.conversationBatchMode || S.unreadOnly ? "" : "sr-only"}" data-conversation-count aria-live="polite">${esc(
     summary
-  )}</p></div><div class="pane-head-actions">${actions}</div></div>${searchTrigger}${batchToolbar}${warning}`;
+  )}</p></div><div class="pane-head-actions">${actions}</div></div>${searchTrigger}${range}${batchToolbar}${warning}`;
 }
 
 function stopMessageSearchRequest({ invalidate = true } = {}) {
@@ -16604,21 +16728,17 @@ function chatComposerHtml() {
   }" data-form="im-send"><input type="hidden" name="peer" value="${esc(
     S.activePeer
   )}" />${chatAgentAssistHtml()}${chatComposerQuoteHtml()}<div class="chat-compose-main">
+      ${richMessageActionsAvailable
+        ? `<button type="button" class="chat-tool-button chat-more-toggle${S.imComposerPanel ? " on" : ""}" data-action="toggle-chat-panel" data-panel="more" aria-expanded="${Boolean(S.imComposerPanel)}">更多</button>`
+        : ""}
       <div class="chat-compose-field">
         <label class="sr-only" for="im-text">消息</label>
         <textarea class="ui-scrollbar" id="im-text" name="text" rows="1" autocomplete="off" enterkeyhint="enter"
           placeholder="${canRecord ? "输入消息，长按录音" : "输入消息"}" ${canRecord ? "data-hold-to-record" : ""}
           aria-keyshortcuts="Control+Enter Meta+Enter" required ${voiceActive ? "readonly" : ""}>${esc(S.imComposerDraft)}</textarea>
       </div>
-      ${
-        richMessageActionsAvailable
-          ? `<button type="button" class="chat-tool-button chat-more-toggle${S.imComposerPanel === "more" ? " on" : ""}" data-action="toggle-chat-panel" data-panel="more" aria-expanded="${
-              S.imComposerPanel === "more" ? "true" : "false"
-            }">更多</button>`
-          : ""
-      }
       <button type="submit" class="btn primary chat-send-button" title="按 Ctrl+回车 或 Cmd+回车 发送" ${
-        S.imConnecting ? "disabled" : ""
+        S.imConnecting || !S.imComposerDraft.trim() ? "disabled" : ""
       }>发送</button>
     </div>
     <div id="im-voice-tools" class="chat-voice-tools" ${voiceActive ? "" : "hidden"}>${voiceToolsHtml()}</div>
@@ -16636,9 +16756,8 @@ function chatPaneHtml() {
     : "";
   if (!S.activePeer) {
     return `<div class="chat-placeholder"><div><strong>选择一段对话</strong>
-      <span>${S.conversationListCollapsed ? "展开列表查看最近消息" : "从左侧选择会话，或打开通讯录"}</span>
-      <div class="chat-placeholder-actions">${expandListButton}
-      <button type="button" class="btn secondary" data-action="open-contacts">打开通讯录</button></div>
+      <span>${S.conversationListCollapsed ? "展开列表查看最近消息" : "在左侧打开会话，聊天内容会显示在这里。"}</span>
+      ${expandListButton}
     </div></div>`;
   }
   const conversation = activeConversation() || {};
@@ -16652,7 +16771,7 @@ function chatPaneHtml() {
       <details class="action-disclosure chat-details">
         <summary class="utility-btn">详情</summary>
         <div class="action-popover">
-          <button type="button" class="chat-profile" data-action="open-profile" data-uid="${esc(S.activePeer)}">查看资料</button>
+          <button type="button" class="chat-profile" data-action="open-profile" data-uid="${esc(S.activePeer)}" aria-describedby="chat-profile-visit-hint">查看资料<small aria-hidden="true" id="chat-profile-visit-hint">可能留下访客记录</small></button>
           <button type="button" data-action="export-chat-record" aria-label="导出聊天记录">导出聊天记录</button>
         </div>
       </details>
@@ -16820,8 +16939,14 @@ function refreshMessageConversationRegion({
   if (refreshList && !deferPressedConversationList(list)) {
     const nextControlsHtml = conversationListControlsHtml();
     if (CONVERSATION_CONTROLS_HTML.get(controls) !== nextControlsHtml) {
+      // A returning archive or unread count can replace the toolbar while
+      // someone is using it. Don't steal focus back from the list or editor.
+      const activeAction = controls.contains(document.activeElement) && document.activeElement.dataset.action;
       controls.innerHTML = nextControlsHtml;
       CONVERSATION_CONTROLS_HTML.set(controls, nextControlsHtml);
+      if (activeAction) {
+        controls.querySelector(`[data-action="${CSS.escape(activeAction)}"]:enabled`)?.focus({ preventScroll: true });
+      }
     }
     renderConversationList(list);
   } else if (!refreshList) {
@@ -16864,13 +16989,14 @@ function syncChatComposerInput(input = $("im-text")) {
   if (!input) return false;
   const composer = input.closest(".chat-composer");
   const hasText = Boolean(String(input.value || "").trim());
-  composer?.classList.toggle("has-text", hasText);
+  const sendButton = composer?.querySelector(".chat-send-button");
+  if (sendButton) sendButton.disabled = S.imConnecting || !hasText;
   syncVoiceInputHint(input, document.activeElement === input);
   const previousHeight = input.getBoundingClientRect().height;
   input.style.height = "auto";
   const computedMaxHeight = Number.parseFloat(window.getComputedStyle(input).maxHeight);
   const maxHeight = Number.isFinite(computedMaxHeight) ? computedMaxHeight : 120;
-  const nextHeight = Math.min(Math.max(input.scrollHeight, 40), maxHeight);
+  const nextHeight = Math.min(Math.max(input.scrollHeight, 44), maxHeight);
   input.style.height = `${nextHeight}px`;
   input.style.overflowY = input.scrollHeight > maxHeight ? "auto" : "hidden";
   return Math.abs(previousHeight - nextHeight) > 1;
@@ -21659,15 +21785,21 @@ function discoveryUserCard(item, tab) {
   });
 }
 
-function discoveryFilterFormHtml(activeTab, filters) {
+function discoveryFilterFormHtml(activeTab, filters, { count, location, loading } = {}) {
   const showCity = activeTab === "nearby" && S.nearbyCustomCityEnabled;
   const summary = discoveryFilterSummaryText(filters, activeTab);
   const field = (name, label, options) => `<label class="discovery-filter-field">
     <span>${label}</span><select name="${name}">${discoverySelectOptions(options, filters[name])}</select>
   </label>`;
   return `<div class="discovery-toolbar">
+    <div class="discovery-result-head">
+      ${location ? `<span class="discovery-location-pill">${esc(location)}</span>` : ""}
+      ${loading ? `<span class="discovery-stat-pill is-loading">${esc(loading)}</span>`
+        : count != null ? `<span class="discovery-stat-pill" role="status" data-discovery-count>${esc(count)} 人</span>` : ""}
+      <span class="visit-hint">点昵称看资料，<wbr>可能留下访客记录</span>
+    </div>
     <details class="discovery-filters">
-      <summary><span>筛选</span>${summary ? `<span class="filter-summary">${esc(summary)}</span>` : ""}<span class="collapse-filter">收起</span></summary>
+      <summary class="utility-btn"><span class="collapse-filter">收起</span>筛选</summary>
       <form class="discovery-filter-form${showCity ? " has-city-field" : ""}" data-form="nearby-filter" data-tab="${activeTab}">
         ${field("gender", "性别", MATCH_GENDERS)}
         ${field("property", "属性", ["不限", ...MATCH_PROPERTIES])}
@@ -21681,7 +21813,8 @@ function discoveryFilterFormHtml(activeTab, filters) {
         </div>
       </form>
     </details>
-    <button type="button" class="btn soft" data-action="nearby-refresh">刷新</button>
+    <button type="button" class="btn quiet" data-action="nearby-refresh">刷新</button>
+    ${summary ? `<span class="filter-summary">${esc(summary)}</span>` : ""}
   </div>`;
 }
 
@@ -21727,8 +21860,7 @@ function discoveryLoadingPanelHtml(tab) {
   const isNearby = activeTab === "nearby";
   const title = isNearby ? "附近的人" : "在线列表";
   const loadingText = `正在加载${title}…`;
-  return `<section class="discovery-content">${discoveryFilterFormHtml(activeTab, filters)}
-    <div class="discovery-result-head"><span class="discovery-stat-pill is-loading">${esc(loadingText)}</span></div>
+  return `<section class="discovery-content">${discoveryFilterFormHtml(activeTab, filters, { loading: loadingText })}
     <div class="discovery-results">${discoverySkeletonGridHtml(loadingText)}</div>
   </section>`;
 }
@@ -21794,22 +21926,17 @@ function discoveryPanelHtml(data, tab) {
       .map((item) => discoveryUserCard(item, activeTab))
       .join("")}</div>${discoveryMoreRowHtml(activeTab, 2, hasMore)}`;
   } else {
-    const emptyActions = `<div class="discovery-empty-actions">${
-      hasFilters
-        ? '<button type="button" class="btn secondary small" data-action="nearby-reset-filters">重置筛选条件</button>'
-        : ""
-    }<button type="button" class="btn soft small" data-action="nearby-refresh">刷新列表</button></div>`;
-    content = `<div class="empty-state discovery-empty-state"><div><strong>${esc(
-      isNearby ? "当前条件下没有附近用户" : "当前条件下没有在线用户"
-    )}</strong><span>${esc(
-      hasFilters ? "试试放宽筛选条件" : "稍后再试"
-    )}</span>${emptyActions}</div></div>`;
+    const emptyTitle = hasFilters ? "没有符合条件的人" : isNearby ? "暂时没找到附近的人" : "暂时没有人在线";
+    const action = hasFilters
+      ? '<button type="button" class="btn primary" data-action="nearby-reset-filters">重置筛选条件</button>'
+      : isNearby
+        ? '<button type="button" class="btn primary" data-action="nearby-tab" data-tab="online">查看在线列表</button>'
+        : '<button type="button" class="btn primary" data-route="moments">逛逛社区</button>';
+    content = `<div class="empty-state discovery-empty-state" role="status"><div><strong>${emptyTitle}</strong>
+      <span>${hasFilters ? "试试放宽筛选条件。" : isNearby ? "也可以看看现在有谁在线。" : "去社区找个感兴趣的话题吧。"}</span>
+      <div class="discovery-empty-actions">${action}</div></div></div>`;
   }
-  return `<section class="discovery-content">${discoveryFilterFormHtml(activeTab, filters)}
-    <div class="discovery-result-head">
-      ${locationLabel ? `<span class="discovery-location-pill">${esc(locationLabel)}</span>` : ""}
-      ${countValue != null ? `<span class="discovery-stat-pill" role="status" data-discovery-count>${esc(countValue)} 人</span>` : ""}
-    </div>
+  return `<section class="discovery-content">${discoveryFilterFormHtml(activeTab, filters, { location: locationLabel, count: countValue })}
     <div class="discovery-results">${content}</div>
   </section>`;
 }
@@ -22297,10 +22424,6 @@ async function pageMatching(signal) {
   if (latest) rememberMatchMessagePeers({ ok: true, items: [latest.peer], target: latest.peer });
   const resultHtml = matchStatusResultHtml(data);
   return `<div class="match-page">
-    <section class="match-overview">
-      <div id="match-stats" class="stats-grid match-stats-grid">${matchStatsHtml(data)}</div>
-    </section>
-
     <section class="section match-workbench" aria-label="设置匹配条件">
       <form class="surface-card match-filter-form" data-form="match-filter">
         <fieldset class="match-filter-group"><legend><strong>性别偏好</strong></legend><div class="match-filter-options">${MATCH_GENDERS.map((value) =>
@@ -22316,9 +22439,13 @@ async function pageMatching(signal) {
       </form>
     </section>
 
+    <section class="match-overview">
+      <div id="match-stats">${matchStatsHtml(data)}</div>
+    </section>
+
     <section class="section match-result-section" aria-label="匹配结果"><div id="match-result" class="match-result-surface" aria-live="polite">${resultHtml}</div></section>
 
-    <section class="section match-history-section"><div class="section-head match-section-head"><h2>匹配历史</h2><button type="button" class="btn secondary small" data-action="match-history-refresh">刷新</button></div><div id="match-history" class="match-history-surface" data-history-pending="true">${loadingState("正在读取匹配历史…")}</div></section>
+    <section class="section match-history-section"><div class="section-head match-section-head"><h2>匹配历史</h2><button type="button" class="btn quiet small" data-action="match-history-refresh">刷新历史</button></div><div id="match-history" class="match-history-surface" data-history-pending="true">${loadingState("正在读取匹配历史…")}</div></section>
   </div>`;
 }
 
@@ -22434,14 +22561,23 @@ function nextMomentsCursor(tab, currentCursor, posts, data = null) {
   return Number.isSafeInteger(page) && page > 0 ? String(page + 1) : "";
 }
 
+function profileVisitHintHtml() {
+  return `<div class="profile-visit-notice"><span class="visit-hint">查看他人资料<wbr>可能留下访客记录</span>
+    <button type="button" class="btn quiet" data-action="dismiss-visit-hint">知道了</button></div>`;
+}
+
+function emptyMomentsCopy(tab, nextCursor) {
+  if (nextCursor) return ["这一页暂无可显示的动态", "可以继续加载下一页。"];
+  if (tab === "我的") return ["还没有发布过动态", "发布后可以在这里管理。"];
+  if (S.momentsSearch) return ["没有找到相关动态", "换个关键词，或切换分类再找找。"];
+  if (tab === "关注") return ["暂时没有新动态", "你关注的人发布动态后，会显示在这里。"];
+  return ["暂时没有动态", "切换分类或稍后再来看看。"];
+}
+
 function momentsTabPanelHtml({ tab, data, nextCursor }) {
+  const emptyCopy = emptyMomentsCopy(tab, nextCursor);
   return `
-    <section class="moment-feed" id="moment-feed" aria-live="polite">${envelopeHtml(
-      data,
-      momentCard,
-      tab === "我的" ? "还没有发布过动态" : "暂时没有动态",
-      tab === "我的" ? "发布后可以在这里管理" : "切换分类或稍后再来看看"
-    )}</section>
+    <section class="moment-feed" id="moment-feed" aria-live="polite">${envelopeHtml(data, momentCard, ...emptyCopy)}</section>
     ${
       nextCursor
         ? `<div class="moment-load-more"><button type="button" class="btn secondary" data-action="moment-load-more" data-tab="${esc(
@@ -22477,8 +22613,8 @@ async function pageMoments(signal, { force = false } = {}) {
     <section class="moments-toolbar">
       <h2 id="community-title">${tab === "我的" ? "我的动态" : "社区"}</h2>
       <div class="community-tools">
-        <button type="button" class="btn soft" data-action="moment-search-toggle" aria-controls="community-search" aria-expanded="${Boolean(S.momentsSearch)}" ${tab === "我的" ? "hidden" : ""}>搜索</button>
-        <button type="button" class="btn soft" data-action="community-personal">${personalMomentsAction(tab)}</button>
+        <button type="button" class="btn quiet" data-action="moment-search-toggle" aria-controls="community-search" aria-expanded="${Boolean(S.momentsSearch)}" ${tab === "我的" ? "hidden" : ""}>搜索</button>
+        <button type="button" class="btn quiet" data-action="community-personal">${personalMomentsAction(tab)}</button>
       </div>
       <details class="moment-compose"><summary class="btn primary"><span data-compose-title>发布动态</span><span class="compose-collapse">收起编辑</span></summary><form data-form="moment-publish" autocomplete="off">
         <textarea class="ui-scrollbar" name="text" rows="4" maxlength="2000" aria-label="动态内容" placeholder="分享此刻的想法" required></textarea>
@@ -22501,6 +22637,7 @@ async function pageMoments(signal, { force = false } = {}) {
     </form>
     <nav class="moment-tabs ui-scrollbar ui-scrollbar--compact" role="tablist" aria-label="动态分类" ${tab === "我的" ? "hidden" : ""}>${momentsTabsHtml(tab)}</nav>
     <p id="moment-page-subtitle" ${tab === "附近" ? "" : "hidden"}>${esc(momentsTabDescription(tab, cached?.metadata?.view?.data))}</p>
+    ${profileVisitHintHtml()}
     <div id="moments-tab-panel" class="moments-tab-panel" role="tabpanel" aria-label="${esc(tab)}动态"${force || !cached?.fresh ? " data-load-feed" : ""}>${panelHtml}</div>
   </div>`;
 }
@@ -22718,7 +22855,12 @@ function showRelationshipDialog(dialog, trigger) {
   pushScreenLayer(dialog.id, () => dialog.close("cancel"));
   return new Promise((resolve) => {
     const dismiss = (event) => {
-      if (event.target === dialog) dialog.close("cancel");
+      // Native dialogs receive clicks both on the backdrop and in the sheet's padding.
+      if (event.target !== dialog) return;
+      const { left, top, right, bottom } = dialog.getBoundingClientRect();
+      if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) {
+        dialog.close("cancel");
+      }
     };
     dialog.addEventListener("click", dismiss);
     dialog.addEventListener("close", () => {
@@ -22774,6 +22916,9 @@ function socialSearchBar(tab, count, countLabel = "") {
   const visitors = tab === "visitors";
   const title = { friends: "搜索好友", visitors: "筛选访客", follows: "筛选关注", fans: "筛选粉丝", black: "搜索黑名单" }[tab];
   if (visitors && !count) return "";
+  if (friends && !count) {
+    return `<div class="contact-search"><span class="contact-lookup-hint">知道对方的编号？</span>${relationshipToolsHtml()}</div>`;
+  }
   return `<div class="contact-search${visitors ? " visitor-search" : ""}">
     <div class="relationship-search-box">
       <input ${friends ? 'id="friend-filter"' : "data-social-filter"} type="search" placeholder="${title}" aria-label="${title}，支持昵称、城市或用户编号" autocomplete="off" />
@@ -22798,7 +22943,7 @@ function wrapFilterRow(item, cardMarkup) {
 }
 
 function relationshipCountLabel(type, loaded, total) {
-  const known = relationshipCount(total) ?? recentRelationshipTotal(relationshipStat(type));
+  const known = knownCount(total) ?? recentRelationshipTotal(relationshipStat(type));
   return known != null && known >= loaded ? `共 ${known} 人` : `已加载 ${loaded} 人`;
 }
 
@@ -22822,7 +22967,7 @@ async function relationshipPage(type, page, signal, surface = null) {
     return true;
   });
   const loaded = rows.length + items.length;
-  let total = relationshipCount(data.total) ?? relationshipCount(surface?.dataset.listTotal);
+  let total = knownCount(data.total) ?? knownCount(surface?.dataset.listTotal);
   if (stat && first && data.has_more !== false && data.head_key && data.head_key === S.meStats?.[`${stat}Head`]) {
     total ??= recentRelationshipTotal(stat);
   }
@@ -22976,7 +23121,7 @@ async function pageSocial(signal, { force = false } = {}) {
       S.socialTab,
       metadata.applyCount,
       metadata.applyHasMore
-    )}</nav><div id="social-tab-panel" class="social-tab-panel" role="tabpanel">${cached.html}</div>`;
+    )}</nav>${profileVisitHintHtml()}<div id="social-tab-panel" class="social-tab-panel" role="tabpanel">${cached.html}</div>`;
   }
   const view = await loadSocialTab(S.socialTab, signal);
   rememberPanelSnapshot(cacheKey, view.body, {
@@ -22987,7 +23132,7 @@ async function pageSocial(signal, { force = false } = {}) {
       view.tab,
       view.applyCount,
       view.applyHasMore
-    )}</nav><div id="social-tab-panel" class="social-tab-panel" role="tabpanel">${view.body}</div>`;
+    )}</nav>${profileVisitHintHtml()}<div id="social-tab-panel" class="social-tab-panel" role="tabpanel">${view.body}</div>`;
 }
 
 function syncSocialTabUI(tab) {
@@ -23386,13 +23531,18 @@ function syncProfileSignature() {
 
 function profileHeadingHtml(user, editing = false) {
   const name = user.nickname || user.name || "乐园用户";
+  const details = [
+    user.city,
+    user.is_realname != null && user.is_realname !== "" ? realNameStatus(user.is_realname) : "",
+    user.uid || user.id ? `编号 ${user.uid || user.id}` : "",
+  ].filter(Boolean).join(" · ");
   return `<div class="profile-head">${avatarHtml(
     user.avatar || user.portrait,
     user.avatar_fallback || user.avatarFallback
   )}<div><h2 title="${esc(name)}">${esc(
     name
-  )}</h2><p>UID ${esc(user.uid || user.id || "—")} · ${realNameStatus(user.is_realname)}${user.city ? ` · ${esc(user.city)}` : ""}</p></div><button type="button" class="btn secondary small profile-edit-button" data-action="focus-profile-editor" aria-controls="profile-editor" aria-expanded="${editing}">编辑资料</button></div>
-    ${user.signature ? `<p id="profile-signature-text" class="profile-signature">${esc(user.signature)}</p><button type="button" class="signature-toggle" id="profile-signature-toggle" data-action="toggle-profile-signature" aria-controls="profile-signature-text" aria-expanded="false" hidden>展开签名</button>` : ""}`;
+  )}</h2>${details ? `<p>${esc(details)}</p>` : ""}</div><button type="button" class="btn secondary small profile-edit-button" data-action="focus-profile-editor" aria-controls="profile-editor" aria-expanded="${editing}">编辑资料</button></div>
+    ${user.signature ? `<p id="profile-signature-text" class="profile-signature">${esc(user.signature)}</p><button type="button" class="utility-btn signature-toggle" id="profile-signature-toggle" data-action="toggle-profile-signature" aria-controls="profile-signature-text" aria-expanded="false" hidden>展开签名</button>` : ""}`;
 }
 
 async function pageMe(signal) {
@@ -23843,7 +23993,7 @@ function aiAgentAutonomyTaskStatusLabel(task) {
 
 function agentAutonomyRecentTasksHtml(tasks) {
   if (!tasks.length) {
-    return `<div class="notice"><strong>暂无最近任务</strong><div>只有满足全部门禁并进入队列的任务才会显示在这里。</div></div>`;
+    return `<p class="agent-activity-empty">暂无执行记录</p>`;
   }
   return `<div class="stack agent-autonomy-task-list">${tasks
     .map((task) => {
@@ -23890,7 +24040,10 @@ function aiAgentTabsHtml(activeTab) {
       item.id
     }" data-action="agent-tab" data-tab="${item.id}"><strong>${esc(
       item.label
-    )}</strong><small>${esc(item.detail)}</small></button>`
+    )}</strong>${item.id === "overview"
+      ? `<small data-agent-autonomy-state>${esc(aiAgentAutonomyPresentation(S.aiAgentAutonomyStatus).state)}</small>`
+      : `<small>${esc(item.detail)}</small>`
+    }</button>`
   ).join("");
 }
 
@@ -23924,13 +24077,22 @@ function syncAgentAutonomySettingsForm(form) {
   const submit = form.querySelector('button[type="submit"]');
   if (submit) {
     const enabled = Boolean(form.elements.namedItem("user_enabled")?.checked);
+    const closing = Boolean(autonomy?.user_enabled && !enabled);
     submit.textContent = enabled
       ? autonomy?.user_enabled
         ? "保存运行设置"
         : "开始运行"
-      : autonomy?.user_enabled
-        ? "暂停 Agent"
+      : closing
+        ? "确认关闭助手"
         : "保存设置";
+    // Keep the existing form submission and permissions. Undoing the switch
+    // must put Save back after the settings, including in keyboard order.
+    const note = form.querySelector("[data-agent-close-note]");
+    if (note) {
+      note.hidden = !closing;
+      const anchor = closing ? note : form.querySelector(".agent-cadence-group");
+      if (anchor && anchor.nextElementSibling !== submit) anchor.after(submit);
+    }
   }
 }
 
@@ -23943,30 +24105,31 @@ function agentAutonomySectionHtml(autonomy) {
   const haltedReason = autonomy.halted_reason
     ? `<div>暂停原因：${esc(autonomy.halted_reason)}</div>`
     : "";
-  const usage = autonomy.usage_today || {};
+  const usage = autonomy.usage_today;
   const stats = [
-    ["浏览", usage.browse_actions || 0],
-    ["匹配", usage.match_actions || 0],
-    ["上下文回复", usage.reply_actions || 0],
-    ["主动私信", usage.outreach_actions || 0],
-    ["关系操作", usage.relationship_actions || 0],
+    ["浏览", usage?.browse_actions],
+    ["匹配", usage?.match_actions],
+    ["上下文回复", usage?.reply_actions],
+    ["主动私信", usage?.outreach_actions],
+    ["关系操作", usage?.relationship_actions],
   ]
     .map(
       ([label, value]) =>
-        `<div class="agent-social-stat"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`
+        `<div class="agent-social-stat"><span>${esc(label)}</span><strong>${esc(value ?? "—")}</strong></div>`
     )
     .join("");
   const capabilityControl = ([name, label, detail]) =>
-    `<label class="agent-social-capability"><input name="${name}" type="checkbox" ${
+    `<label class="check-line agent-social-capability"><input name="${name}" type="checkbox" role="switch"
+      aria-labelledby="agent-${name}-title" aria-describedby="agent-${name}-help" ${
       autonomy[name] ? "checked" : ""
-    } ${controlDisabled} /><span><strong>${esc(label)}</strong><small>${esc(detail)}</small></span></label>`;
+    } ${controlDisabled} /><span><strong id="agent-${name}-title">${esc(label)}</strong><small id="agent-${name}-help">${esc(detail)}</small></span></label>`;
   const capabilityGroups = [
     [
       "发现新用户",
       "从在线列表和文字匹配中寻找新的聊天对象",
       [
-        ["discovery_enabled", "浏览在线用户", "定期查看在线列表并保存可继续了解的用户"],
-        ["text_match_enabled", "在线匹配", "按设定节奏发起文字匹配并保留匹配结果"],
+        ["discovery_enabled", "浏览在线用户", "定期浏览在线列表，保存合适的用户"],
+        ["text_match_enabled", "在线匹配", "按设定间隔发起文字匹配并保存结果"],
       ],
     ],
     [
@@ -23996,8 +24159,8 @@ function agentAutonomySectionHtml(autonomy) {
     )
     .join("");
   const errorStats = [
-    usage.failed_actions ? `失败 ${usage.failed_actions}` : "",
-    usage.outcome_unknown_actions ? `待核对 ${usage.outcome_unknown_actions}` : "",
+    usage?.failed_actions ? `失败 ${usage.failed_actions}` : "",
+    usage?.outcome_unknown_actions ? `待核对 ${usage.outcome_unknown_actions}` : "",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -24006,31 +24169,30 @@ function agentAutonomySectionHtml(autonomy) {
       "overview"
     )}>
       <div class="agent-social-status${presentation.warning ? " is-warning" : ""}" data-agent-autonomy-notice>
-        <div><p class="eyebrow">自动社交助手</p><h2 data-agent-autonomy-title>${esc(
+        <div role="status"><h2 data-agent-autonomy-title>${esc(
           presentation.title
         )}</h2><p data-agent-autonomy-detail>${esc(presentation.detail)}</p>${haltedReason}</div>
-        <span class="agent-capability-state" data-agent-autonomy-state>${esc(
-          presentation.state
-        )}</span>
+        <button type="button" class="btn secondary" data-action="agent-open-settings" aria-controls="agent-tab-panel-capabilities">${configurable && autonomy.user_enabled ? "调整或关闭" : "查看运行设置"}</button>
       </div>
       <div class="agent-social-overview-grid">
-        <section class="surface-card agent-social-summary"><div class="section-head"><div><p class="eyebrow">运行概览</p><h2>今日统计</h2><p>仅展示已完成动作，不提供预算设置</p></div></div><div class="agent-social-stats" aria-label="今日动作统计">${stats}</div>${
+        <section class="surface-card agent-social-summary"><div class="section-head"><div><h2>今日统计</h2><p>${usage ? "仅展示已完成动作，不提供预算设置" : "暂时没有取得今日数据"}</p></div></div><div class="agent-social-stats" aria-label="今日动作统计">${stats}</div>${
           errorStats ? `<div class="agent-social-stat-note">今日异常：${esc(errorStats)}</div>` : ""
         }</section>
-        <section class="surface-card agent-social-activity"><div class="section-head"><div><h2>最近动作</h2><p>消息、匹配和关系变化会同时进入对应记录</p></div><button type="button" class="btn secondary small" data-action="agent-refresh-autonomy-tasks">刷新</button></div><div id="agent-autonomy-tasks">${agentAutonomyRecentTasksHtml(
+        <section class="surface-card agent-social-activity"><div class="section-head"><h2>最近动作</h2><button type="button" class="btn quiet small" data-action="agent-refresh-autonomy-tasks">刷新</button></div><div id="agent-autonomy-tasks">${agentAutonomyRecentTasksHtml(
           autonomy.recent_tasks
         )}</div></section>
       </div>
-      <div class="notice agent-social-boundary"><strong>运行边界</strong><div>Agent 每次只执行已授权的固定动作，不会获取 Cookie、Token 或任意网址访问能力。相同用户会按发现、关注、好友申请、私信的顺序逐步互动；存在未回复外发消息时不会重复触达。外部结果无法确认时会自动停止重试并保留记录。</div></div>
+      <details class="agent-social-boundary"><summary>助手会在什么情况下停止发送？</summary><p>助手只能执行已授权的操作。对方还没回复你发出的消息时，助手不会重复发起私信。如果无法确认操作结果，助手会自动停止重试并保留记录。</p></details>
     </div>
     <div id="agent-tab-panel-capabilities" class="agent-tab-panel" data-agent-tab-panel="capabilities" role="tabpanel" aria-labelledby="agent-menu-capabilities" ${aiAgentPanelHidden(
       "capabilities"
     )}>
       <form class="surface-card agent-social-form" data-form="agent-autonomy-settings" autocomplete="off">
-        <div class="section-head"><div><p class="eyebrow">能力与节奏</p><h2>自动社交能力</h2><p>按发现、关系推进、对话维护分组配置，运行频率在本页下方统一控制</p></div></div>
-        <label class="check-line agent-primary-toggle"><input name="user_enabled" type="checkbox" ${
+        <div class="section-head"><div><h2>自动社交能力</h2><p>选择允许助手执行的操作，保存后生效。</p></div></div>
+        <label class="check-line agent-primary-toggle"><input name="user_enabled" type="checkbox" role="switch" ${
           autonomy.user_enabled ? "checked" : ""
         } ${controlDisabled} /><span>运行自动社交助手</span></label>
+        <p class="field-help" data-agent-close-note hidden>确认关闭后，已选的自动社交能力也会一并取消。</p>
         <div class="agent-capability-groups">${capabilityGroups}</div>
         <div class="agent-form-section agent-communication-section"><div class="section-head"><div><h3>交流原则</h3><p>只控制聊天目标和表达边界，不会替代发送前安全检查</p></div></div><div class="field agent-communication-field"><label for="agent-autonomy-brief">表达要求</label><textarea id="agent-autonomy-brief" name="operation_brief" rows="4" maxlength="4000" placeholder="例如：表达自然直接，少用语气词，不连续使用哈哈，不乱用称呼；不要索取联系方式" ${controlDisabled}>${esc(
           autonomy.operation_brief
@@ -24058,7 +24220,7 @@ function agentAutonomySectionHtml(autonomy) {
         ${
           configurable
             ? ""
-            : `<p class="field-help">当前账号尚未获得完整的 Agent 与账号动作授权。</p>`
+            : `<p class="field-help">当前账号没有调整助手运行设置的权限。</p>`
         }
       </form>
     </div>
@@ -24072,7 +24234,7 @@ function agentExecutionSectionHtml(execution) {
     ? execution.allowed_actions
         .map(
           (action) =>
-            `<label class="check-line"><input name="selected_actions" type="checkbox" value="${esc(action)}" ${
+            `<label class="check-line"><input name="selected_actions" type="checkbox" role="switch" value="${esc(action)}" ${
               selected.has(action) ? "checked" : ""
             } /><span>${esc(aiAgentExecutionActionLabel(action))}</span></label>`
         )
@@ -24102,11 +24264,11 @@ function agentExecutionSectionHtml(execution) {
     <div class="notice"><strong>本区域的每次实际执行都需要二次确认</strong><div>本区域开启后不会自动监听或接管账号，只处理你在本页发起、核对并再次确认的单次请求。自动社交需在上方单独配置和开启。</div></div>
     <div class="agent-action-grid mt-md">
       <form class="surface-card" data-form="agent-execution-settings"><div class="section-head"><div><h2>执行权限设置</h2><p>默认不选择任何动作，可随时关闭</p></div></div>
-        <label class="check-line"><input name="user_enabled" type="checkbox" ${execution.user_enabled ? "checked" : ""} /><span>主动开启账号执行</span></label>
+        <label class="check-line"><input name="user_enabled" type="checkbox" role="switch" ${execution.user_enabled ? "checked" : ""} /><span>主动开启账号执行</span></label>
         <div class="field"><label>动作白名单</label><div class="stack">${actionsHtml}</div></div>
         ${
           sendAllowed
-            ? `<label class="check-line"><input name="auto_send_enabled" type="checkbox" ${
+            ? `<label class="check-line"><input name="auto_send_enabled" type="checkbox" role="switch" ${
                 execution.auto_send_enabled ? "checked" : ""
               } /><span>允许模型生成的私信直接发送</span></label><p class="field-help">手动直发仍需二次确认；自动回复还必须在自动社交设置中单独开启。</p>`
             : ""
@@ -24177,8 +24339,7 @@ async function pageAgent(signal, { data: prefetchedData = null } = {}) {
   const activeTab = normalizeAiAgentTab(S.aiAgentTab);
   S.aiAgentTab = activeTab;
   const autonomySection = agentAutonomySectionHtml(autonomy);
-  return `<div class="agent-page">
-    <section class="agent-overview">
+  const modelStatus = `<section class="agent-overview">
       <div class="agent-status-grid" aria-label="社交助手状态">
         <div class="agent-status-item" data-agent-status="connection" data-tone="${connectionState.tone}"><span>模型连接</span><strong>${esc(
           connectionState.label
@@ -24187,8 +24348,8 @@ async function pageAgent(signal, { data: prefetchedData = null } = {}) {
           runnerState.label
         )}</strong><small>${esc(runnerState.detail)}</small></div>
       </div>
-    </section>
-
+    </section>`;
+  return `<div class="agent-page">
     <div class="agent-menu-layout">
       <nav class="agent-menu" role="tablist" aria-label="助手功能菜单">${aiAgentTabsHtml(
         activeTab
@@ -24198,6 +24359,7 @@ async function pageAgent(signal, { data: prefetchedData = null } = {}) {
         <section id="agent-tab-panel-model" class="agent-tab-panel agent-tools" data-agent-tab-panel="model" role="tabpanel" aria-labelledby="agent-menu-model" ${aiAgentPanelHidden(
           "model"
         )}>
+          ${modelStatus}
           <div class="agent-panel-heading"><h2>模型连接与语言风格</h2><span class="agent-capability-state">${
             ready ? "已就绪" : "需要设置"
           }</span></div>
@@ -24221,7 +24383,7 @@ async function pageAgent(signal, { data: prefetchedData = null } = {}) {
             <div class="field"><label for="agent-connection-label">连接名称</label><input id="agent-connection-label" name="label" maxlength="120" value="${esc(
               connection?.label || "默认连接"
             )}" required /></div>
-            <label class="check-line"><input name="enabled" type="checkbox" ${
+            <label class="check-line"><input name="enabled" type="checkbox" role="switch" ${
               connection?.enabled !== false ? "checked" : ""
             } /><span>启用此模型连接</span></label>
           </div></details>
@@ -24231,10 +24393,10 @@ async function pageAgent(signal, { data: prefetchedData = null } = {}) {
         <div class="agent-settings-side">
           <form class="surface-card agent-card agent-runner-card" data-form="agent-settings">
             <div class="section-head"><div><h2>个人运行器</h2><p>连接测试通过后，主动开启才会调用模型</p></div></div>
-            <label class="check-line agent-primary-toggle"><input name="user_enabled" type="checkbox" ${
+            <label class="check-line agent-primary-toggle"><input name="user_enabled" type="checkbox" role="switch" ${
               settings.user_enabled ? "checked" : ""
             } /><span>启用个人模型运行器</span></label>
-            <label class="check-line"><input name="chat_suggestions_enabled" type="checkbox" ${
+            <label class="check-line"><input name="chat_suggestions_enabled" type="checkbox" role="switch" ${
               settings.chat_suggestions_enabled ? "checked" : ""
             } /><span>在聊天界面显示聊天建议</span></label>
             <p class="field-help">默认关闭；开启后可在当前会话中生成、换写和采用建议，建议不会直接发送。自动回复由“能力与节奏”中的全局开关独立控制。</p>
@@ -24415,7 +24577,20 @@ function showProfileRelationship(button, kind, text) {
   return true;
 }
 
-async function openProfile(uid, { chatOrigin = "" } = {}) {
+function socialExcerpt(text) {
+  const chars = Array.from(String(text || "").trim().replace(/\s+/g, " "));
+  return chars.length > 60 ? chars.slice(0, 60).join("") + "…" : chars.join("");
+}
+
+function profileMomentExcerpt(button) {
+  // A commenter's profile must never inherit the post author's words.
+  if (!button.matches(".moment-author")) return "";
+  const post = button.closest("[data-post-card]");
+  if (!post || post.dataset.authorId !== button.dataset.uid) return "";
+  return socialExcerpt(post.querySelector(".moment-content")?.textContent || post.querySelector(".moment-title")?.textContent);
+}
+
+async function openProfile(uid, { chatOrigin = "", momentExcerpt = "" } = {}) {
   const target = String(uid || "").trim();
   if (!target) throw new Error("缺少用户 UID");
   const dialog = $("profile-dialog");
@@ -24448,7 +24623,7 @@ async function openProfile(uid, { chatOrigin = "" } = {}) {
       message
     )}</span><button type="button" class="btn secondary small" data-action="retry-profile" data-uid="${esc(
       target
-    )}"${chatOrigin ? ` data-chat-origin="${esc(chatOrigin)}"` : ""}>重新加载</button></div></div>`;
+    )}" data-moment-excerpt="${esc(momentExcerpt)}"${chatOrigin ? ` data-chat-origin="${esc(chatOrigin)}"` : ""}>重新加载</button></div></div>`;
   };
   let data;
   try {
@@ -24500,10 +24675,10 @@ async function openProfile(uid, { chatOrigin = "" } = {}) {
       : "";
   const friendAction = isSelf || friendship
     ? ""
-    : `<button type="button" class="btn soft" data-action="add-friend" data-uid="${esc(profileUid)}">申请好友</button>`;
+    : `<button type="button" class="btn primary" data-action="add-friend" data-uid="${esc(profileUid)}" data-name="${esc(name)}" aria-haspopup="dialog">申请好友</button>`;
   const followAction = isSelf || following
     ? ""
-    : `<button type="button" class="btn secondary" data-action="follow-user" data-uid="${esc(profileUid)}">关注</button>`;
+    : `<button type="button" class="btn soft" data-action="follow-user" data-uid="${esc(profileUid)}">关注</button>`;
   const details = [
     user.age && `${user.age} 岁`,
     user.sex || user.gender,
@@ -24515,26 +24690,32 @@ async function openProfile(uid, { chatOrigin = "" } = {}) {
   body.innerHTML = `<section class="profile-dialog-hero">${avatarHtml(
     user.avatar || user.portrait,
     user.avatar_fallback || user.avatarFallback
-  )}<div><div class="profile-hero-title"><h2>${esc(
+  )}<div class="profile-identity"><div class="profile-hero-title"><h2>${esc(
     name
-  )}</h2>${presenceBadgeHtml(profileUid, user)}</div><p class="profile-identity">UID ${esc(profileUid)}${relationship}</p>${details.length ? `<span>${esc(details.join(" · "))}</span>` : ""}</div></section>
+  )}</h2>${presenceBadgeHtml(profileUid, user)}${relationship}</div>${details.length ? `<p>${esc(details.join(" · "))}</p>` : ""}</div></section>
+    ${user.signature ? `<p class="profile-intro">${esc(user.signature)}</p>` : ""}
+    <section class="profile-activity">
+      ${momentExcerpt ? `<span>你刚才看到的动态</span><p class="profile-source-moment">${esc(momentExcerpt)}</p>` : ""}
+      <button type="button" class="btn quiet profile-moments-button" data-action="profile-moments-toggle" data-uid="${esc(
+        profileUid
+      )}" data-name="${esc(name)}" aria-controls="profile-moments" aria-expanded="false">查看动态</button>
+    </section>
+    <section class="profile-dialog-section profile-moments-section" id="profile-moments" data-uid="${esc(profileUid)}" hidden></section>
+    <div class="profile-secondary">
+      <details class="profile-extra"><summary class="utility-btn">基本资料</summary>${keyValueView({
+        uid: profileUid,
+        age: user.age || "—",
+        gender: user.sex || user.gender || "—",
+        property: user.property || "—",
+        city: user.city || user.region || "—",
+      })}</details>
+      ${isSelf ? "" : `<button type="button" class="utility-btn profile-report" data-action="profile-report" data-uid="${esc(profileUid)}">举报用户</button>`}
+    </div>
     <section class="profile-dialog-actions">${
       isSelf
         ? `<button type="button" class="btn primary" data-route="me">返回我的页面</button>`
         : `${chatAction}${friendAction}${followAction}`
-    }<button type="button" class="btn soft profile-moments-button" data-action="profile-moments-toggle" data-uid="${esc(
-      profileUid
-    )}" data-name="${esc(name)}" aria-controls="profile-moments" aria-expanded="false">查看动态</button></section>
-    <section class="profile-dialog-section"><h3>个人介绍</h3><p>${esc(user.signature || "对方还没有填写个人介绍")}</p></section>
-    <details class="profile-dialog-section profile-extra"><summary>基本资料</summary>${keyValueView({
-      uid: profileUid,
-      age: user.age || "—",
-      gender: user.sex || user.gender || "—",
-      property: user.property || "—",
-      city: user.city || user.region || "—",
-    })}</details>
-    ${isSelf ? "" : `<button type="button" class="profile-report" data-action="profile-report" data-uid="${esc(profileUid)}">举报用户</button>`}
-    <section class="profile-dialog-section profile-moments-section" id="profile-moments" data-uid="${esc(profileUid)}" hidden></section>`;
+    }</section>`;
   if (!isSelf) {
     // A failed or obsolete profile request is not a visit. This optional
     // accounting write must not block rendering or race the profile GET.
@@ -26461,6 +26642,8 @@ function updatePresence(active) {
 }
 
 function resetMessageSession() {
+  document.body.classList.remove("visit-hint-seen");
+  S.previewAllConversations = false;
   S.friendAppliedPeers.clear();
   S.friendSummary = null;
   S.socialNotices = {};
@@ -26533,6 +26716,7 @@ function resetMessageSession() {
   S.conversationNextRefreshAt = 0;
   S.conversationArchivePromise = null;
   S.conversationArchiveLoadedAt = 0;
+  S.conversationArchiveFailed = false;
   S.conversationProfileCacheAccount = "";
   S.conversationProfilesByUid.clear();
   S.conversationProfileFetchedAt.clear();
@@ -26869,7 +27053,7 @@ async function toggleMomentCommentLike(button) {
   if (!button || button.dataset.likePending === "1") return;
   const commentId = String(button.dataset.id || "").trim();
   if (!commentId) return;
-  const countNode = button.querySelector("span");
+  const countNode = button.querySelector("[data-like-count]");
   const wasLiked = button.dataset.liked === "1";
   const prevCount = Math.max(0, Number(countNode?.textContent || 0));
   const nextLiked = !wasLiked;
@@ -26988,56 +27172,44 @@ function activateMomentReplyTarget(button) {
   }
 }
 
-function requestFriendMessage() {
+async function requestFriendMessage(button) {
   const dialog = $("friend-request-dialog");
-  const form = $("friend-request-form");
   const input = $("friend-request-message");
-  const counter = $("friend-request-count");
-  const cancel = $("friend-request-cancel");
-  if (!dialog || !form || !input || !counter || !cancel) {
-    throw new Error("好友申请窗口暂不可用");
-  }
-  input.value = "你好，想和你成为好友";
+  const submit = dialog?.querySelector('[value="send"]');
+  if (!dialog || !input || !submit) throw new Error("好友申请窗口暂不可用");
+  if (dialog.open) return null;
+  const name = button.dataset.name || `用户 ${button.dataset.uid}`;
+  const profile = button.closest("#profile-dialog-body");
+  const source = profile?.querySelector(".profile-source-moment")?.textContent;
+  const intro = profile?.querySelector(".profile-intro")?.textContent ||
+    button.closest(".discovery-user-card")?.querySelector(".card-description")?.textContent;
+  const excerpt = socialExcerpt(source || intro);
+  $("friend-request-title").textContent = `向${name}发送好友申请`;
+  $("friend-request-uid").textContent = `用户编号 ${button.dataset.uid}`;
+  $("friend-request-context").hidden = !excerpt;
+  $("friend-request-source").textContent = excerpt ? (source ? "对方的动态" : "对方的介绍") : "";
+  $("friend-request-excerpt").textContent = excerpt;
+  input.placeholder = source ? "这条动态让你想到了什么？" : "简单介绍自己，打个招呼吧";
+  input.value = "";
   const updateCount = () => {
-    counter.textContent = input.value.length + " / 100";
+    $("friend-request-count").textContent = input.value.length + " / 100";
+    // Never submit a blank message: the service would insert a stock greeting.
+    submit.disabled = !input.value.trim();
   };
   updateCount();
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      form.removeEventListener("submit", onSubmit);
-      input.removeEventListener("input", updateCount);
-      cancel.removeEventListener("click", onCancel);
-      dialog.removeEventListener("cancel", onCancel);
-      dialog.removeEventListener("click", onBackdrop);
-      dialog.removeEventListener("close", onClose);
-      if (dialog.open) dialog.close();
-      resolve(value);
-    };
-    const onSubmit = (event) => {
-      event.preventDefault();
-      finish(input.value.trim());
-    };
-    const onCancel = (event) => {
-      event.preventDefault();
-      finish(null);
-    };
-    const onBackdrop = (event) => {
-      if (event.target === dialog) finish(null);
-    };
-    const onClose = () => finish(null);
-    form.addEventListener("submit", onSubmit);
-    input.addEventListener("input", updateCount);
-    cancel.addEventListener("click", onCancel);
-    dialog.addEventListener("cancel", onCancel);
-    dialog.addEventListener("click", onBackdrop);
-    dialog.addEventListener("close", onClose);
-    dialog.showModal();
-    input.focus({ preventScroll: true });
-    input.setSelectionRange(input.value.length, input.value.length);
-  });
+  input.addEventListener("input", updateCount);
+  try {
+    const answer = await showRelationshipDialog(dialog, button);
+    return answer === "send" ? input.value.trim() || null : null;
+  } finally {
+    input.removeEventListener("input", updateCount);
+    input.value = "";
+    updateCount();
+    $("friend-request-title").textContent = "发送好友申请";
+    $("friend-request-uid").textContent = "";
+    $("friend-request-excerpt").textContent = "";
+    $("friend-request-context").hidden = true;
+  }
 }
 
 // Some touch browsers synthesize a mouse click after a touch pointer event.
@@ -27065,6 +27237,12 @@ async function handleAction(action, button, activation = null) {
   }
   if (action === "mine-tab") return switchMineTab(button.dataset.tab);
   if (action === "agent-tab") return switchAiAgentTab(button.dataset.tab);
+  if (action === "agent-open-settings") {
+    switchAiAgentTab("capabilities");
+    const toggle = $("agent-tab-panel-capabilities")?.querySelector('input[name="user_enabled"]:enabled');
+    (toggle || $("agent-menu-capabilities"))?.focus();
+    return;
+  }
   if (action === "logout") {
     const draft = S.imComposerDrafts.size || S.imVoicePreview || S.momentDraft?.text?.trim();
     if (confirmInlineAction(button, draft ? "清除草稿并退出" : "确认退出登录")) return logout();
@@ -27399,7 +27577,7 @@ async function handleAction(action, button, activation = null) {
     if (menu) menu.open = false;
     const selector = `form[data-form="content-report"][data-target-type="${type}"]`;
     if (!target.querySelector(selector)) {
-      const anchor = post ? target.querySelector("[data-comment-panel]") : button;
+      const anchor = post ? target.querySelector("[data-comment-panel]") : button.closest(".profile-secondary");
       anchor.insertAdjacentHTML("beforebegin", `<form class="content-report" data-form="content-report"
           data-target-type="${type}" data-target-id="${esc(id)}">
         <label>举报${post ? "动态" : "用户"} · 编号 ${esc(id)}
@@ -27470,9 +27648,14 @@ async function handleAction(action, button, activation = null) {
     }
     return;
   }
+  if (action === "dismiss-visit-hint") {
+    document.body.classList.add("visit-hint-seen");
+    return;
+  }
   if (action === "open-profile" || action === "retry-profile") {
     return openProfile(button.dataset.uid, {
       chatOrigin: button.dataset.chatOrigin || "",
+      momentExcerpt: action === "retry-profile" ? button.dataset.momentExcerpt : profileMomentExcerpt(button),
     });
   }
   if (action === "reload-chat-agent-assist") {
@@ -27598,7 +27781,18 @@ async function handleAction(action, button, activation = null) {
     dismissIncomingMessageNotice();
     return;
   }
-  if (action === "toggle-message-reminders") return toggleSystemNotice();
+  if (action === "preview-all-conversations" || action === "return-recent-conversations") {
+    if (S.conversationBatchMode || S.showAllConversations || S.route !== "msg") return;
+    cancelOpeningConversation();
+    S.previewAllConversations = action === "preview-all-conversations";
+    S.unreadOnly = false;
+    const refresh = refreshConversationRange();
+    const list = $("conversation-list");
+    if (list) list.scrollTop = 0;
+    document.querySelector(S.previewAllConversations ? ".conversation-range button" : ".message-search-trigger")?.focus({ preventScroll: true });
+    await refresh;
+    return;
+  }
   if (action === "toggle-unread-only") {
     if (S.conversationBatchMode) return;
     cancelOpeningConversation();
@@ -27978,22 +28172,24 @@ async function handleAction(action, button, activation = null) {
   if (action === "add-friend") {
     const uid = String(button.dataset.uid || "").trim();
     if (!uid) throw new Error("缺少对方 UID");
-    const normalizedLeaveWord = await requestFriendMessage();
-    if (normalizedLeaveWord == null) return;
-    const { data } = await api("/api/social/add-friend", {
-      method: "POST",
-      body: JSON.stringify({ uid, leave_word: normalizedLeaveWord }),
-    });
-    if (toastEnv(data, "好友申请已发送")) {
-      clearRelationshipCache(["friends", "apply"]);
-      if (!showProfileRelationship(button, "friend", "已申请")) {
-        button.textContent = "已申请";
-        button.disabled = true;
-        button.dataset.locked = "true";
+    const session = S.sessionGeneration;
+    const normalizedLeaveWord = await requestFriendMessage(button);
+    if (!normalizedLeaveWord || !isCurrentAuthenticatedSession(session) || !button.isConnected || button.dataset.uid !== uid) return;
+    return withPending(button, async () => {
+      const { data } = await api("/api/social/add-friend", {
+        method: "POST",
+        body: JSON.stringify({ uid, leave_word: normalizedLeaveWord }),
+      });
+      if (isCurrentAuthenticatedSession(session) && toastEnv(data, "好友申请已发送")) {
+        clearRelationshipCache(["friends", "apply"]);
+        if (!showProfileRelationship(button, "friend", "已申请")) {
+          button.textContent = "已申请";
+          button.disabled = true;
+          button.dataset.locked = "true";
+        }
+        markFriendAppliedInDiscoveryDom(uid);
       }
-      markFriendAppliedInDiscoveryDom(uid);
-    }
-    return;
+    });
   }
   if (action === "relationship-find" || action === "relationship-report") {
     return openRelationshipTool(button, action === "relationship-report");
@@ -29223,7 +29419,7 @@ function removeRelationshipRow(button, tab) {
   row.remove();
   const remaining = surface.querySelectorAll("[data-friend-row]").length;
   if (!remaining) return switchSocialTab(tab, { force: true });
-  const listTotal = relationshipCount(surface.dataset.listTotal);
+  const listTotal = knownCount(surface.dataset.listTotal);
   if (listTotal != null) surface.dataset.listTotal = String(Math.max(remaining, listTotal - 1));
   const filter = surface.querySelector("[data-social-filter]");
   if (filter) {
@@ -29385,6 +29581,15 @@ document.addEventListener("focusout", (event) => {
 });
 
 document.addEventListener("change", (event) => {
+  const reminder = event.target.closest?.('input[data-setting="message-reminders"]');
+  if (reminder) {
+    void withPending(reminder, () => setSystemNoticeEnabled(reminder.checked)).finally(() => {
+      // The browser can deny or dismiss the permission prompt. Reflect the saved state only.
+      reminder.checked = systemNoticeEnabled();
+      if (window.Notification?.permission === "denied") refreshMessageReminderSetting();
+    });
+    return;
+  }
   const conversationSetting =
     event.target.closest && event.target.closest('input[data-setting="show-all-conversations"]');
   if (conversationSetting) {
@@ -29764,6 +29969,7 @@ document.addEventListener("click", (event) => {
   }
   if (
     [
+      "add-friend",
       "agree-friend",
       "reject-friend",
       "relationship-find",

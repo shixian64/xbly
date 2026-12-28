@@ -131,7 +131,10 @@ function listContext() {
     markPageUpdated: () => {},
   };
   vm.createContext(context);
-  const helpers = ['beginAdminListRequest', 'isCurrentAdminListRequest', 'firstValue', 'paginationMeta', 'readAdminListPage'];
+  const helpers = [
+    'beginAdminListRequest', 'isCurrentAdminListRequest', 'firstValue', 'paginationMeta',
+    'readAdminListPage', 'userPermissionCell', 'userMediaCell',
+  ];
   const code = helpers.filter((name) => admin.includes(`function ${name}(`)).map((name) => fn(admin, name));
   vm.runInContext([...code, ...['queryString', 'loadUsers', 'loadInvites', 'loadAudits'].map((name) => fn(admin, name))].join('\n'), context);
   return { context, state, pending, nodes };
@@ -2488,7 +2491,7 @@ function dismissalRuntimeHarness({ storage = new Map(), apiCalls = [], channelHu
     "conversationUnreadAuthoritative",
     "isJdConversationRevisionItem",
     "applyJdLiveMessages",
-    "ensureMessageSyncChannel",
+    "includesOlderConversations", "ensureMessageSyncChannel",
   ];
   vm.runInContext(fnNames.map((name) => fn(app, name)).join("\n"), context);
   context.syncDismissedConversationAccount();
@@ -3338,6 +3341,7 @@ test("moments UI: collapsible long content, interactive topics, active visibilit
     [
       fn(app, "momentMediaHtml"),
       fn(app, "momentOwnershipMenu"),
+      fn(app, "momentReactionContent"),
       fn(app, "renderMomentCard"),
       fn(app, "toggleMomentPostLike"),
       fn(app, "toggleMomentCommentLike"),
@@ -3359,6 +3363,11 @@ test("moments UI: collapsible long content, interactive topics, active visibilit
   assert.doesNotMatch(shortHtml, /data-moment-content-wrap/);
   assert.match(shortHtml, /class="is-active-scope" aria-checked="true" data-action="moment-visibility" data-id="p-short" data-scope="仅好友可见"/);
   assert.match(shortHtml, /data-action="moment-topic-search" data-topic="周末出游">话题 周末出游<\/button>/);
+  assert.equal(shortHtml.match(/<svg class="moment-reaction-icon"/g)?.length, 2);
+  assert.match(shortHtml, /data-like-count>3<\/span>/);
+  assert.match(shortHtml, /data-comment-count>0<\/span>/);
+  const readOnly = context.renderMomentCard({ id: "locked", comment_forbid: true });
+  assert.match(readOnly, /class="sr-only">查看评论<\/span>/);
 
   // Long post (>6 lines) renders collapsed wrapper with 展开全文 button
   const longText = Array.from({ length: 8 }, (_, i) => `第 ${i + 1} 行动态长文内容分享`).join("\n");
@@ -3387,7 +3396,7 @@ test("moments UI: collapsible long content, interactive topics, active visibilit
       countNode,
       classes,
       attrs,
-      querySelector: (sel) => (sel === "[data-like-count]" || sel === "span" ? countNode : null),
+      querySelector: (sel) => (sel === "[data-like-count]" ? countNode : null),
       setAttribute: (k, v) => attrs.set(k, String(v)),
       classList: {
         contains: (c) => classes.has(c),

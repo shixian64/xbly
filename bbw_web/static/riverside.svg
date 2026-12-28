@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 344" fill="none">
+  <title>晴天，桥上相遇</title>
+  <defs>
+    <linearGradient id="haze" x2="0" y2="1">
+      <stop stop-color="#c9e6fd" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#e9f5ff"/>
+    </linearGradient>
+    <linearGradient id="river" x2="0" y2="1">
+      <stop stop-color="#83c7fa"/>
+      <stop offset="1" stop-color="#e5f6ff"/>
+    </linearGradient>
+  </defs>
+  <!-- The far bank -->
+  <circle cx="464" cy="79" r="49" fill="#ffb36c"/>
+  <path fill="#fff" d="M396 87h146q-26-3-47-3-14-7-28-1zM477 62h34l-22-3z"/>
+  <path fill="url(#haze)" d="M45 193c70-13 112-61 154-63 30-2 47 15 68 14 48-3 98-48 140-45 33 2 69 48 92 43 40-9 56-36 91-34l68 88z"/>
+  <path fill="#b3dafa" d="M89 189c52-36 102-32 133-31 41 1 72-42 133-32 42 7 53 27 77 27 62 0 95-57 149-57 16 0 36 11 58 33l17 64z"/>
+  <path fill="#8cbeec" d="M123 190v-48h37v-25h17v33h9V98h26v49h9v-16h10v-12h22v34h13v-23h24v61zm292-6v-29h25v-21h16v14h10v-30h14v33h18v-42h21v-6h7v58h9v-34h12v54z"/>
+  <path fill="#e9f4ff" d="M186 98h17v53h-17zM160 117h9v34h-9zM231 119h12v42h-12zM498 109h11v44h-11zM466 118h7v35h-7z"/>
+  <path fill="#619ddf" d="M96 186c7-13 18-12 24-12 4-13 13-19 26-16 12-24 29-19 41-5 23-8 27 11 33 8 28-11 47 21 70 25zm326 0c4-10 23-28 41-21 17-13 24-9 31-6 8-15 18-22 36-15 7-12 22-22 40-5 21-7 30 13 37 31l30 18z"/>
+  <path fill="url(#river)" d="M47 206h638l-69 25h48l-139 26h52l-114 18 58 4-89 11 88 3-158 9-116-9 60-8-122-8 71-13-156-21h70z"/>
+  <path fill="#fff" d="M129 226h180l-93 6zm227 46 183-20-25 10zm-113-23 118 8-128-1zm92 34 112-11 21 4-126 8zm-75 5 114 5-45 3zm124-79h60l-37 3zm-65 15 175-5-49 9h-99zm10 11h29l-16 2z"/>
+  <!-- Bridge, rail and path -->
+  <path fill="#275abb" fill-rule="evenodd" d="M58 185c99-6 202-40 309-40 116 0 194 38 305 40v25H474c-19-27-54-39-107-39s-88 12-106 39H58z"/>
+  <path fill="#163961" d="M261 210c14-27 54-43 106-43s88 16 107 43h-18c-16-22-42-33-89-33s-75 12-90 33z"/>
+  <path d="M112 165c97-8 144-36 255-36s172 28 236 33M111 179c97-8 145-36 256-36s172 28 236 33" stroke="#2157ac" stroke-width="3"/>
+  <path d="M145 161v14m30-19v14m30-20v14m30-20v14m30-20v14m30-19v14m30-17v14m30-15v14m30-14v14m30-12v14m30-11v14m30-9v14m30-8v14m30-8v14m30-8v14" stroke="#2157ac" stroke-width="3.5"/>
+  <path d="M90 186c81 0 162-39 277-39 102 0 198 38 267 38" stroke="#f6fcff" stroke-width="5"/>
+  <path fill="#1b4585" d="M93 210v-21l111-12v33zm447 0v-32l86 7v25z"/>
+  <!-- Two walkers -->
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <path d="M320 115c-3 13-9 25-23 25m26-25 5 12 10 10" stroke="#163358" stroke-width="6"/>
+    <path d="m337 137 5-1m-44 4-2-3" stroke="#163358" stroke-width="5"/>
+    <path fill="#ffbf87" d="M317 81q-2 7-1 15l6 1 1-7q6 1 5-11z"/>
+    <path fill="#183352" d="M314 79c5-8 17-5 16 2l-7 2q0 7-9 7c-8 9-16 4-20 1 13 1 12-12 20-12z"/>
+    <path d="m323 96 10 9 10-7m-28-1-6 12-10 3" stroke="#d6593a" stroke-width="6"/>
+    <path fill="#ff7d47" d="M313 94q5-5 11 0l4 30-23-6z"/>
+    <path d="m344 98 3-3m-48 17-4 1" stroke="#ffb585" stroke-width="4.5"/>
+    <path d="m321 94-10 14" stroke="#fff0cb" stroke-width="2"/>
+    <path fill="#fff0cb" d="m303 104 11 3-4 11-11-3z"/>
+    <path d="m391 118-4 11-9 9m20-20 5 11 13 11" stroke="#15386a" stroke-width="6.5"/>
+    <path d="m379 138-5-1m40 3 5-3" stroke="#15386a" stroke-width="5"/>
+    <path fill="#ffbb84" d="M385 81q-1 7 4 8l1 7h7l-1-16z"/>
+    <path fill="#16355a" d="M382 78q6-9 16-3l2 10-5 5-6-9-6 1z"/>
+    <path d="m390 95-11 12-10-8m26-5 9 10 10 5" stroke="#164696" stroke-width="6"/>
+    <path d="m369 99-3-4m48 14 4 2" stroke="#ffbb84" stroke-width="4.5"/>
+    <path fill="#1960d5" d="M387 92q4-3 11 0l6 28h-21z"/>
+  </g>
+  <!-- Trees and bookshop -->
+  <path fill="#76c4ce" d="M36 188c-11-23 7-47 22-47-5-31 17-58 43-56 20-32 65-13 62 20 43 3 44 59 31 82z"/>
+  <path fill="#2396a3" d="M55 210c-23-16-14-42 3-51 21-12 7-27 30-37 13-8 23-3 35 1 8-16 43-11 47 16 38 3 41 44 20 67z"/>
+  <path d="m117 83-2 121m0-58-27-26m28 12 29-36m11 112v-68m0 30 18-21m-18 39-22-25" stroke="#15386a" stroke-width="5" stroke-linecap="round"/>
+  <path fill="#105399" d="M20 203q4-27 32-19-3-15 12-21 15-6 27 6 26-6 24 21 24-25 54 0 9-31 34-32 35 0 45 47z"/>
+  <path fill="#17396b" d="M6 206q79-9 153-5l86-13v25l-71 8H63z"/>
+  <path fill="#60bfbd" d="M505 187q-32-45 10-64 5-39 42-39 22-57 64-25 28 19 15 57 34 6 14 65z"/>
+  <path fill="#178c99" d="M609 180c6-32-35-37-17-68 9-22 31-22 40-12 25-9 41 17 35 33 29 8 19 51-7 64z"/>
+  <path d="m592 69-4 111m3-60-32-27m32 11 17-21m26 98-1-55m2 32 22-24" stroke="#183b65" stroke-width="5" stroke-linecap="round"/>
+  <path fill="#fff7e7" d="M494 148h85l-4 55h-81z"/>
+  <path fill="#3265b2" d="M555 149h58v53h-58z"/>
+  <path fill="#ff824e" d="m472 150 37-26h78l38 26z"/>
+  <path fill="#163762" d="m548 150 32-24 35 24zm-41 13h15v17h-15zm24 0h11v38h-11zm34 2h14v15h-14zm25 0h12v15h-12z"/>
+  <path fill="#176595" d="M590 196q3-17 24-16 6-32 34-28 15 1 18 22 28-2 36 29z"/>
+  <path fill="#17396b" d="M489 197q99 7 146 0l79 10-61 9-146-4z"/>
+  <path d="M96 231h59m22-3h29m-18 10h87m200-13h68m-84 14h35m35-2h43m-452-8h52m74 37h73m51-16h42m-40 70h72m-120 6h58" stroke="#72b8f0" stroke-width="3" stroke-linecap="round"/>
+  <path fill="#ff8a52" d="m333 229 77-4-16 14-40 1z"/>
+  <path d="M354 235h44" stroke="#d95b38" stroke-width="3"/>
+  <path d="M216 59q14-9 22 1 4-11 19-12m-7 30q10-3 15 5 6-7 16-6m205-61q8-2 13 4 5-8 13-8" stroke="#204f82" stroke-width="3.5" stroke-linecap="round"/>
+</svg>

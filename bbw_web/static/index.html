@@ -8,8 +8,8 @@
   <title>XBLY</title>
   <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/theme.css?v=be0bce2af26656a4" />
-  <link rel="stylesheet" href="/static/app.css?v=7a9443c79dda5e7a" />
-  <script defer src="/static/app.js?v=34560933f1a80256"></script>
+  <link rel="stylesheet" href="/static/app.css?v=363aef64ee1f653b" />
+  <script defer src="/static/app.js?v=c671ec17f6da1d50"></script>
 </head>
 <body>
   <div id="toast" class="toast hide" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -145,6 +145,7 @@
       <form class="relationship-tool-form" data-form="social-user">
         <label for="social-uid">用户编号</label>
         <input id="social-uid" name="uid" inputmode="numeric" maxlength="128" autocomplete="off" required />
+        <span class="visit-hint">查看资料<wbr>可能留下访客记录</span>
         <div class="relationship-tool-actions">
           <button type="submit" class="btn primary" name="intent" value="view">查看资料</button>
           <button type="submit" class="btn secondary" name="intent" value="follow">关注</button>
@@ -173,15 +174,22 @@
     </form>
   </dialog>
 
-  <dialog id="friend-request-dialog" class="friend-request-dialog" aria-labelledby="friend-request-title">
-    <form id="friend-request-form" class="friend-request-form">
+  <dialog id="friend-request-dialog" class="friend-request-dialog" aria-labelledby="friend-request-title" aria-describedby="friend-request-peer">
+    <form id="friend-request-form" class="friend-request-form" method="dialog">
       <h2 id="friend-request-title">发送好友申请</h2>
+      <blockquote id="friend-request-context" hidden>
+        <span id="friend-request-source"></span>
+        <p id="friend-request-excerpt"></p>
+      </blockquote>
       <label for="friend-request-message">申请留言</label>
-      <textarea id="friend-request-message" name="leave_word" maxlength="100" rows="4" placeholder="你好，想和你成为好友"></textarea>
-      <div class="friend-request-hint"><output id="friend-request-count" for="friend-request-message">0 / 100</output></div>
+      <textarea id="friend-request-message" name="leave_word" maxlength="100" rows="3" required autofocus aria-describedby="friend-request-context friend-request-count" placeholder="简单介绍自己，打个招呼吧"></textarea>
+      <div class="friend-request-hint">
+        <span id="friend-request-peer"><span id="friend-request-uid"></span> <span>需对方同意</span></span>
+        <output id="friend-request-count" for="friend-request-message">0 / 100</output>
+      </div>
       <div class="friend-request-actions">
-        <button type="button" class="btn secondary" id="friend-request-cancel">取消</button>
-        <button type="submit" class="btn primary">发送申请</button>
+        <button class="btn quiet" value="cancel" formnovalidate>取消</button>
+        <button type="submit" class="btn primary" value="send" disabled>发送申请</button>
       </div>
     </form>
   </dialog>

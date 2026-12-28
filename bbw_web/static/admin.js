@@ -1405,14 +1405,32 @@ function renderTable(container, columns, rows, emptyText = "暂无数据") {
   });
   thead.appendChild(headerRow);
   const tbody = document.createElement("tbody");
-  rows.forEach((row) => {
+  rows.forEach((row, rowIndex) => {
     const tr = document.createElement("tr");
-    columns.forEach((column) => {
+    const compactDetails = [];
+    columns.forEach((column, columnIndex) => {
       const td = document.createElement("td");
       td.dataset.label = column.label;
       appendCellValue(td, column.render(row));
+      if (column.compactDetail?.(row, td)) {
+        td.classList.add("admin-row-extra");
+        td.id = `${container.id}-extra-${rowIndex}-${columnIndex}`;
+        compactDetails.push(td.id);
+      }
       tr.appendChild(td);
     });
+    if (compactDetails.length) {
+      const toggle = element("button", "admin-row-toggle", "展开字段");
+      toggle.type = "button";
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.setAttribute("aria-controls", compactDetails.join(" "));
+      toggle.addEventListener("click", () => {
+        const expanded = toggle.getAttribute("aria-expanded") !== "true";
+        toggle.setAttribute("aria-expanded", String(expanded));
+        toggle.textContent = expanded ? "收起字段" : "展开字段";
+      });
+      tr.lastElementChild.prepend(toggle);
+    }
     tbody.appendChild(tr);
   });
   table.append(thead, tbody);
@@ -1887,6 +1905,19 @@ function userPermissionCell(user) {
   return primaryCell(permissions.join(" · "), `共 ${permissions.length} 项附加授权`);
 }
 
+function userMediaCell(row) {
+  const used = knownMetric(row, ["media_used_bytes"]);
+  const quota = knownMetric(row, ["media_quota_bytes"]);
+  const reserved = knownMetric(row, ["media_pending_bytes"]);
+  const cell = primaryCell(formatBytes(used), `额度 ${formatBytes(quota)}`);
+  if (quota > 0 && used !== null && used + (reserved ?? 0) >= quota) {
+    const warning = element("span", "admin-status", used >= quota ? "额度已用尽" : "含预留已满");
+    warning.dataset.tone = "warning";
+    cell.appendChild(warning);
+  }
+  return cell;
+}
+
 async function loadUsers(page = ADMIN_STATE.userPage, returnUser = "") {
   ADMIN_STATE.userPage = Math.max(1, Number(page) || 1);
   const container = $("admin-user-table");
@@ -1917,15 +1948,18 @@ async function loadUsers(page = ADMIN_STATE.userPage, returnUser = "") {
         { label: "状态", render: (row) => statusBadge(row.status || (row.disabled_at ? "disabled" : "active")) },
         {
           label: "附加权限",
-          render: (row) => userPermissionCell(row),
+          render: userPermissionCell,
+          compactDetail: (_, cell) => cell.querySelector(".admin-table-muted"),
         },
         {
           label: "媒体空间",
-          render: (row) => primaryCell(formatBytes(row.media_used_bytes), `额度 ${formatBytes(row.media_quota_bytes)}`),
+          render: userMediaCell,
+          compactDetail: (_, cell) => !cell.querySelector(".admin-status"),
         },
         {
           label: "最近登录",
           render: (row) => primaryCell(formatDate(row.last_login_at), row.created_at ? `注册 ${formatDate(row.created_at)}` : ""),
+          compactDetail: () => true,
         },
         {
           label: "操作",

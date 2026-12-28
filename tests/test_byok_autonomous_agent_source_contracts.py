@@ -1297,26 +1297,32 @@ class ByokAutonomousAgentSourceContractTests(unittest.TestCase):
         ).hexdigest()[:16]
         self.assertEqual(css_match.group(1), css_expected)
 
-    def test_mobile_agent_capability_checkbox_keeps_native_control_size(self) -> None:
+    def test_mobile_agent_capability_uses_labelled_fixed_size_switch(self) -> None:
         css = self.read("bbw_web/static/app.css")
+        app = self.read("bbw_web/static/app.js")
         wrapping = self.fragment(
             css,
             ".agent-page .notice,",
             ".agent-overview {",
         )
-        checkbox = self.fragment(
+        switch = self.fragment(
             css,
-            '.agent-social-capability input[type="checkbox"] {',
-            '.agent-social-capability input[type="checkbox"]:focus-visible {',
+            '.check-line input[role="switch"] {',
+            '.check-line input[role="switch"]::before {',
         )
         self.assertIn(".agent-page .result-panel", wrapping)
         self.assertIn("max-width: 100%", wrapping)
         self.assertIn("overflow-wrap: anywhere", wrapping)
-        self.assertIn("width: 18px", checkbox)
-        self.assertIn("min-width: 18px", checkbox)
-        self.assertIn("height: 18px", checkbox)
-        self.assertIn("flex: 0 0 18px", checkbox)
-        self.assertIn("padding: 0", checkbox)
+        capability = self.fragment(app, "const capabilityControl =", "const capabilityGroups =")
+        self.assertIn('type="checkbox" role="switch"', capability)
+        self.assertIn("aria-labelledby", capability)
+        self.assertIn("aria-describedby", capability)
+        self.assertIn("order: 1", switch)
+        self.assertIn("width: 46px", switch)
+        self.assertIn("min-width: 46px", switch)
+        self.assertIn("height: 26px", switch)
+        self.assertIn("flex: 0 0 46px", switch)
+        self.assertIn("padding: 0", switch)
 
     def test_external_social_results_are_archived_in_normal_domain_records(self) -> None:
         match, _ = self.function_source(

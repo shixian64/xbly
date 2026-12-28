@@ -184,7 +184,7 @@ class AdminLayoutTests(unittest.TestCase):
         p.locator("#admin-login-form").evaluate("form => form.requestSubmit()")
         self.assertEqual(p.locator("#admin-login-message").text_content(), "")
         f.waiting.pop().fulfill(json={"admin": {"username": f.username}})
-        p.locator("#admin-user-table button").first.wait_for()
+        p.locator("#admin-user-table button.admin-button").first.wait_for()
         self.assertFalse(p.locator("#admin-boot").is_visible())
         self.assertFalse(p.locator("#admin-login-form").is_visible())
         self.assertTrue(p.locator(".admin-skip-link").is_visible())
@@ -260,7 +260,7 @@ class AdminLayoutTests(unittest.TestCase):
                     self.assertGreaterEqual(min(fonts), 16)
                     self.assertGreaterEqual(p.locator("#admin-refresh").bounding_box()["height"], 44)
                 self.assert_fits(p)
-                p.locator("#admin-user-table button").click()
+                p.locator("#admin-user-table button.admin-button").click()
                 p.locator(".admin-user-profile-header").wait_for()
                 self.assert_fits(p)
                 sections = p.locator("#admin-user-section")
@@ -288,7 +288,7 @@ class AdminLayoutTests(unittest.TestCase):
     def test_selected_user_section_follows_resizing_and_keyboard_without_reloading(self):
         f = self.fixture(1440, 900, False)
         p = f.open("users")
-        p.locator("#admin-user-table button").click()
+        p.locator("#admin-user-table button.admin-button").click()
         p.locator(".admin-user-profile-header").wait_for()
         tabs = p.locator("#admin-user-tabs")
         tabs.locator('[data-user-tab="profile"]').press("ArrowRight")
@@ -346,7 +346,7 @@ class AdminLayoutTests(unittest.TestCase):
     def test_quota_and_invite_validation_and_one_time_cleanup(self):
         f = self.fixture(568, 320)
         p = f.open("users")
-        p.locator("#admin-user-table button").click()
+        p.locator("#admin-user-table button.admin-button").click()
         p.get_by_text("调整媒体额度", exact=True).click()
         p.locator("#admin-user-media-quota-mib").fill("1")
         p.locator("#admin-user-media-quota-submit").click()
@@ -448,6 +448,51 @@ class AdminLayoutTests(unittest.TestCase):
                 self.assertEqual(field.input_value(), "")
                 self.assert_fits(p)
 
+    def test_compact_user_rows_reveal_existing_fields_without_opening_user_detail(self):
+        f = self.fixture(390, 844, True)
+        p = f.open("users")
+        row = p.locator("#admin-user-table tbody tr")
+        toggle = row.locator(".admin-row-toggle")
+        toggle.wait_for()
+        self.assertEqual(toggle.get_attribute("aria-expanded"), "false")
+        self.assertEqual(row.locator("td:visible").count(), 4)
+        for label in (USER["display_name"], USER["id"], USER["upstream_uid"], "正常"):
+            self.assertIn(label, row.inner_text())
+        self.assertLess(row.bounding_box()["height"], 220)
+        requests = f.requests.copy()
+        toggle.focus()
+        top = toggle.bounding_box()["y"]
+        self.assertGreaterEqual(toggle.bounding_box()["height"], 44)
+        toggle.press("Enter")
+        self.assertEqual(toggle.get_attribute("aria-expanded"), "true")
+        self.assertAlmostEqual(toggle.bounding_box()["y"], top, delta=1)
+        self.assertEqual(row.locator("td:visible").count(), 7)
+        for field in toggle.get_attribute("aria-controls").split():
+            self.assertTrue(row.locator("#" + field).is_visible())
+        self.assertIn("默认权限", row.inner_text())
+        self.assertIn("额度", row.inner_text())
+        self.assertIn("注册", row.inner_text())
+        toggle.press("Space")
+        self.assertNotIn("注册", row.inner_text())
+        p.set_viewport_size({"width": 1366, "height": 844})
+        self.assertFalse(toggle.is_visible())
+        self.assertEqual(row.locator("td:visible").count(), 7)
+        self.assertEqual(f.requests, requests)
+        self.assert_fits(p)
+
+    def test_compact_user_rows_keep_extra_permissions_and_quota_alerts_visible(self):
+        f = self.fixture(320, 568, True)
+        f.user.update(status="disabled", byok_model_runner_enabled=True,
+                      media_pending_bytes=USER["media_quota_bytes"] - USER["media_used_bytes"])
+        p = f.open("users")
+        row = p.locator("#admin-user-table tbody tr")
+        row.locator(".admin-row-toggle").wait_for()
+        for label in ("已停用", "模型运行", "含预留已满"):
+            self.assertIn(label, row.inner_text())
+        self.assertNotIn("注册", row.inner_text())
+        self.assertNotIn("额度已用尽", row.inner_text())
+        self.assert_fits(p)
+
     def test_enlarged_type_keeps_filter_actions_and_ids_readable(self):
         f = self.fixture(320, 568, True)
         p = f.open("users")
@@ -464,7 +509,7 @@ class AdminLayoutTests(unittest.TestCase):
         identifier = p.locator("#admin-user-table td .admin-table-secondary").first
         self.assertIn(USER["id"], identifier.inner_text())
         self.assertTrue(identifier.evaluate("""e=> e.offsetHeight <= 3 * parseFloat(getComputedStyle(e).lineHeight) + 1"""))
-        p.locator("#admin-user-table button").click()
+        p.locator("#admin-user-table button.admin-button").click()
         p.locator("h2#admin-user-detail-title").wait_for()
         p.locator(".admin-user-profile-header").wait_for()
         picker = p.locator("#admin-user-section")
@@ -506,7 +551,7 @@ class AdminLayoutTests(unittest.TestCase):
         field.fill("测试条件")
         field.press("Enter")
         p.locator("#admin-user-pagination button").last.click()
-        row = p.locator("#admin-user-table button")
+        row = p.locator("#admin-user-table button.admin-button")
         row.click()
         p.locator(".admin-user-profile-header").wait_for()
         self.assertTrue(p.url.endswith("#/users/detail"))
@@ -545,7 +590,7 @@ class AdminLayoutTests(unittest.TestCase):
     def test_user_profile_and_status_require_matching_identity_and_confirmed_result(self):
         f = self.fixture(390, 844, True)
         p = f.open("users")
-        row = p.locator("#admin-user-table button")
+        row = p.locator("#admin-user-table button.admin-button")
         f.paused.add(USER["id"])
         with p.expect_request("**/api/admin/users/" + USER["id"]):
             row.click()
@@ -598,7 +643,7 @@ class AdminLayoutTests(unittest.TestCase):
         p.locator("#admin-user-table").get_by_text(USER["display_name"], exact=True).wait_for()
         query = p.locator("#admin-user-query")
         query.fill("尚未筛选")
-        p.locator("#admin-user-table button").click()
+        p.locator("#admin-user-table button.admin-button").click()
         p.get_by_text("停用该用户", exact=True).click()
         f.paused.add("status")
         with p.expect_request("**/api/admin/users/*/status"):
@@ -619,7 +664,7 @@ class AdminLayoutTests(unittest.TestCase):
     def test_return_to_conversations_preserves_page_across_refresh(self):
         f = self.fixture()
         p = f.open("users")
-        p.locator("#admin-user-table button").click()
+        p.locator("#admin-user-table button.admin-button").click()
         p.locator("#admin-user-section").select_option("messages")
         p.locator("#admin-user-detail-pagination").get_by_text("下一页").click()
         p.get_by_text("查看消息", exact=True).click()
@@ -680,7 +725,7 @@ class AdminLayoutTests(unittest.TestCase):
     def test_confirmation_shows_exact_target_and_cancellation_never_submits(self):
         f = self.fixture()
         p = f.open("users")
-        p.locator("#admin-user-table button").click()
+        p.locator("#admin-user-table button.admin-button").click()
         p.get_by_text("停用该用户", exact=True).click()
         target = p.locator("#admin-user-status-dialog .admin-dialog-target")
         self.assertIn(USER["display_name"], target.inner_text())
@@ -698,7 +743,7 @@ class AdminLayoutTests(unittest.TestCase):
     def test_per_user_moment_task_toggle_confirms_target_and_waits_for_server(self):
         f = self.fixture(320, 640)
         p = f.open("users")
-        p.locator("#admin-user-table button").click()
+        p.locator("#admin-user-table button.admin-button").click()
         toggle = p.get_by_role("switch", name="浏览动态任务进度同步")
         label = toggle.locator("..")
         city = p.get_by_role("switch", name="附近的人自定义城市")
@@ -739,7 +784,7 @@ class AdminLayoutTests(unittest.TestCase):
     def test_mismatched_feature_confirmation_never_changes_the_open_user(self):
         f = self.fixture()
         p = f.open("users")
-        p.locator("#admin-user-table button").click()
+        p.locator("#admin-user-table button.admin-button").click()
         toggle = p.get_by_role("switch", name="浏览动态任务进度同步")
         p.route("**/api/admin/users/*/moment-view-task", lambda route: route.fulfill(
             json={"ok": True, "user": {"id": "another-user", "display_name": "其他用户", "moment_view_task_enabled": True}}
@@ -772,7 +817,7 @@ class AdminLayoutTests(unittest.TestCase):
         f = self.fixture()
         p = f.open("users")
         p.locator("#admin-user-query").fill("本地草稿")
-        p.locator("#admin-user-table button").click()
+        p.locator("#admin-user-table button.admin-button").click()
         p.locator(".admin-user-profile-header").wait_for()
         f.authenticated = False
         p.locator("#admin-refresh").click()

@@ -4930,7 +4930,7 @@ class SocialFrontendContractTests(unittest.TestCase):
             "可多选，每次按一种属性轮换",
             'data-known="${known}"',
             'cost?.dataset.known !== "true"',
-            "使用 1 次免费机会",
+            "本次免费 · 可用 ${count} 次",
         ):
             self.assertIn(marker, app_js)
         match_header = app_js.split("function matchHubHeader", 1)[1].split(
@@ -8068,8 +8068,11 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
                     version = hashlib.sha256((static / filename).read_bytes()).hexdigest()[:16]
                     self.assertIn(f'/static/{filename}?v={version}"', html)
         css = (static / "app.css").read_text(encoding="utf-8")
-        avatar_hash = hashlib.sha256((static / "avatar-default.svg").read_bytes()).hexdigest()[:16]
-        self.assertIn(f'url("/static/avatar-default.svg?v={avatar_hash}")', css)
+        illustration_hash = hashlib.sha256((static / "riverside.svg").read_bytes()).hexdigest()[:16]
+        self.assertIn(f'url("/static/riverside.svg?v={illustration_hash}")', css)
+        self.assertNotIn("avatar-default.svg", css)
+        empty_slot = css.split(".avatar.avatar-empty,", 1)[1].split("}", 1)[0]
+        self.assertIn("display: none", empty_slot)
 
 
 class FlashPhotoBffContractTests(unittest.TestCase):

@@ -43,6 +43,20 @@ class UxPolishRegressionTests(unittest.TestCase):
         self.assertLess(luminance("action-fill"), luminance("bubble-own"))
         self.assertLess(luminance("bubble-own"), luminance("surface"))
 
+        # The reader and the admin console share theme.css, but app.css has
+        # its own text, selection and chat surfaces (including a dark CTA).
+        client = self.app_css.split(":root {", 1)[1].split("}", 1)[0]
+        colors.update(re.findall(r"--([\w-]+):\s*#([a-f0-9]{6});", client, flags=re.I))
+        for foreground, background in (
+            ("text", "surface"), ("text", "bubble-own"), ("muted", "bg"),
+            ("muted", "surface-soft"), ("muted", "bg-strong"), ("faint", "brand-soft"),
+            ("brand", "brand-soft"), ("action-ink", "action-fill"),
+            ("surface", "brand"), ("surface", "primary-hover"), ("like", "like-soft"),
+        ):
+            with self.subTest(client_text=foreground, background=background):
+                light, dark = sorted((luminance(foreground), luminance(background)), reverse=True)
+                self.assertGreaterEqual((light + 0.05) / (dark + 0.05), 4.5)
+
     def test_bff_presence_hydrates_from_fresh_profile_cache_when_tim_suspended(self) -> None:
         backend = SimpleNamespace(
             read_web_presence=lambda uids: {"9"} if "9" in uids else set(),
@@ -175,6 +189,7 @@ assert(presenceFromEntity({hideOnlineStatus:true, is_online:true}).status === "h
         if not node:
             self.skipTest("Node.js is required")
         moment_media = self._js_between("function momentMediaHtml", "function momentOwnershipMenu")
+        reactions_js = self._js_between("function momentReactionContent", "function renderMomentCard")
         comments_js = self._js_between("function momentCommentCard", "function isBrowseMomentsTaskTitle")
         confirm_js = self._js_between("const INLINE_CONFIRM_TIMERS", "function clearMomentReplyTarget")
         script = (
@@ -187,6 +202,7 @@ function itemsOf(d) { return Array.isArray(d?.items) ? d.items : []; }
 function emptyState(t, d) { return `<div class="empty">${t}:${d}</div>`; }
 """
             + moment_media
+            + reactions_js
             + comments_js
             + confirm_js
             + """
