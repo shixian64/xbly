@@ -582,6 +582,12 @@ class ProtocolClient:
         """Call a short action via socialchat module (startHttp style)."""
         body = dict(params or {})
         body.update(kwargs)
+        if action == "receiveHotActivityList":
+            # A redirect or a re-login must not re-submit a reward mutation.
+            return self.request(
+                self.url(action), body, timeout=timeout, deadline=deadline,
+                _allow_reauth=False, follow_redirects=False,
+            )
         return self.request(self.url(action), body, timeout=timeout, deadline=deadline)
 
     def call_i888(

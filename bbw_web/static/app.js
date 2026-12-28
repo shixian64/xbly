@@ -268,8 +268,6 @@ const S = {
   momentViewedIds: new Set(),
   momentViewScanScheduled: false,
   momentViewTaskEnabled: false,
-  momentViewTaskStatus: null,
-  momentViewTaskChecks: new Set(),
   momentVideoCompatControllers: new Map(),
   momentVideoCompatActive: null,
   momentLoadMoreObserver: null,
@@ -2772,11 +2770,7 @@ function applyCapabilities(
     S.nearbyCustomCityEnabled = capabilities.nearby_custom_city === true;
   }
   if (Object.prototype.hasOwnProperty.call(capabilities, "moment_view_task")) {
-    const enabled = capabilities.moment_view_task === true;
-    if (S.momentViewTaskEnabled !== enabled) {
-      S.momentViewTaskEnabled = enabled;
-      S.momentViewTaskStatus = null;
-    }
+    S.momentViewTaskEnabled = capabilities.moment_view_task === true;
   }
   if (Object.prototype.hasOwnProperty.call(capabilities, "moment_video_compat")) {
     S.momentVideoCompatEnabled = capabilities.moment_video_compat === true;
@@ -9833,50 +9827,21 @@ function newProfileOperationId(field) {
 
 function resetMomentViewSession() {
   S.momentViewTaskEnabled = false;
-  S.momentViewTaskStatus = null;
-  S.momentViewTaskChecks.clear();
   S.momentViewedIds.clear();
 }
 
-function rememberMomentTaskStatus(status) {
-  if (!S.momentViewTaskEnabled) return;
-  S.momentViewTaskStatus = { day: new Date().toDateString(), ready: Promise.resolve(status) };
-}
-
-function eligibleMomentTask() {
-  if (!S.momentViewTaskEnabled) return null;
-  const day = new Date().toDateString();
-  if (S.momentViewTaskStatus?.day !== day) {
-    // Share the read across visible cards; never block a normal view on it.
-    const ready = api("/api/tasks?moment_view=1", { timeout: 8000 })
-      .then(({ data, ok }) => ok && data?.ok ? data.moment_view_task : null)
-      .catch(() => null);
-    S.momentViewTaskStatus = { day, ready };
+function showMomentReward(receipt) {
+  // Never dispatch a second mutation from the browser. The view response
+  // already reflects the server's permission check and shared claim slot.
+  if (!S.momentViewTaskEnabled || !receipt?.id || !["claimed", "unknown"].includes(receipt.state)) return;
+  if (receipt.state === "claimed") {
+    clearViewCacheKey("wallet");
+    clearViewCacheKey("me");
+    toast("浏览动态任务奖励已自动领取", "success", 4200);
+  } else {
+    toast("浏览动态奖励领取结果待确认，请在任务奖励中更新进度", "info", 5200);
   }
-  return S.momentViewTaskStatus;
-}
-
-async function checkViewedTask(status, generation) {
-  if (!status) return;
-  const active = await status.ready;
-  if (!S.momentViewTaskEnabled || S.momentViewTaskStatus !== status || !isCurrentAuthenticatedSession(generation) ||
-      active?.state !== "active" || !active.id || !(Number(active.remaining) > 0)) return;
-  const key = `${status.day}:${active.id}`;
-  if (S.momentViewTaskChecks.has(key)) return;
-  S.momentViewTaskChecks.add(key);
-  // Exactly one read-only verification per task/day in this session. A slow
-  // provider, lost response, or a tab switch must never replay a view.
-  try {
-    const { data, ok } = await api(`/api/tasks?moment_view=1&task_id=${encodeURIComponent(active.id)}`, { timeout: 8000 });
-    if (!ok || !data?.ok || !S.momentViewTaskEnabled || S.momentViewTaskStatus !== status ||
-        !isCurrentAuthenticatedSession(generation)) return;
-    const result = data.moment_view_task;
-    if (result?.id === active.id && result.state === "completed") {
-      toast("浏览动态任务已完成，可在任务奖励中领取", "success", 4200);
-    }
-  } catch {
-    // Manual task refresh remains available. No automatic retries.
-  }
+  if (S.route === "tasks") void switchMineTab("tasks", { force: true });
 }
 
 function resetMomentCardViewTracking(card = null) {
@@ -10004,7 +9969,6 @@ async function reportMomentView(card) {
   // show the very same post. A timeout is not evidence the write failed.
   S.momentViewedIds.add(postId);
   if (S.momentViewedIds.size > 1024) S.momentViewedIds.delete(S.momentViewedIds.values().next().value);
-  const status = eligibleMomentTask();
   const generation = S.sessionGeneration;
   try {
     const result = await api("/api/moments/view", {
@@ -10014,7 +9978,7 @@ async function reportMomentView(card) {
     });
     if (!isCurrentAuthenticatedSession(generation) || !result.ok || !result.data?.ok || result.data.counted === false) return;
     clearViewCacheKey("tasks");
-    void checkViewedTask(status, generation);
+    showMomentReward(result.data.moment_reward);
   } catch (error) {
     if (error?.name !== "AbortError") console.info("[moment-view]", error?.message || error);
   }
@@ -10456,11 +10420,12 @@ function taskCard(item) {
   const claimedByStatus = /^(?:已领.*|完成领取|领取成功|claimed|received)$/i.test(statusText.trim());
   const inactive = task.is_inactive === true;
   const done = task.is_claimed === true || claimedByStatus;
+  const pending = !inactive && !done && task.claim_pending === true;
   const progress = Number(task.progress);
   const total = Number(task.total);
   const completedByProgress = Number.isFinite(progress) && Number.isFinite(total) && total > 0 && progress >= total;
-  const canReceive = !done && !inactive && (Boolean(task.can_receive) || completedByProgress);
-  const viewMoments = !done && !inactive && !canReceive && isBrowseMomentsTaskTitle(titleText);
+  const canReceive = !done && !inactive && !pending && (Boolean(task.can_receive) || completedByProgress);
+  const viewMoments = !done && !inactive && !pending && !canReceive && isBrowseMomentsTaskTitle(titleText);
   const sent = task.chat_sent_today;
   const ahead = !inactive && !done && !canReceive && task.is_chat_task === true &&
     Number.isSafeInteger(sent) && sent >= 0 && (task.progress_known === false || sent > progress);
@@ -10469,9 +10434,11 @@ function taskCard(item) {
   let status = statusText || "进行中";
   if (done) status = "已领取";
   else if (inactive) status = statusText || "已结束";
+  else if (pending) status = "领取结果待确认，请稍后更新进度";
   else if (canReceive) status = completedByProgress ? `${progressText} · 可领取` : "可领取";
   else if (ahead) status = `今日已发 ${sent} 条 · 任务记录 ${progressText}`;
   else if (progressText) status = progressText;
+  if (viewMoments && task.auto_receive === true) status += " · 浏览达标后自动领取";
   const action = (canReceive || checkReward) && id
     ? `<button type="button" class="btn ${canReceive ? "primary" : "secondary"} small" data-action="receive-task" data-id="${esc(id)}">${checkReward ? "核对并领取" : "领取奖励"}</button>`
     : viewMoments ? '<button type="button" class="btn secondary small" data-route="moments">查看动态</button>' : "";
@@ -23246,7 +23213,7 @@ async function pageTasks(signal) {
   const { data } = requireApiSuccess(await api("/api/tasks", { signal, cache: "no-store" }), "任务列表暂时无法加载");
   const tasks = itemsOf(data);
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-  rememberMomentTaskStatus(data.moment_view_task);
+  if (data.moment_view_task) S.momentViewTaskEnabled = data.moment_view_task.state !== "disabled";
   return `<section class="task-list"><div class="section-head">
     <span>${tasks.length ? `共 ${tasks.length} 项` : "任务进度"}</span>
     <button type="button" class="btn secondary" data-action="refresh-route">更新进度</button></div>${

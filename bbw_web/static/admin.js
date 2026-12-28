@@ -207,7 +207,7 @@ const ADMIN_FIELD_LABELS = Object.freeze({
   chat_retention_days: "聊天保存天数",
   match_pool_online_list_enabled: "非匹配主动私信权限",
   nearby_custom_city_enabled: "自定义城市筛选权限",
-  moment_view_task_enabled: "浏览任务进度同步",
+  moment_view_task_enabled: "浏览任务自动领奖",
   byok_model_runner_enabled: "BYOK 模型运行器权限",
   byok_account_actions_enabled: "模型账号动作执行权限",
   byok_autonomous_agent_enabled: "无人值守运营 Agent 权限",
@@ -1897,7 +1897,7 @@ function userPermissionCell(user) {
   const permissions = [];
   if (user?.match_pool_online_list_enabled) permissions.push("主动私信");
   if (user?.nearby_custom_city_enabled) permissions.push("自选城市");
-  if (user?.moment_view_task_enabled) permissions.push("浏览任务");
+  if (user?.moment_view_task_enabled) permissions.push("浏览任务自动领奖");
   if (user?.byok_model_runner_enabled) permissions.push("模型运行");
   if (user?.byok_account_actions_enabled) permissions.push("动作执行");
   if (user?.byok_autonomous_agent_enabled) permissions.push("无人值守");
@@ -2573,10 +2573,10 @@ const USER_FEATURES = [
   },
   {
     field: "moment_view_task_enabled",
-    label: "浏览动态任务进度同步",
+    label: "浏览动态任务进度同步与自动领奖",
     endpoint: ADMIN_ENDPOINTS.userMomentViewTask,
-    enable: "仅在此用户有未完成的浏览任务时，实际浏览后核对一次进度。不重复上报，不自动领奖。",
-    disable: "停止自动核对进度，正常浏览、手动查看任务和领奖不受影响。",
+    enable: "此用户实际浏览动态后，系统核对任务进度。任务方确认达标后自动领取一次奖励。不重复上报浏览，领取结果不明时不重试。",
+    disable: "停止自动核对浏览任务和自动领奖。正常浏览、手动更新进度和领取奖励不受影响。",
   },
 ];
 
@@ -3605,7 +3605,7 @@ const AUDIT_ACTION_LABELS = {
   "user.admin_phone_login": "管理员通过手机号登录用户端",
   "user.match_pool_online_list_changed": "修改主动私信授权",
   "user.nearby_custom_city_changed": "修改自定义城市授权",
-  "user.moment_view_task_changed": "修改浏览任务进度同步权限",
+  "user.moment_view_task_changed": "修改浏览任务同步与自动领奖权限",
   "user.byok_model_runner_changed": "修改用户 BYOK 模型运行器授权",
   "ai.model_runner_control_view": "查看 BYOK 模型运行器全局状态",
   "ai.model_runner_global_changed": "修改 BYOK 模型运行器全局开关",

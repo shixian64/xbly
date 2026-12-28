@@ -58,6 +58,7 @@ from bbw_web.dependency_health import (  # noqa: E402
 )
 from bbw_web.jd_messages import message_envelope as _jd_message_envelope  # noqa: E402
 from bbw_web.message_quote import normalize_message_quote  # noqa: E402
+from bbw_web.moment_rewards import MomentRewards, is_browse_task, read_task_list, view_declined  # noqa: E402
 from bbw_web.message_sender import (  # noqa: E402
     ChatSender,
     SendReply,
@@ -297,7 +298,6 @@ RELATIONSHIP_SUMMARY_BUDGET_SECONDS = 2.0
 MOMENT_ID_CURSOR_TABS = frozenset({"推荐", "招募令", "关注"})
 MOMENT_PAGE_CURSOR_TABS = frozenset({"附近", "最新"})
 MOMENT_FEED_TABS = MOMENT_ID_CURSOR_TABS | MOMENT_PAGE_CURSOR_TABS
-MOMENT_VIEW_TASK_TITLE_MARKERS = ("观看动态", "浏览动态")
 RATE_LIMIT_LOCK = threading.Lock()
 RATE_LIMIT_BUCKETS: Dict[str, List[float]] = {}
 MUTATION_LOCK = threading.Lock()
@@ -1287,8 +1287,7 @@ def _moment_view_task_status(
             candidates.pop(key, None)
             continue
         seen.add(key)
-        title = "".join(str(item.get("title") or "").split())
-        if not any(marker in title for marker in MOMENT_VIEW_TASK_TITLE_MARKERS):
+        if not is_browse_task(item):
             continue
         try:
             total = float(item["total"])
@@ -1297,7 +1296,7 @@ def _moment_view_task_status(
             continue
         if not (math.isfinite(total) and math.isfinite(progress) and total > 0 and progress >= 0):
             continue
-        if item.get("is_claimed") or item.get("is_inactive") or item.get("progress_known") is False:
+        if item.get("is_claimed") or item.get("is_inactive") or item.get("claim_pending") or item.get("progress_known") is False:
             continue
         complete = item.get("can_receive") or progress >= total
         if complete and not task_id:
@@ -1332,6 +1331,8 @@ def task_receive_envelope(
     result: Any,
     task_id: str,
     refreshed_items: Optional[List[Dict[str, Any]]] = None,
+    *,
+    strict_receipt: bool = False,
 ) -> Dict[str, Any]:
     """A transport success, failed read or missing row is not a reward receipt."""
     payload = R(result)
@@ -1343,9 +1344,10 @@ def task_receive_envelope(
     confirmations = {"领取成功", "奖励领取成功", "已领取"}
     receipt = payload["ok"] and (
         raw in confirmations or message in confirmations
-        or (not refreshed_items and raw in {"t", "true", "ok", "success"})
+        or (not strict_receipt and not refreshed_items and raw in {"t", "true", "ok", "success"})
     )
-    if (task and task.get("is_claimed")) or receipt:
+    verified = task and task.get("is_claimed") and (not strict_receipt or is_browse_task(task))
+    if verified or receipt:
         payload.update(
             ok=True, code="", message="奖励已领取", error=None, outcome="claimed",
         )
@@ -1362,16 +1364,13 @@ def task_receive_envelope(
 
 
 def _receive_task(
-    app: Any, task_id: str, load_sent: Optional[Callable[[], int]]
+    app: Any, task_id: str, load_sent: Optional[Callable[[], int]],
+    *, rewards: Optional[MomentRewards] = None,
 ) -> Dict[str, Any]:
     """Recheck the requested id. One explicit click can submit at most one claim."""
-    def fresh_items() -> List[Dict[str, Any]]:
-        result = app.call("createHotActivityList", uid=app.session.uid)
-        return N.normalize_tasks(result.data) if result.ok else []
-
     payload: Dict[str, Any] = {"ok": False}
     try:
-        current = fresh_items()
+        current = read_task_list(app)
     except Exception:
         LOGGER.warning("pre-claim task list unavailable", exc_info=True)
         payload.update(code="TASK_UNAVAILABLE", error="暂时无法核对进度，尚未提交领取")
@@ -1388,21 +1387,35 @@ def _receive_task(
         payload.update(code="TASK_NOT_READY", error="任务尚未达标，请更新进度")
         return payload
 
+    if isinstance(rewards, MomentRewards) and is_browse_task(task):
+        try:
+            return rewards.claim(app, task, lambda: _submit_task(app, task), automatic=False)
+        except Exception:
+            LOGGER.warning("moment reward decision unavailable", exc_info=True)
+            return {"ok": False, "outcome": "unknown", "message": "请稍后更新进度，确认领取结果"}
+    return _submit_task(app, task)
+
+
+def _submit_task(
+    app: Any, task: Dict[str, Any], *, deadline: Optional[RequestDeadline] = None
+) -> Dict[str, Any]:
     # The provider alone decides and issues rewards. Never submit a count,
     # synthesize chat events or retry a write after an ambiguous response.
+    task_id = task["id"]
+    options = {"_deadline": deadline} if deadline is not None else {}
     try:
-        result = app.call("receiveHotActivityList", id=task_id)
+        result = app.call("receiveHotActivityList", id=task_id, **options)
     except Exception:
         LOGGER.warning("task claim unconfirmed", exc_info=True)
         result = None
     try:
-        refreshed = fresh_items()
+        refreshed = read_task_list(app, deadline)
     except Exception:
         LOGGER.warning("post-claim task list unavailable", exc_info=True)
         refreshed = []
     if task.get("chat_sent_today") is not None:
         _attach_chat_progress(refreshed, lambda: task["chat_sent_today"])
-    return task_receive_envelope(result, task_id, refreshed)
+    return task_receive_envelope(result, task_id, refreshed, strict_receipt=is_browse_task(task))
 
 
 def _enrich_session_profile(web_user: Any, result: Any = None) -> Optional[Dict[str, Any]]:
@@ -4065,8 +4078,15 @@ class Handler(BaseHTTPRequestHandler):
                 items, create, have = _load_tasks(app)
                 if not items and not create.ok and not _is_false_response(create, "false"):
                     return self.ok({"ok": False, "error": "任务进度暂时无法更新"}, 503)
-                if create.ok and N.extract_list(create.data):
+                authoritative = bool(create.ok and N.extract_list(create.data))
+                if authoritative:
                     _attach_chat_progress(items, getattr(self, "_request_sent_messages_today", None))
+                rewards = getattr(self, "_request_moment_rewards", None)
+                if isinstance(rewards, MomentRewards):
+                    try:
+                        rewards.annotate(items, authoritative=authoritative)
+                    except Exception:
+                        LOGGER.warning("moment reward status unavailable", exc_info=True)
             # Only a successful task list establishes eligibility. The red-dot
             # fallback can still supply ordinary cards, but never task checks.
             eligible = []
@@ -6884,8 +6904,25 @@ class Handler(BaseHTTPRequestHandler):
                     return self.ok({"ok": False, "error": "动态编号无效"}, 400)
                 # One visible post, one provider event. Even a stale client
                 # asking for assistance cannot trigger a batch or a retry.
-                payload = R(app.social.record_post_view(postid), empty_ok=True)
+                view = app.social.record_post_view(postid)
+                payload = R(view, empty_ok=True)
                 payload["post_id"] = postid
+                if view_declined(getattr(view, "data", None)):
+                    payload["counted"] = False
+                rewards = getattr(self, "_request_moment_rewards", None)
+                if (
+                    isinstance(rewards, MomentRewards)
+                    and payload["ok"] and payload.get("counted") is not False
+                    and Handler.web_user_capabilities(self, u)["moment_view_task"]
+                ):
+                    # Only the confirmed view is the trigger. A receipt failure
+                    # must not turn it into a failed (and replayable) view.
+                    try:
+                        outcome = rewards.after_view(app, _submit_task)
+                        if outcome:
+                            payload["moment_reward"] = outcome
+                    except Exception:
+                        LOGGER.warning("moment reward check unavailable", exc_info=True)
                 if data.get("assist_task"):
                     payload["task_assist"] = {
                         "checked": True,
@@ -7520,7 +7557,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not tid or tid == "0" or len(tid) > 128:
                     return self.ok({"ok": False, "error": "缺少有效任务编号"}, 400)
                 return self.ok(_receive_task(
-                    app, tid, getattr(self, "_request_sent_messages_today", None)
+                    app, tid, getattr(self, "_request_sent_messages_today", None),
+                    rewards=getattr(self, "_request_moment_rewards", None),
                 ))
 
             # room

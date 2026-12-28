@@ -744,7 +744,7 @@ class AdminLayoutTests(unittest.TestCase):
         f = self.fixture(320, 640)
         p = f.open("users")
         p.locator("#admin-user-table button.admin-button").click()
-        toggle = p.get_by_role("switch", name="浏览动态任务进度同步")
+        toggle = p.get_by_role("switch", name="浏览动态任务进度同步与自动领奖")
         label = toggle.locator("..")
         city = p.get_by_role("switch", name="附近的人自定义城市")
         dialog = p.locator("#admin-user-feature-dialog")
@@ -752,6 +752,7 @@ class AdminLayoutTests(unittest.TestCase):
         label.click()
         self.assertFalse(toggle.is_checked())
         self.assertIn("不重复上报", dialog.inner_text())
+        self.assertIn("自动领取一次奖励", dialog.inner_text())
         self.assertIn(USER["id"], dialog.inner_text())
         p.locator("#admin-user-feature-cancel").click()
         self.assertTrue(all(method == "GET" for method, *_ in f.requests))
@@ -785,7 +786,7 @@ class AdminLayoutTests(unittest.TestCase):
         f = self.fixture()
         p = f.open("users")
         p.locator("#admin-user-table button.admin-button").click()
-        toggle = p.get_by_role("switch", name="浏览动态任务进度同步")
+        toggle = p.get_by_role("switch", name="浏览动态任务进度同步与自动领奖")
         p.route("**/api/admin/users/*/moment-view-task", lambda route: route.fulfill(
             json={"ok": True, "user": {"id": "another-user", "display_name": "其他用户", "moment_view_task_enabled": True}}
         ))

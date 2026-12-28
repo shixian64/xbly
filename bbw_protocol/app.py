@@ -112,7 +112,10 @@ class BeibeiwuApp:
         return hb
 
     # ---- generic escape hatch (commerce actions are blocked by ProtocolClient) ----
-    def call(self, action: str, **params: Any) -> ApiResult:
+    def call(self, action: str, *, _deadline: Any = None, **params: Any) -> ApiResult:
+        # Keep the caller's transport budget out of the provider's form fields.
+        if _deadline is not None:
+            return self.client.call(action, params, deadline=_deadline)
         return self.client.call(action, params)
 
     def call_redis(self, action: str, **params: Any) -> ApiResult:

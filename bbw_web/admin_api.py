@@ -3335,7 +3335,7 @@ def set_user_moment_view_task(
     request: Request,
     context: AdminContext = Depends(_admin_context),
 ) -> dict[str, Any]:
-    """Authorize a read-only progress check, never synthetic views or reward claims."""
+    """Allow an earned browse reward to be claimed after a real view."""
     try:
         with session_scope() as db:
             user = _require_user(db, user_id, for_update=True)
@@ -3356,7 +3356,7 @@ def set_user_moment_view_task(
                     "old_enabled": old_enabled,
                     "new_enabled": body.enabled,
                     "changed": changed,
-                    "scope": ["moment_view_task_progress"],
+                    "scope": ["moment_view_task_progress", "moment_view_task_auto_claim"],
                 },
             )
             item = _user_public(user, account)

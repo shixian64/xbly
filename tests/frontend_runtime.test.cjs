@@ -4029,12 +4029,12 @@ test("native discovery filters commit together, preserve other tabs and enforce 
   assert.equal(c.resetDiscoveryFilters("nearby").city, "");
 });
 
-function momentViewContext({ enabled = false, task, view } = {}) {
+function momentViewContext({ enabled = false, view } = {}) {
   const calls = [], messages = [], timers = new Set(), invalidations = [];
   const state = {
     route: "moments", momentsTab: "推荐", sessionGeneration: 1,
     momentViewTaskEnabled: enabled, momentViewPending: null,
-    momentViewedIds: new Set(), momentViewTaskChecks: new Set(),
+    momentViewedIds: new Set(),
   };
   const card = (id, profile = false) => ({
     isConnected: true, dataset: { postId: id },
@@ -4053,12 +4053,11 @@ function momentViewContext({ enabled = false, task, view } = {}) {
     api: async (url, options) => {
       calls.push([url, options.body && JSON.parse(options.body)]);
       if (url === "/api/moments/view") return view ? view() : { ok: true, data: { ok: true } };
-      const status = url.includes("task_id=") ? { id: "v", state: "completed" } : await task;
-      return { ok: true, data: { ok: true, moment_view_task: status } };
+      throw new Error("The browser must not query or claim a reward while reporting a view");
     },
   });
   const parts = [
-    "resetMomentViewSession", "eligibleMomentTask", "rememberMomentTaskStatus", "checkViewedTask",
+    "resetMomentViewSession", "showMomentReward",
     "validMomentTrackPostId", "momentCardInTrackableFeed", "momentCardIsVisible", "resetMomentCardViewTracking",
     "scanVisibleMomentCards", "reportMomentView", "isBrowseMomentsTaskTitle", "taskCard",
   ];
@@ -4101,32 +4100,38 @@ test("one view per post even when profile and cached feed overlap or the respons
   }
 });
 
-test("task progress is checked once, only after an eligible confirmed view; old sessions cannot notify", async () => {
-  const eligible = { id: "v", remaining: 1, state: "active" };
-  for (const task of [null, { state: "inactive" }, { ...eligible, remaining: 0 }, eligible]) {
-    const h = momentViewContext({ enabled: true, task });
-    await Promise.all(["8801", "8802", "8801"].map(id => h.c.reportMomentView(h.card(id))));
-    await new Promise(setImmediate);
-    assert.equal(h.calls.filter(([url]) => url === "/api/tasks?moment_view=1").length, 1);
-    assert.equal(h.calls.filter(([url]) => url === "/api/tasks?moment_view=1&task_id=v").length, task === eligible ? 1 : 0);
-    assert.equal(h.calls.filter(([url]) => url === "/api/moments/view").length, 2);
-    assert.equal(h.messages.length, task === eligible ? 1 : 0);
+test("a real view consumes only its server receipt, never a second browser write", async () => {
+  for (const [state, expected] of [["claimed", "浏览动态任务奖励已自动领取"],
+      ["unknown", "浏览动态奖励领取结果待确认，请在任务奖励中更新进度"], ["active", ""]]) {
+    const view = () => ({ ok: true, data: { ok: true, moment_reward: { id: "v", state } } });
+    const h = momentViewContext({ enabled: true, view });
+    await Promise.all([h.c.reportMomentView(h.card("8801")), h.c.reportMomentView(h.card("8801", true))]);
+    assert.deepEqual(h.calls, [["/api/moments/view", { post_id: "8801" }]]);
+    assert.deepEqual(h.messages, expected ? [expected] : []);
+    assert.deepEqual(h.invalidations, state === "claimed" ? ["tasks", "wallet", "me"] : ["tasks"]);
   }
+});
+
+test("failed views, revoked permission and previous sessions cannot show a reward", async () => {
   for (const revoke of [false, true]) {
     const pending = deferred();
-    const h = momentViewContext({ enabled: true, task: pending.promise });
-    await h.c.reportMomentView(h.card("8801"));
+    const h = momentViewContext({ enabled: true, view: () => pending.promise });
+    const request = h.c.reportMomentView(h.card("8801"));
     if (revoke) h.state.momentViewTaskEnabled = false;
     else h.state.sessionGeneration++;
-    pending.resolve(eligible);
-    await new Promise(setImmediate);
-    assert.equal(h.calls.length, 2);
+    pending.resolve({ ok: true, data: { ok: true, moment_reward: { id: "v", state: "claimed" } } });
+    await request;
+    assert.equal(h.calls.length, 1);
     assert.equal(h.messages.length, 0);
   }
-  const failed = momentViewContext({ enabled: true, view: () => ({ ok: false }) });
-  failed.c.rememberMomentTaskStatus(eligible);
-  await failed.c.reportMomentView(failed.card("8803"));
-  assert.deepEqual(failed.calls, [["/api/moments/view", { post_id: "8803" }]]);
+  for (const view of [() => ({ ok: false }), () => ({ ok: true, data: {
+    ok: true, counted: false, moment_reward: { id: "v", state: "claimed" },
+  } })]) {
+    const failed = momentViewContext({ enabled: true, view });
+    await failed.c.reportMomentView(failed.card("8803"));
+    assert.deepEqual(failed.calls, [["/api/moments/view", { post_id: "8803" }]]);
+    assert.deepEqual(failed.messages, []);
+  }
 });
 
 test("task cards only link to the feed or explicitly claim a reward; no automated browsing", () => {
@@ -4135,6 +4140,11 @@ test("task cards only link to the feed or explicitly claim a reward; no automate
   assert.match(c.taskCard(task), /data-route="moments">查看动态/);
   assert.doesNotMatch(c.taskCard(task), /receive-task|assist-moment-task/);
   assert.match(c.taskCard({ ...task, progress: 10 }), /data-action="receive-task"/);
+  assert.match(c.taskCard({ ...task, auto_receive: true }), /浏览达标后自动领取/);
+  assert.doesNotMatch(c.taskCard(task), /自动领取/);
+  const pending = c.taskCard({ ...task, claim_pending: true, progress: 10, can_receive: true });
+  assert.match(pending, /领取结果待确认/);
+  assert.doesNotMatch(pending, /<button|receive-task|已领取/);
   assert.doesNotMatch(c.taskCard({ ...task, is_claimed: true }), /<button/);
   assert.match(c.taskCard({ ...task, status_text: "unclaimed" }), /data-route="moments"/);
   for (const progress of [5, 10]) {

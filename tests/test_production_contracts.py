@@ -449,7 +449,7 @@ class ProductionContractTests(unittest.TestCase):
         self.assertIn("ADMIN_ENDPOINTS.userNearbyCustomCity", js)
         self.assertIn('id="admin-user-feature-dialog"', html)
         self.assertIn("ADMIN_ENDPOINTS.userMomentViewTask", js)
-        self.assertIn("浏览动态任务进度同步", js)
+        self.assertIn("浏览动态任务进度同步与自动领奖", js)
         self.assertIn("user.moment_view_task_changed", api)
         self.assertIn('featureInput.setAttribute("role", "switch")', js)
         self.assertIn("user.match_pool_online_list_changed", api)

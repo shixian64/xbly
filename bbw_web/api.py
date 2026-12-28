@@ -50,6 +50,7 @@ from bbw_web.conversation_state import (
     merge_dismissed_watermarks,
     read_sequences_for_peers,
 )
+from bbw_web.moment_rewards import MomentRewards
 from bbw_web.social_notices import SocialNotices
 from bbw_web.store import SessionStore, close_web_runtime
 
@@ -422,6 +423,7 @@ class CapturingHandler(legacy.Handler):
         read_sync_enqueuer: Optional[Callable[..., Mapping[str, Any]]] = None,
         social_notices: Optional[SocialNotices] = None,
         moment_view_task_enabled: Optional[bool] = None,
+        moment_rewards: Optional[MomentRewards] = None,
         sent_messages_today: Optional[Callable[[], int]] = None,
     ) -> None:
         # BaseHTTPRequestHandler.__init__ immediately starts reading a socket;
@@ -461,6 +463,7 @@ class CapturingHandler(legacy.Handler):
         self._request_read_sync_enqueuer = read_sync_enqueuer
         self._request_social_notices = social_notices
         self._request_moment_view_task_enabled = moment_view_task_enabled
+        self._request_moment_rewards = moment_rewards
         self._request_sent_messages_today = sent_messages_today
         self.request_version = "HTTP/1.1"
         self.close_connection = True
@@ -1979,6 +1982,14 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
             moment_view_task_enabled=(
                 bool(getattr(identity, "moment_view_task_enabled", False))
                 if identity is not None
+                else None
+            ),
+            moment_rewards=(
+                MomentRewards(persistence, identity, lambda: persistence.require_identity(str(sid or "")))
+                if identity is not None and (
+                    path in {"/api/tasks", "/api/tasks/receive"}
+                    or (path == "/api/moments/view" and getattr(identity, "moment_view_task_enabled", False))
+                )
                 else None
             ),
             sent_messages_today=(

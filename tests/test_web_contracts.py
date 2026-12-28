@@ -1024,7 +1024,9 @@ class ProtocolRoutingTests(unittest.TestCase):
             def url(self, action, i="999999", **_kwargs):
                 return f"{i}:{action}"
 
-            def request(self, url, body):
+            def request(self, url, body, **options):
+                if url.endswith(":luntanStatistic"):
+                    assert options == {"_allow_reauth": False, "follow_redirects": False}
                 calls.append((url, body))
                 return SimpleNamespace(ok=True)
 
@@ -4728,12 +4730,12 @@ class SocialFrontendContractTests(unittest.TestCase):
             "S.momentViewedIds.has(postId)",
             "S.momentViewedIds.add(postId)",
             "resetMomentViewSession()",
-            "S.momentViewTaskChecks.has(key)",
+            "function showMomentReward",
             "if (card === momentAtReadingPoint()) void reportMomentView(card);",
             "scanVisibleMomentCards();",
             'api("/api/moments/view"',
             "body: JSON.stringify({ post_id: postId })",
-            "void checkViewedTask(status, generation)",
+            "showMomentReward(result.data.moment_reward)",
             'clearViewCacheKey("tasks")',
             "observeMomentCards(feed)",
             "disconnectMomentViewTracking()",
@@ -4756,7 +4758,8 @@ class SocialFrontendContractTests(unittest.TestCase):
         report = app_js.split("async function reportMomentView", 1)[1].split(
             "function scheduleMomentViewScan", 1
         )[0]
-        self.assertNotIn("await checkViewedTask", report)
+        self.assertNotIn("/api/tasks", report)
+        self.assertNotIn("eligibleMomentTask()", app_js)
         self.assertLess(report.index("S.momentViewedIds.add(postId)"), report.index('api("/api/moments/view"'))
         self.assertNotIn("retry", report.lower())
         self.assertEqual(app_js.count('api("/api/moments/view"'), 1)

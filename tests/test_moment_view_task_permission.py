@@ -109,6 +109,6 @@ class MomentViewTaskPermissionTests(unittest.TestCase):
                 self.assertEqual(event["reason"], "核对进度")
                 self.assertEqual(event["details"], {
                     "old_enabled": old, "new_enabled": new,
-                    "changed": old != new, "scope": ["moment_view_task_progress"],
+                    "changed": old != new, "scope": ["moment_view_task_progress", "moment_view_task_auto_claim"],
                 })
             self.assertEqual(audit.record.call_count, 3)

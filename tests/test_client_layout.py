@@ -3370,10 +3370,9 @@ class ClientLayoutTests(unittest.TestCase):
                     if url.path == "/api/me":
                         payload = {"user": {"uid": "88001", "nickname": "测试", "logged_in": True},
                                    "capabilities": {"moment_view_task": enabled}}
-                    elif url.path == "/api/tasks":
-                        checks.append(params)
-                        state = ("completed" if "task_id" in params else "active") if active else "inactive"
-                        payload = {"moment_view_task": {"state": state, "id": "v", "remaining": 1}}
+                    elif url.path in ("/api/tasks", "/api/tasks/receive"):
+                        checks.append((url.path, params))
+                        payload = {}
                     elif url.path == "/api/moments/posts":
                         payload = {"items": [
                             {"id": str(i), "author_id": "88002", "nickname": NAME, "content": f"第 {i} 条动态"}
@@ -3382,6 +3381,8 @@ class ClientLayoutTests(unittest.TestCase):
                     elif url.path == "/api/moments/view":
                         views.append(route.request.post_data_json)
                         payload = {"counted": True}
+                        if enabled and active and len(views) == 1:
+                            payload["moment_reward"] = {"id": "v", "state": "claimed"}
                     else:
                         return False
                     route.fulfill(json={"ok": True, **payload})
@@ -3394,18 +3395,18 @@ class ClientLayoutTests(unittest.TestCase):
                 page.wait_for_timeout(790)
                 self.assertEqual(len(views), 1)
                 self.assertEqual(list(views[0]), ["post_id"])
-                expected = [{"moment_view": ["1"]}] if enabled else []
                 if enabled and active:
-                    expected.append({"moment_view": ["1"], "task_id": ["v"]})
-                    self.assertIn("浏览动态任务已完成", page.locator("#toast").inner_text())
-                self.assertEqual(checks, expected)
+                    self.assertIn("浏览动态任务奖励已自动领取", page.locator("#toast").inner_text())
+                else:
+                    self.assertNotIn("自动领取", page.locator("#toast").inner_text())
+                self.assertEqual(checks, [])
                 page.evaluate("window.scrollTo({top: document.body.scrollHeight, behavior: 'instant'})")
                 page.wait_for_function("() => S.momentViewedIds.size === 2")
                 page.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
                 page.wait_for_timeout(780)
                 self.assertEqual(len(views), 2)
                 self.assertNotEqual(views[0]["post_id"], views[1]["post_id"])
-                self.assertEqual(checks, expected)
+                self.assertEqual(checks, [])
                 page.context.close()
 
     def test_profile_topic_back_restores_original_feed_without_second_visit(self):
@@ -4815,6 +4816,41 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertTrue(follow.is_visible())
         self.assertEqual(page.locator("#social-user-result").inner_text(), "")
         self.assertEqual(len(held), 2)
+
+    def test_browse_reward_card_explains_opt_in_and_never_resubmits_pending(self):
+        for width, height in ((320, 568), (1280, 800)):
+            with self.subTest(width=width):
+                writes = []
+                task = {"id": "6", "title": "观看动态100条", "progress": 99, "total": 100,
+                        "auto_receive": True, "reward": "匹配卡一张"}
+
+                def intercept(r, url):
+                    if url.path == "/api/tasks":
+                        r.fulfill(json={"ok": True, "items": [task],
+                                        "moment_view_task": {"state": "active", "id": "6"}})
+                        return True
+                    if url.path in ("/api/tasks/receive", "/api/moments/view"):
+                        writes.append(url.path)
+                        r.fulfill(status=409, json={"ok": False})
+                        return True
+                    return False
+
+                page = self.open_page(width, height, route="tasks", mobile=width < 800, intercept=intercept)
+                card = page.locator(".task-card")
+                card.get_by_text("99/100 · 浏览达标后自动领取", exact=True).wait_for()
+                card.get_by_role("button", name="查看动态").wait_for()
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"))
+                refresh = page.get_by_role("button", name="更新进度")
+                task.update(progress=100, claim_pending=True)
+                refresh.click()
+                card.get_by_text("领取结果待确认，请稍后更新进度").wait_for()
+                self.assertEqual(card.locator("button").count(), 0)
+                task.update(is_claimed=True)
+                refresh.click()
+                card.get_by_text("已领取", exact=True).wait_for()
+                self.assertNotIn("待确认", card.inner_text())
+                self.assertEqual(writes, [])
+                page.context.close()
 
     def test_chat_task_reentry_claim_and_ambiguous_results(self):
         visits, writes = [], []

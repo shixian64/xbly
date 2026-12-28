@@ -250,6 +250,8 @@ class SocialAPI:
                 "type": "pv",
                 "postId": str(postid),
             },
+            _allow_reauth=False,
+            follow_redirects=False,
         )
 
     def luntan_like(self, postid: str) -> ApiResult:
