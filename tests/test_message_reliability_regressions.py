@@ -116,19 +116,77 @@ class JdAckCorrelationRegressionTests(unittest.TestCase):
                 sent.append(json.loads(value))
 
             async def recv(self):
+                if not pending:
+                    raise TimeoutError()
                 item = pending.pop(0)
                 if callable(item):
                     item = item(sent[0]["messageId"])
-                return json.dumps(item)
+                return item if isinstance(item, (str, bytes)) else json.dumps(item)
 
         client = JdChatClient("test-only-token", base_url="https://example.invalid")
         try:
             with patch.dict(sys.modules, {"websockets": SimpleNamespace(connect=lambda *_args, **_kwargs: Socket())}), patch.object(
                 client, "_request", side_effect=AssertionError("HTTP fallback would duplicate the message"),
             ):
-                return client.send_text("42", "9", "hello", client_message_id="client-1")
+                result = client.send_text("42", "9", "hello", client_message_id="client-1")
+                self.assertEqual(len(sent), 1)
+                return result
         finally:
             client.close()
+
+    def test_binary_ack_and_controls_do_not_lose_the_matching_message(self):
+        for before in ([], ["PONG"], [b"\\xff", "{", "null", {"type": "PRESENCE"}],
+                       [b'{"type":"NACK","messageId":"old"}']):
+            with self.subTest(frame_count=len(before)):
+                result = self.send([
+                    *before,
+                    lambda mid: json.dumps({"data": {"type": "ACK", "content": mid}}).encode(),
+                ])
+                self.assertTrue(result.ok)
+                self.assertEqual(result.data["messageId"], result.data["ack"]["content"])
+
+    def test_heartbeat_cannot_abort_waiting_for_a_text_ack(self):
+        result = self.send(["PONG", lambda mid: {"type": "ACK", "messageId": mid}])
+        self.assertTrue(result.ok)
+
+    def test_binary_nack_matches_the_right_message(self):
+        result = self.send([lambda mid: json.dumps({"type": "NACK", "messageId": mid}).encode()])
+        self.assertFalse(result.ok)
+        self.assertTrue(result.data["delivery_rejected"])
+        self.assertFalse(result.data["delivery_uncertain"])
+
+    def test_only_heartbeat_malformed_and_stale_ack_remains_pending(self):
+        result = self.send(["PONG", b"not-json", b'{"type":"ACK","content":"another"}'])
+        self.assertEqual(result.status_code, 504)
+        self.assertTrue(result.data["delivery_uncertain"])
+        self.assertNotIn("delivery_rejected", result.data)
+
+    def test_receipt_diagnostics_are_fixed_and_do_not_log_message_data(self):
+        from bbw_web.message_sender import ChatSender
+
+        for status, receipt, reason in (
+            (504, {"ws_sent": True}, "ack_timeout"),
+            (502, {"ws_sent": True}, "ws_unconfirmed"),
+            (200, {"ws_sent": True, "ack": {"status": "unknown"}}, "ack_unverified"),
+            (202, {}, "provider_pending"),
+            (502, {}, "unverified_response"),
+        ):
+            receipt.update(messageId="synthetic-provider-id", delivery_uncertain=True,
+                           content="synthetic-message-body")
+            adapter = Mock()
+            adapter.send_text.return_value = jd_chat.JdChatResult(
+                False, status, receipt, "synthetic-exception-text",
+            )
+            sender = ChatSender(SimpleNamespace(jd_chat=adapter), "42", "9", "test-client-id")
+            with self.assertLogs("bbw_web.message_sender", level="WARNING") as logs:
+                reply, code = sender.send_text(
+                    "test-message", quote={}, local_only=False, local_sender=None,
+                    history_mirror=Mock(side_effect=AssertionError("no fallback write")),
+                )
+            self.assertEqual([rec.getMessage() for rec in logs.records], ["jd_send_pending reason=" + reason])
+            self.assertEqual((code, reply["delivery"], reply["retryable"]), (202, "pending", False))
+            self.assertEqual(reply["message_id"], "synthetic-provider-id")
+            adapter.send_text.assert_called_once()
 
     def test_unrelated_ack_is_skipped_until_current_ack(self):
         result = self.send([
@@ -195,6 +253,35 @@ class JdAckCorrelationRegressionTests(unittest.TestCase):
 
 
 class UnreadRegressionFixesTests(unittest.TestCase):
+    def test_binary_read_rejection_is_recognized_even_after_unrelated_control(self):
+        sent, frames = [], ["PONG", b'{"type":"NACK","messageId":"unrelated"}']
+
+        class Socket:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def send(self, value):
+                sent.append(json.loads(value))
+                frames.append(json.dumps({
+                    "data": {"type": "NACK", "messageId": sent[-1]["messageId"]},
+                }).encode())
+
+            async def recv(self):
+                if not frames:
+                    raise TimeoutError()
+                return frames.pop(0)
+
+        client = JdChatClient("test-only-token", base_url="https://example.invalid")
+        self.addCleanup(client.close)
+        with patch.dict(sys.modules, {"websockets": SimpleNamespace(connect=lambda *_a, **_kw: Socket())}):
+            result = client.send_read_receipt_ws("42", ["9"])
+        self.assertFalse(result.ok)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(frames, [])
+
     def test_jd_send_read_receipt_ws_matches_apk_v162_frame_contract(self):
         sent = []
         captured_urls = []

@@ -136,6 +136,16 @@ def extract_collection_rows(payload: Any) -> list[dict[str, Any]]:
     return walk(payload)
 
 
+def _ws_json_object(raw: Any) -> Optional[dict[str, Any]]:
+    """Skip keepalives and malformed frames, but keep waiting for our own receipt."""
+    if isinstance(raw, (str, bytes)):
+        try:
+            raw = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
 def _ack_message_id(
     ack: Mapping[str, Any], expected_id: str, *, legacy_content: bool = True,
 ) -> str:
@@ -907,8 +917,8 @@ class JdChatClient:
                             if remaining <= 0:
                                 return {"_timeout": True, "_sent": sent}
                             raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
-                            item = json.loads(raw) if isinstance(raw, str) else raw
-                            if isinstance(item, dict):
+                            item = _ws_json_object(raw)
+                            if item is not None:
                                 kind = str(
                                     item.get("type")
                                     or item.get("messageType")
@@ -1296,9 +1306,15 @@ class JdChatClient:
                     )
                     sent_ids.append(frame["messageId"])
                 try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=0.03)
-                    item = json.loads(raw) if isinstance(raw, str) else raw
-                    if isinstance(item, dict):
+                    # READ_RECEIPT has no mandatory ACK. Within the existing
+                    # 30 ms budget, don't let an unrelated first frame hide a NACK.
+                    deadline = time.monotonic() + 0.03
+                    waiting = set(sent_ids)
+                    while waiting and (remaining := deadline - time.monotonic()) > 0:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                        item = _ws_json_object(raw)
+                        if item is None:
+                            continue
                         nested = item.get("data") if isinstance(item.get("data"), dict) else item
                         kind = str(
                             nested.get("type")
@@ -1309,8 +1325,10 @@ class JdChatClient:
                         status_val = str(nested.get("status") or "").upper()
                         if kind in {"ERROR", "NACK"} or status_val in {"ERROR", "FAILED", "FAIL", "REJECTED"}:
                             ack_target = _ack_message_id(nested, sent_ids[-1], legacy_content=False)
-                            if ack_target in set(sent_ids):
+                            if ack_target in sent_ids:
                                 return {"ok": False, "error": str(nested.get("content") or "已读回执被拒绝")[:200]}
+                        elif kind == "ACK":
+                            waiting.discard(_ack_message_id(nested, sent_ids[-1]))
                 except Exception:
                     pass
             return {

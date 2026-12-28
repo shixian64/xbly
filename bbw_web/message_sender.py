@@ -7,6 +7,7 @@ effects only after a confirmed reply. An ambiguous write stops the chain.
 from __future__ import annotations
 
 import inspect
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
@@ -18,6 +19,24 @@ from bbw_web.message_quote import encode_message_quote
 
 
 SendReply = tuple[dict[str, Any], int]
+
+
+LOGGER = logging.getLogger(__name__)
+
+
+def _pending_reason(payload: Mapping[str, Any]) -> str:
+    """Low-cardinality diagnostics only. No message IDs, frames or exception text."""
+    data = payload.get("data")
+    status = str(payload.get("status_code") or payload.get("status") or "")
+    if isinstance(data, Mapping) and data.get("ws_sent") is True:
+        if status == "504":
+            return "ack_timeout"
+        if isinstance(data.get("ack"), Mapping):
+            return "ack_unverified"
+        return "ws_unconfirmed"
+    if status == "202":
+        return "provider_pending"
+    return "unverified_response"
 
 
 def jd_delivery_rejected(result: Any) -> bool:
@@ -211,6 +230,7 @@ class ChatSender:
             return _jd_rejection(payload, self.client_id), 409
         key = jd_result_message_id(payload)
         if state is DeliveryState.PENDING:
+            LOGGER.warning("jd_send_pending reason=%s", _pending_reason(payload))
             pending = _pending_send(self.client_id, provider="jd-chat", message_id=key)
             if fields is not None:
                 pending.update(fields, message=f"{label}已提交，正在确认")
