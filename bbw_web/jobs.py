@@ -2866,9 +2866,9 @@ def ingest_social_snapshot(
         "/api/social/fans": "follower",
         "/api/social/friends": "friend",
         "/api/social/friend-apply": "friend_request",
-        "/api/social/blacklist": "blacklist",
-        "/api/social/blacklist-me": "blacklisted_by",
     }
+    # Block state belongs to the synchronous policy writer. Ignore legacy
+    # queued copies too: their order relative to later mutations is unknown.
     visit_type = _bounded((query or {}).get("type"), 32) or "seen_me"
     if route == "/api/social/visitors":
         from bbw_web.visitor_archive import archive_visitors
@@ -3064,8 +3064,8 @@ PRODUCT_RELATIONSHIP_MAP = {
     "/api/social/reject-friend": ("friend_request", "inactive"),
     "/api/social/delete-friend": ("friend", "inactive"),
     "/api/social/visit": ("profile_view", "active"),
-    "/api/social/blacklist-add": ("blacklist", "active"),
-    "/api/social/blacklist-del": ("blacklist", "inactive"),
+    # Block mutations have already been committed before the HTTP response.
+    # Keep the activity event, but never replay a delayed add or removal here.
 }
 
 
@@ -4266,6 +4266,16 @@ def _jd_denial_hold(
                 "at": last_attempted_at.isoformat(), "independent": has_chat_session,
                 "cause": "jd_invalid_response",
             }
+    prior = _jd_session_denial(marker, authenticated_at, has_chat_session, now)
+    if prior is None or now - prior[0] >= timedelta(hours=1):
+        return None
+    return prior
+
+
+def _jd_session_denial(
+    marker: Any, authenticated_at: datetime | None, has_chat_session: bool, now: datetime,
+) -> tuple[datetime, str] | None:
+    """Validate the marker's session and clock independently of its hold duration."""
     if not isinstance(marker, Mapping) or marker.get("independent") is not has_chat_session:
         return None
     cause = marker.get("cause", "jd_access_denied")
@@ -4275,7 +4285,7 @@ def _jd_denial_hold(
         denied_at = _as_utc(datetime.fromisoformat(str(marker.get("at") or "")))
     except (ValueError, OverflowError):
         return None
-    if not timedelta(0) <= now - denied_at < timedelta(hours=1):
+    if denied_at > now:
         return None
     if authenticated_at is not None and _as_utc(authenticated_at) > denied_at:
         return None
@@ -4823,8 +4833,9 @@ def sync_account_history(
         except (TypeError, json.JSONDecodeError):
             previous_cursor = {}
         has_chat_session = bool(getattr(account, "jd_chat_token_encrypted", None))
+        authenticated_at = getattr(account, "last_authenticated_at", None)
         jd_hold = _jd_denial_hold(
-            previous_cursor, getattr(account, "last_authenticated_at", None), has_chat_session, now,
+            previous_cursor, authenticated_at, has_chat_session, now,
             last_attempted_at=getattr(cursor_row, "last_attempted_at", None),
         )
         peer_offset = _as_int(
@@ -4975,6 +4986,7 @@ def sync_account_history(
         synced_peers: set[str] = set()
         jd_requests = 0
         jd_system_pages = 0
+        jd_rotation_resumed = False
         jd_validation = ""
         history_error = ""
 
@@ -5044,6 +5056,17 @@ def sync_account_history(
                 )
                 try:
                     with reader:
+                        # Only after the full hold and policy check. Let one bad
+                        # position yield this turn, without advancing its watermark
+                        # or wrapping straight back to it in a short rotation.
+                        if len(rotated) > 1 and isinstance(previous_cursor, Mapping):
+                            prior = _jd_session_denial(
+                                previous_cursor.get("jd_denied"), authenticated_at, has_chat_session, now,
+                            )
+                            if prior is not None and prior[1] == "jd_invalid_response":
+                                rotated = rotated[1:]
+                                next_peer_offset = (start + 1) % len(conversations)
+                                jd_rotation_resumed = True
                         for conversation in rotated[:max_conversations]:
                             peer = _bounded(
                                 conversation.get("peer_id") or conversation.get("conversation_user"), 128
@@ -5107,6 +5130,8 @@ def sync_account_history(
             "history_reason": reason,
             "degraded": degraded,
         }
+        if jd_rotation_resumed:
+            summary["jd_rotation_resumed"] = True
         if jd_system_pages:
             summary["jd_system_pages"] = jd_system_pages
         if jd_validation:

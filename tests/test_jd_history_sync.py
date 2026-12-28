@@ -511,6 +511,92 @@ class JdHistorySyncTests(unittest.TestCase):
                 self.assertEqual(saved["summary"]["jd_denied"]["cause"], "jd_invalid_response")
         self.ingest.assert_not_called()
 
+    def test_invalid_page_stops_then_yields_one_turn_after_the_full_hold(self):
+        self.peers("51", "52", "53", "54", "55", "56")
+        self.cursor.return_value = SimpleNamespace(
+            cursor=json.dumps({"next_peer_offset": 1, "peer_watermarks": {"52": 1234}}),
+            watermark_at=self.now - timedelta(days=1),
+        )
+        bad = [self.row(fromUserId=0, type="SYSTEM"),
+               self.row(fromUserId="invalid", messageId="second")]
+        rejected = self.sync_for_data(bad)
+        self.assertEqual(rejected["jd_validation"], "mixed_participants")
+        self.assertEqual((self.requested(), rejected["next_peer_offset"]), (["52"], 1))
+        self.ingest.assert_not_called()
+        self.jd.history.reset_mock()
+        self.jd.history.return_value = JdChatResult(True, 200, [])
+
+        def tick(seconds):
+            self.cursor.return_value.cursor = json.dumps(self.save.call_args.kwargs["summary"])
+            with patch.object(jobs, "utcnow", return_value=self.now + timedelta(seconds=seconds)):
+                return self.sync()
+
+        held = tick(3599)
+        self.assertEqual((held["history_reason"], held["next_peer_offset"]),
+                         ("jd_invalid_cooldown", 1))
+        self.jd.history.assert_not_called()
+        self.assertNotIn("jd_rotation_resumed", held)
+        self.blocks.return_value = {"blacklist": ["53"], "blacklisted_by": []}
+        ready = tick(3600)
+        self.assertEqual(self.requested(), ["54", "55", "56"])
+        self.assertEqual((ready["history_state"], ready["next_peer_offset"]), ("synced", 0))
+        self.assertTrue(ready["jd_rotation_resumed"])
+        saved = self.save.call_args.kwargs["summary"]
+        self.assertNotIn("jd_denied", saved)
+        self.assertEqual(saved["peer_watermarks"]["52"], 1234)
+        self.assertNotIn("53", saved["peer_watermarks"])
+        self.jd.history.reset_mock()
+        retried = tick(3900)
+        self.assertEqual(self.requested(), ["51", "52", "54"])
+        self.assertNotIn("jd_rotation_resumed", retried)
+        self.assertGreater(self.save.call_args.kwargs["summary"]["peer_watermarks"]["52"], 1234)
+
+    def test_resuming_a_short_rotation_does_not_wrap_immediately_back_to_the_bad_page(self):
+        self.peers("51", "52")
+        denied = {"at": (self.now - timedelta(hours=1)).isoformat(), "independent": False,
+                  "cause": "jd_invalid_response"}
+        self.cursor.return_value = SimpleNamespace(
+            cursor=json.dumps({"next_peer_offset": 1, "jd_denied": denied}), watermark_at=None,
+        )
+        ready = self.sync()
+        self.assertEqual((self.requested(), ready["next_peer_offset"]), (["51"], 1))
+        self.assertEqual(set(self.save.call_args.kwargs["summary"]["peer_watermarks"]), {"51"})
+
+    def test_invalid_rotation_is_not_carried_to_another_session_or_access_denial(self):
+        self.peers("51", "52")
+        denied = {"at": (self.now - timedelta(hours=1)).isoformat(), "independent": False,
+                  "cause": "jd_invalid_response"}
+        for marker, authenticated_at in (
+            (denied, self.now), (denied | {"independent": True}, None),
+            (denied | {"cause": "jd_access_denied"}, None),
+            (denied | {"cause": "jd_pair_mismatch"}, None),
+            (denied | {"at": "invalid"}, None),
+        ):
+            self.jd.history.reset_mock()
+            self.account.last_authenticated_at = authenticated_at
+            self.cursor.return_value = SimpleNamespace(
+                cursor=json.dumps({"jd_denied": marker}), watermark_at=None,
+            )
+            self.assertNotIn("jd_rotation_resumed", self.sync())
+            self.assertEqual(self.requested(), ["51", "52"])
+
+    def test_expired_invalid_hold_with_one_peer_or_missing_policy(self):
+        denied = {"at": (self.now - timedelta(hours=1)).isoformat(), "independent": False,
+                  "cause": "jd_invalid_response"}
+        self.cursor.return_value = SimpleNamespace(
+            cursor=json.dumps({"jd_denied": denied}), watermark_at=None,
+        )
+        self.assertNotIn("jd_rotation_resumed", self.sync())
+        self.assertEqual(self.requested(), ["51"])
+        self.jd.history.reset_mock()
+        self.peers("51", "52")
+        self.blocks.return_value = None
+        blocked = self.sync()
+        self.assertEqual((blocked["history_reason"], blocked["next_peer_offset"]),
+                         ("jd_policy_not_ready", 0))
+        self.assertNotIn("jd_rotation_resumed", blocked)
+        self.jd.history.assert_not_called()
+
     def test_wrong_pair_rejects_even_partner_hint_stops_and_holds_without_leaks(self):
         self.peers("51", "52", "53")
         old = self.now - timedelta(days=1)

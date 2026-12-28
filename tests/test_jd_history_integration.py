@@ -162,6 +162,116 @@ class JdHistoryPostgresTests(unittest.TestCase):
             self.assertEqual(self.cursor(db).next_sync_at, later)
         self.remote.assert_not_called()
 
+    def test_full_block_snapshots_apply_each_direction_without_trusting_malformed_rows(self):
+        from bbw_web.bff_server import Handler
+
+        identity = persistence.UserIdentity(self.owner, self.account, self.uid)
+        service = persistence.RuntimePersistence.__new__(persistence.RuntimePersistence)
+        user = SimpleNamespace(app=SimpleNamespace(session=SimpleNamespace(uid=self.uid)))
+
+        def store(kind, rows):
+            path = persistence.MESSAGE_BLOCK_SNAPSHOT_PATHS[kind]
+            attr = "blocked_message_peers" if kind == "blacklist" else "blocked_by_message_peers"
+            harness = SimpleNamespace(
+                _request_message_block_snapshot_recorder=lambda source, peers: (
+                    service.replace_social_message_relationships(
+                        identity=identity, peers=peers, kind=kind, source_path=source,
+                        deactivate_missing=True,
+                    )
+                ),
+            )
+            result = ApiResult(True, 200, json.dumps(rows), data=rows)
+            return Handler._store_message_block_snapshot(
+                harness, user, path=path, result=result, peer_attribute=attr,
+                timestamp_attribute=attr + "_snapshot_at",
+            )[0]
+
+        for kind, sender, target in (("blacklist", self.uid, self.peer),
+                                     ("blacklisted_by", self.peer, self.uid)):
+            self.assertTrue(store(kind, [{"myid": sender, "yourid": target, "id": "91"}]))
+            self.assertFalse(store(kind, [{"myid": target, "yourid": sender, "id": "91"}]))
+            self.assertFalse(store(kind, {"items": [], "has_more": True}))
+            self.assertEqual(service.trusted_message_block_snapshot(identity)[kind], [self.peer])
+            self.assertFalse(service.can_message_peer(identity, self.peer))
+            self.assertEqual(self.sync()["jd_requests"], 0)
+            self.remote.assert_not_called()
+            self.assertTrue(store(kind, []))
+            self.assertTrue(service.can_message_peer(identity, self.peer))
+            self.assertEqual(service.trusted_message_block_snapshot(identity)[kind], [])
+        self.assertEqual(self.sync()["messages_created"], 1)
+        self.remote.assert_called_once()
+
+    def test_delayed_block_list_and_action_events_never_overwrite_live_policy(self):
+        identity = persistence.UserIdentity(self.owner, self.account, self.uid)
+        service = persistence.RuntimePersistence.__new__(persistence.RuntimePersistence)
+        own = "/api/social/blacklist"
+
+        def action(active):
+            path = own + ("-add" if active else "-del")
+            request = {"myid": self.uid, "yourid": self.peer}
+            service.remember_message_policy_response(
+                identity=identity, method="POST", path=path, request_data=request,
+                response_data={"ok": True}, status=200,
+            )
+            return {"method": "POST", "path": path, "status": 200,
+                    "request": request, "response": {"ok": True}}
+
+        added = action(True)
+        removed = action(False)
+        self.assertTrue(service.can_message_peer(identity, self.peer))
+        # A previous GET or delayed audit of the old add arrives after the unblock.
+        jobs.ingest_social_snapshot(
+            str(self.owner), str(self.account), own, {}, {"ok": True, "items": [{"id": self.peer}]},
+        )
+        self.assertTrue(service.can_message_peer(identity, self.peer))
+        jobs.record_product_event(str(self.owner), added)
+        self.assertTrue(service.can_message_peer(identity, self.peer))
+        action(True)
+        # An older removal must not override a newer successful block.
+        jobs.record_product_events_batch(str(self.owner), [removed])
+        self.assertFalse(service.can_message_peer(identity, self.peer))
+        self.assertEqual(service.trusted_message_block_snapshot(identity)["blacklist"], [self.peer])
+        self.assertEqual(self.sync()["jd_requests"], 0)
+        self.remote.assert_not_called()
+        with self.scope() as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(ActivityEvent).where(
+                ActivityEvent.owner_user_id == self.owner,
+                ActivityEvent.event_type.in_(("api.api.social.blacklist-add", "api.api.social.blacklist-del")),
+            )), 2)
+
+    def test_invalid_checkpoint_yields_after_expiry_without_archiving_or_advancing_bad_peer(self):
+        other = str(int(self.peer) + 1)
+        with self.scope() as db:
+            db.add(Relationship(
+                owner_user_id=self.owner, subject_upstream_uid=other, provider="web-policy",
+                kind="message_peer", status="active", updated_at=self.now + timedelta(seconds=5),
+            ))
+        good = self.remote.return_value
+        self.remote.return_value = httpx.Response(200, json=[
+            {"messageId": "notice", "fromUserId": 0, "toUserId": self.uid, "type": "SYSTEM"},
+            {"messageId": "malformed", "fromUserId": "invalid", "toUserId": self.uid},
+        ])
+        rejected = self.sync()
+        self.assertEqual((rejected["jd_validation"], rejected["jd_requests"]), ("mixed_participants", 1))
+        self.now += timedelta(seconds=3599)
+        self.assertEqual(self.sync()["history_reason"], "jd_invalid_cooldown")
+        self.remote.assert_called_once()
+        self.remote.return_value = good
+        self.now += timedelta(seconds=1)
+        resumed = self.sync()
+        self.assertTrue(resumed["jd_rotation_resumed"])
+        self.assertEqual((resumed["jd_requests"], resumed["messages_created"]), (1, 1))
+        with self.scope() as db:
+            state = json.loads(self.cursor(db).cursor)
+            self.assertNotIn("jd_denied", state)
+            self.assertEqual(set(state["peer_watermarks"]), {self.peer})
+            self.assertEqual(db.scalar(select(func.count()).select_from(Message).where(
+                Message.owner_user_id == self.owner,
+            )), 1)
+            self.assertEqual(db.scalar(select(Conversation.peer_upstream_uid).where(
+                Conversation.owner_user_id == self.owner,
+            )), self.peer)
+
     def test_visitor_snapshot_keeps_event_clock_and_deduplicates_presence_not_visits(self):
         def ingest(stamp, direction="seen_me", online="1"):
             return jobs.ingest_social_snapshot(

@@ -157,10 +157,10 @@ class SocialAPI:
 
     # ---- blacklist ----
     def my_blacklist(self) -> ApiResult:
-        return self.c.call("getMyBlackList")
+        return self.c.call("getMyBlackList", uid=self.c.session.uid)
 
     def blacklist_me(self) -> ApiResult:
-        return self.c.call("getBlackListMe")
+        return self.c.call("getBlackListMe", uid=self.c.session.uid)
 
     def add_blacklist(self, **params: Any) -> ApiResult:
         return self.c.call("addblacklist", params)

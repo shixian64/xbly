@@ -355,7 +355,11 @@ docker system df
 - `jd_invalid_response` 的当前失败任务附带 `jd_validation`，仅含固定分类，如 `empty_body`、`non_json`、`ambiguous_collections`、`missing_participants`、`missing_message_id`、`invalid_timestamp`、`future_timestamp`、`projection_error`。带 `timestamp` 的明确成功列表可解析，但外层时间不会填入消息；检查时不要采集原始载荷。退避时不请求，不产生新校验结果。
 - `jd_system_pages` 仅统计整页都是发给本账号、发送方为非正编号的合法原生系统通知（`SYSTEM` / `OFFENSE_REVIEW`）。此类页占用原有请求预算，不归属私聊、不写入、不改会话水位，继续轮转至下一获准会话。整轮只有此类页时记 `idle / jd_system_only`，不刷新成功时间。普通消息的零编号、无效编号、收件人不符或混杂无效记录不适用此规则。
 - 之后一小时内分别显示 `jd_pair_cooldown` 或 `jd_invalid_cooldown`，与访问被拒时相同，只暂停该账号的后台 JD 请求，不延长原始时间。升级前整批校验失败且没有成功对端的旧结果只按通用校验失败处理。排查只看固定分类和计数，不记录响应、会话标识或凭据；不要通过改写收发双方、补全缺失身份或跨账号重试来处理。
+- 仅当 `jd_invalid_response` 的一小时退避已完整结束、原会话仍有效、两份策略齐备并且还有其他候选时，下一轮 JD 会先检查后续位置，不在本轮折回问题位置。`jd_rotation_resumed=true` 只表示调整了这一次的轮转起点，不代表问题页已修复。该位置的水位保留，后续仍正常轮到。`jd_access_denied`、`jd_pair_mismatch` 不适用，正常 TIM 不受影响。
 - `jd_policy_not_ready` 需通过正常登录后的授权流程完成双向黑名单同步。两份完整标记均匹配当前绑定后，仅将此类受阻任务的下次检查提前到下一轮调度，不直接发起请求、不跳过授权或重置其他退避。`jd_session_missing`、`jd_session_expired`、`jd_access_denied` 先检查正常登录状态和账号授权，不能改用明文密码兜底。遇到限流或提供方异常，核对后续自然调度结果。不要将一次成功视为全部历史已补齐。
+- 获取黑名单的两条请求均从登录会话取 `uid`。原生关系行按 `getMyBlackList` 的 `yourid`、`getBlackListMe` 的 `myid` 取对端，不拿关系记录 `id` 当人。HTTP 200 的字面量 `false` 或已确认的空列表才可清空对应方向。错误回包、残缺记录、方向不符、分页不全都不得覆盖有效快照。若新快照写入失败，本次会话不能再用旧数据库快照覆盖新拦截，直到成功刷新。
+- 黑名单的读取结果和增删操作由同步的权限写入路径生效。后台保留审计事件，但不再重复写关系，避免旧列表或旧操作晚到覆盖更新的决定。
+- `message_block_snapshot` 的 `direction` 仅表示 `own` 或 `incoming`。`reason` 为传输状态异常 `transport`、空正文 `empty_body`、业务未通过 `rejected`、名单不可验证 `malformed_list`、写入失败 `persistence_failed` 或上锁/读取异常 `guard_or_fetch_failed`。仅统计分类，禁止输出接口响应或用户标识。
 
 #### 访客和任务结果的核对
 

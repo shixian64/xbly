@@ -580,6 +580,96 @@ def normalize_users(data: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def _block_list_rows(data: Any) -> Optional[List[Any]]:
+    """Only a full list can replace an access-control snapshot. Never guess an empty list."""
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict):
+        return None
+    collections = {"items", "list", "users", "data", "json_obj"}
+    keys = collections.intersection(data)
+    if len(keys) != 1:
+        return None
+    # Unlike general user lists, reject ambiguous or paginated envelopes.
+    flags = {"has_more", "hasMore", "more", "nextPage", "next_page"}
+    counts = {"total", "count", "totalCount", "total_count"}
+    known = keys | flags | counts | {"code", "ok", "success", "error", "message"}
+    if data.keys() - known:
+        return None
+    if str(data.get("message", "")).strip().lower() not in {
+        "", "ok", "success", "t", "成功", "查询成功", "获取成功", "操作成功",
+    }:
+        return None
+    if str(data.get("code", 200)) not in {"200", "0"} or str(data.get("error", 0)) != "0":
+        return None
+    if any(data.get(key, True) is not True for key in ("ok", "success")):
+        return None
+    if any(str(data[key]).lower() not in {"0", "false"} for key in flags.intersection(data)):
+        return None
+    rows = data[keys.pop()]
+    if not isinstance(rows, list):
+        return None
+    if any(str(data[key]) != str(len(rows)) for key in counts.intersection(data)):
+        return None
+    return rows
+
+
+def normalize_block_user(item: Any, current_uid: str, *, incoming: bool) -> Optional[Dict[str, Any]]:
+    """Native BlackList.id is a relationship id, not a user id."""
+    if not isinstance(item, dict):
+        return None
+    owner_key, peer_key = ("yourid", "myid") if incoming else ("myid", "yourid")
+    aliases = {"uid", "userId", "user_id", "userid", "ID", "Uuid"}
+    if item.keys() & {"myId", "my_id", "yourId", "your_id"}:
+        # Never fall back to a relationship id for an unknown wire format.
+        return None
+    if owner_key in item or peer_key in item:
+        if peer_key not in item or (owner_key in item and str(item[owner_key]) != current_uid):
+            return None
+        aliases.add(peer_key)
+    else:
+        # Compatibility with plain user cards rather than relationship rows.
+        aliases.add("id")
+    candidates = {str(item[key]) for key in aliases.intersection(item)}
+    if len(candidates) != 1:
+        return None
+    peer = candidates.pop()
+    if peer == current_uid or not re.fullmatch(r"[1-9][0-9]{0,127}", peer):
+        return None
+    # normalize_user unwraps nested cards. Do not let one override the peer.
+    for key in ("user", "userinfo", "userInfo", "userInfoList", "json_obj"):
+        nested = _as_dict(item.get(key))
+        if nested and any(
+            str(nested[name]) != peer for name in (aliases | {"id", "myid"}).intersection(nested)
+        ):
+            return None
+    profile = {**item, "uid": peer}
+    prefix = "my" if incoming else "your"
+    for field in ("nickname", "portrait"):
+        if item.get(prefix + field):
+            profile[field] = item[prefix + field]
+    card = normalize_user(profile)
+    return card if card and card["id"] == peer else None
+
+
+def normalize_block_users(
+    data: Any, current_uid: str, *, incoming: bool,
+) -> Optional[List[Dict[str, Any]]]:
+    """None means unverified. Only [] is a verified empty snapshot."""
+    if not re.fullmatch(r"[1-9][0-9]{0,127}", current_uid):
+        return None
+    rows = _block_list_rows(data)
+    if rows is None:
+        return None
+    cards = []
+    for row in rows:
+        card = normalize_block_user(row, current_uid, incoming=incoming)
+        if card is None:
+            return None
+        cards.append(card)
+    return cards
+
+
 def normalize_social_user(item: Any, current_uid: str = "") -> Optional[Dict[str, Any]]:
     """Normalize follow/fans relationship rows into the other user's profile."""
     d = _as_dict(item) if isinstance(item, str) else item

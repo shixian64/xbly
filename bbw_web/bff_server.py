@@ -2624,6 +2624,25 @@ def empty_list_envelope(
     return payload
 
 
+def _block_snapshot_failure(path: str, reason: str) -> Tuple[bool, Dict[str, Any]]:
+    # Only internal categories, never response text, peer IDs or exception details.
+    LOGGER.warning(
+        "message_block_snapshot direction=%s reason=%s",
+        "incoming" if path == "/api/social/blacklist-me" else "own", reason,
+    )
+    if reason == "persistence_failed":
+        return False, {
+            "ok": False,
+            "code": "MESSAGE_BLOCK_POLICY_PERSISTENCE_FAILED",
+            "error": "黑名单已读取，但私聊阻断状态保存失败，请稍后重试",
+        }
+    return False, {
+        "ok": False,
+        "code": "MESSAGE_BLOCK_POLICY_SYNC_UNAVAILABLE",
+        "error": "黑名单状态暂时无法确认，请稍后重试",
+    }
+
+
 def room_top_envelope(r: Any) -> Dict[str, Any]:
     """Mirror the APK: getRoomTop=false means no recommendation, not a page error."""
     payload = RE(r, "room")
@@ -3078,16 +3097,27 @@ class Handler(BaseHTTPRequestHandler):
         peer_attribute: str,
         timestamp_attribute: str,
     ) -> Tuple[bool, Dict[str, Any]]:
-        payload = empty_list_envelope(result, RL(result), "黑名单为空")
-        if payload.get("ok") is not True:
-            return False, payload
+        if getattr(result, "status", 0) != 200:
+            return _block_snapshot_failure(path, "transport")
+        data = getattr(result, "data", None)
+        if data is False and str(getattr(result, "raw", "")).strip() == "false":
+            # The native client treats the literal false as a complete empty list.
+            data = []
+        elif not getattr(result, "ok", False):
+            reason = "empty_body" if not str(getattr(result, "raw", "") or "").strip() else "rejected"
+            return _block_snapshot_failure(path, reason)
         session = getattr(getattr(user, "app", None), "session", None)
-        current_uid = str(getattr(session, "uid", "") or "")
-        peers = {
-            peer
-            for peer in _message_peer_ids(payload)
-            if peer != current_uid
-        }
+        cards = N.normalize_block_users(
+            data, str(getattr(session, "uid", "") or ""),
+            incoming=path == "/api/social/blacklist-me",
+        )
+        if cards is None:
+            return _block_snapshot_failure(path, "malformed_list")
+        payload = empty_list_envelope(result, N.envelope(result, items=cards), "黑名单为空")
+        if not payload["ok"]:
+            return _block_snapshot_failure(path, "rejected")
+        payload.update(list=cards, status=200)
+        peers = {card["id"] for card in cards}
         # Enforce a newly observed block in this process even when the durable
         # snapshot write fails.  Mark that direction incomplete so subsequent
         # policy reads cannot disagree with the durable authorizer.
@@ -3098,11 +3128,11 @@ class Handler(BaseHTTPRequestHandler):
                 recorder(path, peers)
             except Exception:
                 setattr(user, timestamp_attribute, 0.0)
-                return False, {
-                    "ok": False,
-                    "code": "MESSAGE_BLOCK_POLICY_PERSISTENCE_FAILED",
-                    "error": "黑名单已读取，但私聊阻断状态保存失败，请稍后重试",
-                }
+                if not hasattr(user, "message_block_write_failures"):
+                    user.message_block_write_failures = set()
+                user.message_block_write_failures.add(path)
+                return _block_snapshot_failure(path, "persistence_failed")
+            getattr(user, "message_block_write_failures", set()).discard(path)
         setattr(user, timestamp_attribute, time.monotonic())
         return True, payload
 
@@ -3142,15 +3172,15 @@ class Handler(BaseHTTPRequestHandler):
                 timestamp_attribute=timestamp_attribute,
             )
         except Exception:
-            return False, {
-                "ok": False,
-                "code": "MESSAGE_BLOCK_POLICY_SYNC_UNAVAILABLE",
-                "error": "黑名单状态同步繁忙或暂时不可用，请稍后重试",
-            }
+            return _block_snapshot_failure(path, "guard_or_fetch_failed")
 
     def _restore_durable_message_block_snapshots(self, user: Any) -> bool:
         """Seed both in-memory block directions from one trusted DB snapshot."""
 
+        # A failed write means the in-process decision is newer than the DB.
+        # Wait for a successful refresh rather than restoring obsolete permissions.
+        if getattr(user, "message_block_write_failures", None):
+            return False
         loader = getattr(self, "_request_message_block_snapshot_loader", None)
         if not callable(loader):
             return False
@@ -3233,8 +3263,6 @@ class Handler(BaseHTTPRequestHandler):
 
         app = getattr(user, "app", None)
         social = getattr(app, "social", None)
-        own_ok = own_snapshot_at > 0
-        incoming_ok = incoming_snapshot_at > 0
         refresh_failed = False
         if not own_fresh:
             loaded, _payload = Handler._load_message_block_snapshot(
@@ -3246,7 +3274,6 @@ class Handler(BaseHTTPRequestHandler):
                 timestamp_attribute="blocked_message_peers_snapshot_at",
             )
             refresh_failed = refresh_failed or not loaded
-            own_ok = loaded or own_snapshot_at > 0
         if not incoming_fresh:
             loaded, _payload = Handler._load_message_block_snapshot(
                 self,
@@ -3257,7 +3284,6 @@ class Handler(BaseHTTPRequestHandler):
                 timestamp_attribute="blocked_by_message_peers_snapshot_at",
             )
             refresh_failed = refresh_failed or not loaded
-            incoming_ok = loaded or incoming_snapshot_at > 0
         if refresh_failed:
             setattr(
                 user,
@@ -3266,7 +3292,12 @@ class Handler(BaseHTTPRequestHandler):
             )
         else:
             setattr(user, "message_blocks_retry_at", 0.0)
-        return own_ok and incoming_ok
+        # Transport failures retain a previous good snapshot. Persistence
+        # failures explicitly invalidate it, including during this request.
+        return (
+            float(getattr(user, "blocked_message_peers_snapshot_at", 0.0) or 0.0) > 0
+            and float(getattr(user, "blocked_by_message_peers_snapshot_at", 0.0) or 0.0) > 0
+        )
 
     def message_block_snapshots_fresh(self, user: Any) -> bool:
         now = time.monotonic()

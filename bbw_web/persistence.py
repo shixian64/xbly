@@ -4248,9 +4248,9 @@ return 1
             "/api/social/friend-apply",
             "/api/social/friends",
             "/api/social/visitors",
-            "/api/social/blacklist",
-            "/api/social/blacklist-me",
         }
+        # Block lists are already committed synchronously under the policy
+        # guard. Only audit them below; delayed snapshots can undo an unblock.
         # Count-only windows (including visitor deduplication keys) contain
         # no relationship rows. Do not queue one empty import per window.
         if method.upper() == "GET" and path in social_snapshot_paths and _response_has_item_list(response_data):
