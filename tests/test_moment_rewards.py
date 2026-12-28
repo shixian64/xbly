@@ -220,6 +220,50 @@ class MomentRewardTests(unittest.TestCase):
         self.assertEqual(self.request("/api/tasks/receive", id="6")["outcome"], "claimed")
         self.assertEqual(self.actions.count(CLAIM), 1)
 
+    def test_manual_tasks_survive_refresh_and_only_recheck_an_uncertain_claim(self):
+        self.db.identity = replace(self.db.identity, moment_view_task_enabled=False)
+        self.db.require_identity.return_value = self.db.identity
+        for tid, name in (("30", "每日发送30条消息"), ("31", "每日签到")):
+            with self.subTest(name=name):
+                self.calls.clear()
+                task = dict(id=tid, name=name, num=30, progress=30, type="每日任务")
+                self.tasks = self.refreshed = [task]
+                self.receipt = ApiResult(False, 200, "", kind="empty")
+                self.assertEqual(self.request("/api/tasks/receive", id=tid)["outcome"], "unknown")
+                card, = self.request("/api/tasks", method="GET")["items"]
+                self.assertTrue(card["claim_pending"])
+                self.assertFalse(card["can_receive"])
+                self.assertFalse(card.get("auto_receive"))
+                self.assertEqual(self.request("/api/tasks/receive", id=tid)["outcome"], "unknown")
+                self.tasks = [dict(task, available="已领取")]
+                self.assertEqual(self.request("/api/tasks/receive", id=tid)["outcome"], "claimed")
+                self.assertEqual(self.actions.count(CLAIM), 1)
+
+    def test_manual_claim_must_not_use_another_activitys_receipt(self):
+        self.tasks = [dict(id="81", name="每日签到", num=1, progress=1)]
+        self.refreshed = [dict(id="81", name="发布动态", available="已领取")]
+        result = self.request("/api/tasks/receive", id="81")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertEqual(self.actions.count(CLAIM), 1)
+
+    def test_automatic_guard_refuses_non_browse_tasks_even_with_permission(self):
+        guard = MomentRewards(self.db, self.db.identity, lambda: self.db.identity)
+        submit = Mock(return_value={"outcome": "claimed", "ok": True})
+        for title in ("每日签到", "每日发送30条消息", ""):
+            task = {"id": "6", "title": title, "can_receive": True}
+            self.assertFalse(guard.claim(self.app, task, submit, automatic=True)["ok"])
+        submit.assert_not_called()
+
+    def test_generic_manual_ack_with_no_follow_up_row_is_unconfirmed(self):
+        self.tasks = [dict(id="77", name="每日签到", num=1, progress=1)]
+        self.receipt = ApiResult(True, 200, "OK")
+        self.refreshed = []
+        result = self.request("/api/tasks/receive", id="77")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertEqual(self.actions.count(CLAIM), 1)
+
     def test_generic_ack_without_verification_is_not_a_receipt(self):
         self.refreshed = []
         self.assertEqual(self.request(post_id="302")["moment_reward"]["state"], "unknown")
@@ -227,6 +271,11 @@ class MomentRewardTests(unittest.TestCase):
 
     def test_same_id_for_a_different_task_is_not_a_receipt(self):
         self.refreshed = [dict(CLAIMED, name="发布动态")]
+        self.assertEqual(self.request(post_id="302")["moment_reward"]["state"], "unknown")
+        self.assertEqual(self.actions.count(CLAIM), 1)
+
+    def test_same_browse_id_with_new_goal_is_not_a_receipt(self):
+        self.refreshed = [dict(CLAIMED, name="观看动态200条", num=200)]
         self.assertEqual(self.request(post_id="302")["moment_reward"]["state"], "unknown")
         self.assertEqual(self.actions.count(CLAIM), 1)
 
@@ -279,7 +328,7 @@ class MomentRewardTests(unittest.TestCase):
         self.assertEqual(self.actions, [VIEW, LIST, VIEW, LIST])
 
     def test_concurrent_manual_and_automatic_claims_share_one_per_account_and_day(self):
-        task = {"id": "6"}
+        task = bff_server.N.normalize_task(TASK)
         submit = Mock(return_value={"outcome": "claimed", "ok": True})
         def compete(i):
             guard = MomentRewards(self.db, self.db.identity, lambda: self.db.identity)

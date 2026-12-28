@@ -2871,9 +2871,13 @@ def ingest_social_snapshot(
     }
     visit_type = _bounded((query or {}).get("type"), 32) or "seen_me"
     if route == "/api/social/visitors":
-        relation_kind = "profile_view" if visit_type == "seen_by_me" else "visitor"
-    else:
-        relation_kind = relation_kinds.get(route)
+        from bbw_web.visitor_archive import archive_visitors
+
+        entries = [(_social_uid(item), _json_safe(item)) for item in _social_items(response_data)[:1000]]
+        with session_scope() as db:
+            _, account = _load_owner_binding(db, owner_id, account_id)
+            return archive_visitors(db, account, SYNC_SOURCE, visit_type, entries, utcnow())
+    relation_kind = relation_kinds.get(route)
     if relation_kind is None:
         return {"ok": True, "ignored": True, "reason": "unsupported social route"}
 
@@ -2964,7 +2968,7 @@ def ingest_social_snapshot(
                         ),
                     )
 
-            if route in {"/api/social/visitors", "/api/social/friend-apply"}:
+            if route == "/api/social/friend-apply":
                 identity = _stable_json_digest(
                     {
                         "path": route,
@@ -2974,26 +2978,13 @@ def ingest_social_snapshot(
                         "item": item,
                     }
                 )
-                outgoing = route == "/api/social/visitors" and visit_type == "seen_by_me"
                 event_repo.insert_idempotent(
                     owner_user_id=owner_id,
                     provider=SYNC_SOURCE,
                     upstream_event_id=f"snapshot:{identity}",
-                    event_type=(
-                        "social.visit.sent"
-                        if outgoing
-                        else (
-                            "social.friend_request.received"
-                            if route == "/api/social/friend-apply"
-                            else "social.visit.received"
-                        )
-                    ),
-                    actor_upstream_uid=(
-                        str(account.upstream_uid or "") if outgoing else subject_uid
-                    ),
-                    subject_upstream_uid=(
-                        subject_uid if outgoing else str(account.upstream_uid or "")
-                    ),
+                    event_type="social.friend_request.received",
+                    actor_upstream_uid=subject_uid,
+                    subject_upstream_uid=str(account.upstream_uid or ""),
                     occurred_at=observed_at,
                     details={"source_path": route, "profile": _json_safe(item)},
                 )
@@ -4983,6 +4974,7 @@ def sync_account_history(
         retention_floor = now_epoch - retention_days * 86400
         synced_peers: set[str] = set()
         jd_requests = 0
+        jd_validation = ""
         history_error = ""
 
         def commit_page(peer: str, items: list[dict[str, Any]]) -> None:
@@ -5066,6 +5058,7 @@ def sync_account_history(
                                 break
                 except HistoryUnavailable as exc:
                     history_error = str(exc)
+                    jd_validation = exc.validation
                 jd_requests = reader.requests
                 roaming_requests += jd_requests
                 if history_error in {"jd_pair_mismatch", "jd_invalid_response"}:
@@ -5110,6 +5103,8 @@ def sync_account_history(
             "history_reason": reason,
             "degraded": degraded,
         }
+        if jd_validation:
+            summary["jd_validation"] = jd_validation
         checkpoint = {**summary, "peer_watermarks": peer_watermarks}
         if jd_hold is not None:
             # Internal only: no account identifier, token, or fingerprint.

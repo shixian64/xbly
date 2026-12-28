@@ -9,8 +9,6 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
-from redis.exceptions import WatchError
-
 
 LOGGER = logging.getLogger("bbw_web.social_notices")
 NOTICE_KINDS = ("apply", "visitors")
@@ -30,6 +28,19 @@ def _event_ms(value: Any) -> int:
         return 0
 
 
+VISIT_TIMES = ("visit_time", "custom_time", "timestamp", "time", "created_at")
+
+
+def visit_time_ms(row: Mapping[str, Any], *, now: datetime | None = None) -> int:
+    """Use the provider clock for both dots and archives. Never invent a visit."""
+    latest = int((now.timestamp() if now else time.time()) * 1000) + 300_000
+    for name in VISIT_TIMES:
+        stamp = _event_ms(row.get(name))
+        if 946684800000 <= stamp <= latest:
+            return stamp
+    return 0
+
+
 def _key(*fields: Any) -> str:
     return hashlib.sha256(json.dumps(fields, default=str).encode()).hexdigest()[:24]
 
@@ -45,7 +56,7 @@ def notice_snapshot(kind: str, items: list[dict[str, Any]]) -> dict[str, Any]:
                     and row.get("can_accept") and row.get("apply_id")):
                 keys.add(_key(peer, row["apply_id"], _event_ms(row.get("request_time"))))
             continue
-        stamp = _event_ms(row.get("visit_time")) or _event_ms(row.get("custom_time"))
+        stamp = visit_time_ms(row)
         if stamp < latest or (not stamp and not peer):
             continue
         if stamp > latest:
@@ -101,6 +112,8 @@ class SocialNotices:
     def _update(
         self, kind: str, *, snapshot: dict[str, Any] | None = None, revision: int | None = None
     ) -> dict[str, Any] | None:
+        from redis.exceptions import WatchError
+
         if kind not in NOTICE_KINDS:
             raise ValueError("invalid notice kind")
         key = self.prefix + kind

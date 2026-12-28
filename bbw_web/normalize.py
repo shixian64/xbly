@@ -2498,6 +2498,8 @@ def normalize_task(item: Any) -> Optional[Dict[str, Any]]:
         "total": total,
         "progress_known": progress_known,
         "is_chat_task": chat_task,
+        "is_daily_task": chat_task or period in {"每日任务", "每日", "日任务", "daily", "day"}
+        or (not period and title.strip().startswith(("今日", "每日", "每天"))),
         "progress_text": (f"{progress}/{total}" if total else str(progress)) if progress_known else "进度未知",
         "status_text": status_text,
         "is_claimed": is_claimed,

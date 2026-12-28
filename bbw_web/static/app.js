@@ -10427,7 +10427,7 @@ function taskCard(item) {
   const canReceive = !done && !inactive && !pending && (Boolean(task.can_receive) || completedByProgress);
   const viewMoments = !done && !inactive && !pending && !canReceive && isBrowseMomentsTaskTitle(titleText);
   const sent = task.chat_sent_today;
-  const ahead = !inactive && !done && !canReceive && task.is_chat_task === true &&
+  const ahead = !inactive && !done && !pending && !canReceive && task.is_chat_task === true &&
     Number.isSafeInteger(sent) && sent >= 0 && (task.progress_known === false || sent > progress);
   const checkReward = ahead && total > 0 && sent >= total && task.can_check_chat_reward === true;
   const progressText = task.progress_text || (total > 0 ? `${progress}/${total}` : "");
@@ -28097,6 +28097,12 @@ async function handleAction(action, button, activation = null) {
       if (!card?.isConnected) return;
       button.dataset.locked = "true";
       button.textContent = "待确认";
+      const progress = card.querySelector("[data-task-progress]");
+      if (progress) {
+        progress.setAttribute("role", "status");
+        progress.textContent = message;
+        return;
+      }
       const feedback = document.createElement("span");
       feedback.className = "task-feedback";
       feedback.setAttribute("role", "status");

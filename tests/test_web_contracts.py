@@ -1494,6 +1494,7 @@ class SocialBffRoutingTests(unittest.TestCase):
                 fans_users=lambda _uid, page: relation_page("fans_users", page),
                 viewed_me=lambda page: visit_page("seen_me", page),
                 i_viewed=lambda page: visit_page("seen_by_me", page),
+                posts=lambda tab, cursor, **kwargs: calls.append((tab, cursor)) or result,
                 my_blacklist=lambda: calls.append(("blacklist", None))
                 or social_result("blacklist", result),
                 blacklist_me=lambda: calls.append(("blacklist_me", None))
@@ -1574,8 +1575,9 @@ class SocialBffRoutingTests(unittest.TestCase):
         bff_server.Handler.do_GET(harness)
         return calls, harness.response
 
-    def _run_visit_post(self, payload: dict):
-        result = ApiResult(True, 200, "true", data=True)
+    def _run_visit_post(self, payload: dict, result=None):
+        if result is None:
+            result = ApiResult(True, 200, "true", data=True)
         calls = []
         app = SimpleNamespace(
             social=SimpleNamespace(
@@ -1710,6 +1712,18 @@ class SocialBffRoutingTests(unittest.TestCase):
     def _visitor_result(*uids):
         rows = [{"uid": str(uid), "nickname": "同名访客"} for uid in uids]
         return ApiResult(True, 200, json.dumps(rows), data=rows)
+
+    def test_visitor_page_keeps_newest_visit_even_when_the_same_person_is_repeated(self):
+        path = "/api/social/visitors?type=seen_me"
+        old = {"uid": "123", "custom_time": "1710000000000"}
+        new = {"uid": "123", "custom_time": "1710000050"}
+        unknown = {"uid": "123", "custom_time": "invalid"}
+        for rows in ([old, new, unknown], [unknown, new, old], [new, old, unknown]):
+            _, (_, data) = self._run_get(path, visitor_pages=[
+                ApiResult(True, 200, json.dumps(rows), data=rows),
+            ])
+            self.assertEqual(data["count"], 1)
+            self.assertEqual(data["items"][0]["custom_time"], "1710000050")
 
     def test_visitor_pages_and_summary_count_people_not_the_first_page(self):
         pages = [
@@ -1858,6 +1872,39 @@ class SocialBffRoutingTests(unittest.TestCase):
         calls, response = self._run_get("/api/social/friend-apply?page=1")
         self.assertEqual(calls, [("friend_apply", "1")])
         self.assertEqual(response[1]["items"], [])
+
+    def test_feed_end_sentinel_only_finishes_a_later_page_of_the_paged_feeds(self):
+        end = "没有更多内容了"
+        for tab, cursor, status, code, msg, expected in (
+            ("最新", "2", 200, "500", end, True),
+            ("附近", "3", 200, "500", end, True),
+            ("最新", "1", 200, "500", end, False),
+            ("推荐", "33", 200, "500", end, False),
+            ("最新", "2", 502, "500", end, False),
+            ("最新", "3", 200, "500", "请求繁忙", False),
+            ("最新", "3", 200, "403", end, False),
+        ):
+            result = ApiResult(False, status, "", data={"code": code, "message": msg}, code=code, message=msg)
+            with self.subTest(tab=tab, cursor=cursor, msg=msg), patch.object(
+                bff_server, "_profile_region", return_value="测试地区"
+            ):
+                calls, (_, data) = self._run_get(
+                    f"/api/moments/posts?tab={tab}&cursor={cursor}", im_result=result,
+                )
+                self.assertEqual(calls, [(tab, cursor)])
+                self.assertEqual(data["ok"], expected)
+                if expected:
+                    self.assertEqual((data["items"], data["next_cursor"], data["has_more"]), ([], "", False))
+                    self.assertIsNone(data["error"])
+
+    def test_empty_visit_receipt_is_unconfirmed_not_a_retry_or_a_local_visit(self):
+        calls, (_, payload) = self._run_visit_post(
+            {"uid": "9"}, ApiResult(False, 200, "", code="EMPTY_RESPONSE", kind="empty"),
+        )
+        self.assertEqual(calls, [("visit", "9")])
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["outcome"], "unknown")
+        self.assertFalse(payload["retryable"])
 
     def test_moment_view_route_only_accepts_numeric_post_ids(self) -> None:
         calls, response = self._run_moment_view_post({"post_id": "123"})

@@ -101,6 +101,15 @@ class SocialNoticeTests(unittest.TestCase):
         self.clock += CACHE_SECONDS * 1_000_000
         self.assertFalse(self.service().observe("visitors", [])["unread"])
 
+    def test_visitor_clocks_use_provider_time_and_ignore_invalid_future_values(self):
+        from bbw_web.social_notices import visit_time_ms
+        expected = visit_time_ms({"custom_time": "1710000000"})
+        self.assertEqual(expected, 1710000000000)
+        for value in ("1710000000000", "2024-03-10 00:00:00", "2024-03-09T16:00:00Z"):
+            self.assertEqual(visit_time_ms({"visit_time": "bad", "custom_time": value}), expected)
+        self.assertEqual(visit_time_ms({"custom_time": "9999999999999"}), 0)
+        self.assertEqual(visit_time_ms({"custom_time": "0"}), 0)
+
     def test_visits_without_a_timestamp_only_track_new_identities(self):
         a = {"id": "10"}
         b = {"id": "12"}

@@ -2712,7 +2712,63 @@ return 1
                     last_error=None,
                     version=1,
                 )
+                # A normal, authenticated policy refresh can wake just the
+                # affected binding. The worker must still verify the snapshot
+                # and authorize each peer; no login, network I/O or queue here.
+                blocked = db.scalar(
+                    select(SyncCursor).where(
+                        SyncCursor.owner_user_id == identity.user_id,
+                        SyncCursor.source == MESSAGE_BLOCK_SNAPSHOT_SOURCE,
+                        SyncCursor.stream == "chat-history",
+                        SyncCursor.last_error == "jd_policy_not_ready",
+                        SyncCursor.next_sync_at > now,
+                    ).with_for_update(skip_locked=True)
+                )
+                if blocked is not None and RuntimePersistence._complete_block_markers(
+                    db, identity, _message_peer_uid(identity.upstream_uid)
+                ):
+                    blocked.next_sync_at = now
         return normalized
+
+    @staticmethod
+    def _complete_block_markers(db, identity: UserIdentity, own_peer: str) -> bool:
+        streams = set(MESSAGE_BLOCK_SNAPSHOT_STREAMS.values())
+        cursor_rows = list(
+            db.scalars(
+                select(SyncCursor).where(
+                    SyncCursor.owner_user_id == identity.user_id,
+                    SyncCursor.source == MESSAGE_BLOCK_SNAPSHOT_SOURCE,
+                    SyncCursor.stream.in_(streams),
+                )
+            )
+        )
+        cursors_by_stream = {str(row.stream or ""): row for row in cursor_rows}
+        for kind in SOCIAL_MESSAGE_BLOCK_KINDS:
+            stream = MESSAGE_BLOCK_SNAPSHOT_STREAMS[kind]
+            cursor_row = cursors_by_stream.get(stream)
+            if (
+                cursor_row is None
+                or cursor_row.last_succeeded_at is None
+                or cursor_row.watermark_at is None
+                or bool(str(cursor_row.last_error or "").strip())
+            ):
+                return False
+            try:
+                marker = json.loads(str(cursor_row.cursor or ""))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return False
+            if not isinstance(marker, Mapping) or marker.get("complete") is not True:
+                return False
+            if (
+                marker.get("schema") != MESSAGE_BLOCK_SNAPSHOT_SCHEMA
+                or marker.get("external_account_id")
+                != str(identity.external_account_id)
+                or marker.get("kind") != kind
+                or marker.get("source_path") != MESSAGE_BLOCK_SNAPSHOT_PATHS[kind]
+                or marker.get("upstream_uid") != own_peer
+            ):
+                return False
+        return True
 
     @staticmethod
     def trusted_message_block_snapshot(
@@ -2728,46 +2784,12 @@ return 1
         with two empty lists is a valid, previously synchronized snapshot.
         """
 
-        streams = set(MESSAGE_BLOCK_SNAPSHOT_STREAMS.values())
         own_peer = _message_peer_uid(identity.upstream_uid)
         if not own_peer:
             return None
         with session_scope() as db:
-            cursor_rows = list(
-                db.scalars(
-                    select(SyncCursor).where(
-                        SyncCursor.owner_user_id == identity.user_id,
-                        SyncCursor.source == MESSAGE_BLOCK_SNAPSHOT_SOURCE,
-                        SyncCursor.stream.in_(streams),
-                    )
-                )
-            )
-            cursors_by_stream = {str(row.stream or ""): row for row in cursor_rows}
-            for kind in SOCIAL_MESSAGE_BLOCK_KINDS:
-                stream = MESSAGE_BLOCK_SNAPSHOT_STREAMS[kind]
-                cursor_row = cursors_by_stream.get(stream)
-                if (
-                    cursor_row is None
-                    or cursor_row.last_succeeded_at is None
-                    or cursor_row.watermark_at is None
-                    or bool(str(cursor_row.last_error or "").strip())
-                ):
-                    return None
-                try:
-                    marker = json.loads(str(cursor_row.cursor or ""))
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    return None
-                if not isinstance(marker, Mapping) or marker.get("complete") is not True:
-                    return None
-                if (
-                    marker.get("schema") != MESSAGE_BLOCK_SNAPSHOT_SCHEMA
-                    or marker.get("external_account_id")
-                    != str(identity.external_account_id)
-                    or marker.get("kind") != kind
-                    or marker.get("source_path") != MESSAGE_BLOCK_SNAPSHOT_PATHS[kind]
-                    or marker.get("upstream_uid") != own_peer
-                ):
-                    return None
+            if not RuntimePersistence._complete_block_markers(db, identity, own_peer):
+                return None
 
             relationship_rows = list(
                 db.scalars(

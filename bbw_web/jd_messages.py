@@ -134,7 +134,37 @@ ROW_KEYS = frozenset(
 )
 
 
+_PAGE_META = frozenset({
+    "timestamp", "code", "success", "ok", "message", "msg",
+    "page", "size", "total", "hasMore", "has_more", "nextCursor", "next_cursor",
+})
+
+
+def timestamped_page(value: Mapping[str, Any]) -> bool:
+    """A page timestamp is not a message clock. Never unwrap a row or its content."""
+    if "timestamp" not in value:
+        return False
+    for _ in range(8):
+        if str(value.get("code", "")) not in ("", "0", "200"):
+            return False
+        if value.get("ok", True) is not True or value.get("success", True) is not True:
+            return False
+        keys = value.keys() - _PAGE_META
+        if len(keys) != 1:
+            return False
+        key = next(iter(keys))
+        if key not in COLLECTION_KEYS or key == "content":
+            return False
+        child = value[key]
+        if not isinstance(child, Mapping):
+            return isinstance(child, (list, tuple))
+        value = child
+    return False
+
+
 def _is_row(value: Mapping[str, Any]) -> bool:
+    if timestamped_page(value):
+        return False
     # An envelope can also have its own "id". Only accept the short spelling
     # as a message identity alongside a participant field.
     return not ROW_KEYS.isdisjoint(value) or ("id" in value and ("from" in value or "to" in value))

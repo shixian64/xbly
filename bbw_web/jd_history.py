@@ -24,13 +24,19 @@ _HISTORY_ROW_KEYS = jd_messages.ROW_KEYS | {"id", "from", "to"}
 class HistoryUnavailable(RuntimeError):
     """Only fixed, content-free reasons from this module may enter job diagnostics."""
 
+    def __init__(self, reason: str, *, validation: str = ""):
+        super().__init__(reason)
+        self.validation = validation
+
 
 def _empty_page(value: Any) -> bool:
     # A 200 HTML error or an unrelated JSON object is not an empty history.
     for _ in range(9):
         if isinstance(value, (list, tuple)):
             return not value
-        if not isinstance(value, Mapping) or not _HISTORY_ROW_KEYS.isdisjoint(value):
+        if not isinstance(value, Mapping):
+            return False
+        if not _HISTORY_ROW_KEYS.isdisjoint(value) and not jd_messages.timestamped_page(value):
             return False
         # A row with empty content, or two competing collections, is not
         # an authoritative empty page. Fall through to the strict parser.
@@ -54,6 +60,35 @@ def _unrelated_history_page(payload: Any, account: str, peer: str) -> bool:
         if {sender, receiver} == {account, peer}:
             return False
     return bool(rows)
+
+
+def _rejected_shape(payload: Any) -> str:
+    """Classify in memory. Never interpolate arbitrary fields, response text or IDs."""
+    if isinstance(payload, Mapping):
+        if "raw" in payload:
+            return "non_json" if str(payload["raw"] or "").strip() else "empty_body"
+        if sum(key in payload for key in jd_messages.COLLECTION_KEYS) > 1:
+            return "ambiguous_collections"
+        if "timestamp" in payload and not jd_messages.timestamped_page(payload) and any(
+            key != "content" and key in payload for key in jd_messages.COLLECTION_KEYS
+        ):
+            return "ambiguous_timestamp_envelope"
+    rows = jd_messages.collection_rows(payload)
+    if not rows:
+        if payload is None:
+            return "empty_envelope"
+        if isinstance(payload, (list, tuple)):
+            return "unrecognized_rows"
+        if isinstance(payload, str):
+            return "string_envelope"
+        return "unrecognized_collection"
+    for row in rows:
+        sender, receiver = jd_messages.participants(row)
+        if not sender or not receiver:
+            return "missing_participants"
+        if not jd_messages.message_id(row):
+            return "missing_message_id"
+    return "invalid_participants"
 
 
 class JdHistoryReader:
@@ -201,14 +236,18 @@ class JdHistoryReader:
             items = jd_messages.message_envelope(
                 result, account, peer, require_exact_pair=True,
             )["items"]
-            mismatch = not items and _unrelated_history_page(result.data, account, peer)
+            if not items:
+                if _unrelated_history_page(result.data, account, peer):
+                    raise HistoryUnavailable("jd_pair_mismatch")
+                raise HistoryUnavailable("jd_invalid_response", validation=_rejected_shape(result.data))
+        except HistoryUnavailable:
+            raise
         except Exception:
-            raise HistoryUnavailable("jd_invalid_response") from None
-        if mismatch:
-            raise HistoryUnavailable("jd_pair_mismatch")
+            raise HistoryUnavailable("jd_invalid_response", validation="projection_error") from None
         # An all-invalid page is not evidence of a completed empty read.
         rows = []
         valid = False
+        rejection = "invalid_timestamp"
         for item in items:
             value = item.get("timestamp")
             stamp = epoch_seconds(value)
@@ -219,12 +258,15 @@ class JdHistoryReader:
                     dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
                     stamp = (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
                 except (ValueError, OverflowError, OSError):
+                    if value in (0, None, "", "0"):
+                        rejection = "missing_timestamp"
                     continue
             if not _EARLIEST_MESSAGE <= stamp <= self.now.timestamp() + 60:
+                rejection = "future_timestamp" if stamp > self.now.timestamp() + 60 else "old_timestamp"
                 continue
             valid = True
             if stamp >= self.retention_floor:
                 rows.append(item)
         if not valid:
-            raise HistoryUnavailable("jd_invalid_response")
+            raise HistoryUnavailable("jd_invalid_response", validation=rejection)
         return rows[-self.limit:]

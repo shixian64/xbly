@@ -379,6 +379,49 @@ class JdHistorySyncTests(unittest.TestCase):
         self.assertNotIn("sensitive payload", str(saved))
         self.jd.close.assert_called_once()
 
+    def test_timestamp_metadata_is_not_a_message_or_a_substitute_for_message_time(self):
+        row = self.row()
+        page = {"code": 200, "timestamp": row["timestamp"], "data": [row]}
+        result = self.sync_for_data(page)
+        self.assertEqual((result["history_state"], result["messages_created"]), ("synced", 1))
+        self.assertEqual(self.sync_for_data(dict(page, data=[]))["history_synced_peers"], 1)
+        nested = dict(page, data={"list": [row], "total": 1})
+        self.assertEqual(self.sync_for_data(nested)["messages_created"], 1)
+        for invalid in (
+            dict(page, items=[]), dict(page, messageId="wrong"), dict(page, data=[], partnerId="51"),
+            dict(page, data=[], success=False), dict(page, data=[], code=403),
+            dict(page, data={"code": 403, "list": []}),
+            dict(page, data={"code": 403, "list": [row]}),
+            dict(page, data={"list": [row], "records": []}),
+            dict(page, data=[self.row(timestamp=None)]),
+        ):
+            with self.subTest(keys=tuple(invalid)):
+                self.assertFalse(self.sync_for_data(invalid)["ok"])
+
+    def test_invalid_page_diagnostics_are_content_free_and_do_not_move_the_cursor(self):
+        for data, detail in (
+            ({"raw": "<html>private-value</html>"}, "non_json"),
+            ({"raw": ""}, "empty_body"),
+            ({"data": [], "items": [self.row()]}, "ambiguous_collections"),
+            ([self.row(toUserId="", partnerId="private-value")], "missing_participants"),
+            ([self.row(messageId="")], "missing_message_id"),
+            ([self.row(timestamp="private-value")], "invalid_timestamp"),
+            ([self.row(timestamp=None)], "missing_timestamp"),
+            ({"timestamp": 123, "data": {"code": 500, "list": []}}, "ambiguous_timestamp_envelope"),
+            ([{"unknown": "private-value"}], "unrecognized_rows"),
+            ("private-value", "string_envelope"),
+            ([self.row(timestamp=int(self.now.timestamp()) + 3600)], "future_timestamp"),
+        ):
+            with self.subTest(detail=detail), self.assertLogs("rq.worker", level="WARNING") as logs:
+                result = self.sync_for_data(data)
+                self.assertEqual(result["history_reason"], "jd_invalid_response")
+                self.assertEqual(result["jd_validation"], detail)
+                self.assertEqual(result["history_synced_peers"], 0)
+                self.assertIn(detail, str(logs.output))
+                self.assertNotIn("private-value", str(logs.output))
+                self.assertNotIn("synthetic private text", str(logs.output))
+        self.ingest.assert_not_called()
+
     def test_invalid_pages_are_not_empty_successes_or_diagnosed_as_other_pairs(self):
         self.peers("51", "52", "53")
         for data in (

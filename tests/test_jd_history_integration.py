@@ -19,7 +19,7 @@ from bbw_prod import db as database
 from bbw_prod import migrate_chat_sessions as migration
 from bbw_prod.compatibility import CompatibilityMode
 from bbw_prod.crypto import CredentialCipher, phone_lookup_hmac
-from bbw_prod.models import Conversation, ExternalAccount, Message, Relationship, SyncCursor, User
+from bbw_prod.models import ActivityEvent, Conversation, ExternalAccount, Message, Relationship, SyncCursor, User
 from bbw_prod.services import LoginAccountService
 from bbw_protocol.client import ApiResult
 from bbw_web import jobs, persistence
@@ -110,6 +110,82 @@ class JdHistoryPostgresTests(unittest.TestCase):
         return db.scalar(select(SyncCursor).where(
             SyncCursor.owner_user_id == self.owner, SyncCursor.stream == "chat-history",
         ))
+
+    def test_policy_recovery_only_wakes_the_blocked_owner_after_both_snapshots(self):
+        later = self.now + timedelta(hours=2)
+        identity = persistence.UserIdentity(self.owner, self.account, self.uid)
+        service = persistence.RuntimePersistence.__new__(persistence.RuntimePersistence)
+        with self.scope() as db:
+            for row in db.scalars(select(SyncCursor).where(SyncCursor.owner_user_id == self.owner)):
+                db.delete(row)
+            db.add(SyncCursor(
+                owner_user_id=self.owner, source=jobs.SYNC_SOURCE, stream=jobs.SYNC_STREAM,
+                next_sync_at=later, last_error="jd_policy_not_ready",
+            ))
+
+        def refresh(kind):
+            service.replace_social_message_relationships(
+                identity=identity, peers=[], kind=kind,
+                source_path=persistence.MESSAGE_BLOCK_SNAPSHOT_PATHS[kind],
+            )
+        refresh("blacklist")
+        with self.scope() as db:
+            self.assertEqual(self.cursor(db).next_sync_at, later)
+        refresh("blacklisted_by")
+        with self.scope() as db:
+            cursor = self.cursor(db)
+            self.assertLess(cursor.next_sync_at, later)
+            self.assertIsNone(cursor.last_succeeded_at)
+            cursor.next_sync_at = later
+            cursor.last_error = "jd_invalid_cooldown"
+        refresh("blacklist")
+        with self.scope() as db:
+            self.assertEqual(self.cursor(db).next_sync_at, later)
+        self.remote.assert_not_called()
+
+    def test_visitor_snapshot_keeps_event_clock_and_deduplicates_presence_not_visits(self):
+        def ingest(stamp, direction="seen_me", online="1"):
+            return jobs.ingest_social_snapshot(
+                str(self.owner), str(self.account), "/api/social/visitors", {"type": direction},
+                {"items": [{"id": self.peer, "custom_time": str(stamp), "online": online}]},
+            )
+        old = self.now - timedelta(hours=7)
+        second = int(old.timestamp())
+        self.assertEqual(ingest(second)["events"], 1)
+        self.assertEqual(ingest(second * 1000, online="0")["events"], 0)
+        self.assertEqual(ingest(second + 10)["events"], 1)
+        self.assertEqual(ingest(second, online="0")["events"], 0)
+        self.assertEqual(ingest("not-a-time")["events"], 0)
+        self.assertEqual(ingest(second, "seen_by_me")["events"], 1)
+        with self.scope() as db:
+            visits = list(db.scalars(select(ActivityEvent).where(ActivityEvent.owner_user_id == self.owner)))
+            self.assertEqual(len(visits), 3)
+            self.assertCountEqual([v.occurred_at for v in visits], [old, old, old + timedelta(seconds=10)])
+            self.assertEqual(sum(v.event_type == "social.visit.sent" for v in visits), 1)
+            relation = db.scalar(select(Relationship).where(
+                Relationship.owner_user_id == self.owner, Relationship.kind == "visitor",
+            ))
+            self.assertEqual(datetime.fromisoformat(relation.extra_data["last_seen_at"]), old + timedelta(seconds=10))
+
+    def test_legacy_visitor_is_not_recreated_after_the_key_change(self):
+        old = self.now - timedelta(hours=1)
+        stamp = str(int(old.timestamp()))
+        with self.scope() as db:
+            db.add(ActivityEvent(
+                owner_user_id=self.owner, provider=jobs.SYNC_SOURCE, upstream_event_id="snapshot:oldkey",
+                actor_upstream_uid=self.peer, subject_upstream_uid=self.uid, occurred_at=self.now,
+                event_type="social.visit.received", details={"profile": {"custom_time": stamp, "online": 1}},
+            ))
+        result = jobs.ingest_social_snapshot(
+            str(self.owner), str(self.account), "/api/social/visitors", {"type": "seen_me"},
+            {"items": [{"id": self.peer, "custom_time": stamp, "online": 0}]},
+        )
+        self.assertEqual(result["events"], 0)
+        with self.scope() as db:
+            visits = list(db.scalars(select(ActivityEvent).where(ActivityEvent.owner_user_id == self.owner)))
+            self.assertEqual(len(visits), 1)
+            self.assertEqual(visits[0].upstream_event_id, "snapshot:oldkey")
+            self.assertEqual(visits[0].occurred_at, self.now)
 
     def test_login_web_restore_and_scheduled_read_share_one_trusted_chat_session(self):
         secret = os.urandom(32)

@@ -4145,6 +4145,10 @@ test("task cards only link to the feed or explicitly claim a reward; no automate
   const pending = c.taskCard({ ...task, claim_pending: true, progress: 10, can_receive: true });
   assert.match(pending, /领取结果待确认/);
   assert.doesNotMatch(pending, /<button|receive-task|已领取/);
+  const pendingChat = c.taskCard({ ...task, title: "每日聊天", is_chat_task: true,
+    can_check_chat_reward: true, chat_sent_today: 12, claim_pending: true });
+  assert.match(pendingChat, /领取结果待确认/);
+  assert.doesNotMatch(pendingChat, /receive-task|核对并领取/);
   assert.doesNotMatch(c.taskCard({ ...task, is_claimed: true }), /<button/);
   assert.match(c.taskCard({ ...task, status_text: "unclaimed" }), /data-route="moments"/);
   for (const progress of [5, 10]) {

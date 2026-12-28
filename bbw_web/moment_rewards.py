@@ -1,4 +1,4 @@
-"""Request-scoped coordination for rewards earned by reading real posts.
+"""Request-scoped receipt protection for explicit claims and approved post views.
 
 Only an acknowledged view can start automatic processing. Redis schedules no work:
 it merely suppresses redundant reads and records an attempt before the one write.
@@ -18,6 +18,9 @@ from bbw_web.dependency_health import RequestDeadline
 LOGGER = logging.getLogger(__name__)
 PROVIDER_ZONE = timezone(timedelta(hours=8))
 ATTEMPT_TTL = 36 * 3600
+# Do not lock a potentially repeatable activity for the whole day when
+# the provider does not identify a daily cycle.
+UNDATED_ATTEMPT_TTL = 15 * 60
 CHECK_TTL = 90
 # Avoid incidental matches such as "邀请好友观看动态" and "浏览动态并点赞".
 BROWSE_TITLE = re.compile(
@@ -99,24 +102,28 @@ class MomentRewards:
             and self.day == provider_day()
         )
 
-    def _key(self, task_id: str) -> str:
-        return f"{self.prefix}:claim:{task_id}"
+    def _key(self, task: dict[str, Any]) -> str:
+        # Retain the existing browse keys across rolling deployments.
+        if is_browse_task(task):
+            return f"{self.prefix}:claim:{task['id']}"
+        return f"{self.prefix}:manual:{task['id']}"
 
     def annotate(self, tasks: list[dict[str, Any]], *, authoritative: bool = False) -> None:
         """Do not offer a second claim while a previous receipt is unresolved."""
         relevant = [
-            task for task in tasks if is_browse_task(task) and task.get("id")
+            task for task in tasks if task.get("id")
             and not task.get("is_claimed") and not task.get("is_inactive")
         ]
         if not relevant:
             return
-        states = self.redis.mget([self._key(task["id"]) for task in relevant])
+        states = self.redis.mget([self._key(task) for task in relevant])
         ids = Counter(task["id"] for task in tasks) if authoritative else Counter()
         for task, state in zip(relevant, states):
             if state == b"claimed":
                 task.update(is_claimed=True, can_receive=False, status_text="已领取")
             elif state is not None:
                 task.update(claim_pending=True, can_receive=False, status_text="领取结果待确认")
+                task.pop("can_check_chat_reward", None)
             elif authoritative and self.identity.moment_view_task_enabled and _eligible(task, ids):
                 task["auto_receive"] = True
 
@@ -125,16 +132,20 @@ class MomentRewards:
         *, automatic: bool, deadline: RequestDeadline | None = None,
     ) -> dict[str, Any]:
         """Manual clicks and view-triggered claims compete for the same slot."""
-        key = self._key(task["id"])
+        key = self._key(task)
         current = self.current_identity()
         if not self._same_account(app, current) or (
-            automatic and not (self.identity.moment_view_task_enabled and current.moment_view_task_enabled)
+            automatic and not (
+                is_browse_task(task) and self.identity.moment_view_task_enabled
+                and current.moment_view_task_enabled
+            )
         ):
             return {"ok": False, "code": "TASK_CHANGED", "error": "账号或权限已变化，请刷新"}
         if deadline is not None and deadline.remaining() < 0.5:
             # No provider write was started: leave manual collection available.
             return {"ok": False, "code": "TASK_UNAVAILABLE", "error": "任务核对超时，尚未提交领取"}
-        if not self.redis.set(key, b"pending", nx=True, ex=ATTEMPT_TTL):
+        ttl = ATTEMPT_TTL if is_browse_task(task) or task.get("is_daily_task") else UNDATED_ATTEMPT_TTL
+        if not self.redis.set(key, b"pending", nx=True, ex=ttl):
             if self.redis.get(key) == b"claimed":
                 return {"ok": True, "outcome": "claimed", "duplicate": True,
                         "message": "该奖励已领取", "task": {**task, "is_claimed": True, "can_receive": False}}

@@ -58,6 +58,7 @@ from bbw_web.dependency_health import (  # noqa: E402
 )
 from bbw_web.jd_messages import message_envelope as _jd_message_envelope  # noqa: E402
 from bbw_web.message_quote import normalize_message_quote  # noqa: E402
+from bbw_web.social_notices import visit_time_ms  # noqa: E402
 from bbw_web.moment_rewards import MomentRewards, is_browse_task, read_task_list, view_declined  # noqa: E402
 from bbw_web.message_sender import (  # noqa: E402
     ChatSender,
@@ -701,7 +702,10 @@ def _visitor_page(result: Any, page: int) -> Dict[str, Any]:
             row = json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
             key = f"row:{index}:" + hashlib.sha256(row.encode()).hexdigest()[:24]
             item["visitor_key"] = key
-        users.setdefault(key, item)
+        # A repeated visitor can appear in either order; preserve the
+        # person's position, but use the most recent dated card for notices.
+        if key not in users or visit_time_ms(item) > visit_time_ms(users[key]):
+            users[key] = item
     items = list(users.values())
     total, more = _relationship_page_hints(data)
     if total is not None and (total < len(items) or (more and total == len(items))):
@@ -711,7 +715,7 @@ def _visitor_page(result: Any, page: int) -> Dict[str, Any]:
     if page == 0 and items:
         # Reuse a fresh summary for pagination only if the same people and
         # visit times still lead the list. Presence/portrait changes don't matter.
-        head = [(key, row.get("visit_time") or row.get("custom_time")) for key, row in users.items()]
+        head = [(key, visit_time_ms(row)) for key, row in users.items()]
         payload["head_key"] = hashlib.sha256(json.dumps(head).encode()).hexdigest()[:24]
     has_more = bool(items) and more is not False and not (page == 0 and total == len(items))
     payload.update(
@@ -1332,22 +1336,29 @@ def task_receive_envelope(
     task_id: str,
     refreshed_items: Optional[List[Dict[str, Any]]] = None,
     *,
-    strict_receipt: bool = False,
+    submitted_task: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """A transport success, failed read or missing row is not a reward receipt."""
     payload = R(result)
     task = _attach_task_snapshot(payload, task_id, refreshed_items)
     raw = str(getattr(result, "raw", "") or "").strip().lower()
     message = str(getattr(result, "message", "") or "").strip()
-    # A generic acknowledgement is not proof of credit when the authoritative
-    # list still shows the same task as unclaimed.
+    # A generic acknowledgement is not proof of credit, including when
+    # the follow-up read timed out or the task disappeared.
     confirmations = {"领取成功", "奖励领取成功", "已领取"}
-    receipt = payload["ok"] and (
-        raw in confirmations or message in confirmations
-        or (not strict_receipt and not refreshed_items and raw in {"t", "true", "ok", "success"})
-    )
-    verified = task and task.get("is_claimed") and (not strict_receipt or is_browse_task(task))
-    if verified or receipt:
+    receipt = payload["ok"] and (raw in confirmations or message in confirmations)
+    if task and submitted_task:
+        # A refreshed list can reuse the same numeric ID for another activity.
+        # Do not render its status on the card that originated this request.
+        before = "".join(str(submitted_task.get("title") or "").split())
+        after = "".join(str(task.get("title") or "").split())
+        same_title = before == after or (is_browse_task(task) and is_browse_task(submitted_task))
+        changed_goal = (
+            task.get("total") and submitted_task.get("total") and task["total"] != submitted_task["total"]
+        )
+        if not same_title or changed_goal:
+            task = payload["task"] = None
+    if (task and task.get("is_claimed")) or receipt:
         payload.update(
             ok=True, code="", message="奖励已领取", error=None, outcome="claimed",
         )
@@ -1387,11 +1398,11 @@ def _receive_task(
         payload.update(code="TASK_NOT_READY", error="任务尚未达标，请更新进度")
         return payload
 
-    if isinstance(rewards, MomentRewards) and is_browse_task(task):
+    if isinstance(rewards, MomentRewards):
         try:
             return rewards.claim(app, task, lambda: _submit_task(app, task), automatic=False)
         except Exception:
-            LOGGER.warning("moment reward decision unavailable", exc_info=True)
+            LOGGER.warning("task reward decision unavailable", exc_info=True)
             return {"ok": False, "outcome": "unknown", "message": "请稍后更新进度，确认领取结果"}
     return _submit_task(app, task)
 
@@ -1415,7 +1426,7 @@ def _submit_task(
         refreshed = []
     if task.get("chat_sent_today") is not None:
         _attach_chat_progress(refreshed, lambda: task["chat_sent_today"])
-    return task_receive_envelope(result, task_id, refreshed, strict_receipt=is_browse_task(task))
+    return task_receive_envelope(result, task_id, refreshed, submitted_task=task)
 
 
 def _enrich_session_profile(web_user: Any, result: Any = None) -> Optional[Dict[str, Any]]:
@@ -2703,7 +2714,7 @@ def RM(r: Any, entity: str, current_uid: str = "") -> Dict[str, Any]:
     uid = str(current_uid or "")
     for item in d["items"]:
         item["is_self"] = bool(uid and str(item.get("author_id") or "") == uid)
-    if getattr(r, "data", None) is False or str(getattr(r, "raw", "")).strip().lower() == "false":
+    if _is_false_response(r, "false"):
         d.update(ok=True, code="", message="", error=None, items=[], list=[], count=0)
     return d
 
@@ -3606,6 +3617,15 @@ class Handler(BaseHTTPRequestHandler):
                     filter_region=region,
                 )
             payload = RM(result, "post", current_uid)
+            # The paged feed uses a business 500 (not HTTP 500) at EOF.
+            # Never interpret other errors, first pages or ID cursors as EOF.
+            if (
+                tab in MOMENT_PAGE_CURSOR_TABS and int(cursor) > 1
+                and getattr(result, "status", None) == 200 and not payload["ok"]
+                and str(payload.get("code")) == "500"
+                and payload.get("message") == "没有更多内容了" and not payload["items"]
+            ):
+                payload.update(ok=True, code="", message="", error=None, has_more=False)
             payload["cursor"] = cursor
             feed_items = payload.get("items") if isinstance(payload.get("items"), list) else []
             if feed_items:
@@ -5470,7 +5490,12 @@ class Handler(BaseHTTPRequestHandler):
                 target_uid = str(data.get("uid") or data.get("yourid") or "").strip()
                 if not target_uid:
                     return self.ok({"ok": False, "error": "缺少对方 UID"}, 400)
-                return self.ok(R(app.social.record_profile_view(target_uid)))
+                result = app.social.record_profile_view(target_uid)
+                payload = R(result)
+                if result.status == 200 and result.kind == "empty" and result.code == "EMPTY_RESPONSE":
+                    # A later authoritative visitor page, not a blind retry, proves the visit.
+                    payload.update(ok=False, outcome="unknown", retryable=False, message="访问记录待确认")
+                return self.ok(payload)
 
             # Keep both the conversation unread counter and TUIKit's explicit
             # per-message read receipts in sync. The latter is required for the

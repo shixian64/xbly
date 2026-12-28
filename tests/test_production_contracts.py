@@ -1372,6 +1372,10 @@ class ProductionContractTests(unittest.TestCase):
             def scalars(self, _statement: object) -> list[object]:
                 return []
 
+            def scalar(self, _statement: object) -> None:
+                # No history task is waiting for policy in this fixture.
+                return None
+
         class FakeRelationshipRepository:
             def __init__(self) -> None:
                 self.batches: list[list[dict[str, object]]] = []
