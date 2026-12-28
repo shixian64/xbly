@@ -57,7 +57,7 @@ class ClientLayoutTests(unittest.TestCase):
                 return request.abort()
             if path in (
                 "/", "/static/theme.css", "/static/app.css", "/static/message-delivery.js", "/static/app.js",
-                "/static/favicon.svg", "/static/avatar-default.svg", "/static/riverside.svg",
+                "/static/favicon.svg", "/static/avatar-default.svg", "/static/riverside.svg", "/static/profile-bay.svg",
             ):
                 filename = "index.html" if path == "/" else path.rsplit("/", 1)[1]
                 return request.fulfill(path=STATIC / filename)
@@ -2305,7 +2305,10 @@ class ClientLayoutTests(unittest.TestCase):
                 self.assertTrue(page.locator(".chat-head").evaluate("e=>e.scrollWidth <= e.clientWidth + 1"))
                 search = page.get_by_role("button", name="查找聊天记录", exact=True)
                 self.assertTrue(search.is_visible())
-                self.assertEqual(search.inner_text(), "查找" if width <= 960 else "查找聊天记录")
+                self.assertTrue(search.locator("svg[aria-hidden=true]").is_visible())
+                self.assertGreaterEqual(search.bounding_box()["width"], 44)
+                self.assertGreaterEqual(search.bounding_box()["height"], 44)
+                self.assertEqual(search.inner_text(), "" if width <= 960 else "查找聊天记录")
                 export = page.locator('[data-action="export-chat-record"]')
                 self.assertTrue(export.is_hidden())
                 page.locator(".chat-details summary").click()
@@ -2559,9 +2562,13 @@ class ClientLayoutTests(unittest.TestCase):
         for percent in (100, 125, 150, 200):
             page.evaluate("z => document.documentElement.style.fontSize = z + '%'", percent)
             self.assertTrue(page.get_by_role("button", name="搜索聊天记录", exact=True).is_visible())
-            self.assertTrue(page.locator(".pane-head h2").evaluate("""el =>
-                el.offsetHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1
-            """), percent)
+            self.assertTrue(page.locator(".pane-head h2").evaluate("""el => {
+                const title = document.createRange();
+                title.selectNodeContents(el);
+                const contacts = document.querySelector('.pane-head [data-action=open-contacts]');
+                return el.offsetHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1 &&
+                    title.getBoundingClientRect().right + 4 <= contacts.getBoundingClientRect().left;
+            }"""), percent)
             self.assertTrue(page.locator(".welcome-actions .btn.primary").evaluate("""el => {
                 const rect = el.getBoundingClientRect();
                 return rect.left >= 0 && rect.right <= innerWidth &&
@@ -3234,7 +3241,15 @@ class ClientLayoutTests(unittest.TestCase):
     def test_voice_hold_preserves_native_editing_and_release_only_previews(self):
         page, field = self.open_voice_fixture()
         self.assertIn("长按录音", field.get_attribute("placeholder"))
-        self.assertEqual(page.locator(".chat-compose-main button:visible").all_inner_texts(), ["更多", "发送"])
+
+        def check_composer():
+            actions = page.locator(".chat-compose-main button:visible")
+            self.assertEqual(actions.count(), 2)
+            self.assertEqual(actions.first.get_attribute("aria-label"), "更多")
+            self.assertTrue(actions.first.locator("svg[aria-hidden=true]").is_visible())
+            self.assertEqual(actions.last.inner_text(), "发送")
+
+        check_composer()
         self.assertTrue(page.locator(".chat-send-button").is_disabled())
         composer_box = field.bounding_box()
         field.tap()
@@ -3245,7 +3260,7 @@ class ClientLayoutTests(unittest.TestCase):
         page.mouse.up()
         self.assertEqual(page.evaluate("testVoice.requests"), 0)
         field.fill("还没写完")
-        self.assertEqual(page.locator(".chat-compose-main button:visible").all_inner_texts(), ["更多", "发送"])
+        check_composer()
         self.assertTrue(page.locator(".chat-send-button").is_enabled())
         self.assertEqual(field.bounding_box()["width"], composer_box["width"])
         field.blur()
@@ -3410,11 +3425,18 @@ class ClientLayoutTests(unittest.TestCase):
                 page.context.close()
 
     def test_profile_topic_back_restores_original_feed_without_second_visit(self):
-        visits, profile_posts, searches = [], [], []
+        profiles, visits, profile_posts, searches = [], [], [], []
 
         def intercept(request, url):
             if url.path == "/api/profile/user":
-                visits.append(url.query)
+                uid = parse_qs(url.query)["uid"][0]
+                profiles.append(uid)
+                request.fulfill(json={"ok": True, "items": [
+                    {"uid": uid, "nickname": NAME if uid == "88002" else "远山"}
+                ]})
+                return True
+            elif url.path == "/api/social/visit":
+                visits.append(request.request.post_data_json["uid"])
             elif url.path == "/api/moments/posts":
                 params = parse_qs(url.query)
                 payload = {"ok": True, "has_more": False}
@@ -3429,7 +3451,7 @@ class ClientLayoutTests(unittest.TestCase):
                     ids = range(101, 116)
                 payload["items"] = [
                     {"id": str(i), "content": f"海边散步 {i}", "topics": ["周末漫步"],
-                     "author_id": "88002", "nickname": NAME}
+                     "author_id": "88099" if i == 400 else "88002", "nickname": "远山" if i == 400 else NAME}
                     for i in ids
                 ]
                 request.fulfill(json=payload)
@@ -3446,14 +3468,24 @@ class ClientLayoutTests(unittest.TestCase):
         topic.click()
         page.locator('#moment-feed [data-post-id="400"]').wait_for()
         self.assertFalse(page.locator("#profile-dialog").is_visible())
+        # Visit someone else from the topic before restoring the original sheet.
+        page.locator('#moment-feed [data-post-id="400"] .moment-author').click()
+        page.locator(".profile-hero-title").get_by_text("远山", exact=True).wait_for()
+        self.wait_for_held(page, visits, 2)
+        page.go_back()
+        page.locator("#profile-dialog").wait_for(state="hidden")
         page.get_by_text("返回资料", exact=True).click()
         topic.wait_for()
         page.wait_for_function("pos => Math.abs(scrollY - pos) < 3", arg=before)
         self.assertTrue(topic.evaluate("el => el === document.activeElement"))
+        self.assertEqual(page.locator(".profile-hero-title h2").text_content(), NAME)
+        for action in ("profile-report", "add-friend", "open-chat"):
+            self.assertEqual(page.locator(f"#profile-dialog [data-action={action}]").get_attribute("data-uid"), "88002")
         page.go_back()
         page.locator("#profile-dialog").wait_for(state="hidden")
         self.assertLess(abs(page.evaluate("scrollY") - before), 3)
-        self.assertEqual(len(visits), 1)
+        self.assertEqual(profiles, ["88002", "88099"])
+        self.assertEqual(visits, profiles)
         self.assertEqual(profile_posts, [["88002"]])
         self.assertEqual(searches, [["周末漫步"]])
         self.assertNotIn("周末漫步", page.url)
@@ -3529,6 +3561,41 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertNotIn("sample-only", page.evaluate("JSON.stringify(history.state) || ''"))
         self.assertEqual(len(requests), 1)
 
+    def test_profile_editor_adapts_to_large_type_and_counts_the_current_draft(self):
+        def intercept(route, url):
+            if url.path != "/api/me":
+                return False
+            route.fulfill(json={"ok": True, "user": {
+                "uid": "88001", "logged_in": True, "nickname": "云舒", "signature": "慢慢走"
+            }})
+            return True
+
+        page = self.open_page(320, 568, route="me", intercept=intercept)
+        page.locator(".profile-edit-button").click()
+        form = page.locator(".profile-details-editor")
+        submit = form.get_by_role("button", name="保存修改")
+        counter = form.locator("#profile-signature-count")
+        self.assertEqual(counter.text_content(), "3 / 280")
+        self.assertTrue(submit.is_disabled())
+        # Read both positions in one frame, even while the editor is scrolling into view.
+        row_offset = """form => form.querySelector('#profile-gender').getBoundingClientRect().y -
+            form.querySelector('#profile-city').getBoundingClientRect().y"""
+        self.assertAlmostEqual(form.evaluate(row_offset), 0, delta=2)
+        form.locator("textarea").fill("今天要去散步")
+        self.assertEqual(counter.text_content(), "6 / 280")
+        self.assertTrue(submit.is_enabled())
+        page.evaluate("document.documentElement.style.fontSize = '200%'")
+        self.assertGreater(form.evaluate(row_offset), 0)
+        self.assertTrue(form.evaluate("el => el.scrollWidth <= el.clientWidth"))
+        self.assertTrue(page.locator(".profile-head h2").evaluate("""el =>
+            el.scrollWidth <= el.clientWidth && el.offsetHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1
+        """))
+        form.get_by_role("button", name="取消", exact=True).click()
+        form.get_by_role("button", name="放弃修改", exact=True).click()
+        page.locator(".profile-edit-button").click()
+        self.assertEqual(counter.text_content(), "3 / 280")
+        self.assertTrue(submit.is_disabled())
+
     def test_profile_partial_failure_only_resubmits_the_unsaved_field(self):
         requests = []
         user = {"uid": "88001", "nickname": "旧昵称", "city": "杭州", "signature": "你好"}
@@ -3557,6 +3624,9 @@ class ClientLayoutTests(unittest.TestCase):
         submit.click()
         form.locator('#profile-city[aria-invalid="true"]').wait_for()
         self.assertIn("已保存 1 项", form.inner_text())
+        message = form.locator("#profile-city + .profile-save-feedback")
+        self.assertTrue(message.is_visible())
+        self.assertEqual(form.locator("#profile-city").get_attribute("aria-errormessage"), message.get_attribute("id"))
         self.assertEqual(form.locator("#profile-city").input_value(), "苏州")
         self.assertEqual(page.locator(".profile-head h2").inner_text(), "新昵称")
         self.assertEqual(requests, ["昵称设置", "城市设置"])
@@ -3594,6 +3664,11 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator('[data-action="moment-toggle-comments"]').tap()
         page.locator('[data-action="moment-comment-reply"]').click()
         text = page.get_by_role("textbox", name="评论内容")
+        text.fill("可以的")
+        text.dispatch_event("keydown", {"key": "Enter", "isComposing": True})
+        text.press("Shift+Enter")
+        self.assertEqual(text.input_value(), "可以的\n")
+        self.assertEqual(sends, [])
         text.fill("可以的")
         page.locator("[data-action=moment-more-comments]").tap()
         page.locator('[data-comment-id="202"]').wait_for()
@@ -3680,7 +3755,7 @@ class ClientLayoutTests(unittest.TestCase):
         ), ["msg", "nearby", "moments", "me"])
         page.locator("[data-action=open-contacts]:visible").first.tap()
         page.get_by_text("通讯录", exact=True).first.wait_for()
-        page.get_by_text("返回消息", exact=True).first.click()
+        page.get_by_role("button", name="返回消息", exact=True).first.click()
         page.locator(".conversation-card").first.wait_for()
         page.evaluate("location.hash = '#/match?tab=bottle'")
         page.locator("#match-stats").wait_for()
@@ -3828,7 +3903,14 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertLess(text.bounding_box()["y"], page.locator("[data-comment-row]").first.bounding_box()["y"])
         text.fill("  ")
         self.assertTrue(send.is_disabled())
+        short_height = text.bounding_box()["height"]
+        text.fill("夏日的傍晚在河边散步。" * 8)
+        self.assertTrue(text.evaluate("""el => el.scrollWidth <= el.clientWidth + 1 &&
+            el.scrollHeight > el.clientHeight && el.offsetHeight <= parseFloat(getComputedStyle(el).maxHeight) + 1
+        """))
+        self.assertGreater(text.bounding_box()["height"], short_height)
         text.fill("可以分享路线吗")
+        self.assertAlmostEqual(text.bounding_box()["height"], short_height, delta=1)
         self.assertTrue(send.is_enabled())
         toggle.tap()
         self.assertTrue(text.is_hidden())
@@ -4065,6 +4147,155 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(visits, [{"uid": "88003"}])
         self.assertEqual(requests, [{"uid": "88003", "leave_word": "那张车票是去哪里的？"}])
 
+    def test_profile_photo_requires_a_loaded_image_and_menu_targets_the_visible_person(self):
+        profile = {"uid": "88002", "nickname": NAME, "avatar": "https://xbly.test/missing.svg"}
+
+        def intercept(route, url):
+            if url.path == "/api/profile/user":
+                route.fulfill(json={"ok": True, "items": [profile]})
+                return True
+            return False
+
+        page = self.open_page(375, 720, intercept=intercept, init_script="""
+            Object.defineProperty(navigator, "clipboard", { configurable: true,
+                value: {writeText: async text => { window.copied = text; }} });
+        """)
+        page.locator(".conversation-card").first.click()
+        page.locator(".chat-details summary").click()
+        page.locator(".chat-profile").click()
+        placeholder = page.locator(".profile-portrait .avatar-empty")
+        placeholder.wait_for()
+        self.assertIn("avatar-default.svg", placeholder.evaluate("el => getComputedStyle(el).backgroundImage"))
+        self.assertEqual(placeholder.text_content(), "")
+        zoom = page.locator(".profile-portrait [data-action=profile-photo]")
+        self.assertTrue(zoom.is_hidden())
+
+        more = page.locator("#profile-tools summary")
+        report = page.locator("[data-action=profile-report]")
+        self.assertTrue(report.is_hidden())
+        more.press("Enter")
+        report.wait_for()
+        page.keyboard.press("Escape")
+        self.assertTrue(report.is_hidden())
+        self.assertTrue(more.evaluate("el => el === document.activeElement"))
+        more.click()
+        page.locator("[data-action=profile-copy-id]").click()
+        page.wait_for_function("window.copied === '88002'")
+        more.click()
+        report.click()
+        form = page.locator("#profile-dialog form[data-form=content-report]")
+        self.assertEqual(form.get_attribute("data-target-id"), "88002")
+        form.locator("[data-action=cancel-report]").click()
+        self.assertTrue(more.evaluate("el => el === document.activeElement"))
+        page.go_back()
+        page.locator("#profile-dialog").wait_for(state="hidden")
+
+        profile["avatar_fallback"] = "https://xbly.test/static/favicon.svg?backup"
+        page.locator(".chat-details summary").click()
+        page.locator(".chat-profile").click()
+        zoom.wait_for()
+        zoom.press("Enter")
+        viewer = page.locator("#chat-media-viewer[open]")
+        viewer.locator("img").first.wait_for()
+        self.assertEqual(viewer.locator("img").first.get_attribute("src"), profile["avatar_fallback"])
+        page.keyboard.press("Escape")
+        viewer.wait_for(state="hidden")
+        self.assertTrue(zoom.evaluate("el => el === document.activeElement"))
+
+    def test_profile_posts_scroll_between_header_and_contact_actions_without_reloading(self):
+        reads = []
+
+        def intercept(route, url):
+            if url.path != "/api/moments/posts":
+                return False
+            reads.append(parse_qs(url.query))
+            route.fulfill(json={"ok": True, "feed_type": "user", "target_uid": "88002", "has_more": False,
+                                "items": [{"id": str(i), "author_id": "88002", "content": f"沿河散步 {i}"}
+                                          for i in range(300, 308)]})
+            return True
+
+        page = self.open_page(320, 568, intercept=intercept)
+        page.locator(".conversation-card").first.click()
+        page.locator(".chat-details summary").click()
+        page.locator(".chat-profile").click()
+        toggle = page.get_by_role("button", name="查看个人动态")
+        toggle.wait_for()
+        self.assertFalse(reads)
+        toggle.click()
+        page.locator("#profile-dialog.profile-scrolled").wait_for()
+        self.assertEqual(page.locator(".profile-scroll-name").text_content(), NAME)
+        collapse = page.get_by_role("button", name="收起个人动态")
+        header = page.locator(".profile-dialog-bar")
+        self.assertGreaterEqual(collapse.bounding_box()["y"], header.bounding_box()["y"] + header.bounding_box()["height"] - 1)
+        collapse.click()
+        page.locator("#profile-moment-feed").wait_for(state="hidden")
+        toggle.click()
+        last = page.locator("#profile-moment-feed .moment-card").last
+        last.scroll_into_view_if_needed()
+        self.assertTrue(page.locator("#close-profile").evaluate("el => el.getBoundingClientRect().top >= 0"))
+        footer = page.locator("#profile-actions").bounding_box()
+        self.assertAlmostEqual(footer["y"] + footer["height"], 568, delta=2)
+        self.assertLessEqual(last.bounding_box()["y"] + last.bounding_box()["height"], footer["y"] + 1)
+        self.assertEqual(reads, [{"uid": ["88002"], "page": ["1"]}])
+
+    def test_last_post_menu_fits_between_sticky_tabs_and_navigation(self):
+        def intercept(route, url):
+            if url.path != "/api/moments/posts":
+                return False
+            route.fulfill(json={"ok": True, "has_more": False, "items": [
+                {"id": str(i), "author_id": "88001", "nickname": "云舒", "is_self": True, "content": "周末散步"}
+                for i in range(100, 108)
+            ]})
+            return True
+
+        page = self.open_page(320, 568, route="moments", intercept=intercept)
+        more = page.locator("#moment-feed .moment-menu summary").last
+        more.wait_for()
+        page.evaluate("scrollTo(0, document.body.scrollHeight)")
+        more.tap()
+        panel = page.locator(".moment-menu[open] .moment-menu-panel")
+        panel.wait_for()
+        page.wait_for_function("""() => {
+            const menu = document.querySelector('.moment-menu[open] .moment-menu-panel').getBoundingClientRect();
+            const tabs = document.querySelector('.moment-tabs').getBoundingClientRect();
+            const nav = document.getElementById('bottom-nav').getBoundingClientRect();
+            return menu.top >= tabs.bottom && menu.bottom <= nav.top && menu.height > 120;
+        }""")
+        # Scroll the menu itself, not the whole feed. Do not activate the action.
+        position = page.evaluate("scrollY")
+        last_action = panel.locator('[data-action=moment-delete]')
+        last_action.focus()
+        self.assertTrue(last_action.evaluate("""el => {
+            const r = el.getBoundingClientRect();
+            return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === el;
+        }"""))
+        self.assertEqual(page.evaluate("scrollY"), position)
+        page.keyboard.press("Escape")
+        self.assertTrue(more.evaluate("el => el === document.activeElement"))
+
+    def test_post_text_photos_and_actions_share_a_reading_edge(self):
+        def intercept(route, url):
+            if url.path != "/api/moments/posts":
+                return False
+            route.fulfill(json={"ok": True, "items": [
+                {"id": "101", "author_id": "88002", "nickname": NAME, "content": "沿河散步",
+                 "topics": ["周末"], "pictures": ["https://xbly.test/static/favicon.svg"]},
+            ]})
+            return True
+
+        for width in (390, 1280):
+            with self.subTest(width=width):
+                page = self.open_page(width, 844, route="moments", mobile=width < 960, intercept=intercept)
+                card = page.locator("#moment-feed .moment-card").first
+                card.locator(".moment-image-open:enabled").wait_for()
+                anchor = ".avatar" if width == 390 else "strong"
+                left = card.locator(".moment-author " + anchor).bounding_box()["x"]
+                for selector in (".moment-content", ".moment-media-grid", ".moment-actions"):
+                    self.assertAlmostEqual(card.locator(selector).bounding_box()["x"], left, delta=2)
+                if width == 390:
+                    self.assertGreaterEqual(card.locator(".moment-media-grid").bounding_box()["width"], 350)
+                card.get_by_role("button", name="话题 周末").wait_for()
+
     def test_profile_shows_relationships_as_text_and_only_offers_available_actions(self):
         profile = {"uid": "88002", "nickname": "晚风和纸鸢"}
 
@@ -4085,9 +4316,12 @@ class ClientLayoutTests(unittest.TestCase):
         open_profile()
         actions = page.locator(".profile-dialog-actions")
         friend = actions.locator("[data-action=add-friend]")
-        follow = actions.locator("[data-action=follow-user]")
+        chat = actions.locator("[data-action=open-chat]")
+        follow = page.locator(".profile-relations [data-action=follow-user]")
         self.assertTrue(actions.evaluate("el => el.scrollWidth <= el.clientWidth"))
-        self.assertAlmostEqual(friend.bounding_box()["y"], follow.bounding_box()["y"], delta=2)
+        self.assertLess(follow.bounding_box()["y"], friend.bounding_box()["y"])
+        self.assertAlmostEqual(friend.bounding_box()["y"], chat.bounding_box()["y"], delta=2)
+        self.assertGreaterEqual(follow.bounding_box()["height"], 44)
         friend.click()
         self.assertIn(profile["nickname"], page.locator("#friend-request-title").inner_text())
         self.assertTrue(page.locator("#friend-request-context").is_hidden())
@@ -4105,6 +4339,7 @@ class ClientLayoutTests(unittest.TestCase):
         open_profile()
         self.assertIn("已申请", page.locator(".profile-identity").inner_text())
         self.assertIn("已关注", page.locator(".profile-identity").inner_text())
+        self.assertEqual(follow.count(), 0)
         self.assertEqual(actions.locator("[disabled], [data-action=add-friend], [data-action=follow-user]").count(), 0)
         page.locator("#close-profile").click()
         profile["is_friend"] = True

@@ -3528,6 +3528,7 @@ test("moments UI: collapsible long content, interactive topics, active visibilit
   vm.runInContext(
     [
       fn(app, "momentMediaHtml"),
+      app.slice(app.indexOf("const UI_ICONS ="), app.indexOf("function navButton(")),
       fn(app, "momentOwnershipMenu"),
       fn(app, "momentReactionContent"),
       fn(app, "renderMomentCard"),
@@ -3550,7 +3551,8 @@ test("moments UI: collapsible long content, interactive topics, active visibilit
   });
   assert.doesNotMatch(shortHtml, /data-moment-content-wrap/);
   assert.match(shortHtml, /class="is-active-scope" aria-checked="true" data-action="moment-visibility" data-id="p-short" data-scope="仅好友可见"/);
-  assert.match(shortHtml, /data-action="moment-topic-search" data-topic="周末出游">话题 周末出游<\/button>/);
+  assert.match(shortHtml, /data-action="moment-topic-search" data-topic="周末出游">\s*<svg [^>]*aria-hidden="true">.*<\/svg><span class="sr-only">话题<\/span><span>周末出游<\/span>\s*<\/button>/);
+  assert.match(shortHtml, /<summary [^>]*aria-label="管理动态"[^>]*><svg /);
   assert.equal(shortHtml.match(/<svg class="moment-reaction-icon"/g)?.length, 2);
   assert.match(shortHtml, /data-like-count>3<\/span>/);
   assert.match(shortHtml, /data-comment-count>0<\/span>/);

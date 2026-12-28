@@ -2546,8 +2546,7 @@ function scrubAuthenticatedDom() {
   });
   const tools = $("tools-nav-section");
   if (tools) tools.classList.add("hide");
-  const profileBody = $("profile-dialog-body");
-  if (profileBody) profileBody.replaceChildren();
+  for (const id of ["profile-dialog-body", "profile-tools", "profile-actions"]) $(id)?.replaceChildren();
   const toastElement = $("toast");
   if (toastElement) {
     toastElement.textContent = "";
@@ -3444,6 +3443,38 @@ function navParentRoute(id) {
   return parent?.id || id;
 }
 
+// These are interface glyphs, never substitutes for a user's photo or initials.
+const UI_ICONS = {
+  msg: '<path d="M21.5 11.5C21.5 16.3 17.4 20 12 20a11 11 0 0 1-3.9-.7L3 21l1.5-4.6a8 8 0 0 1-2-4.9C2.5 6.7 6.7 3 12 3s9.5 3.7 9.5 8.5Z"/><path d="M8 11.5h.01M12 11.5h.01M16 11.5h.01" stroke-width="2.6"/>',
+  nearby: '<circle cx="12" cy="12" r="9.5"/><path d="m16.5 7.5-2.6 6.4-6.4 2.6 2.6-6.4Z"/>',
+  moments: '<path d="M3.5 9.5a4 4 0 0 1 4-4h9a4 4 0 0 1 4 4V17a4 4 0 0 1-4 4h-9a4 4 0 0 1-4-4Z"/><path d="M8 2.5h8M8 11h8m-8 4.5h4.8"/>',
+  me: '<circle cx="12" cy="7" r="4.2"/><path d="M3.6 19.4c.6-3.5 4.1-5.7 8.4-5.7s7.8 2.2 8.4 5.7a1.5 1.5 0 0 1-1.5 1.8H5.1a1.5 1.5 0 0 1-1.5-1.8Z"/>',
+  contacts: '<circle cx="9" cy="8" r="3.8"/><path d="M2 20c.4-4 3.1-6 7-6s6.6 2 7 6m0-15.5a3.6 3.6 0 0 1 0 7m1.5 3.2c2.5.8 4 2.5 4.5 5.3"/>',
+  wallet: '<path d="M20 10V8a1.5 1.5 0 0 0-1.5-1.5H5.3A2.3 2.3 0 0 0 3 8.8V17a3 3 0 0 0 3 3h12.5a1.5 1.5 0 0 0 1.5-1.5v-2m-17-8c0-2 1.2-3 3-3.5L15 3a1.5 1.5 0 0 1 1.8 1.5v2"/><path d="M21 10h-5a3.25 3.25 0 0 0 0 6.5h5ZM16.5 13.25h.01"/>',
+  tasks: '<rect x="3" y="7.5" width="18" height="5" rx="1.5"/><path d="M5 12.5v7A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5v-7M12 8v13m0-13.5c0-5.5-5.7-6.8-5.7-3.1 0 2.6 3.2 3.1 5.7 3.1Zm0 0c0-5.5 5.7-6.8 5.7-3.1 0 2.6-3.2 3.1-5.7 3.1Z"/>',
+  agent: '<rect x="3" y="6" width="18" height="14" rx="5"/><path d="M12 2v4M8.5 11.5v1m7-1v1M10 16h4"/>',
+  lab: '<path d="M8 3h8m-6 0v6l-6 9a2 2 0 0 0 1.7 3h12.6a2 2 0 0 0 1.7-3l-6-9V3M7.5 13h9"/>',
+  settings: '<path d="M4 7h7m5 0h4M4 17h4m5 0h7"/><circle cx="13.5" cy="7" r="2.5"/><circle cx="10.5" cy="17" r="2.5"/>',
+  search: '<circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/>',
+  write: '<path d="M11 4H7a4 4 0 0 0-4 4v9a4 4 0 0 0 4 4h9a4 4 0 0 0 4-4v-4M16.7 3.2a2.7 2.7 0 0 1 3.8 3.9l-7.3 7.3L8 16l1.4-5.4Z"/>',
+  topic: '<path d="M10 3 6.5 21M17.5 3 14 21M4 8.5h17m-18 7h17" stroke-width="2.4"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/>',
+  more: '<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.4"/>',
+  photo: '<path d="M14 5h5v5M19 5l-6 6M10 19H5v-5M5 19l6-6"/>',
+  location: '<path d="M19 10c0 4.9-7 10.6-7 10.6S5 14.9 5 10a7 7 0 0 1 14 0Z"/><circle cx="12" cy="10" r="2.5"/>',
+  add: '<path d="M5 12h14M12 5v14"/>',
+  friend: '<circle cx="9.5" cy="7" r="3.8"/><path d="M2.5 20a7 6.3 0 0 1 14 0m0-10.5h6M19.5 6.5v6"/>',
+  chat: '<path d="M21 11.4c0 4.5-3.9 8.1-9 8.1-1.2 0-2.3-.15-3.3-.5l-5.2 1.5 1.4-4A7.4 7.4 0 0 1 3 11.4c0-4.4 4-8 9-8s9 3.6 9 8Z"/><path d="M8.5 10.5h7M8.5 14h4"/>',
+  back: '<path d="m15 5-7 7 7 7"/>',
+  verified: '<path d="M4 6.5 12 3l8 3.5v5.1c0 4.6-3 7.5-8 9.4-5-1.9-8-4.8-8-9.4Z"/><path d="m8.5 12 2.3 2.3 4.8-5"/>',
+  expand: '<path d="m6 9 6 6 6-6"/>',
+};
+
+function uiIcon(key) {
+  if (!Object.hasOwn(UI_ICONS, key)) return "";
+  return `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">${UI_ICONS[key]}</svg>`;
+}
+
 function navButton(item, bottom = false) {
   const current = item.id === S.route || (S.route === "match" && item.id === "nearby");
   const branchOn = visiblePrimaryNav().some((nav) => nav.id === item.id) && navParentRoute(S.route) === item.id;
@@ -3456,13 +3487,13 @@ function navButton(item, bottom = false) {
     return `<button type="button" class="bottom-item${on ? " on" : ""}" data-route="${item.id}" aria-label="${esc(
       item.name
     )}" ${notice} ${on ? 'aria-current="page"' : ""}>
-      <span>${item.name}</span>${unread}
+      ${uiIcon(item.id)}<span>${item.name}</span>${unread}
     </button>`;
   }
   return `<button type="button" class="nav-item${item.child ? " child" : ""}${current ? " on" : branchOn ? " branch-on" : ""}" data-route="${item.id}" ${notice} ${
     current ? 'aria-current="page"' : ""
   }>
-    <span>${item.name}</span>${unread}
+    ${item.child ? "" : uiIcon(item.id)}<span>${item.name}</span>${unread}
   </button>`;
 }
 
@@ -3486,14 +3517,14 @@ function mineSubnavHtml(activeRoute = S.route) {
   const home = activeRoute === "me";
   const contacts = activeRoute === "social" && history.state?.bbwMineOrigin === "msg";
   const switcher = home
-    ? '<button type="button" class="utility-btn" id="mine-tab-settings" data-action="mine-tab" data-tab="settings">设置</button>'
+    ? `<button type="button" class="utility-btn" id="mine-tab-settings" data-action="mine-tab" data-tab="settings">${uiIcon("settings")}设置</button>`
     : `<details class="action-disclosure mine-switcher">
-        <summary class="utility-btn" aria-label="我的功能菜单">菜单</summary>
+        <summary class="utility-btn" aria-label="我的功能菜单" title="我的功能菜单">${uiIcon("more")}</summary>
         <div class="action-popover">${items.filter((item) => item.id !== activeRoute && item.id !== "me").map((item) =>
           `<button type="button" id="mine-tab-${item.id}" data-action="mine-tab" data-tab="${item.id}">${esc(item.name)}</button>`
         ).join("")}</div></details>`;
   return `<nav class="mine-subnav" aria-label="我的功能" data-section="${activeRoute}" data-contacts="${contacts}">
-    ${home ? "" : `<button type="button" class="utility-btn" data-action="mine-return" aria-label="${contacts ? "返回消息" : "返回我的"}">返回<span>${contacts ? "消息" : "我的"}</span></button>`}
+    ${home ? "" : `<button type="button" class="utility-btn" data-action="mine-return" aria-label="${contacts ? "返回消息" : "返回我的"}">${uiIcon("back")}<span>返回${contacts ? "消息" : "我的"}</span></button>`}
     <h2 id="mine-page-title">${home ? "我的" : esc(active?.name || "我的")}</h2>
     ${switcher}
   </nav>`;
@@ -3502,7 +3533,7 @@ function mineSubnavHtml(activeRoute = S.route) {
 function optionalMineLinks() {
   const extra = [...(S.aiAgentAccessEnabled ? [AI_AGENT_NAV] : []), ...(S.labEnabled ? [LAB_NAV] : [])];
   return extra.map((item) => `<button type="button" data-action="mine-tab" id="mine-tab-${item.id}" data-tab="${item.id}">
-    <strong>${esc(item.name)}</strong><span>${esc(item.desc)}</span></button>`).join("");
+    ${uiIcon(item.id)}<strong>${esc(item.name)}</strong><span>${esc(item.desc)}</span></button>`).join("");
 }
 
 function withMineSubnav(route, html) {
@@ -10163,10 +10194,10 @@ function momentMediaHtml(post) {
 function momentOwnershipMenu(post) {
   const id = esc(post.id || "");
   if (!post.is_self) {
-    return `<details class="moment-menu"><summary class="utility-btn">更多</summary><div class="moment-menu-panel"><button type="button" data-action="moment-report" data-id="${id}">举报动态</button></div></details>`;
+    return `<details class="moment-menu"><summary class="utility-btn" aria-label="更多操作" title="更多操作">${uiIcon("more")}</summary><div class="moment-menu-panel"><button type="button" data-action="moment-report" data-id="${id}">举报动态</button></div></details>`;
   }
   const currentScope = String(post.visibility_scope || "").trim() || "公开";
-  return `<details class="moment-menu"><summary class="utility-btn">管理</summary><div class="moment-menu-panel">
+  return `<details class="moment-menu"><summary class="utility-btn" aria-label="管理动态" title="管理动态">${uiIcon("more")}</summary><div class="moment-menu-panel">
       <strong>谁可以看</strong>
       ${["公开", "仅好友可见", "好友及粉丝可见", "仅自己可见"]
         .map(
@@ -10245,7 +10276,9 @@ function renderMomentCard(item, { showAuthor = true } = {}) {
     ${momentMediaHtml(post)}
     <footer class="moment-actions">
       ${topics.length ? `<div class="moment-topics">${topics.map((topic) =>
-        `<button type="button" class="utility-btn" data-action="moment-topic-search" data-topic="${esc(topic)}">话题 ${esc(topic)}</button>`
+        `<button type="button" class="utility-btn" data-action="moment-topic-search" data-topic="${esc(topic)}">
+          ${uiIcon("topic")}<span class="sr-only">话题</span><span>${esc(topic)}</span>
+        </button>`
       ).join("")}</div>` : ""}
       <div class="moment-reactions">
         <button type="button" class="utility-btn${post.is_liked ? " on" : ""}" data-action="moment-like"
@@ -10404,7 +10437,19 @@ function momentCommentsHtml(data, card, commentForbid = false) {
         postId
       )}" /><input type="hidden" name="author_id" value="${esc(
         authorId
-      )}" /><input type="hidden" name="main_id" value="0" /><input type="hidden" name="main_owner" value="0" /><input type="hidden" name="sub_id" value="0" /><input type="hidden" name="sub_comment" value="0" /><input type="hidden" name="parent_comment_id" value="" /><div class="moment-reply-banner" data-reply-banner hidden><span data-reply-label></span><button type="button" data-action="moment-cancel-reply">取消回复</button></div><div class="moment-comment-compose-row"><input name="text" maxlength="500" aria-label="评论内容" placeholder="写评论" autocomplete="off" required /><button type="submit" class="btn primary small" disabled>发送</button></div></form>`;
+      )}" />
+      <input type="hidden" name="main_id" value="0" /><input type="hidden" name="main_owner" value="0" />
+      <input type="hidden" name="sub_id" value="0" /><input type="hidden" name="sub_comment" value="0" />
+      <input type="hidden" name="parent_comment_id" value="" />
+      <div class="moment-reply-banner" data-reply-banner hidden>
+        <span data-reply-label></span><button type="button" data-action="moment-cancel-reply">取消回复</button>
+      </div>
+      <div class="moment-comment-compose-row">
+        <textarea name="text" rows="2" maxlength="500" aria-label="评论内容" placeholder="写评论"
+          enterkeyhint="send" title="回车发送，Shift + 回车换行" autocomplete="off" required></textarea>
+        <button type="submit" class="btn primary small" disabled>发送</button>
+      </div>
+    </form>`;
   return `${composer}<div data-comment-thread>${list}</div>`;
 }
 
@@ -14874,7 +14919,7 @@ function conversationListControlsHtml() {
   const summary = conversationSummary(total, selected);
   const actions = S.conversationBatchMode
     ? '<button type="button" class="btn soft small" data-action="finish-conversation-batch">完成</button>'
-    : `<button type="button" class="utility-btn" data-action="open-contacts" aria-describedby="application-notice visitor-notice">通讯录</button>
+    : `<button type="button" class="utility-btn" data-action="open-contacts" aria-describedby="application-notice visitor-notice">${uiIcon("contacts")}通讯录</button>
        <details class="action-disclosure conversation-manage">
         <summary class="utility-btn">管理</summary>
         <div class="action-popover">
@@ -14904,7 +14949,7 @@ function conversationListControlsHtml() {
   const searchTrigger = S.conversationBatchMode
     ? ""
     : `<div class="conversation-search-row">
-        <button type="button" class="message-search-trigger" data-action="open-global-message-search" aria-label="搜索聊天记录">搜索<span>聊天记录</span></button>
+        <button type="button" class="message-search-trigger" data-action="open-global-message-search" aria-label="搜索聊天记录">${uiIcon("search")}搜索<span>聊天记录</span></button>
         <button type="button" class="btn quiet small unread-filter" data-action="toggle-unread-only" aria-pressed="${S.unreadOnly}">${S.unreadOnly ? "取消未读筛选" : "只看未读"}</button>
       </div>`;
   const range = S.previewAllConversations && !S.conversationBatchMode
@@ -16696,7 +16741,7 @@ function chatComposerHtml() {
     S.activePeer
   )}" />${chatAgentAssistHtml()}${chatComposerQuoteHtml()}<div class="chat-compose-main">
       ${richMessageActionsAvailable
-        ? `<button type="button" class="chat-tool-button chat-more-toggle${S.imComposerPanel ? " on" : ""}" data-action="toggle-chat-panel" data-panel="more" aria-expanded="${Boolean(S.imComposerPanel)}">更多</button>`
+        ? `<button type="button" class="chat-tool-button chat-more-toggle${S.imComposerPanel ? " on" : ""}" data-action="toggle-chat-panel" data-panel="more" aria-expanded="${Boolean(S.imComposerPanel)}" aria-label="更多" title="更多聊天工具">${uiIcon("add")}</button>`
         : ""}
       <div class="chat-compose-field">
         <label class="sr-only" for="im-text">消息</label>
@@ -16730,13 +16775,17 @@ function chatPaneHtml() {
   const conversation = activeConversation() || {};
   const canSendPrivateMessage = canStartPrivateChat(S.activePeer);
   const displayName = esc(S.activePeerName || `用户 ${S.activePeer}`);
-  return `<div class="chat-head"><button type="button" class="utility-btn" data-action="return-to-results" ${S.messageSearchReturn ? "" : "hidden"}>返回结果</button><button type="button" class="utility-btn mobile-only" data-action="close-conversation">返回</button>${expandListButton}<div class="chat-head-copy"><h2 title="${displayName}">${displayName}</h2>${presenceBadgeHtml(
+  return `<div class="chat-head"><button type="button" class="utility-btn" data-action="return-to-results" ${S.messageSearchReturn ? "" : "hidden"}>返回结果</button>
+    <button type="button" class="utility-btn mobile-only chat-back" data-action="close-conversation" aria-label="返回" title="返回消息列表">${uiIcon("back")}</button>${expandListButton}
+    <div class="chat-head-copy">
+      ${conversationAvatarHtml(conversationAvatar(conversation), S.activePeer, conversationAvatarFallback(conversation))}
+      <h2 title="${displayName}">${displayName}</h2>${presenceBadgeHtml(
     S.activePeer,
     { ...(conversation.user || {}), ...conversation }
   )}</div><div class="chat-head-actions">
-      <button type="button" class="utility-btn" data-action="open-conversation-message-search" aria-label="查找聊天记录"><span>查找<span class="chat-action-detail">聊天记录</span></span></button>
+      <button type="button" class="utility-btn" data-action="open-conversation-message-search" aria-label="查找聊天记录" title="查找聊天记录">${uiIcon("search")}<span class="chat-action-detail">查找聊天记录</span></button>
       <details class="action-disclosure chat-details">
-        <summary class="utility-btn">详情</summary>
+        <summary class="utility-btn" title="聊天详情" aria-label="聊天详情">${uiIcon("more")}</summary>
         <div class="action-popover">
           <button type="button" class="chat-profile" data-action="open-profile" data-uid="${esc(S.activePeer)}" aria-describedby="chat-profile-visit-hint">查看资料<small aria-hidden="true" id="chat-profile-visit-hint">可能留下访客记录</small></button>
           <button type="button" data-action="export-chat-record" aria-label="导出聊天记录">导出聊天记录</button>
@@ -21515,7 +21564,7 @@ function discoveryFilterFormHtml(activeTab, filters, { count, location, loading 
       ${location ? `<span class="discovery-location-pill">${esc(location)}</span>` : ""}
       ${loading ? `<span class="discovery-stat-pill is-loading">${esc(loading)}</span>`
         : count != null ? `<span class="discovery-stat-pill" role="status" data-discovery-count>${esc(count)} 人</span>` : ""}
-      <span class="visit-hint">点昵称看资料，<wbr>可能留下访客记录</span>
+      <span class="visit-hint">查看资料<wbr>可能留下访客记录</span>
     </div>
     <details class="discovery-filters">
       <summary class="utility-btn"><span class="collapse-filter">收起</span>筛选</summary>
@@ -22281,7 +22330,7 @@ function nextMomentsCursor(tab, currentCursor, posts, data = null) {
 }
 
 function profileVisitHintHtml() {
-  return `<div class="profile-visit-notice"><span class="visit-hint">查看他人资料<wbr>可能留下访客记录</span>
+  return `<div class="profile-visit-notice"><span class="visit-hint">${uiIcon("info")}<span>查看他人资料<wbr>可能留下访客记录</span></span>
     <button type="button" class="btn quiet" data-action="dismiss-visit-hint">知道了</button></div>`;
 }
 
@@ -22332,10 +22381,10 @@ async function pageMoments(signal, { force = false } = {}) {
     <section class="moments-toolbar">
       <h2 id="community-title">${tab === "我的" ? "我的动态" : "社区"}</h2>
       <div class="community-tools">
-        <button type="button" class="btn quiet" data-action="moment-search-toggle" aria-controls="community-search" aria-expanded="${Boolean(S.momentsSearch)}" ${tab === "我的" ? "hidden" : ""}>搜索</button>
+        <button type="button" class="btn quiet" data-action="moment-search-toggle" aria-label="搜索动态" title="搜索动态" aria-controls="community-search" aria-expanded="${Boolean(S.momentsSearch)}" ${tab === "我的" ? "hidden" : ""}>${uiIcon("search")}</button>
         <button type="button" class="btn quiet" data-action="community-personal">${personalMomentsAction(tab)}</button>
       </div>
-      <details class="moment-compose"><summary class="btn primary"><span data-compose-title>发布动态</span><span class="compose-collapse">收起编辑</span></summary><form data-form="moment-publish" autocomplete="off">
+      <details class="moment-compose"><summary class="btn primary">${uiIcon("write")}<span data-compose-title>发布动态</span><span class="compose-collapse">收起编辑</span></summary><form data-form="moment-publish" autocomplete="off">
         <textarea class="ui-scrollbar" name="text" rows="4" maxlength="2000" aria-label="动态内容" placeholder="分享此刻的想法" required></textarea>
         <div class="moment-compose-hint"><span>刷新将清空草稿</span><output data-moment-compose-count>0 / 2000</output></div>
         <div class="moment-compose-options">
@@ -22368,7 +22417,8 @@ function showCommunitySearch(open) {
   const toggle = root().querySelector('[data-action="moment-search-toggle"]');
   if (toggle) {
     toggle.setAttribute("aria-expanded", String(open));
-    toggle.textContent = open ? "收起" : "搜索";
+    toggle.title = open ? "收起搜索" : "搜索动态";
+    toggle.setAttribute("aria-label", toggle.title);
     toggle.hidden = S.momentsTab === "我的" || Boolean(open && S.momentsSearch);
   }
   const back = form.querySelector('[data-action="moment-clear-search"]');
@@ -22416,8 +22466,13 @@ function visitCommunity({ personal = false, search = "", topicButton = null } = 
   if (profile) {
     previous.offset = profile.scrollTop;
     suspendMomentVideos(dialog, { cancelCompat: true });
-    previous.nodes = [...profile.childNodes];
-    profile.replaceChildren();
+    // Keep the original header and actions with the feed. A profile opened
+    // from the topic may belong to someone else.
+    previous.profileSlots = [profile, $("profile-tools"), $("profile-actions")].map((slot) => {
+      const nodes = [...slot.childNodes];
+      slot.replaceChildren();
+      return { slot, nodes };
+    });
     dialog.close?.();
     dialog.classList.remove("is-open");
   }
@@ -22438,13 +22493,14 @@ function visitCommunity({ personal = false, search = "", topicButton = null } = 
       S.momentsSearch = previous.search;
     }
     if (profile) {
-      profile.replaceChildren(...previous.nodes);
+      for (const { slot, nodes } of previous.profileSlots) slot.replaceChildren(...nodes);
       if (dialog.showModal) dialog.showModal();
       else dialog.classList.add("is-open");
       syncPrivateMessageControls({ refreshChat: false });
       observeMomentCards(profile);
       topicButton.focus({ preventScroll: true });
       profile.scrollTop = previous.offset;
+      dialog.classList.toggle("profile-scrolled", profile.scrollTop > 32);
     }
   }, previous.route === "moments" ? location.hash : routeHash("moments"), previous);
   if (previous.route === "moments") return switchMomentsTab(tab, { search, force: Boolean(search) });
@@ -23276,16 +23332,41 @@ async function pageMe(signal) {
       <button type="button" data-action="social-open-tab" data-tab="fans"><strong data-me-stat="fans">${esc(meStatText("fans"))}</strong><span>粉丝</span></button>
       <button type="button" data-action="social-open-tab" data-tab="visitors" data-visitor-tab="seen_me" aria-describedby="visitor-notice"><strong data-me-stat="visitors">${esc(meStatText("visitors"))}</strong><span>谁看过我</span></button>
     </div><div id="me-stats-retry" role="status" hidden><span>部分数据未更新</span><button type="button" class="utility-btn" data-action="retry-me-stats">重新获取</button></div></section>
-    <section class="section" id="profile-editor" hidden><div class="form-grid">
-      <form class="surface-card profile-details-editor" data-form="profile-details"><div class="section-head"><div><h2>基本资料</h2></div></div><div class="field"><label for="profile-nickname">昵称</label><input id="profile-nickname" name="nickname" value="${esc(
-        user.nickname || user.name || ""
-      )}" minlength="2" maxlength="32" autocomplete="nickname" required /></div><div class="field"><label for="profile-signature">个性签名</label><textarea id="profile-signature" name="signature" rows="3" maxlength="280" placeholder="可选">${esc(
-        user.signature || ""
-      )}</textarea></div><div class="field"><label for="profile-city">城市</label><input id="profile-city" name="city" value="${esc(
-        user.city || ""
-      )}" maxlength="64" autocomplete="address-level2" placeholder="可选" /></div><div class="field"><label for="profile-gender">性别</label><select id="profile-gender" name="gender">${profileGenderOptions(
-        user.gender || user.sex
-      )}</select></div><div class="profile-edit-actions"><button type="button" class="btn secondary" data-action="cancel-profile-editor">取消</button><button type="submit" class="btn primary">保存修改</button></div><p class="profile-save-feedback" role="alert"></p></form>
+    <section class="section" id="profile-editor" hidden>
+      <form class="profile-details-editor" data-form="profile-details">
+        <h2>基本资料</h2>
+        <div class="field">
+          <div class="profile-field-heading">
+            <label for="profile-nickname">昵称</label>
+            <span id="profile-nickname-help">2 至 32 个字符</span>
+          </div>
+          <input id="profile-nickname" name="nickname" value="${esc(user.nickname || user.name || "")}"
+            minlength="2" maxlength="32" autocomplete="nickname" aria-describedby="profile-nickname-help" required />
+        </div>
+        <div class="field">
+          <div class="profile-field-heading">
+            <label for="profile-signature">个性签名</label>
+            <span id="profile-signature-count"></span>
+          </div>
+          <textarea id="profile-signature" name="signature" rows="3" maxlength="280" placeholder="介绍一下自己（可选）"
+            aria-describedby="profile-signature-count">${esc(user.signature || "")}</textarea>
+        </div>
+        <div class="profile-edit-row">
+          <div class="field">
+            <label for="profile-city">城市</label>
+            <input id="profile-city" name="city" value="${esc(user.city || "")}" maxlength="64" autocomplete="address-level2" placeholder="可选" />
+          </div>
+          <div class="field">
+            <label for="profile-gender">性别</label>
+            <select id="profile-gender" name="gender">${profileGenderOptions(user.gender || user.sex)}</select>
+          </div>
+        </div>
+        <p id="profile-save-feedback" class="profile-save-feedback" role="alert"></p>
+        <div class="profile-edit-actions">
+          <button type="button" class="btn secondary" data-action="cancel-profile-editor">取消</button>
+          <button type="submit" class="btn primary">保存修改</button>
+        </div>
+      </form>
       <details class="surface-card service-disclosure"><summary>账户信息</summary>${keyValueView({
         uid: user.uid || user.id,
         is_realname: user.is_realname,
@@ -23294,16 +23375,16 @@ async function pageMe(signal) {
         svip: user.svip,
         user_role: user.user_role,
       })}</details>
-    </div></section>
+    </section>
     <nav class="profile-shortcuts" aria-label="常用服务">
-      <button type="button" data-action="open-own-moments"><strong>我的动态</strong><span>查看与管理</span></button>
-      <button type="button" data-action="mine-tab" id="mine-tab-social" data-tab="social"><strong>关系中心</strong><span>通讯录、申请与黑名单</span></button>
-      <button type="button" data-action="mine-tab" id="mine-tab-wallet" data-tab="wallet"><strong>我的钱包</strong><span>${user.money == null || user.money === "" ? "余额与权益" : `乐园币 ${esc(user.money)}`}</span></button>
-      <button type="button" data-action="mine-tab" id="mine-tab-tasks" data-tab="tasks"><strong>任务奖励</strong><span>进度与领取</span></button>
+      <button type="button" data-action="open-own-moments">${uiIcon("moments")}<strong>我的动态</strong><span>查看与管理</span></button>
+      <button type="button" data-action="mine-tab" id="mine-tab-social" data-tab="social">${uiIcon("contacts")}<strong>关系中心</strong><span>通讯录、申请与黑名单</span></button>
+      <button type="button" data-action="mine-tab" id="mine-tab-wallet" data-tab="wallet">${uiIcon("wallet")}<strong>我的钱包</strong><span>${user.money == null || user.money === "" ? "余额与权益" : `乐园币 ${esc(user.money)}`}</span></button>
+      <button type="button" data-action="mine-tab" id="mine-tab-tasks" data-tab="tasks">${uiIcon("tasks")}<strong>任务奖励</strong><span>进度与领取</span></button>
       <div data-mine-extra>${optionalMineLinks()}</div>
     </nav>
     <details class="section surface-card profile-service-card service-disclosure">
-      <summary>资料与礼仪</summary>
+      <summary>${uiIcon("verified")}资料与礼仪</summary>
       <div class="button-row profile-query-actions"><button type="button" class="btn secondary" data-action="face-status" aria-controls="me-result" aria-pressed="false">查看实名状态</button><button type="button" class="btn secondary" data-action="etiquette" aria-controls="me-result" aria-pressed="false">查看礼仪分</button><button type="button" class="btn secondary" data-action="referral-get" aria-controls="me-result" aria-pressed="false">查看推荐码</button></div><div id="me-result" class="result-panel profile-query-result-panel" aria-live="polite"></div><form class="inline-form profile-referral-form" data-form="referral-set"><div class="field"><label for="referral-value">设置推荐码</label><input id="referral-value" name="referral" placeholder="输入推荐码" required /><small class="field-help">推荐码与登录邀请码不同</small></div><button type="submit" class="btn secondary">保存</button></form></details>`;
 }
 
@@ -23330,8 +23411,18 @@ function profileHasChanges(form) {
 }
 
 function syncProfileEditor(form) {
+  const signature = form.elements.namedItem("signature");
+  const count = form.querySelector("#profile-signature-count");
+  count.textContent = `${signature.value.length} / ${signature.maxLength}`;
   const save = form.querySelector('button[type="submit"]');
   if (save && form.dataset.pending !== "true") save.disabled = !profileHasChanges(form);
+}
+
+function clearProfileSaveError(form) {
+  const field = form.querySelector('[aria-invalid="true"]');
+  field?.removeAttribute("aria-invalid");
+  field?.removeAttribute("aria-errormessage");
+  form.querySelector(".profile-save-feedback").textContent = "";
 }
 
 function agentConnectionStatusText(connection) {
@@ -24179,10 +24270,8 @@ function setPanel(id, html) {
 function profileMomentsHtml(data, uid, displayName) {
   const posts = uniqueMomentPosts(itemsOf(data));
   const nextPage = nextMomentsCursor("我的", "1", itemsOf(data), data);
-  return `<div class="profile-dialog-section-head"><div><h3>动态</h3><p>${esc(
-    displayName || `用户 ${uid}`
-  )}的公开动态</p></div></div>
-    <div id="profile-moment-feed" class="moment-feed profile-moment-feed" aria-live="polite">${envelopeHtml(
+  return `<div id="profile-moment-feed" class="moment-feed profile-moment-feed" role="region"
+    aria-label="${esc(displayName || `用户 ${uid}`)}的公开动态" aria-live="polite">${envelopeHtml(
       { ...data, items: posts },
       profileMomentCard,
       "还没有可见动态",
@@ -24208,19 +24297,23 @@ async function toggleProfileMoments(button) {
   const section = $("profile-moments");
   const uid = String(button.dataset.uid || "").trim();
   if (!section || !uid) return;
+  const setToggle = (label, expanded) => {
+    button.querySelector(".profile-toggle-label span").textContent = label;
+    button.setAttribute("aria-label", `${label}个人动态`);
+    button.setAttribute("aria-expanded", String(expanded));
+  };
   if (section.dataset.loaded === "1" && !section.hidden) {
+    suspendMomentVideos(section, { cancelCompat: true });
     section.querySelectorAll("[data-post-card][data-post-id]").forEach(resetMomentCardViewTracking);
     section.hidden = true;
-    button.textContent = "查看动态";
-    button.setAttribute("aria-expanded", "false");
+    setToggle("查看", false);
     return;
   }
   section.hidden = false;
-  button.textContent = "收起动态";
-  button.setAttribute("aria-expanded", "true");
+  setToggle("收起", true);
   if (section.dataset.loaded === "1") {
     observeMomentCards(section);
-    section.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    button.scrollIntoView({ block: "start" });
     return;
   }
   section.innerHTML = loadingState("正在读取动态…");
@@ -24235,12 +24328,12 @@ async function toggleProfileMoments(button) {
     section.innerHTML = profileMomentsHtml(requireProfileMomentsEnvelope(data, uid), uid, button.dataset.name || "");
     section.dataset.loaded = "1";
     observeMomentCards(section);
-    section.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    button.scrollIntoView({ block: "start" });
   } catch (error) {
     if (error.name === "AbortError") return;
     if (!button.isConnected || section.dataset.uid !== uid) return;
     section.innerHTML = errorState(error?.message || "动态读取失败");
-    button.textContent = "重新加载动态";
+    setToggle("重试", true);
     throw error;
   }
 }
@@ -24288,7 +24381,7 @@ function closeProfileDialog() {
 // Relationship state belongs to the profile, not the row of available actions.
 // Resolve relative to the original button so a late reply cannot change another profile.
 function showProfileRelationship(button, kind, text) {
-  const profile = button.closest?.("#profile-dialog-body");
+  const profile = button.closest?.("#profile-dialog");
   const label = profile?.querySelector(`[data-profile-relationship="${kind}"]`);
   if (!label) return false;
   label.textContent = text;
@@ -24309,6 +24402,40 @@ function profileMomentExcerpt(button) {
   return socialExcerpt(post.querySelector(".moment-content")?.textContent || post.querySelector(".moment-title")?.textContent);
 }
 
+function profileToolsHtml(uid, name, isSelf) {
+  return `<strong class="profile-scroll-name" aria-hidden="true">${esc(name)}</strong>
+    <details class="action-disclosure profile-options">
+      <summary class="utility-btn" aria-label="更多操作" title="更多操作">${uiIcon("more")}</summary>
+      <div class="action-popover">
+        <p>用户编号 <bdi>${esc(uid)}</bdi></p>
+        ${navigator.clipboard?.writeText ? `<button type="button" data-action="profile-copy-id" data-uid="${esc(uid)}">复制编号</button>` : ""}
+        ${isSelf ? "" : `<button type="button" class="profile-report" data-action="profile-report" data-uid="${esc(uid)}">举报用户</button>`}
+      </div>
+    </details>`;
+}
+
+function profileFactsHtml(user) {
+  const field = (value) => {
+    const text = String(value ?? "").trim();
+    return /^(?:-|—|null|undefined|unspecified)$/i.test(text) ? "" : text;
+  };
+  const sex = field(user.sex) || field(user.gender);
+  const gender = { male: "男", female: "女", other: "其他" }[normalizedProfileGender(sex)] || sex;
+  const age = field(user.age);
+  const property = field(user.property);
+  const traits = [
+    gender,
+    age && age !== "0" && (/^\d+$/.test(age) ? `${age} 岁` : age),
+    property && `属性 ${property}`,
+  ].filter(Boolean);
+  const place = [field(user.city) || field(user.region), field(user.distance)].filter(Boolean);
+  if (!traits.length && !place.length) return "";
+  return `<p class="profile-facts">
+    ${traits.length ? `<span>${esc(traits.join(" · "))}</span>` : ""}
+    ${place.length ? `<span>${uiIcon("location")}${esc(place.join(" · "))}</span>` : ""}
+  </p>`;
+}
+
 async function openProfile(uid, { chatOrigin = "", momentExcerpt = "" } = {}) {
   const target = String(uid || "").trim();
   if (!target) throw new Error("缺少用户 UID");
@@ -24317,12 +24444,19 @@ async function openProfile(uid, { chatOrigin = "", momentExcerpt = "" } = {}) {
   if (!dialog || !body) return;
   if (!body.dataset.momentScrollBound) {
     body.dataset.momentScrollBound = "1";
-    body.addEventListener("scroll", scheduleMomentViewScan, { passive: true });
+    body.addEventListener("scroll", () => {
+      dialog.classList.toggle("profile-scrolled", body.scrollTop > 32);
+      scheduleMomentViewScan();
+    }, { passive: true });
   }
   if (S.profileController) S.profileController.abort();
   const controller = new AbortController();
   const seq = ++S.profileSeq;
   S.profileController = controller;
+  $("profile-tools").replaceChildren();
+  $("profile-actions").replaceChildren();
+  body.scrollTop = 0;
+  dialog.classList.remove("profile-scrolled");
   body.innerHTML = loadingState("正在读取用户资料…");
   pushScreenLayer("profile", closeProfileDialog);
   if (typeof dialog.showModal === "function") {
@@ -24390,51 +24524,42 @@ async function openProfile(uid, { chatOrigin = "", momentExcerpt = "" } = {}) {
           user.avatar_fallback || user.avatarFallback || ""
         )}"${
           normalizedChatOrigin ? ` data-chat-origin="${esc(normalizedChatOrigin)}"` : ""
-        } aria-disabled="${String(!chatAllowed)}"${chatAllowed ? "" : " hidden"}>聊天</button>`
+        } aria-disabled="${String(!chatAllowed)}"${chatAllowed ? "" : " hidden"}>${uiIcon("chat")}聊天</button>`
       : "";
   const friendAction = isSelf || friendship
     ? ""
-    : `<button type="button" class="btn primary" data-action="add-friend" data-uid="${esc(profileUid)}" data-name="${esc(name)}" aria-haspopup="dialog">申请好友</button>`;
+    : `<button type="button" class="btn primary" data-action="add-friend" data-uid="${esc(profileUid)}" data-name="${esc(name)}" aria-haspopup="dialog">${uiIcon("friend")}申请好友</button>`;
   const followAction = isSelf || following
     ? ""
-    : `<button type="button" class="btn soft" data-action="follow-user" data-uid="${esc(profileUid)}">关注</button>`;
-  const details = [
-    user.age && `${user.age} 岁`,
-    user.sex || user.gender,
-    user.property,
-    user.city || user.region,
-    user.distance,
-  ].filter(Boolean);
+    : `<button type="button" class="btn soft" data-action="follow-user" data-uid="${esc(profileUid)}">${uiIcon("add")}关注</button>`;
+  const intro = String(user.signature || "").trim();
+  const facts = profileFactsHtml(user);
   seedEntityPresence([user]);
-  body.innerHTML = `<section class="profile-dialog-hero">${avatarHtml(
-    user.avatar || user.portrait,
-    user.avatar_fallback || user.avatarFallback
-  )}<div class="profile-identity"><div class="profile-hero-title"><h2>${esc(
-    name
-  )}</h2>${presenceBadgeHtml(profileUid, user)}${relationship}</div>${details.length ? `<p>${esc(details.join(" · "))}</p>` : ""}</div></section>
-    ${user.signature ? `<p class="profile-intro">${esc(user.signature)}</p>` : ""}
-    <section class="profile-activity">
-      ${momentExcerpt ? `<span>你刚才看到的动态</span><p class="profile-source-moment">${esc(momentExcerpt)}</p>` : ""}
-      <button type="button" class="btn quiet profile-moments-button" data-action="profile-moments-toggle" data-uid="${esc(
-        profileUid
-      )}" data-name="${esc(name)}" aria-controls="profile-moments" aria-expanded="false">查看动态</button>
+  $("profile-tools").innerHTML = profileToolsHtml(profileUid, name, isSelf);
+  body.innerHTML = `<section class="profile-dialog-hero">
+      <div class="profile-identity">
+        <div class="profile-portrait">
+          ${avatarHtml(user.avatar || user.portrait, user.avatar_fallback || user.avatarFallback, { eager: true })}
+          <button type="button" data-action="profile-photo" aria-label="查看头像大图" title="查看头像大图" aria-haspopup="dialog">${uiIcon("photo")}</button>
+        </div>
+        <div class="profile-relations">${relationship}${followAction}</div>
+        <div class="profile-hero-title"><h2>${esc(name)}</h2>${presenceBadgeHtml(profileUid, user)}</div>
+      </div>
+      ${facts || (!intro && user.nickname ? `<p class="profile-facts">用户编号 ${esc(profileUid)}</p>` : "")}
+      ${intro ? `<p class="profile-intro">${esc(intro)}</p>` : ""}
     </section>
-    <section class="profile-dialog-section profile-moments-section" id="profile-moments" data-uid="${esc(profileUid)}" hidden></section>
-    <div class="profile-secondary">
-      <details class="profile-extra"><summary class="utility-btn">基本资料</summary>${keyValueView({
-        uid: profileUid,
-        age: user.age || "—",
-        gender: user.sex || user.gender || "—",
-        property: user.property || "—",
-        city: user.city || user.region || "—",
-      })}</details>
-      ${isSelf ? "" : `<button type="button" class="utility-btn profile-report" data-action="profile-report" data-uid="${esc(profileUid)}">举报用户</button>`}
-    </div>
-    <section class="profile-dialog-actions">${
-      isSelf
-        ? `<button type="button" class="btn primary" data-route="me">返回我的页面</button>`
-        : `${chatAction}${friendAction}${followAction}`
-    }</section>`;
+    <section class="profile-activity">
+      <button type="button" class="profile-moments-button" data-action="profile-moments-toggle" data-uid="${esc(
+        profileUid
+      )}" data-name="${esc(name)}" aria-controls="profile-moments" aria-expanded="false" aria-label="查看个人动态">
+        个人动态<span class="profile-toggle-label"><span>查看</span>${uiIcon("expand")}</span>
+      </button>
+      ${momentExcerpt ? `<blockquote class="profile-source-moment" aria-label="你刚才看到的动态">${esc(momentExcerpt)}</blockquote>` : ""}
+      <div class="profile-moments-section" id="profile-moments" data-uid="${esc(profileUid)}" hidden></div>
+    </section>`;
+  $("profile-actions").innerHTML = isSelf
+    ? `<button type="button" class="btn primary" data-route="me">返回我的页面</button>`
+    : friendAction + chatAction;
   if (!isSelf) {
     // A failed or obsolete profile request is not a visit. This optional
     // accounting write must not block rendering or race the profile GET.
@@ -26654,6 +26779,28 @@ function momentCardForButton(button) {
   return button.closest("[data-post-card]");
 }
 
+// Prefer the side where all actions fit. A sticky tab bar, bottom navigation
+// or a profile's fixed contact row can cover part of the visual viewport.
+function positionMomentMenu(menu) {
+  const panel = menu.querySelector(".moment-menu-panel");
+  if (!menu.open || !menu.isConnected || !panel) return;
+  const viewport = window.visualViewport;
+  const bounds = menu.closest("#profile-dialog-body")?.getBoundingClientRect();
+  const anchor = menu.querySelector("summary").getBoundingClientRect();
+  const header = document.querySelector(bounds ? ".profile-dialog-bar" : ".moment-tabs");
+  const nav = bounds ? null : $("bottom-nav")?.getBoundingClientRect();
+  const top = Math.max(viewport?.offsetTop || 0, header?.getBoundingClientRect().bottom || 0);
+  const bottom = Math.min(
+    viewport ? viewport.offsetTop + viewport.height : window.innerHeight,
+    bounds?.bottom ?? (nav?.height ? nav.top : window.innerHeight)
+  );
+  const above = anchor.top - top;
+  const below = bottom - anchor.bottom;
+  const upward = below < panel.scrollHeight + 12 && above > below;
+  panel.classList.toggle("opens-up", upward);
+  panel.style.setProperty("--menu-room", `${Math.max(52, (upward ? above : below) - 12)}px`);
+}
+
 function closeOpenMomentPopovers({ except = null, includeCompose = true } = {}) {
   let closed = false;
   document.querySelectorAll("details.moment-menu[open]").forEach((menu) => {
@@ -26848,7 +26995,7 @@ function clearMomentReplyTarget(form) {
   if (banner) banner.hidden = true;
   const label = form.querySelector("[data-reply-label]");
   if (label) label.textContent = "";
-  const input = form.querySelector('input[name="text"]');
+  const input = form.elements.namedItem("text");
   if (input) input.placeholder = "写评论";
   form.closest("[data-comment-panel]")?.querySelectorAll(".moment-comment.is-reply-target").forEach((row) => {
     row.classList.remove("is-reply-target");
@@ -26883,7 +27030,7 @@ function activateMomentReplyTarget(button) {
   const label = form.querySelector("[data-reply-label]");
   if (label) label.textContent = `正在回复 ${authorName}`;
   if (banner) banner.hidden = false;
-  const input = form.querySelector('input[name="text"]');
+  const input = form.elements.namedItem("text");
   if (input) {
     input.placeholder = `回复 ${authorName}…`;
     input.focus({ preventScroll: true });
@@ -26898,7 +27045,7 @@ async function requestFriendMessage(button) {
   if (!dialog || !input || !submit) throw new Error("好友申请窗口暂不可用");
   if (dialog.open) return null;
   const name = button.dataset.name || `用户 ${button.dataset.uid}`;
-  const profile = button.closest("#profile-dialog-body");
+  const profile = button.closest("#profile-dialog");
   const source = profile?.querySelector(".profile-source-moment")?.textContent;
   const intro = profile?.querySelector(".profile-intro")?.textContent ||
     button.closest(".discovery-user-card")?.querySelector(".card-description")?.textContent;
@@ -27102,6 +27249,21 @@ async function handleAction(action, button, activation = null) {
     await startMomentVideoPlayback(video);
     return;
   }
+  if (action === "profile-photo") {
+    const image = button.closest(".profile-portrait")?.querySelector("img[data-avatar-image]");
+    if (image?.naturalWidth) openMediaGalleryViewer([image.currentSrc || image.src], 0, "用户头像");
+    return;
+  }
+  if (action === "profile-copy-id") {
+    button.closest("details")?.querySelector("summary")?.focus({ preventScroll: true });
+    try {
+      await navigator.clipboard.writeText(button.dataset.uid);
+      toast("已复制用户编号");
+    } catch {
+      toast("复制失败，请在更多操作中长按编号复制", "error");
+    }
+    return;
+  }
   if (action === "profile-moments-toggle") return toggleProfileMoments(button);
   if (action === "profile-moment-load-more") return loadMoreProfileMoments(button);
   if (action === "moment-toggle-comments") {
@@ -27296,7 +27458,7 @@ async function handleAction(action, button, activation = null) {
     if (menu) menu.open = false;
     const selector = `form[data-form="content-report"][data-target-type="${type}"]`;
     if (!target.querySelector(selector)) {
-      const anchor = post ? target.querySelector("[data-comment-panel]") : button.closest(".profile-secondary");
+      const anchor = post ? target.querySelector("[data-comment-panel]") : target.querySelector(".profile-activity");
       anchor.insertAdjacentHTML("beforebegin", `<form class="content-report" data-form="content-report"
           data-target-type="${type}" data-target-id="${esc(id)}">
         <label>举报${post ? "动态" : "用户"} · 编号 ${esc(id)}
@@ -27315,7 +27477,7 @@ async function handleAction(action, button, activation = null) {
   if (action === "cancel-report") {
     const form = button.form;
     const target = form.closest("[data-post-card]")?.querySelector(".moment-menu summary") ||
-      $("profile-dialog-body")?.querySelector('[data-action="profile-report"]');
+      $("profile-tools")?.querySelector("summary");
     form.remove();
     target?.focus({ preventScroll: true });
     return;
@@ -28049,9 +28211,7 @@ async function handleAction(action, button, activation = null) {
     const form = editor?.querySelector("form");
     if (form && profileHasChanges(form) && !confirmInlineAction(button, "放弃修改")) return;
     form?.reset();
-    const feedback = form?.querySelector(".profile-save-feedback");
-    if (feedback) feedback.textContent = "";
-    form?.querySelectorAll("[aria-invalid]").forEach((input) => input.removeAttribute("aria-invalid"));
+    if (form) clearProfileSaveError(form);
     if (editor) editor.hidden = true;
     const trigger = root().querySelector(".profile-edit-button");
     trigger?.setAttribute("aria-expanded", "false");
@@ -28064,7 +28224,7 @@ async function handleAction(action, button, activation = null) {
       editor.hidden = false;
       syncProfileEditor(editor.querySelector("form"));
       button.setAttribute("aria-expanded", "true");
-      editor.scrollIntoView({ behavior: "smooth", block: "start" });
+      editor.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
       $("profile-nickname")?.focus({ preventScroll: true });
     }
     return;
@@ -28703,8 +28863,7 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     }
     let saved = 0;
     const generation = S.sessionGeneration;
-    const feedback = form.querySelector(".profile-save-feedback");
-    if (feedback) feedback.textContent = "";
+    clearProfileSaveError(form);
     try {
       for (const item of requested) {
         if (!isCurrentAuthenticatedSession(generation)) return;
@@ -28739,7 +28898,10 @@ async function handleProductForm(form, submitter, submittedValues = null) {
       const detail = localizedSystemText(error?.message, "请检查后重试");
       const prefix = saved ? `已保存 ${saved} 项资料；` : "";
       const message = `${prefix}${failed.type.replace("设置", "")}未保存。${detail}`;
-      if (feedback) feedback.textContent = message;
+      const feedback = form.querySelector(".profile-save-feedback");
+      field?.after(feedback);
+      field?.setAttribute("aria-errormessage", feedback.id);
+      feedback.textContent = message;
       if (saved) {
         clearViewCacheKey("me");
         const heading = form.closest("#mine-tab-panel")?.querySelector("[data-profile-heading]");
@@ -29701,6 +29863,7 @@ document.addEventListener("click", (event) => {
       "relationship-report",
       "relationship-close",
       "moment-toggle-content",
+      "profile-photo",
       "clear-moment-draft",
       "moment-toggle-comments",
       "moment-like",
@@ -29725,7 +29888,7 @@ document.addEventListener("input", (event) => {
     return;
   }
   if (event.target.form?.dataset?.form !== "profile-details") return;
-  event.target.removeAttribute("aria-invalid");
+  if (event.target.hasAttribute("aria-invalid")) clearProfileSaveError(event.target.form);
   syncProfileEditor(event.target.form);
   disarmInlineAction(event.target.form.querySelector('[data-action="cancel-profile-editor"]'));
 });
@@ -29755,33 +29918,16 @@ document.addEventListener("submit", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (
-    event.key !== "Enter" ||
-    !(event.ctrlKey || event.metaKey) ||
-    event.shiftKey ||
-    event.altKey ||
-    event.repeat ||
-    event.isComposing
-  ) {
-    return;
-  }
-  const publishInput =
-    event.target.closest && event.target.closest('form[data-form="moment-publish"] textarea[name="text"]');
-  if (publishInput) {
-    const publishForm = publishInput.closest('form[data-form="moment-publish"]');
-    const publishSubmit = publishForm?.querySelector('button[type="submit"]');
-    if (publishForm && publishSubmit && !publishSubmit.disabled) {
-      event.preventDefault();
-      publishForm.requestSubmit(publishSubmit);
-    }
-    return;
-  }
-  const commentInput = event.target.closest && event.target.closest('form[data-form="moment-comment"] input[name="text"]');
-  const commentForm = commentInput?.closest('form[data-form="moment-comment"]');
-  const commentSubmit = commentForm?.querySelector('button[type="submit"]');
-  if (!commentForm || !commentSubmit || commentSubmit.disabled) return;
+  // Return still sends a comment; Shift+Return inserts a line break. Never
+  // treat a Chinese input method's candidate selection as submission.
+  if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing ||
+      event.keyCode === 229 || event.defaultPrevented || event.target?.name !== "text") return;
+  const form = event.target.form;
+  const kind = form?.dataset.form;
+  if (kind !== "moment-comment" && !(kind === "moment-publish" && (event.ctrlKey || event.metaKey))) return;
   event.preventDefault();
-  commentForm.requestSubmit(commentSubmit);
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit && !submit.disabled && !event.repeat) form.requestSubmit(submit);
 });
 
 document.addEventListener("input", (event) => {
@@ -29800,6 +29946,7 @@ document.addEventListener(
     const target = event.target;
     if (!target?.open || !target.matches?.("details.moment-menu, details.moment-compose")) return;
     closeOpenMomentPopovers({ except: target, includeCompose: true });
+    if (target.matches("details.moment-menu")) return positionMomentMenu(target);
     if (target.matches("details.moment-compose")) {
       const textarea = target.querySelector('textarea[name="text"]');
       syncMomentComposeCounter(textarea);
@@ -30094,6 +30241,7 @@ window.addEventListener("resize", closeChatMessageActions, { passive: true });
 window.addEventListener("resize", syncNavigationMode, { passive: true });
 window.addEventListener("resize", () => {
   if (S.route === "me") syncProfileSignature();
+  document.querySelectorAll(".moment-menu[open]").forEach(positionMomentMenu);
 }, { passive: true });
 window.addEventListener("resize", () => scheduleMomentViewScan(), { passive: true });
 window.addEventListener(

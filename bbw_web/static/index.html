@@ -8,9 +8,9 @@
   <title>XBLY</title>
   <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/theme.css?v=be0bce2af26656a4" />
-  <link rel="stylesheet" href="/static/app.css?v=7f97980964953d08" />
+  <link rel="stylesheet" href="/static/app.css?v=dbf72cf776e1e8d3" />
   <script defer src="/static/message-delivery.js?v=eea9a5d51f13c96e"></script>
-  <script defer src="/static/app.js?v=ea9f04d49506739a"></script>
+  <script defer src="/static/app.js?v=e4032ea6f944633b"></script>
 </head>
 <body>
   <div id="toast" class="toast hide" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -89,9 +89,8 @@
     <button type="button" class="btn soft skip-content" id="skip-content">跳到主要内容</button>
     <aside class="sidebar" id="sidebar" aria-label="主导航">
       <div class="side-brand">
-        <div>
-          <strong>XBLY</strong>
-        </div>
+        <img src="/static/favicon.svg?v=be8601900dea3508" alt="" width="32" height="32" />
+        <strong>XBLY</strong>
         <button type="button" class="utility-btn side-close mobile-only" id="close-menu">关闭</button>
       </div>
 
@@ -129,12 +128,14 @@
 
   <dialog id="profile-dialog" class="profile-dialog" aria-labelledby="profile-dialog-title">
     <div class="profile-dialog-bar">
-      <div>
-        <strong id="profile-dialog-title">用户资料</strong>
-      </div>
-      <button type="button" class="utility-btn" id="close-profile">关闭</button>
+      <strong id="profile-dialog-title" class="sr-only">用户资料</strong>
+      <button type="button" class="utility-btn" id="close-profile" aria-label="关闭" title="关闭">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+      </button>
+      <div id="profile-tools"></div>
     </div>
     <div id="profile-dialog-body" class="profile-dialog-body ui-scrollbar"></div>
+    <div id="profile-actions" class="profile-dialog-actions" role="group" aria-label="联系操作"></div>
   </dialog>
 
   <dialog id="relationship-dialog" class="friend-request-dialog" aria-labelledby="relationship-dialog-title">

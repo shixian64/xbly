@@ -5045,7 +5045,7 @@ class SocialFrontendContractTests(unittest.TestCase):
             "function formatSocialTime", 1
         )[0]
         discovery_card_css = app_css.split(".discovery-user-card .card-meta-item {", 1)[1].split("}", 1)[0]
-        discovery_desktop_css = app_css.split(".discovery-user-card.has-avatar", 1)[1].split("}", 1)[0]
+        discovery_avatar_css = app_css.split(".discovery-user-card.has-avatar", 1)[1].split("}", 1)[0]
 
         self.assertIn("proactivePrivateMessageEnabled: false", app_js)
         self.assertIn("directImCredentialsEnabled: false", app_js)
@@ -5089,7 +5089,9 @@ class SocialFrontendContractTests(unittest.TestCase):
         self.assertIn(".discovery-filter-form", app_css)
         self.assertIn(".discovery-results .people-grid", app_css)
         self.assertIn(".discovery-user-card.has-avatar", app_css)
-        self.assertIn("grid-template-columns: 56px minmax(0, 1fr)", discovery_desktop_css)
+        self.assertIn("--person-photo: 56px;", app_css)
+        self.assertIn("--person-photo: 48px;", app_css)
+        self.assertIn("grid-template-columns: var(--person-photo) minmax(0, 1fr)", discovery_avatar_css)
         self.assertIn(".discovery-user-card .card-meta-list", app_css)
         self.assertIn("overflow-wrap: anywhere", discovery_card_css)
         self.assertNotIn("MATCH_POOL_ONLINE_LIST_FORBIDDEN", bff_server_py)
@@ -5174,7 +5176,7 @@ class SocialFrontendContractTests(unittest.TestCase):
             "const chatAllowed = !isSelf && canOpenPrivateChatEntry(profileUid, normalizedChatOrigin)",
             open_profile,
         )
-        self.assertIn('${chatAllowed ? "" : " hidden"}>聊天</button>', open_profile)
+        self.assertIn('${chatAllowed ? "" : " hidden"}>${uiIcon("chat")}聊天</button>', open_profile)
         self.assertIn('data-action="add-friend"', open_profile)
         self.assertIn('api("/api/im/message-policy"', app_js)
         self.assertIn("messagePolicyRefreshPromise: null", app_js)
@@ -8134,8 +8136,9 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
                     version = hashlib.sha256((static / filename).read_bytes()).hexdigest()[:16]
                     self.assertIn(f'/static/{filename}?v={version}"', html)
         css = (static / "app.css").read_text(encoding="utf-8")
-        illustration_hash = hashlib.sha256((static / "riverside.svg").read_bytes()).hexdigest()[:16]
-        self.assertIn(f'url("/static/riverside.svg?v={illustration_hash}")', css)
+        for illustration in ("riverside.svg", "profile-bay.svg"):
+            version = hashlib.sha256((static / illustration).read_bytes()).hexdigest()[:16]
+            self.assertIn(f'url("/static/{illustration}?v={version}")', css)
         avatar_hash = hashlib.sha256((static / "avatar-default.svg").read_bytes()).hexdigest()[:16]
         portrait = css.split(".avatar.avatar-empty,", 1)[1].split("}", 1)[0]
         self.assertIn(".avatar.avatar-loading", portrait)

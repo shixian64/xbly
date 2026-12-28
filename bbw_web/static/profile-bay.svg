@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 360" fill="none">
+  <title>晴湾</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#8ac4f6"/>
+      <stop offset=".56" stop-color="#c5e5fb"/>
+      <stop offset="1" stop-color="#fff3d8"/>
+    </linearGradient>
+    <radialGradient id="sunlight">
+      <stop stop-color="#ffefcc" stop-opacity=".96"/>
+      <stop offset="1" stop-color="#ffe7bb" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bay" x2="0" y2="1">
+      <stop stop-color="#b0deed"/>
+      <stop offset=".48" stop-color="#78c1e8"/>
+      <stop offset="1" stop-color="#4696d5"/>
+    </linearGradient>
+    <linearGradient id="slope" x2="0" y2="1">
+      <stop stop-color="#5993bf"/>
+      <stop offset="1" stop-color="#80bfd5"/>
+    </linearGradient>
+    <linearGradient id="cape" x2=".15" y2="1">
+      <stop stop-color="#396b96"/>
+      <stop offset="1" stop-color="#3887a9"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h1080v255H0z"/>
+  <ellipse cx="709" cy="170" rx="324" ry="211" fill="url(#sunlight)"/>
+  <circle cx="710" cy="151" r="49" fill="#fff9de"/>
+  <g fill="#fff" opacity=".64">
+    <path d="M161 118c36-5 43-5 61-4 15-15 41-13 53-10 26-21 50-18 68-10 12-18 53-24 67 0 30-8 44 8 49 10l83 7z" opacity=".7"/>
+    <path d="M543 165l56-6 39-1 40-4 85 6-127 4zM465 144l-91 5-41-1 39-4 44 1z"/>
+    <path d="M766 85l40-4q24-15 50-9 16-13 36-6 14-15 52-17l54 22z" opacity=".6"/>
+  </g>
+  <path fill="#a8cce5" d="M0 138q69 3 126 21t91 9c27-4 44-12 70-12 53 1 97 36 142 33 45-4 69-25 120-21 31 3 54 17 73 22 28 6 51-6 86-4 42 3 64 18 98 8 82-24 134-78 274-96v159H0z"/>
+  <path fill="#87b7d8" d="M0 106c92 8 124 61 201 66 71 5 120 37 180 34 38-1 62-12 99-12 101-2 94 33 217 25l115-8 65 35H0z"/>
+  <path fill="url(#slope)" d="M1080 107c-69 6-86 31-147 40-60 9-105 60-181 66-50 4-70 15-123 17l-34 12h485z"/>
+  <path fill="url(#slope)" d="M0 139c72 5 113 24 166 47 63 27 126 25 199 30l191 26H0z"/>
+  <path fill="#4e94b5" d="M1080 150c-58 13-66 37-126 48l-92 22-50 6-36 11 304 9z"/>
+  <path fill="url(#bay)" d="M0 236h1080v124H0z"/>
+  <path fill="#d5eef4" d="M301 237h623l-210 6-176 1zm615 31 66-5h98v12L864 283l70-14zM0 254l539-4-43 7 81 5-258 5 88 3-86 4L0 267z"/>
+  <path fill="#fff1c0" d="M627 238h176l-50 4-113 1zm51 7h58l23 3-93 1zm4 9h76l-27 3h-44zm-14 9h85l-40 3-56-2zm8 13h63l-37 2zm22 13h34l-33 3zm26 16h-42l25 2z"/>
+  <path fill="url(#cape)" d="M0 152c46 23 63 41 91 46l74 9 68 18 46 4 49 16 89 10H0zM1080 159l-27 13-23 3-12 9-8 1-30 19-36 14-63 15-48 17h247z"/>
+  <path fill="#27668e" d="M1080 191l-22 12-44 5-28 13-42 6-32 16-64 11 232 4zM0 184l70 35 120 15 35 10 81 12 35 9 42 6H0z"/>
+  <g fill="#f5fbff">
+    <path d="M300 307l186-4-69 6zm151-18 86-4 23 1-19 3zm334 38 108-4 46 3-108 2zm138-41 137 3-173 1zM512 343l31-4 136 6zm-172-6 105-5-7 6z"/>
+    <path d="M827 266l-87 2 61 2zm-144 56 54-1 4 3-39 1zm77-9 25 1-12 2zm194 26 48-5h62l-41 4z" opacity=".8"/>
+  </g>
+  <!-- A single boat and its reflection -->
+  <path fill="#296797" d="M542 292q44 6 91-2l-15 11h-60z"/>
+  <path fill="#fffdf4" d="M591 206q-10 48-43 81l43 2z"/>
+  <path fill="#ff9564" d="M596 220q20 34 29 65l-29 3z"/>
+  <path d="M593 205v90" stroke="#406893" stroke-width="2"/>
+  <path fill="#ff885a" d="M591 205l-21 3 21 6z"/>
+  <path fill="#effaff" opacity=".75" d="M517 300h133l-93 4zm62 8h36l-50 5zm-9 13h42l-13 4z"/>
+  <g stroke="#467ca9" stroke-width="4" stroke-linecap="round">
+    <path d="M412 72q20-3 28 10 4-14 24-21m-84 37q16-2 22 8 5-10 16-12m84-46q12-3 20 6 3-9 17-12"/>
+  </g>
+</svg>
