@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any, Mapping
 
@@ -62,7 +63,52 @@ def _unrelated_history_page(payload: Any, account: str, peer: str) -> bool:
     return bool(rows)
 
 
-def _rejected_shape(payload: Any) -> str:
+def _system_only_page(payload: Any, account: str, now: datetime) -> bool:
+    """Recognize native notices addressed to the owner, never as peer messages.
+
+    JD ChatMessage allows a non-positive system sender for SYSTEM and
+    OFFENSE_REVIEW. Do not inspect content to attribute the notice to a peer.
+    Require the entire native page, not a projection that may drop bad rows.
+    """
+    if not isinstance(payload, list) or not payload:
+        return False
+    for row in payload:
+        if not isinstance(row, Mapping) or row.get("type") not in ("SYSTEM", "OFFENSE_REVIEW"):
+            return False
+        if row.keys() & {
+            "senderId", "sender_id", "from_user_id", "from", "receiverId", "receiver_id",
+            "to_user_id", "to", "partnerId", "partner_id", "peerId", "peer_id",
+        }:
+            return False
+        if str(row.get("toUserId")) != account:
+            return False
+        if not re.fullmatch(r"0|-[1-9][0-9]{0,18}", str(row.get("fromUserId"))):
+            return False
+        if not isinstance(row.get("messageId"), str) or not row["messageId"].strip():
+            return False
+        if not _EARLIEST_MESSAGE <= epoch_seconds(row.get("timestamp")) <= now.timestamp() + 60:
+            return False
+    return True
+
+
+def _participant_issue(sender: str, receiver: str, account: str) -> str:
+    if sender == receiver == "0":
+        return "zero_pair"
+    if sender == "0":
+        return "zero_sender_to_owner" if receiver == account else "zero_sender"
+    if receiver == "0":
+        return "zero_receiver_from_owner" if sender == account else "zero_receiver"
+    for role, value in (("sender", sender), ("receiver", receiver)):
+        if value.startswith("-") and value[1:].isascii() and value[1:].isdecimal():
+            return "negative_" + role
+        if not value.isascii() or not value.isdecimal():
+            return "non_numeric_" + role
+        if value.startswith("0"):
+            return "padded_" + role
+    return ""
+
+
+def _rejected_shape(payload: Any, account: str) -> str:
     """Classify in memory. Never interpolate arbitrary fields, response text or IDs."""
     if isinstance(payload, Mapping):
         if "raw" in payload:
@@ -82,13 +128,17 @@ def _rejected_shape(payload: Any) -> str:
         if isinstance(payload, str):
             return "string_envelope"
         return "unrecognized_collection"
+    issues = set()
     for row in rows:
         sender, receiver = jd_messages.participants(row)
         if not sender or not receiver:
             return "missing_participants"
         if not jd_messages.message_id(row):
             return "missing_message_id"
-    return "invalid_participants"
+        issues.add(_participant_issue(sender, receiver, account))
+    if len(issues) == 1:
+        return issues.pop() or "invalid_participants"
+    return "mixed_participants"
 
 
 class JdHistoryReader:
@@ -104,6 +154,7 @@ class JdHistoryReader:
         self.retention_floor = retention_floor
         self.limit = min(100, max(1, max_messages))
         self.requests = 0
+        self.system_pages = 0
         self._runtime = None
         self._blocked: set[str] = set()
 
@@ -179,7 +230,7 @@ class JdHistoryReader:
             raise HistoryUnavailable("jd_policy_unavailable") from None
 
     def read(self, peer: str) -> list[dict[str, Any]] | None:
-        """None: not authorized; []: valid page without retained messages."""
+        """None: no admissible private page; []: verified page without retained messages."""
         account = self.identity.upstream_uid
         if not account.isascii() or not account.isdecimal() or account.startswith("0"):
             raise HistoryUnavailable("jd_binding_unavailable")
@@ -233,13 +284,18 @@ class JdHistoryReader:
         try:
             if _empty_page(result.data):
                 return []
+            if _system_only_page(result.data, account, self.now):
+                self.system_pages += 1
+                return None
             items = jd_messages.message_envelope(
                 result, account, peer, require_exact_pair=True,
             )["items"]
             if not items:
                 if _unrelated_history_page(result.data, account, peer):
                     raise HistoryUnavailable("jd_pair_mismatch")
-                raise HistoryUnavailable("jd_invalid_response", validation=_rejected_shape(result.data))
+                raise HistoryUnavailable(
+                    "jd_invalid_response", validation=_rejected_shape(result.data, account),
+                )
         except HistoryUnavailable:
             raise
         except Exception:

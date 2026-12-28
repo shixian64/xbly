@@ -4974,6 +4974,7 @@ def sync_account_history(
         retention_floor = now_epoch - retention_days * 86400
         synced_peers: set[str] = set()
         jd_requests = 0
+        jd_system_pages = 0
         jd_validation = ""
         history_error = ""
 
@@ -5060,6 +5061,7 @@ def sync_account_history(
                     history_error = str(exc)
                     jd_validation = exc.validation
                 jd_requests = reader.requests
+                jd_system_pages = reader.system_pages
                 roaming_requests += jd_requests
                 if history_error in {"jd_pair_mismatch", "jd_invalid_response"}:
                     peer_errors.append(history_error)
@@ -5085,6 +5087,8 @@ def sync_account_history(
         elif tim_suspended and not synced_peers:
             state = "idle"
             reason = "no_eligible_peers" if conversations else "no_conversations"
+            if jd_system_pages:
+                reason = "jd_system_only"
         else:
             state = "synced"
         degraded = state in {"blocked", "failed", "partial"}
@@ -5103,6 +5107,8 @@ def sync_account_history(
             "history_reason": reason,
             "degraded": degraded,
         }
+        if jd_system_pages:
+            summary["jd_system_pages"] = jd_system_pages
         if jd_validation:
             summary["jd_validation"] = jd_validation
         checkpoint = {**summary, "peer_watermarks": peer_watermarks}

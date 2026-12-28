@@ -111,6 +111,25 @@ class JdHistoryPostgresTests(unittest.TestCase):
             SyncCursor.owner_user_id == self.owner, SyncCursor.stream == "chat-history",
         ))
 
+    def test_system_page_alone_cannot_create_chats_or_write_a_success_checkpoint(self):
+        self.remote.return_value = httpx.Response(200, json=[{
+            "messageId": self.message_id, "fromUserId": 0, "toUserId": self.uid,
+            "content": "offline synthetic notice", "type": "SYSTEM",
+            "timestamp": int(self.now.timestamp() * 1000),
+        }])
+        result = self.sync()
+        self.assertEqual((result["history_state"], result["history_reason"]), ("idle", "jd_system_only"))
+        with self.scope() as db:
+            cursor = self.cursor(db)
+            snapshot = json.loads(cursor.cursor)
+            self.assertEqual(snapshot["jd_system_pages"], 1)
+            self.assertNotIn("jd_denied", snapshot)
+            self.assertEqual(snapshot["peer_watermarks"], {})
+            self.assertIsNone(cursor.last_succeeded_at)
+            self.assertIsNone(cursor.watermark_at)
+            self.assertIsNone(db.scalar(select(Message).where(Message.owner_user_id == self.owner)))
+            self.assertIsNone(db.scalar(select(Conversation).where(Conversation.owner_user_id == self.owner)))
+
     def test_policy_recovery_only_wakes_the_blocked_owner_after_both_snapshots(self):
         later = self.now + timedelta(hours=2)
         identity = persistence.UserIdentity(self.owner, self.account, self.uid)

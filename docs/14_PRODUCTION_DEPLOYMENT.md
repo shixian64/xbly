@@ -353,6 +353,7 @@ docker system df
 - `jd_access_cooldown` 表示上次 JD 拒绝后的一小时内先跳过该账号的 JD 后台读取，不解密聊天凭据、不请求其他会话、不延长冷却时间。正常上游登录更新、首次迁入独立聊天会话后即可在下一轮重新判断。TIM 恢复检查和前台操作不受影响。
 - `jd_pair_mismatch` 表示未得到有效消息，且能解析出的记录都有明确的收发双方，但都不属于请求的账号与对端组合；仅凭此不能推断原因。缺少必要字段、无有效时间等仍报 `jd_invalid_response`。两者都在首个问题页停止，不写入该页、不推进该对端水位或轮转位置；之前成功提交的对端保留，整轮记为 `partial`。
 - `jd_invalid_response` 的当前失败任务附带 `jd_validation`，仅含固定分类，如 `empty_body`、`non_json`、`ambiguous_collections`、`missing_participants`、`missing_message_id`、`invalid_timestamp`、`future_timestamp`、`projection_error`。带 `timestamp` 的明确成功列表可解析，但外层时间不会填入消息；检查时不要采集原始载荷。退避时不请求，不产生新校验结果。
+- `jd_system_pages` 仅统计整页都是发给本账号、发送方为非正编号的合法原生系统通知（`SYSTEM` / `OFFENSE_REVIEW`）。此类页占用原有请求预算，不归属私聊、不写入、不改会话水位，继续轮转至下一获准会话。整轮只有此类页时记 `idle / jd_system_only`，不刷新成功时间。普通消息的零编号、无效编号、收件人不符或混杂无效记录不适用此规则。
 - 之后一小时内分别显示 `jd_pair_cooldown` 或 `jd_invalid_cooldown`，与访问被拒时相同，只暂停该账号的后台 JD 请求，不延长原始时间。升级前整批校验失败且没有成功对端的旧结果只按通用校验失败处理。排查只看固定分类和计数，不记录响应、会话标识或凭据；不要通过改写收发双方、补全缺失身份或跨账号重试来处理。
 - `jd_policy_not_ready` 需通过正常登录后的授权流程完成双向黑名单同步。两份完整标记均匹配当前绑定后，仅将此类受阻任务的下次检查提前到下一轮调度，不直接发起请求、不跳过授权或重置其他退避。`jd_session_missing`、`jd_session_expired`、`jd_access_denied` 先检查正常登录状态和账号授权，不能改用明文密码兜底。遇到限流或提供方异常，核对后续自然调度结果。不要将一次成功视为全部历史已补齐。
 

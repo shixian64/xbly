@@ -379,6 +379,67 @@ class JdHistorySyncTests(unittest.TestCase):
         self.assertNotIn("sensitive payload", str(saved))
         self.jd.close.assert_called_once()
 
+    def test_system_only_page_never_counts_as_a_private_history_or_moves_its_watermark(self):
+        old = self.now - timedelta(hours=1)
+        self.cursor.return_value = SimpleNamespace(
+            cursor='{"peer_watermarks":{"51":234}}', watermark_at=old,
+        )
+        with self.assertLogs("rq.worker", level="INFO") as logs:
+            result = self.sync_for_data([
+                self.row(type="SYSTEM", fromUserId=0, content="private-notice"),
+                self.row(type="OFFENSE_REVIEW", fromUserId=-1, messageId="second-id"),
+            ])
+        self.assertEqual((result["history_state"], result["history_reason"]), ("idle", "jd_system_only"))
+        self.assertEqual((result["jd_system_pages"], result["history_synced_peers"]), (1, 0))
+        self.assertEqual((result["peer_errors"], result["jd_requests"]), (0, 1))
+        saved = self.save.call_args.kwargs
+        self.assertFalse(saved["succeeded"])
+        self.assertEqual(saved["summary"]["peer_watermarks"], {"51": 234})
+        self.assertEqual(saved["watermark_at"], old)
+        self.assertNotIn("jd_denied", saved["summary"])
+        self.assertNotIn("private-notice", str((logs.output, result, saved)))
+        self.assertNotIn("second-id", str((logs.output, result, saved)))
+        self.ingest.assert_not_called()
+
+    def test_notices_do_not_block_an_authorized_peer_or_bypass_the_three_read_limit(self):
+        self.peers("51", "52", "53", "54", "55")
+        self.blocks.return_value = {"blacklist": ["52"], "blacklisted_by": []}
+        self.jd.history.side_effect = [
+            JdChatResult(True, 200, [self.row(type="SYSTEM", fromUserId="0")]),
+            JdChatResult(True, 200, [self.row(fromUserId="53")]),
+            JdChatResult(True, 200, [self.row(type="SYSTEM", fromUserId=0)]),
+        ]
+        result = self.sync()
+        self.assertEqual(self.requested(), ["51", "53", "54"])
+        self.assertEqual(result["next_peer_offset"], 4)
+        self.assertEqual((result["jd_system_pages"], result["history_synced_peers"]), (2, 1))
+        self.assertEqual(result["messages_created"], 1)
+        self.ingest.assert_called_once()
+        self.assertEqual(set(self.save.call_args.kwargs["summary"]["peer_watermarks"]), {"53"})
+
+    def test_malformed_or_unaddressed_rows_cannot_be_treated_as_system_only(self):
+        self.peers("51", "52")
+        system = self.row(type="SYSTEM", fromUserId=0)
+        for data in (
+            [system, {}], [system, "bad"], [system, self.row(fromUserId="0")],
+            [dict(system, type="TEXT")], [dict(system, toUserId="10")],
+            [dict(system, fromUserId=None)], [dict(system, fromUserId=False)],
+            [dict(system, toUserId=0)], [dict(system, messageId="")],
+            [dict(system, timestamp=0)], [dict(system, senderId="51")],
+            [dict(system, timestamp=int(self.now.timestamp()) + 300)],
+            [dict(system, fromUserId="000")], [dict(system, partnerId="99")],
+            {"data": [system], "items": []},
+        ):
+            with self.subTest(container=type(data).__name__):
+                self.jd.history.reset_mock()
+                result = self.sync_for_data(data)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["history_reason"], "jd_invalid_response")
+                self.assertEqual(self.requested(), ["51"])
+                self.assertEqual(result["next_peer_offset"], 0)
+                self.assertNotIn("jd_system_pages", result)
+        self.ingest.assert_not_called()
+
     def test_timestamp_metadata_is_not_a_message_or_a_substitute_for_message_time(self):
         row = self.row()
         page = {"code": 200, "timestamp": row["timestamp"], "data": [row]}
@@ -404,6 +465,11 @@ class JdHistorySyncTests(unittest.TestCase):
             ({"raw": ""}, "empty_body"),
             ({"data": [], "items": [self.row()]}, "ambiguous_collections"),
             ([self.row(toUserId="", partnerId="private-value")], "missing_participants"),
+            ([self.row(fromUserId=0)], "zero_sender_to_owner"),
+            ([self.row(fromUserId=0, toUserId=0)], "zero_pair"),
+            ([self.row(fromUserId=42, toUserId=0)], "zero_receiver_from_owner"),
+            ([self.row(fromUserId="private-value")], "non_numeric_sender"),
+            ([self.row(fromUserId="051")], "padded_sender"),
             ([self.row(messageId="")], "missing_message_id"),
             ([self.row(timestamp="private-value")], "invalid_timestamp"),
             ([self.row(timestamp=None)], "missing_timestamp"),
