@@ -8086,9 +8086,10 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         css = (static / "app.css").read_text(encoding="utf-8")
         illustration_hash = hashlib.sha256((static / "riverside.svg").read_bytes()).hexdigest()[:16]
         self.assertIn(f'url("/static/riverside.svg?v={illustration_hash}")', css)
-        self.assertNotIn("avatar-default.svg", css)
-        empty_slot = css.split(".avatar.avatar-empty,", 1)[1].split("}", 1)[0]
-        self.assertIn("display: none", empty_slot)
+        avatar_hash = hashlib.sha256((static / "avatar-default.svg").read_bytes()).hexdigest()[:16]
+        portrait = css.split(".avatar.avatar-empty,", 1)[1].split("}", 1)[0]
+        self.assertIn(".avatar.avatar-loading", portrait)
+        self.assertIn(f'url("/static/avatar-default.svg?v={avatar_hash}")', portrait)
 
 
 class FlashPhotoBffContractTests(unittest.TestCase):

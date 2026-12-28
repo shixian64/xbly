@@ -7021,7 +7021,7 @@ function avatarSources(url, fallbackUrl, peer = "") {
 
 function avatarHtml(url, fallbackUrl = "", { peer = "", eager = false } = {}) {
   const { src, fallback } = avatarSources(url, fallbackUrl, peer);
-  // Keep a hidden mount point so a later photo can appear without a full redraw.
+  // Paint the default portrait in CSS only; never cache it as a user's photo.
   if (!src) return '<span class="avatar avatar-empty" aria-hidden="true"></span>';
   const fallbackMarkup = fallback ? ` data-avatar-fallback="${esc(fallback)}"` : "";
   const priority = eager ? 'loading="eager" fetchpriority="high"' : 'loading="lazy" fetchpriority="low"';

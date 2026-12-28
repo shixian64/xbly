@@ -4864,15 +4864,41 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertNotIn("0/30", page.locator(".task-card").inner_text())
         self.assertEqual(page.locator("[data-action=receive-task]").count(), 0)
 
-    def assert_missing_avatar_is_hidden(self, avatar):
-        avatar.wait_for(state="attached")
+    def assert_default_avatar(self, avatar):
+        avatar.wait_for(state="visible")
         self.assertEqual(avatar.get_attribute("aria-hidden"), "true")
         self.assertEqual(avatar.text_content(), "")
-        self.assertEqual(avatar.evaluate("el => getComputedStyle(el).backgroundImage"), "none")
-        self.assertTrue(avatar.is_hidden())
-        self.assertIsNone(avatar.bounding_box())
+        self.assertIn("/static/avatar-default.svg?v=", avatar.evaluate("el => getComputedStyle(el).backgroundImage"))
+        box = avatar.bounding_box()
+        self.assertGreaterEqual(box["width"], 26)
+        self.assertEqual(box["width"], box["height"])
 
-    def test_conversation_avatars_hide_missing_images_and_recover_with_real_photos(self):
+    def test_discovery_default_avatar_aligns_names_and_bios_with_real_photos(self):
+        def intercept(request, url):
+            if url.path != "/api/match/online-users":
+                return False
+            request.fulfill(json={"ok": True, "items": [
+                {"uid": "88003", "nickname": "小川", "city": "苏州", "signature": "周末去爬山。"},
+                {"uid": "88004", "nickname": "晚风", "city": "苏州", "signature": "下班后去散步。",
+                 "avatar": "https://xbly.test/static/favicon.svg"},
+            ]})
+            return True
+
+        page = self.open_page(390, 844, route="nearby", intercept=intercept)
+        missing = page.locator('.discovery-user-card[data-uid="88003"]')
+        photo = page.locator('.discovery-user-card[data-uid="88004"]')
+        self.assert_default_avatar(missing.locator(".avatar-empty"))
+        photo.locator(".avatar:not(.avatar-loading) img").wait_for()
+        for selector in (".avatar", ".discovery-person strong", ".card-description"):
+            self.assertEqual(missing.locator(selector).bounding_box()["x"], photo.locator(selector).bounding_box()["x"])
+        self.assertAlmostEqual(missing.locator(".discovery-person strong").bounding_box()["x"],
+                               missing.locator(".card-description").bounding_box()["x"], delta=1)
+        page.set_viewport_size({"width": 320, "height": 568})
+        page.evaluate("document.documentElement.style.fontSize='125%'")
+        self.assert_default_avatar(missing.locator(".avatar-empty"))
+        self.assertTrue(missing.evaluate("el => el.scrollWidth <= el.clientWidth"))
+
+    def test_conversation_avatars_keep_the_same_slot_through_failure_fallback_and_recovery(self):
         def intercept(request, url):
             if url.path != "/api/im/conversations":
                 return False
@@ -4887,13 +4913,19 @@ class ClientLayoutTests(unittest.TestCase):
         page = self.open_page(390, 700, intercept=intercept)
         first = page.locator('.conversation-card[data-uid="88002"]')
         second = page.locator('.conversation-card[data-uid="88099"]')
-        self.assert_missing_avatar_is_hidden(first.locator(".avatar-empty"))
+        self.assert_default_avatar(first.locator(".avatar-empty"))
         second.locator(".avatar:not(.avatar-loading) img").wait_for()
         self.assertEqual(first.get_attribute("data-avatar"), "")
         start = first.locator(".conversation-copy").bounding_box()
         with_photo = second.locator(".conversation-copy").bounding_box()
-        self.assertLess(start["x"], with_photo["x"])
+        self.assertEqual(start["x"], with_photo["x"])
         self.assertEqual(first.bounding_box()["height"], second.bounding_box()["height"])
+        self.assertTrue(first.locator(".avatar-empty").evaluate("""async slot => {
+            const portrait = new Image();
+            portrait.src = getComputedStyle(slot).backgroundImage.slice(5, -2);
+            await portrait.decode();
+            return portrait.naturalWidth > 0;
+        }"""))
 
         def change_photo(photo, backup=""):
             page.evaluate("""([photo, backup]) => {
@@ -4907,23 +4939,23 @@ class ClientLayoutTests(unittest.TestCase):
         change_photo("https://xbly.test/slow-photo", "https://xbly.test/broken-photo")
         self.wait_for_held(page, waiting)
         loading = first.locator(".avatar-loading")
-        self.assertEqual(loading.evaluate("el => getComputedStyle(el).backgroundImage"), "none")
+        self.assert_default_avatar(loading)
+        self.assertEqual(first.locator(".conversation-copy").bounding_box(), start)
         self.assertEqual(loading.locator("img").evaluate("el => getComputedStyle(el).opacity"), "0")
         waiting.pop().fulfill(status=404, body="")
-        self.assert_missing_avatar_is_hidden(first.locator(".avatar-empty"))
+        self.assert_default_avatar(first.locator(".avatar-empty"))
         self.assertEqual(first.locator("img[data-avatar-image]").count(), 0)
         self.assertEqual(first.locator(".conversation-copy").bounding_box(), start)
         change_photo("https://xbly.test/missing", "https://xbly.test/static/favicon.svg?backup")
         first.locator('.avatar:not(.avatar-loading) img[src$="?backup"]').wait_for()
-        self.assertEqual(first.locator(".conversation-copy").bounding_box()["x"], with_photo["x"])
-        ready = first.locator(".conversation-copy").bounding_box()
+        self.assertEqual(first.locator(".conversation-copy").bounding_box(), start)
         change_photo("https://xbly.test/static/favicon.svg?updated")
         first.locator('.avatar:not(.avatar-loading) img[src$="?updated"]').wait_for()
-        self.assertEqual(first.locator(".conversation-copy").bounding_box(), ready)
+        self.assertEqual(first.locator(".conversation-copy").bounding_box(), start)
         self.assertEqual(first.locator(".avatar").evaluate("el => getComputedStyle(el).backgroundImage"), "none")
         self.assertFalse(page.evaluate("[...S.failedAvatarUrls.keys()].some(url => url.includes('avatar-default'))"))
 
-    def test_missing_avatars_collapse_in_community_replies_profiles_and_account(self):
+    def test_default_avatars_in_community_replies_profiles_and_account(self):
         def intercept(request, url):
             if url.path == "/api/moments/posts":
                 items = [{"id": "45", "author_id": "88002", "nickname": NAME, "content": "散步",
@@ -4937,21 +4969,23 @@ class ClientLayoutTests(unittest.TestCase):
             return True
 
         page = self.open_page(1366, 850, route="moments", mobile=False, intercept=intercept)
-        self.assert_missing_avatar_is_hidden(page.locator("#side-avatar.avatar-empty"))
-        self.assert_missing_avatar_is_hidden(page.locator(".moment-author .avatar-empty"))
+        self.assert_default_avatar(page.locator("#side-avatar.avatar-empty"))
+        self.assert_default_avatar(page.locator(".moment-author .avatar-empty"))
         page.locator("[data-action=moment-toggle-comments]").click()
-        self.assert_missing_avatar_is_hidden(page.locator(".moment-comment--reply .avatar"))
+        self.assert_default_avatar(page.locator(".moment-comment--reply .avatar"))
         author = page.locator('[data-comment-id="51"] > .moment-comment-avatar')
-        self.assert_missing_avatar_is_hidden(author.locator(".avatar"))
-        self.assertEqual(page.locator(".moment-comment-avatar:visible").count(), 0)
-        page.locator('.moment-comment-title [data-action=open-profile][data-uid="88002"]').click()
-        self.assert_missing_avatar_is_hidden(page.locator(".profile-dialog-hero .avatar"))
+        self.assert_default_avatar(author.locator(".avatar"))
+        self.assertTrue(page.locator(".moment-comment-avatar").evaluate_all("""buttons =>
+            buttons.length === 2 && buttons.every(b => b.clientWidth >= 44 && b.clientHeight >= 44)
+        """))
+        author.click()
+        self.assert_default_avatar(page.locator(".profile-dialog-hero .avatar"))
         self.assertEqual(page.locator(".profile-source-moment").count(), 0)
         page.keyboard.press("Escape")
         page.evaluate("() => applyUser({...S.user, avatar:location.origin+'/static/favicon.svg'})")
         page.locator("#side-avatar:not(.avatar-loading) img").wait_for()
         page.evaluate("() => applyUser({...S.user, avatar:location.origin+'/broken-sidebar'})")
-        self.assert_missing_avatar_is_hidden(page.locator("#side-avatar.avatar-empty"))
+        self.assert_default_avatar(page.locator("#side-avatar.avatar-empty"))
         page.evaluate("() => applyUser(null)")
         self.assertTrue(page.locator("#side-avatar").is_hidden())
 
