@@ -640,7 +640,9 @@ if (shouldApplyCompatibilityRevocation(timActive, timRevoked) !== true) {
             "function trimChatMessages", 1
         )[0]
 
-        self.assertIn("function chatMessageRowHtml(entry)", source)
+        self.assertIn("function chatMessageRowHtml(entry, previous = null)", source)
+        self.assertIn("chatMessageRowHtml(entry, visibleEntries[i - 1])", source)
+        self.assertIn("chatMessageRowHtml(entry, renderedChatMessageOrderEntry(previousRow))", source)
         self.assertIn("const CHAT_LOG_MESSAGE_NODES = new WeakMap();", source)
         self.assertIn("findRenderedChatMessageNode(log, entry)", incremental)
         self.assertIn("previousRow.replaceWith(nextRow)", incremental)

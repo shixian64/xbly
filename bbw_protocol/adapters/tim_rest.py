@@ -183,6 +183,7 @@ class TimRestClient:
                     content=payload,
                     headers={"Content-Type": "application/json; charset=utf-8"},
                     timeout=self._split_timeout(effective_timeout),
+                    **({"follow_redirects": False} if command == "openim/sendmsg" else {}),
                 )
             raw = response.content.decode("utf-8", errors="replace")
         except httpx.TimeoutException:
@@ -204,6 +205,11 @@ class TimRestClient:
                 retryable=True,
             )
 
+        if command == "openim/sendmsg" and (response.status_code == 202 or 300 <= response.status_code < 400):
+            return RestResult(
+                ok=False, action=command, status_code=response.status_code,
+                error_info="message delivery not confirmed", failure_kind="upstream",
+            )
         if response.status_code >= 400:
             try:
                 data = json.loads(raw) if raw else {}

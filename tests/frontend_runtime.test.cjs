@@ -8,6 +8,7 @@ const vm = require('node:vm');
 // No browser, credentials, upstream traffic, build step or third-party modules.
 const root = path.resolve(__dirname, '..');
 const app = fs.readFileSync(path.join(root, 'bbw_web/static/app.js'), 'utf8');
+const delivery = fs.readFileSync(path.join(root, 'bbw_web/static/message-delivery.js'), 'utf8');
 const admin = fs.readFileSync(path.join(root, 'bbw_web/static/admin.js'), 'utf8');
 function fn(source, name) {
   const match = new RegExp(`^(?:async )?function ${name}\\(`, 'm').exec(source);
@@ -16,6 +17,13 @@ function fn(source, name) {
   const end = /^}/m.exec(tail);
   assert.ok(end, `Missing closing brace for ${name}`);
   return tail.slice(0, end.index + 1);
+}
+function loadChatDelivery(ctx) {
+  vm.runInContext(delivery, ctx);
+  vm.runInContext([
+    'isCurrentAuthenticatedSession', 'findChatMessageByClientMessageId',
+    'applyChatSendMedia', 'sendRestChatMessage',
+  ].map((name) => fn(app, name)).join('\n'), ctx);
 }
 function deferred() {
   let resolve, reject;
@@ -1057,6 +1065,187 @@ test('JD media and outgoing read state helpers normalize attachments and READ/SE
   assert.equal(ctx.timPeerReadState({ status: 'sent', provider: 'tim' }, true), null);
   assert.equal(ctx.timPeerReadState({ status: 'READ', provider: 'jd-chat' }, false), null);
 });
+test('all REST chat kinds share the server confirmation contract and stable identities', () => {
+  const ctx = vm.createContext({ FormData });
+  vm.runInContext(delivery, ctx);
+  const contract = vm.runInContext('ChatDelivery', ctx);
+  const cases = JSON.parse(fs.readFileSync(path.join(root, 'tests/fixtures/chat_delivery.json'), 'utf8'));
+  for (const kind of ['text', 'image', 'audio', 'video', 'file', 'face']) {
+    const pending = Object.freeze({ id: 'local', clientMessageId: 'stable', kind });
+    for (const [status, data, expected] of cases) {
+      const result = { status, data, ok: status >= 200 && status < 300 };
+      const { receipt } = contract.receiptFor(pending, result);
+      assert.equal(receipt.delivery, expected, JSON.stringify({ kind, status, data }));
+      if (expected === 'failed') continue;
+      assert.equal(receipt.progress, expected === 'sent' ? 1 : 0);
+      assert.equal(receipt.id, 'local');
+      assert.equal(receipt.clientMessageId, 'stable');
+      if (expected === 'pending') {
+        assert.equal(receipt.source, 'local');
+        assert.equal(receipt.provider, '');
+        assert.equal(receipt.msgKey, '');
+      }
+    }
+    const { receipt } = contract.receiptFor(pending, {
+      ok: true, status: 202, data: {
+        ok: true, message_id: 'provider-id', source: 'jd_chat', provider: 'jd-chat',
+        sequence: '9007199254740993',
+      },
+    });
+    assert.equal(receipt.delivery, 'pending');
+    assert.equal(receipt.id, 'provider-id');
+    assert.equal(receipt.source, 'jd_chat');
+    assert.equal(receipt.provider, 'jd-chat');
+    assert.equal(receipt.sequence, '9007199254740993');
+  }
+});
+
+function textSendRuntime(write) {
+  const state = {
+    authenticated: true, sessionGeneration: 1, messagePolicyReady: true, messagePolicyGeneration: 3,
+    activePeer: '9', imConnected: false, imMode: '', imMessages: [],
+  };
+  const requests = [], archived = [], reconciled = [], notices = [];
+  class ApiRequestError extends Error {
+    constructor(kind) { super(kind); this.kind = kind; }
+  }
+  const ctx = vm.createContext({
+    S: state, DOMException, ApiRequestError,
+    api: async (url, options) => {
+      requests.push({ url, options });
+      return write({ state, ApiRequestError });
+    },
+    ensurePrivateChatPermission: async () => true,
+    normalizeMessageQuote: (q) => q || null,
+    localMessageID: () => 'local-text', nextLocalPeerSequenceFloor: () => 7,
+    appendLocalMessage: (entry) => state.imMessages.push(entry),
+    updateLocalMessage: (id, entry) => {
+      const index = state.imMessages.findIndex((row) => row.id === id);
+      assert.notEqual(index, -1);
+      state.imMessages[index] = entry;
+    },
+    updateConversationActivity: () => {}, refreshMessageConversationRegion: () => {},
+    updateImConnectionStatus: () => {}, toast: (text) => notices.push(text),
+    errorInfo: (resp, fallback) => ({ title: resp.error || fallback }),
+    archiveMessageBestEffort: (row) => archived.push(row),
+    schedulePendingMessageReconciliation: (peer, id) => reconciled.push([peer, id]),
+  });
+  loadChatDelivery(ctx);
+  vm.runInContext(['timMessageTimestamp', 'findChatMessage', 'sendTextMessage', 'canRetryFailedChatMessage']
+    .map((name) => fn(app, name)).join('\n'), ctx);
+  return { ctx, state, requests, archived, reconciled, notices };
+}
+
+test('text sends the optimistic client ID and quote once, preserving the actual provider over any mirror', async () => {
+  const quote = { message_id: 'original', text: 'quoted' };
+  for (const archiveAccepted of [true, false]) {
+    const h = textSendRuntime(({ state }) => {
+      assert.equal(state.imMessages[0].delivery, 'sending');
+      return {
+        ok: true, status: 200, archiveAccepted,
+        data: {
+          ok: true, msg_uid: 'jd-message', canonical_message_id: 'different-mirror',
+          source: 'jd_chat', provider: 'jd-chat', sequence: '987654321012345678',
+          timestamp: 1800000000,
+        },
+      };
+    });
+    const sent = await h.ctx.sendTextMessage('9', '  hello  ', { quote });
+    assert.equal(h.requests.length, 1);
+    const { url, options } = h.requests[0];
+    assert.equal(url, '/api/im/rest/send');
+    assert.equal(options.method, 'POST');
+    assert.deepEqual(JSON.parse(options.body), { to: '9', client_message_id: 'local-text', text: 'hello', quote });
+    assert.equal(sent.id, 'jd-message');
+    assert.equal(sent.msgKey, 'jd-message');
+    assert.equal(sent.provider, 'jd-chat');
+    assert.equal(sent.source, 'jd_chat');
+    assert.equal(sent.sequence, '987654321012345678');
+    assert.equal(sent.timestamp, 1800000000000);
+    assert.equal(sent.delivery, 'sent');
+    assert.equal(h.archived.length, archiveAccepted ? 0 : 1);
+    assert.equal(h.reconciled.length, 0);
+  }
+});
+
+test('timeout, lost or malformed REST receipts never create a second write or an archive', async () => {
+  for (const kind of ['timeout', 'offline', 'network', 'invalid-response', 'empty', 'accepted']) {
+    const h = textSendRuntime(({ ApiRequestError }) => {
+      if (kind === 'empty') return { ok: true, status: 200, data: {} };
+      if (kind === 'accepted') return { ok: true, status: 202, data: { ok: true, message_id: 'jd-id' } };
+      throw new ApiRequestError(kind);
+    });
+    const row = await h.ctx.sendTextMessage('9', 'hello');
+    assert.equal(row.delivery, 'pending');
+    assert.equal(h.ctx.canRetryFailedChatMessage(row), false);
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.archived.length, 0);
+    assert.deepEqual(h.reconciled, [['9', kind === 'accepted' ? 'jd-id' : 'local-text']]);
+    assert.equal(h.state.imConnected, kind === 'accepted');
+    assert.equal(h.notices.length, kind === 'accepted' ? 0 : 1);
+  }
+});
+
+test('a mismatched receipt cannot replace the optimistic row or attach a different recipient', async () => {
+  for (const mismatch of [{ client_message_id: 'another-send' }, { to: '8' }, { target_id: '8', to: '9' }]) {
+    const h = textSendRuntime(() => ({
+      status: 200, ok: true,
+      data: { ok: true, message_id: 'unrelated', timestamp: 1800000000, sequence: 42, ...mismatch },
+    }));
+    const row = await h.ctx.sendTextMessage('9', 'hello');
+    assert.equal(row.delivery, 'pending');
+    assert.equal(row.id, 'local-text');
+    assert.equal(row.clientMessageId, 'local-text');
+    assert.equal(row.peer, '9');
+    assert.equal(row.sequence, undefined);
+    assert.notEqual(row.timestamp, 1800000000000);
+    assert.equal(h.archived.length, 0);
+    assert.deepEqual(h.reconciled, [['9', 'local-text']]);
+  }
+});
+
+test('a definite refusal is retryable with the same ID, not archived as an accepted write', async () => {
+  let attempts = 0;
+  const h = textSendRuntime(() => ++attempts === 1
+    ? { status: 409, ok: false, data: { ok: false, error: 'refused' } }
+    : { status: 200, ok: true, data: { ok: true, message_id: 'tim-id' } });
+  await assert.rejects(h.ctx.sendTextMessage('9', 'hello'), /refused/);
+  assert.equal(h.ctx.canRetryFailedChatMessage(h.state.imMessages[0]), true);
+  assert.equal(h.archived.length, 0);
+  const sent = await h.ctx.sendTextMessage('9', 'hello', { retryMessageId: 'local-text' });
+  assert.equal(sent.provider, 'tim-rest');
+  assert.equal(sent.source, 'rest');
+  assert.equal(h.state.imMessages.length, 1);
+  assert.deepEqual(h.requests.map((r) => JSON.parse(r.options.body).client_message_id), ['local-text', 'local-text']);
+  assert.equal(h.archived.length, 1);
+});
+
+test('late HTTP results cannot demote a live echo, restore a recall or mutate another session', async () => {
+  for (const outcome of ['echo', 'recall', 'logout']) {
+    const h = textSendRuntime(({ state }) => {
+      if (outcome === 'logout') {
+        state.sessionGeneration++;
+        state.imMessages = [];
+      } else {
+        state.imMessages[0] = {
+          ...state.imMessages[0], id: 'live', delivery: 'sent', peerRead: true, revoked: outcome === 'recall',
+        };
+      }
+      return { status: 202, ok: true, data: { ok: true, delivery: 'pending' } };
+    });
+    const action = h.ctx.sendTextMessage('9', 'hello');
+    if (outcome === 'logout') {
+      await assert.rejects(action, { name: 'AbortError' });
+      assert.equal(h.state.imMessages.length, 0);
+    } else {
+      assert.equal((await action).id, 'live');
+      assert.equal(h.state.imMessages[0].peerRead, true);
+      assert.equal(h.state.imMessages[0].revoked, outcome === 'recall');
+    }
+    assert.equal(h.archived.length + h.reconciled.length + h.notices.length, 0);
+  }
+});
+
 test('sendTimMediaFile routes chat images through /api/im/image/send in non-SDK mode and revokes blob URLs', async () => {
   const revokedUrls = [];
   const archived = [];
@@ -1186,6 +1375,7 @@ test('sendTimMediaFile routes chat images through /api/im/image/send in non-SDK 
     toast: () => {},
   };
   vm.createContext(ctx);
+  loadChatDelivery(ctx);
   vm.runInContext(
     [
       'trackChatObjectUrl',
@@ -1198,7 +1388,6 @@ test('sendTimMediaFile routes chat images through /api/im/image/send in non-SDK 
       'normalizeNativeMediaIdentity',
       'normalizeImageMedia',
       'normalizeEntryMedia',
-      'sendServerChatImageFile',
       'sendTimMediaFile',
     ]
       .map((name) => fn(app, name))
@@ -1781,6 +1970,7 @@ test("sendTimMediaFile routes audio, video, and file through /api/im/media/send 
     toast: () => {},
   };
   vm.createContext(ctx);
+  loadChatDelivery(ctx);
   vm.runInContext(
     [
       "trackChatObjectUrl",
@@ -1793,8 +1983,6 @@ test("sendTimMediaFile routes audio, video, and file through /api/im/media/send 
       "normalizeNativeMediaIdentity",
       "normalizeImageMedia",
       "normalizeEntryMedia",
-      "sendServerChatMediaFile",
-      "sendServerChatImageFile",
       "sendTimMediaFile",
       "sendChatSticker",
     ]

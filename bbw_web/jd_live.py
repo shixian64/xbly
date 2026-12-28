@@ -5,10 +5,79 @@ import json
 import logging
 import re
 from collections import defaultdict
+from contextlib import nullcontext
 
-from bbw_web import bff_server as legacy
+from bbw_web import jd_messages
+from bbw_web.conversation_state import (
+    SYSTEM_CUSTOMER_SERVICE_UID,
+    is_conversation_dismissed,
+    merge_dismissed_watermarks,
+    provider_sequence,
+)
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _live_peer(frame, account, blocked_peers):
+    sender = str(frame.get('fromUserId') or '')
+    recipient = str(frame.get('toUserId') or '')
+    if sender == recipient or account not in {sender, recipient}:
+        return ''
+    peer = recipient if sender == account else sender
+    if peer == SYSTEM_CUSTOMER_SERVICE_UID or peer in blocked_peers:
+        return ''
+    return peer
+
+
+def _authorized_peers(persistence, identity, peers):
+    if not peers:
+        return set()
+    authorize = getattr(persistence, 'authorized_message_peers', None)
+    if callable(authorize):
+        # Never fall back to a different policy on a failed bulk lookup.
+        return peers.intersection(authorize(identity, peers))
+    # Lightweight providers predating the batch API still have to authorize.
+    return {peer for peer in peers if persistence.can_message_peer(identity, peer)}
+
+
+def _visible_committed_items(user, identity, persistence, items, peers):
+    # If loading a durable dismissal fails, return no cursor rather than
+    # revealing old hidden items and permanently consuming this live batch.
+    lookup = getattr(persistence, 'conversation_dismissed_watermarks', None)
+    durable = lookup(identity, peers) if callable(lookup) else {}
+    dismissed = {str(peer): dict(wm) for peer, wm in durable.items() if isinstance(wm, dict)}
+    with user.lock:
+        # A whole-conversation read must also guard against deliveries newer
+        # than the last HTTP conversation list, even when hidden by a watermark.
+        latest = getattr(user, 'jd_latest_peer_sequences', None)
+        if not isinstance(latest, dict):
+            latest = user.jd_latest_peer_sequences = {}
+        for item in items:
+            peer = str(item['peer_id'])
+            seq = provider_sequence(item.get('sequence'))
+            if seq > provider_sequence(latest.get(peer)):
+                latest[peer] = seq
+        memory = getattr(user, 'jd_dismissed_peers', None) or {}
+        for peer in peers:
+            if isinstance(memory.get(peer), dict):
+                dismissed[peer] = merge_dismissed_watermarks(dismissed.get(peer), memory[peer])
+
+    if not dismissed:
+        return items
+    visible = []
+    for item in items:
+        wm = dismissed.get(str(item['peer_id']))
+        if wm and is_conversation_dismissed(
+            {
+                'message_id': item.get('id') or item.get('message_id') or '',
+                'activity_sequence': item.get('sequence') or item.get('msg_sequence') or '',
+                'timestamp': item.get('time') or item.get('timestamp') or '',
+            },
+            wm,
+        ):
+            continue
+        visible.append(item)
+    return visible
 
 
 def live_messages(*, user, identity, persistence, cursor: str = '', control_cursor: str = '') -> tuple[int, dict]:
@@ -24,7 +93,18 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
     if identity is None or user is None:
         return failure('AUTH_REQUIRED', '请先登录', 401)
     account = str(identity.upstream_uid or '')
-    if account != str(getattr(user.app.session, 'uid', '') or ''):
+    client = getattr(getattr(user, 'native', None), 'jd_chat', None)
+    sid = getattr(user, 'web_sid', None)
+
+    def current_runtime():
+        return (
+            not getattr(user, 'runtime_retired', False)
+            and sid == getattr(user, 'web_sid', None)
+            and account == str(getattr(user.app.session, 'uid', '') or '')
+            and client is getattr(getattr(user, 'native', None), 'jd_chat', None)
+        )
+
+    if not account or not current_runtime():
         return failure('JD_LIVE_IDENTITY_MISMATCH', '消息身份已变化，请重新登录', 401)
     if cursor and not re.fullmatch(r'[0-9a-f]{32}:[0-9]{1,18}', cursor):
         return failure('INVALID_LIVE_CURSOR', '实时消息游标无效', 400)
@@ -42,36 +122,41 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
             for uid in (block_snapshot.get(key) or ())
             if str(uid or '').strip()
         }
-        client = getattr(user.native, 'jd_chat', None)
         poll = getattr(client, 'poll_live', None)
         if not callable(poll):
             return failure('JD_LIVE_UNAVAILABLE', '实时消息接收暂不可用')
-        with user.lock:
-            batch = poll(cursor, limit=50)
+        # Serialize cursor processing, but don't monopolize the user's general
+        # lock during database authorization, archive and watermark lookups.
+        with getattr(user, 'live_poll_lock', nullcontext()):
+            with user.lock:
+                if not current_runtime():
+                    return failure('JD_LIVE_IDENTITY_MISMATCH', '消息身份已变化，请重新登录', 401)
+                batch = poll(cursor, limit=50)
+                poll_controls = getattr(client, 'poll_live_controls', None)
+                ctrl_batch = poll_controls(control_cursor, limit=50) if callable(poll_controls) else {}
+            rows = batch.get('items', [])[:50]
+            controls = ctrl_batch.get('items', [])[:50]
+            message_peers = [_live_peer(row, account, blocked_peers) for row in rows]
+            control_peers = [_live_peer(row, account, blocked_peers) for row in controls]
+            targets = set(message_peers).union(control_peers) - {''}
+            allowed = _authorized_peers(persistence, identity, targets)
+            if not current_runtime():
+                return failure('JD_LIVE_IDENTITY_MISMATCH', '消息身份已变化，请重新登录', 401)
             groups = defaultdict(list)
             positions = {}
-            allowed = {}
             refresh_conversations = False
-            rows = batch.get('items', [])[:50]
             last = str(batch.get('cursor') or '').partition(':')[2]
             offset = max(0, int(last) - len(rows)) if last.isdecimal() else 0
-            for position, raw in enumerate(rows, start=offset + 1):
-                sender = str(raw.get('fromUserId') or '')
-                recipient = str(raw.get('toUserId') or '')
-                if account not in {sender, recipient} or sender == recipient:
-                    continue
-                peer = recipient if sender == account else sender
-                if not peer or peer == legacy.SYSTEM_CUSTOMER_SERVICE_UID or peer in blocked_peers:
+            for position, (raw, peer) in enumerate(zip(rows, message_peers), start=offset + 1):
+                if not peer:
                     continue
                 if peer not in allowed:
-                    allowed[peer] = persistence.can_message_peer(identity, peer)
-                if not allowed[peer]:
                     # A first-time incoming C2C frame from a non-blacklisted sender
                     # is never exposed directly before /api/im/conversations verifies
                     # and grants the upstream conversation, but hinting the browser
                     # to refresh its conversation summary immediately eliminates the
                     # 25-60s polling delay without leaking sender identity or text.
-                    if sender == peer:
+                    if str(raw.get('fromUserId') or '') == peer:
                         refresh_conversations = True
                     continue
                 groups[peer].append(raw)
@@ -83,92 +168,30 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
 
             items = []
             for peer, rows in groups.items():
-                payload = legacy._jd_message_envelope({'ok': True, 'data': rows}, account, peer)
+                payload = jd_messages.message_envelope(rows, account, peer, require_exact_pair=True)
                 items.extend(payload['items'])
             if items:
                 if len(groups) > 1:
                     # Normalizing by peer must not turn A1, B2, A3 into
                     # A1, A3, B2 and pick B2 as the newest notification.
-                    items.sort(key=lambda item: (*legacy._jd_message_sort_key(item)[:3], position_of(item)))
+                    items.sort(key=lambda item: (*jd_messages.message_order(item), position_of(item)))
                 envelopes = [{'path': '/api/im/messages', 'query': {}, 'response_data': {'ok': True, 'items': items}}]
                 # Synchronous DB commit, not an in-memory/best-effort queue.
                 # Replay is safe because archive ingestion is idempotent.
                 result = persistence.archive_jd_live_messages(identity, envelopes)
                 if result.get('ok') is not True:
                     raise RuntimeError('JD live archive did not commit')
-                # The read endpoint clears a whole conversation upstream.
-                # Its existing stale-snapshot guard must also know about
-                # deliveries newer than the last HTTP conversation list.
-                latest = getattr(user, 'jd_latest_peer_sequences', None)
-                if not isinstance(latest, dict):
-                    latest = user.jd_latest_peer_sequences = {}
-                for item in items:
-                    peer = str(item['peer_id'])
-                    seq = legacy._conversation_sequence_value(item.get('sequence'))
-                    if seq > legacy._conversation_sequence_value(latest.get(peer)):
-                        latest[peer] = seq
-                try:
-                    live_peers = list(groups.keys())
-                    merged_dismissed = {}
-                    if hasattr(type(persistence), 'conversation_dismissed_watermarks'):
-                        db_dismissed = persistence.conversation_dismissed_watermarks(
-                            identity,
-                            live_peers,
-                        )
-                        if isinstance(db_dismissed, dict):
-                            for d_peer, d_wm in db_dismissed.items():
-                                if isinstance(d_wm, dict):
-                                    merged_dismissed[str(d_peer)] = dict(d_wm)
-                    mem_dismissed = getattr(user, 'jd_dismissed_peers', None)
-                    if isinstance(mem_dismissed, dict):
-                        for d_peer, d_wm in mem_dismissed.items():
-                            if isinstance(d_wm, dict):
-                                merged_dismissed[str(d_peer)] = legacy._merge_dismissed_watermark_dicts(
-                                    merged_dismissed.get(str(d_peer)),
-                                    d_wm,
-                                )
-                    if merged_dismissed:
-                        visible_live_items = []
-                        for item in items:
-                            i_sender = str(item.get('from') or '')
-                            i_recipient = str(item.get('to') or '')
-                            i_peer = i_recipient if i_sender == account else i_sender
-                            wm = merged_dismissed.get(i_peer)
-                            if wm and legacy._is_conversation_item_dismissed(
-                                {
-                                    'message_id': item.get('id') or item.get('message_id') or '',
-                                    'activity_sequence': item.get('sequence') or item.get('msg_sequence') or '',
-                                    'timestamp': item.get('time') or item.get('timestamp') or '',
-                                },
-                                wm,
-                            ):
-                                continue
-                            visible_live_items.append(item)
-                        items = visible_live_items
-                except Exception:
-                    LOGGER.warning('jd live dismiss filter skipped', exc_info=True)
+                items = _visible_committed_items(user, identity, persistence, items, list(groups))
             read_receipt_peers = []
             read_receipt_times = {}
             revoked_messages = []
-            next_control_cursor = ''
-            ctrl_batch = {}
-            poll_controls = getattr(client, 'poll_live_controls', None)
-            if callable(poll_controls):
-                ctrl_batch = poll_controls(control_cursor, limit=50)
-                next_control_cursor = str(ctrl_batch.get('cursor') or '')
+            next_control_cursor = str(ctrl_batch.get('cursor') or '')
+            if controls:
                 seen_rcpt = set()
-                for ctrl in ctrl_batch.get('items', [])[:50]:
-                    c_sender = str(ctrl.get('fromUserId') or '')
-                    c_recipient = str(ctrl.get('toUserId') or '')
-                    if account not in {c_sender, c_recipient} or c_sender == c_recipient:
-                        continue
-                    c_peer = c_recipient if c_sender == account else c_sender
-                    if not c_peer or c_peer == legacy.SYSTEM_CUSTOMER_SERVICE_UID or c_peer in blocked_peers:
-                        continue
+                for ctrl, c_peer in zip(controls, control_peers):
                     if c_peer not in allowed:
-                        allowed[c_peer] = persistence.can_message_peer(identity, c_peer)
-                    if not allowed[c_peer]:
                         continue
+                    c_sender = str(ctrl.get('fromUserId') or '')
                     c_type = str(ctrl.get('type') or '').upper()
                     if c_type == 'READ_RECEIPT' and c_sender == c_peer:
                         if c_peer not in seen_rcpt:
@@ -210,7 +233,10 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
                 response_payload['read_receipt_times'] = read_receipt_times
             if revoked_messages:
                 response_payload['revoked_messages'] = revoked_messages
-            return 200, response_payload
+            with user.lock:
+                if not current_runtime():
+                    return failure('JD_LIVE_IDENTITY_MISMATCH', '消息身份已变化，请重新登录', 401)
+                return 200, response_payload
     except Exception as exc:
         # Raw errors may contain provider URLs/tokens; log only the safe class name.
         LOGGER.warning(

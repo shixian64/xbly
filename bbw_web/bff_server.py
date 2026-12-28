@@ -35,16 +35,35 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from bbw_prod.message_delivery import confirmed_send  # noqa: E402
 from bbw_prod.telemetry import measure_upstream_call, measured_pool_map, record_gate_wait  # noqa: E402
+from bbw_web import jd_conversations, jd_messages  # noqa: E402
 from bbw_web import normalize as N  # noqa: E402
 from bbw_web import flash_photo as F  # noqa: E402
-from bbw_web.conversation_state import read_sequences_for_peers  # noqa: E402
+from bbw_web.conversation_state import (  # noqa: E402
+    SYSTEM_CUSTOMER_SERVICE_UID,
+    apply_read_watermarks as _apply_conversation_read_watermarks,
+    attach_cached_summaries as _attach_cached_conversation_summaries,
+    conversation_time,
+    epoch_seconds,
+    filter_dismissed_conversations as _filter_dismissed_conversation_items,
+    merge_dismissed_watermarks,
+    provider_sequence,
+    read_sequences_for_peers,
+)
 from bbw_web.dependency_health import (  # noqa: E402
     DependencyCircuitOpen,
     DependencyDeadlineExceeded,
     RequestDeadline,
 )
-from bbw_web.message_quote import encode_message_quote, normalize_message_quote  # noqa: E402
+from bbw_web.jd_messages import message_envelope as _jd_message_envelope  # noqa: E402
+from bbw_web.message_quote import normalize_message_quote  # noqa: E402
+from bbw_web.message_sender import (  # noqa: E402
+    ChatSender,
+    SendReply,
+    jd_delivery_rejected as _jd_delivery_rejected,
+    jd_result_message_id as _jd_result_message_id,
+)
 from bbw_web.providers import (  # noqa: E402
     ProviderAuthenticationRejected,
     ProviderUnavailable,
@@ -271,7 +290,6 @@ PROFILE_CACHE_ERROR_TTL_SEC = 30.0
 PROFILE_CACHE_REFRESH_MIN_AGE_SEC = 60.0
 MESSAGE_BLOCK_SNAPSHOT_TTL_SEC = 60.0
 MESSAGE_BLOCK_SNAPSHOT_RETRY_SEC = 10.0
-SYSTEM_CUSTOMER_SERVICE_UID = "1"
 FRIEND_APPLICATION_PAGE_SIZE = 15
 FRIEND_APPLICATION_SCAN_PAGES = 5
 RELATIONSHIP_SUMMARY_PAGES = 4
@@ -1868,316 +1886,6 @@ def _attach_cached_conversation_profiles(
         )
 
 
-def _conversation_summary_time(value: Any) -> float:
-    numeric = _tim_epoch_sort_value(value)
-    if numeric:
-        return numeric
-    raw = str(value or "").strip()
-    if not raw:
-        return 0.0
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-
-
-def _conversation_sequence_value(value: Any) -> int:
-    raw = str(value or "").strip()
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError, OverflowError):
-        return 0
-
-
-def _jd_first(mapping: Mapping[str, Any], keys: Tuple[str, ...], default: Any = "") -> Any:
-    """Read the first present (including camel/snake case) JD field."""
-    for key in keys:
-        if key in mapping:
-            value = mapping.get(key)
-            if value is not None and value != "":
-                return value
-    return default
-
-
-def _jd_uid(value: Any) -> str:
-    """Normalize a JD numeric user id without introducing ``.0`` suffixes."""
-    if value is None or value == "":
-        return ""
-    if isinstance(value, bool):
-        return ""
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    raw = str(value).strip()
-    if raw.endswith(".0") and raw[:-2].isdigit():
-        raw = raw[:-2]
-    return raw
-
-
-def _jd_number(value: Any, default: int = 0) -> int:
-    try:
-        if value is None or value == "":
-            return default
-        return int(float(str(value).strip()))
-    except (TypeError, ValueError, OverflowError):
-        return default
-
-
-def _jd_message_text(value: Any) -> str:
-    """Extract display text from a JD TEXT/rich content value."""
-    if isinstance(value, Mapping):
-        for key in ("text", "content", "body", "message", "description", "title"):
-            if key in value and value.get(key) not in (None, ""):
-                return _jd_message_text(value.get(key))
-        return ""
-    if isinstance(value, (list, tuple)):
-        return " ".join(
-            part for part in (_jd_message_text(item) for item in value) if part
-        ).strip()
-    return str(value or "").strip()
-
-
-# Keep the BFF provider-neutral.  The concrete JD adapter has the same
-# response-shape normalizer, but importing ``bbw_protocol`` here would make
-# every web process depend on protocol-core (and violates the provider-boundary
-# contract).  JD's Retrofit endpoint currently returns a bare list while a
-# few proxies wrap it in one or more collection envelopes, so normalize those
-# shapes locally at this edge.
-_JD_COLLECTION_KEYS = (
-    "data",
-    "items",
-    "list",
-    "records",
-    "messages",
-    "conversations",
-    "content",
-    "results",
-)
-_JD_ROW_KEYS = frozenset(
-    {
-        "messageId",
-        "message_id",
-        "fromUserId",
-        "from_user_id",
-        "toUserId",
-        "to_user_id",
-        "senderId",
-        "sender_id",
-        "receiverId",
-        "receiver_id",
-        "sequence",
-        "timestamp",
-        "unreadCount",
-    }
-)
-
-
-def _jd_collection_rows(payload: Any) -> list[dict[str, Any]]:
-    """Extract JD message/conversation rows without importing protocol-core."""
-
-    seen: set[int] = set()
-
-    def walk(value: Any, depth: int = 0) -> list[dict[str, Any]]:
-        if value is None or depth > 8:
-            return []
-        if isinstance(value, str):
-            raw = value.strip()
-            if raw[:1] in {"[", "{"}:
-                try:
-                    return walk(json.loads(raw), depth + 1)
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    return []
-            return []
-        if isinstance(value, (list, tuple)):
-            rows: list[dict[str, Any]] = []
-            for item in value:
-                if isinstance(item, Mapping):
-                    mapping = dict(item)
-                    # A list can itself contain wrapped envelopes.  Preserve
-                    # actual rows directly and recurse into envelope objects.
-                    if {str(key) for key in mapping} & _JD_ROW_KEYS:
-                        rows.append(mapping)
-                    else:
-                        rows.extend(walk(mapping, depth + 1))
-                else:
-                    rows.extend(walk(item, depth + 1))
-            return rows
-        if not isinstance(value, Mapping):
-            return []
-        marker = id(value)
-        if marker in seen:
-            return []
-        seen.add(marker)
-        mapping = dict(value)
-        if {str(key) for key in mapping} & _JD_ROW_KEYS:
-            return [mapping]
-        for key in _JD_COLLECTION_KEYS:
-            if key not in mapping:
-                continue
-            child = mapping.get(key)
-            if isinstance(child, (list, tuple)) and not child:
-                return []
-            rows = walk(child, depth + 1)
-            if rows:
-                return rows
-            if child in (None, "", {}):
-                return []
-        return []
-
-    return walk(payload)
-
-
-def _jd_result_data(result: Any) -> Any:
-    if isinstance(result, (list, tuple)):
-        return result
-    if isinstance(result, Mapping):
-        return result.get("data", result)
-    return getattr(result, "data", None)
-
-
-def _jd_result_ok(result: Any) -> bool:
-    """Read success from a real result or a lightweight injected response.
-
-    Production ``JdChatResult`` always carries ``ok``.  Tests and a few older
-    wrappers return a bare list or ``{"data": [...]}``, neither of which has
-    an explicit success flag; those shapes are successful unless an explicit
-    error/status says otherwise.
-    """
-    if isinstance(result, (list, tuple)):
-        return True
-    if isinstance(result, Mapping):
-        for key in ("ok", "success"):
-            if key in result and result.get(key) is not None:
-                return bool(result.get(key))
-        for key in ("error", "error_info", "errorInfo", "message"):
-            value = result.get(key)
-            if value not in (None, "", False):
-                # A normal response may include a human-readable message;
-                # only classify it as failure when an explicit error field is
-                # populated or status/code is non-success below.
-                if key != "message" or result.get("status") in ("error", "failed", "fail"):
-                    return False
-        status = result.get("status_code", result.get("status"))
-        if isinstance(status, str) and status.strip().lower() in {"error", "failed", "fail"}:
-            return False
-        try:
-            if status is not None and not (200 <= int(status) < 300):
-                return False
-        except (TypeError, ValueError, OverflowError):
-            pass
-        code = result.get("code")
-        try:
-            if code is not None and int(code) >= 400:
-                return False
-        except (TypeError, ValueError, OverflowError):
-            pass
-        # Presence of a data/collection member is enough for envelope-shaped
-        # fake clients, including an authoritative empty list.
-        return any(key in result for key in ("data", "items", "list", "messages", "conversations"))
-    for key in ("ok", "success"):
-        value = getattr(result, key, None)
-        if value is not None:
-            return bool(value)
-    return False
-
-
-def _jd_result_to_dict(result: Any) -> Dict[str, Any]:
-    """Convert a JD result without requiring the concrete adapter class."""
-    if isinstance(result, Mapping):
-        return dict(result)
-    converter = getattr(result, "to_dict", None)
-    if callable(converter):
-        try:
-            converted = converter()
-            if isinstance(converted, Mapping):
-                return dict(converted)
-        except Exception:
-            pass
-    output: Dict[str, Any] = {}
-    for key in ("ok", "status", "status_code", "error", "error_info", "data"):
-        if hasattr(result, key):
-            output[key] = getattr(result, key)
-    return output
-
-
-def _jd_delivery_uncertain(result: Any) -> bool:
-    """Return true when a JD frame may already have reached the server.
-
-    ``send_text_ws`` annotates timeout and post-write transport errors
-    with ``delivery_uncertain``/``ws_sent``.  Inspect both the adapter object
-    and its serialized/nested payload so lightweight test doubles and older
-    wrappers receive the same no-retry treatment.
-    """
-
-    seen: set[int] = set()
-
-    def walk(value: Any, depth: int = 0) -> bool:
-        if value is None or depth > 5:
-            return False
-        if isinstance(value, Mapping):
-            marker = id(value)
-            if marker in seen:
-                return False
-            seen.add(marker)
-            for key in ("delivery_uncertain", "deliveryUncertain", "ws_sent", "wsSent"):
-                raw = value.get(key)
-                if raw is True or (isinstance(raw, str) and raw.strip().lower() == "true"):
-                    return True
-            for key in ("data", "result", "payload", "ack"):
-                if key in value and walk(value.get(key), depth + 1):
-                    return True
-            return False
-        for key in ("delivery_uncertain", "deliveryUncertain", "ws_sent", "wsSent"):
-            raw = getattr(value, key, None)
-            if raw is True or (isinstance(raw, str) and raw.strip().lower() == "true"):
-                return True
-        for key in ("data", "result", "payload", "ack"):
-            child = getattr(value, key, None)
-            if child is not None and walk(child, depth + 1):
-                return True
-        return False
-
-    if walk(result):
-        return True
-    # ``to_dict`` may expose markers not present as direct attributes.
-    converter = getattr(result, "to_dict", None)
-    if callable(converter):
-        try:
-            return walk(converter())
-        except Exception:
-            return False
-    return False
-
-
-def _jd_delivery_rejected(result: Any) -> bool:
-    """An explicit negative ACK is a failure, not an unknown delivery."""
-    payload = _jd_result_to_dict(result)
-    data = payload.get("data")
-    return bool(
-        payload.get("delivery_rejected") is True
-        or (isinstance(data, Mapping) and data.get("delivery_rejected") is True)
-    )
-
-
-def _jd_result_message_id(result: Any) -> str:
-    payload = _jd_result_to_dict(result)
-    candidates = [payload, payload.get("data")]
-    if isinstance(candidates[-1], Mapping):
-        candidates.append(candidates[-1].get("data"))
-    for candidate in candidates:
-        if not isinstance(candidate, Mapping):
-            continue
-        value = str(
-            candidate.get("messageId")
-            or candidate.get("message_id")
-            or candidate.get("msg_uid")
-            or candidate.get("msg_key")
-            or ""
-        ).strip()
-        if value:
-            return value
-    return ""
-
-
 def _jd_dependency_call(
     method: Any,
     *args: Any,
@@ -2230,127 +1938,6 @@ _JD_STICKERS_CACHE: Tuple[float, Optional[Dict[str, Any]]] = (0.0, None)
 _JD_STICKERS_CACHE_TTL_SEC = 600.0
 
 
-def _normalize_jd_stickers_envelope(result: Any) -> Optional[Dict[str, Any]]:
-    if not _jd_result_ok(result):
-        return None
-    raw_data = _jd_result_data(result)
-    rows: List[Dict[str, Any]] = []
-    if isinstance(raw_data, Mapping):
-        inner = raw_data.get("data") or raw_data.get("items") or raw_data.get("list") or raw_data.get("stickers")
-        if isinstance(inner, (list, tuple)):
-            rows = [dict(r) for r in inner if isinstance(r, Mapping)]
-    elif isinstance(raw_data, (list, tuple)):
-        rows = [dict(r) for r in raw_data if isinstance(r, Mapping)]
-    if not rows:
-        rows = _jd_collection_rows(raw_data)
-    if not rows:
-        return None
-    by_cat: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
-    flat_items: List[Dict[str, Any]] = []
-    for idx, row in enumerate(rows[:500]):
-        img_url = _jd_safe_http_url(_jd_first(row, ("imageUrl", "image_url", "url", "stickerUrl"), ""))
-        thumb_url = _jd_safe_http_url(_jd_first(row, ("thumbnailUrl", "thumbnail_url", "thumbnail"), "")) or img_url
-        if not img_url and not thumb_url:
-            continue
-        primary = img_url or thumb_url
-        sid = str(_jd_first(row, ("id", "stickerId", "sticker_id"), idx + 1) or (idx + 1)).strip()[:80]
-        sname = _jd_message_text(_jd_first(row, ("name", "title", "unicode"), ""))[:80] or f"表情 {idx + 1}"
-        cat = _jd_message_text(_jd_first(row, ("category", "groupName", "group_name"), ""))[:60] or "收藏表情"
-        sort_order = _jd_number(_jd_first(row, ("sortOrder", "sort_order", "index"), idx), idx)
-        entry = {
-            "id": sid,
-            "name": sname,
-            "category": cat,
-            "url": primary,
-            "imageUrl": primary,
-            "thumbnail": thumb_url or primary,
-            "thumbnailUrl": thumb_url or primary,
-            "data": primary,
-            "sortOrder": sort_order,
-        }
-        by_cat.setdefault(cat, []).append((sort_order, entry))
-        flat_items.append(entry)
-    if not flat_items:
-        return None
-    groups: List[Dict[str, Any]] = []
-    for g_idx, (cat_name, entries) in enumerate(by_cat.items()):
-        sorted_stickers = [item for _, item in sorted(entries, key=lambda pair: pair[0])]
-        groups.append(
-            {
-                "id": f"jd-{g_idx + 1}",
-                "group_id": g_idx + 1,
-                "name": cat_name,
-                "group_name": cat_name,
-                "icon": sorted_stickers[0]["thumbnail"],
-                "stickers": sorted_stickers,
-            }
-        )
-    return {
-        "ok": True,
-        "provider": "jd-chat",
-        "source": "jd_chat",
-        "groups": groups,
-        "items": flat_items,
-        "list": flat_items,
-        "count": len(flat_items),
-    }
-
-
-def _jd_send_text_once(
-    method: Any,
-    sender_uid: str,
-    receiver_uid: str,
-    text: str,
-    client_message_id: str,
-    quote: Optional[Mapping[str, Any]] = None,
-) -> Any:
-    """Invoke a JD sender once, adapting old three-argument test doubles.
-
-    Signature binding happens before the call.  Retrying a live invocation
-    after catching ``TypeError`` is unsafe because the first call may already
-    have written a WebSocket frame.
-    """
-
-    kwargs: Dict[str, Any] = {"client_message_id": client_message_id}
-    if quote:
-        kwargs["quote"] = quote
-    try:
-        signature = inspect.signature(method)
-        try:
-            signature.bind(sender_uid, receiver_uid, text, **kwargs)
-        except TypeError:
-            kwargs.pop("quote", None)
-            signature.bind(sender_uid, receiver_uid, text, **kwargs)
-    except (TypeError, ValueError, AttributeError):
-        return method(sender_uid, receiver_uid, text)
-    return method(
-        sender_uid,
-        receiver_uid,
-        text,
-        **kwargs,
-    )
-
-
-def _jd_message_object_name(message_type: Any) -> str:
-    raw = str(message_type or "").strip()
-    lowered = raw.lower()
-    if lowered in {"text", "txt", "1"}:
-        return "TIMTextElem"
-    if lowered in {"image", "picture", "3"}:
-        return "TIMImageElem"
-    if lowered in {"audio", "voice", "sound", "4"}:
-        return "TIMSoundElem"
-    if lowered in {"video", "5"}:
-        return "TIMVideoFileElem"
-    if lowered in {"file", "6"}:
-        return "TIMFileElem"
-    if lowered in {"sticker", "emoji"}:
-        return "TIMFaceElem"
-    if lowered in {"location"}:
-        return "TIMLocationElem"
-    return raw or "TIMTextElem"
-
-
 def _warm_jd_conversation_profiles(
     client: Any,
     peers: List[str],
@@ -2396,21 +1983,21 @@ def _warm_jd_conversation_profiles(
             deadline=deadline,
             request_id=request_id,
         )
-        if not _jd_result_ok(result):
+        if not jd_messages.result_ok(result):
             return
-        raw = _jd_result_data(result)
+        raw = jd_messages.result_data(result)
         if isinstance(raw, Mapping):
             raw = raw.get("data") or raw.get("items") or raw.get("list") or raw
-        rows = raw if isinstance(raw, (list, tuple)) else _jd_collection_rows(raw)
+        rows = raw if isinstance(raw, (list, tuple)) else jd_messages.collection_rows(raw)
         received: Dict[str, Dict[str, Any]] = {}
         for row in rows:
             if not isinstance(row, Mapping):
                 continue
-            uid = _jd_uid(_jd_first(row, ("id", "userId", "user_id", "uid")))
+            uid = jd_messages.uid(jd_messages.first(row, ("id", "userId", "user_id", "uid")))
             if uid not in missing:
                 continue
-            nickname = _jd_message_text(_jd_first(row, ("nickname", "name", "userName"), ""))
-            avatar = str(_jd_first(row, ("avatar", "portrait", "faceUrl"), "") or "").strip()
+            nickname = jd_messages.message_text(jd_messages.first(row, ("nickname", "name", "userName"), ""))
+            avatar = str(jd_messages.first(row, ("avatar", "portrait", "faceUrl"), "") or "").strip()
             hidden = _profile_hides_presence(row)
             if nickname or avatar or hidden:
                 received[uid] = {"uid": uid, "id": uid, "nickname": nickname, "avatar": avatar}
@@ -2434,19 +2021,6 @@ def _warm_jd_conversation_profiles(
         return
 
 
-def _jd_message_sequence(row: Mapping[str, Any]) -> str:
-    # The list, history and replay endpoints use different spellings for
-    # the same position. Never substitute the message id or a client clock.
-    for key in (
-        "sequence", "activitySequence", "activity_sequence", "msgSequence",
-        "msg_sequence", "MsgSeq", "msgSeq", "msg_seq", "seq",
-    ):
-        value = _conversation_sequence_value(row.get(key))
-        if value:
-            return str(value)
-    return ""
-
-
 def _jd_recent_conversation_envelope(
     app: Any,
     client: Any,
@@ -2462,14 +2036,7 @@ def _jd_recent_conversation_envelope(
     activity_since: Optional[float] = None,
     fetch_profiles: bool = True,
 ) -> Dict[str, Any]:
-    """Normalize the APK v162 ``/api/messages/conversations`` response.
-
-    JD returns one latest ``ChatMessage`` row per C2C peer.  The normalizer is
-    intentionally defensive because a few deployments wrap that list in
-    ``data/items/list`` envelopes.  Only rows involving the authenticated
-    account are exposed; this prevents a malformed upstream row from creating
-    a conversation for an unrelated user.
-    """
+    """Fetch JD conversations and enrich the normalized rows with cached profiles."""
 
     method = getattr(client, "conversations", None)
     if not callable(method):
@@ -2483,181 +2050,10 @@ def _jd_recent_conversation_envelope(
         deadline=deadline,
         request_id=request_id,
     )
-    if not _jd_result_ok(result):
-        raise RuntimeError("JD conversations unavailable")
-
-    account = _jd_uid(account_uid)
-    if not account:
-        raise RuntimeError("authenticated JD account is missing")
-    rows = _jd_collection_rows(_jd_result_data(result))
-    observed_at = time.time()
-    normalized_since: Optional[float] = None
-    if activity_since is not None:
-        try:
-            normalized_since = float(activity_since)
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError("invalid conversation activity boundary") from None
-        if not math.isfinite(normalized_since) or normalized_since <= 0:
-            raise ValueError("invalid conversation activity boundary")
-
-    by_peer: Dict[str, Dict[str, Any]] = {}
-    for raw in rows:
-        if not isinstance(raw, Mapping):
-            continue
-        sender = _jd_uid(
-            _jd_first(raw, ("fromUserId", "from_user_id", "senderId", "sender_id", "from"))
-        )
-        receiver = _jd_uid(
-            _jd_first(raw, ("toUserId", "to_user_id", "receiverId", "receiver_id", "to"))
-        )
-        if sender == account:
-            peer = receiver
-        elif receiver == account:
-            peer = sender
-        else:
-            # Some cached rows omit one side but include partnerId/peerId.
-            # Accept that fallback only when it is not the authenticated user.
-            candidate = _jd_uid(
-                _jd_first(raw, ("partnerId", "partner_id", "peerId", "peer_id", "conversationUser"))
-            )
-            peer = candidate if candidate and candidate != account else ""
-        if (
-            not peer
-            or peer == account
-            or len(peer) > 128
-            or any(ord(char) < 33 for char in peer)
-        ):
-            continue
-
-        timestamp = _jd_first(
-            raw,
-            ("timestamp", "msgTimestamp", "msg_timestamp", "sentAt", "sent_at", "time"),
-            0,
-        )
-        activity_time = _conversation_summary_time(timestamp)
-        if normalized_since is not None and activity_time < normalized_since:
-            continue
-        sequence_raw = _jd_message_sequence(raw)
-        sequence = _conversation_sequence_value(sequence_raw)
-        message_id = _jd_uid(
-            _jd_first(raw, ("messageId", "message_id", "msgUID", "msg_uid", "id"))
-        )
-        message_type = _jd_first(raw, ("type", "messageType", "message_type"), "TEXT")
-        raw_status = str(_jd_first(raw, ("status", "messageStatus", "message_status"), "") or "")
-        recalled = (
-            raw_status.strip().upper() in {"RECALLED", "USER_RECALLED"}
-            or str(message_type or "").strip().upper() == "RECALL_MESSAGE"
-        )
-        if recalled:
-            text = "你撤回了一条消息" if sender == account else "对方撤回了一条消息"
-        else:
-            text = _jd_message_text(
-                _jd_first(raw, ("content", "text", "body", "message"), "")
-            )
-            if not text:
-                text = _jd_media_preview_label(message_type)
-        reported_unread = _jd_number(
-            _jd_first(raw, ("unreadCount", "unread_count", "unread", "unreadNum"), None),
-            -1,
-        )
-        # An incomplete row is useful for its preview, but a missing counter
-        # is not proof of a read and must never advance the session watermark.
-        unread = max(0, reported_unread)
-        if sender == account:
-            peer_nick = _jd_message_text(
-                _jd_first(raw, ("peerNickname", "toUserNickname", "partnerNickname"), "")
-            )
-            peer_avatar = str(
-                _jd_first(raw, ("peerAvatar", "toUserAvatar", "partnerAvatar"), "") or ""
-            )
-        else:
-            peer_nick = _jd_message_text(
-                _jd_first(raw, ("fromUserNickname", "peerNickname", "partnerNickname", "nickname"), "")
-            )
-            peer_avatar = str(
-                _jd_first(raw, ("fromUserAvatar", "peerAvatar", "partnerAvatar", "avatar"), "") or ""
-            )
-        item: Dict[str, Any] = {
-            # Keep the conversation key stable even when the latest message id
-            # changes between refreshes.
-            "id": f"C2C{peer}",
-            "conversation_id": f"C2C{peer}",
-            "conversation_type": "C2C",
-            "conversation_user": peer,
-            "peer_id": peer,
-            "nickname": peer_nick or peer,
-            "avatar": peer_avatar,
-            "content": text,
-            "last_message": text,
-            "timestamp": timestamp,
-            "preview_timestamp": timestamp,
-            "activity_sequence": str(sequence_raw or ""),
-            "preview_sequence": str(sequence_raw or ""),
-            "from_user_id": sender,
-            "to_user_id": receiver,
-            "msg_uid": message_id,
-            "message_id": message_id,
-            "message_key": message_id,
-            "msg_key": message_id,
-            "object_name": _jd_message_object_name(message_type),
-            "channel_type": "C2C",
-            "message_type": str(message_type or "TEXT"),
-            "unread_count": unread,
-            "unread_observed_at": observed_at,
-            "unread_authoritative": reported_unread >= 0,
-            "preview_source": "jd_chat",
-            "preview_revoked": recalled,
-            "preview_message_id": message_id,
-            "preview_authoritative": True,
-            "preview_timestamp_inferred": False,
-            "source": "jd_chat",
-            "provider": "jd-chat",
-            "status": str(_jd_first(raw, ("status", "messageStatus", "message_status"), "") or ""),
-            "is_pinned": bool(raw.get("isPinned") is True or raw.get("is_pinned") is True),
-            "pinned_at": _jd_number(_jd_first(raw, ("pinnedAt", "pinned_at"), 0), 0),
-        }
-        previous = by_peer.get(peer)
-        if previous is None:
-            by_peer[peer] = item
-            continue
-        prev_seq = _conversation_sequence_value(previous.get("activity_sequence"))
-        previous_key = (
-            1 if prev_seq > 0 else 0,
-            prev_seq,
-            _conversation_summary_time(previous.get("timestamp")),
-            str(previous.get("message_id") or ""),
-        )
-        current_key = (1 if sequence > 0 else 0, sequence, activity_time, message_id)
-        # Duplicate copies may carry different server timestamps. A recall
-        # for the same message is terminal, regardless of arrival order.
-        same_message = current_key == previous_key or (message_id and message_id == previous["message_id"])
-        if same_message and recalled != previous["preview_revoked"]:
-            if recalled:
-                by_peer[peer] = item
-        elif current_key > previous_key:
-            by_peer[peer] = item
-        elif current_key == previous_key:
-            if not previous.get("last_message") and text:
-                previous["last_message"] = previous["content"] = text
-            previous["unread_count"] = max(
-                int(previous.get("unread_count") or 0), unread
-            )
-            previous["unread_authoritative"] |= item["unread_authoritative"]
-
-    def _jd_conv_order_key(conv_item: Mapping[str, Any]) -> Tuple[int, int, float, str]:
-        seq_val = _conversation_sequence_value(conv_item.get("activity_sequence"))
-        return (
-            1 if seq_val > 0 else 0,
-            seq_val,
-            _conversation_summary_time(conv_item.get("timestamp")),
-            str(conv_item.get("message_id") or ""),
-        )
-
-    items = sorted(
-        by_peer.values(),
-        key=_jd_conv_order_key,
-        reverse=True,
+    envelope = jd_conversations.conversation_envelope(
+        result, account_uid, observed_at=time.time(), activity_since=activity_since,
     )
+    items = envelope["items"]
     cache = profile_cache if profile_cache is not None else {}
     _attach_cached_conversation_profiles(app, items, cache)
     if fetch_profiles:
@@ -2674,126 +2070,12 @@ def _jd_recent_conversation_envelope(
                 breakers=breakers, request_id=request_id,
             )
             _attach_cached_conversation_profiles(app, items, cache)
-    return {
-        "ok": True,
-        "items": items,
-        "list": items,
-        "count": len(items),
-        "entity": "conversation",
-        "status": 200,
-        "source": "jd_chat",
-        "provider": "jd-chat",
-        "snapshot_complete": normalized_since is None,
-    }
+    return envelope
 
 
 # Short alias used by a few integrations/tests that call the provider
 # normalizer directly.
 _jd_conversation_envelope = _jd_recent_conversation_envelope
-
-
-def _attach_cached_conversation_summaries(
-    items: List[Dict[str, Any]],
-    summaries: Mapping[str, Mapping[str, Any]],
-) -> None:
-    for item in items:
-        peer = str(item.get("peer_id") or item.get("conversation_user") or "").strip()
-        is_jd_item = (
-            str(item.get("source") or "").strip().lower() == "jd_chat"
-            or str(item.get("provider") or "").strip().lower() == "jd-chat"
-        )
-        cached = summaries.get(peer) if peer else None
-        if isinstance(cached, Mapping):
-            cached_preview = str(cached.get("last_message") or cached.get("content") or "")
-            current_preview = str(item.get("last_message") or item.get("content") or "")
-            cached_time = _conversation_summary_time(cached.get("preview_timestamp"))
-            current_time = _conversation_summary_time(item.get("preview_timestamp"))
-            cached_sequence = _conversation_sequence_value(cached.get("preview_sequence"))
-            current_sequence = _conversation_sequence_value(item.get("preview_sequence"))
-            cached_id = str(cached.get("preview_message_id") or "")
-            current_id = str(item.get("message_id") or "")
-            same_message = bool(current_id and current_id == cached_id)
-            if is_jd_item:
-                # The shared archive also holds TIM mirrors. A large TIM
-                # sequence is not a later JD message. Keep the provider row
-                # intact: verified newer events arrive on the live/archived
-                # paths with their own identity and must not inherit this
-                # row's unread counter or sender.
-                use_cached = (
-                    not item.get("preview_revoked")
-                    and same_message
-                    and (not current_preview or cached.get("preview_revoked") is True)
-                )
-            else:
-                use_cached = not current_preview or (cached_time, cached_sequence) >= (
-                    current_time, current_sequence
-                )
-            if cached_preview and use_cached:
-                item["last_message"] = cached_preview
-                item["content"] = cached_preview
-                if not is_jd_item:
-                    item["preview_timestamp"] = cached.get("preview_timestamp") or ""
-                    item["preview_sequence"] = cached.get("preview_sequence") or ""
-                item["preview_message_id"] = cached_id
-                item["preview_revoked"] = cached.get("preview_revoked") is True
-                item["preview_source"] = cached.get("preview_source") or "archive"
-                item["preview_authoritative"] = cached.get("preview_authoritative") is True
-                item["preview_timestamp_inferred"] = (
-                    cached.get("preview_timestamp_inferred") is True
-                )
-            cached_read_seq = _conversation_sequence_value(
-                cached.get("read_through_sequence")
-            )
-            if cached_read_seq > 0:
-                existing_read_seq = _conversation_sequence_value(
-                    item.get("read_through_sequence")
-                )
-                effective_read_seq = max(existing_read_seq, cached_read_seq)
-                item["read_through_sequence"] = str(effective_read_seq)
-                item_seq = _conversation_sequence_value(
-                    item.get("activity_sequence") or item.get("MsgSeq")
-                )
-                if is_jd_item and item_seq > 0 and item_seq <= effective_read_seq:
-                    item["unread_count"] = 0
-            cached_read_through = str(cached.get("read_through_at") or "").strip()
-            if cached_read_through:
-                item["read_through_at"] = cached_read_through
-                if not (is_jd_item and item.get("unread_authoritative") is True):
-                    read_through_time = _conversation_summary_time(cached_read_through)
-                    summary_activity = _conversation_summary_time(item.get("timestamp"))
-                    if read_through_time > 0 and (
-                        not summary_activity or summary_activity <= read_through_time
-                    ):
-                        item["unread_count"] = 0
-        activity_time = _conversation_summary_time(item.get("timestamp"))
-        preview_time = _conversation_summary_time(item.get("preview_timestamp"))
-        activity_sequence = _conversation_sequence_value(
-            item.get("activity_sequence") or item.get("MsgSeq")
-        )
-        preview_sequence = _conversation_sequence_value(item.get("preview_sequence"))
-        if (
-            is_jd_item
-            and item.get("preview_authoritative") is True
-            and bool(item.get("last_message") or item.get("content"))
-            and (not activity_sequence or preview_sequence >= activity_sequence)
-        ):
-            item["preview_stale"] = False
-        else:
-            item["preview_stale"] = bool(
-                activity_time
-                and (
-                    not preview_time
-                    or activity_time > preview_time
-                    or (
-                        activity_time == preview_time
-                        and (
-                            (activity_sequence and activity_sequence > preview_sequence)
-                            or item.get("preview_authoritative") is not True
-                            or item.get("preview_timestamp_inferred") is True
-                        )
-                    )
-                )
-            )
 
 
 def _user_im_authority_provider(user: Any) -> str:
@@ -2817,187 +2099,19 @@ def _remember_jd_reads(user: Any, confirmed: Mapping[str, int]) -> None:
             positions = {}
             setattr(user, "jd_read_sequences", positions)
         for peer, seq in confirmed.items():
-            if seq > _conversation_sequence_value(positions.get(peer)):
+            if seq > provider_sequence(positions.get(peer)):
                 positions[peer] = seq
 
 
-def _apply_conversation_read_watermarks(
-    items: List[Dict[str, Any]],
-    watermarks: Mapping[str, Any],
-    sequence_watermarks: Optional[Mapping[str, Any]] = None,
-) -> bool:
-    changed = False
-    seq_map = sequence_watermarks if isinstance(sequence_watermarks, Mapping) else {}
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        peer = str(item.get("peer_id") or item.get("conversation_user") or "").strip()
-        if not peer:
-            continue
-        is_jd_item = (
-            str(item.get("source") or "").strip().lower() == "jd_chat"
-            or str(item.get("provider") or "").strip().lower() == "jd-chat"
-        )
-        raw_seq_watermark = seq_map.get(peer)
-        seq_watermark = _conversation_sequence_value(raw_seq_watermark)
-        if seq_watermark > 0:
-            existing_read_seq = _conversation_sequence_value(
-                item.get("read_through_sequence")
-            )
-            effective_seq = max(existing_read_seq, seq_watermark)
-            effective_seq_str = str(effective_seq)
-            if item.get("read_through_sequence") != effective_seq_str:
-                item["read_through_sequence"] = effective_seq_str
-                changed = True
-            item_seq = _conversation_sequence_value(
-                item.get("activity_sequence") or item.get("MsgSeq")
-            )
-            if is_jd_item and item_seq > 0 and item_seq <= effective_seq:
-                if int(item.get("unread_count") or 0) != 0:
-                    item["unread_count"] = 0
-                    changed = True
-        raw_watermark = str(watermarks.get(peer) or "").strip() if isinstance(watermarks, Mapping) else ""
-        if not raw_watermark:
-            continue
-        watermark_time = _conversation_summary_time(raw_watermark)
-        if watermark_time <= 0:
-            continue
-        activity_time = _conversation_summary_time(item.get("timestamp"))
-        if item.get("read_through_at") != raw_watermark:
-            item["read_through_at"] = raw_watermark
-            changed = True
-        is_jd_authoritative = is_jd_item and item.get("unread_authoritative") is True
-        if not is_jd_authoritative and (not activity_time or activity_time <= watermark_time):
-            if int(item.get("unread_count") or 0) != 0:
-                item["unread_count"] = 0
-                changed = True
-    return changed
-
-
-def _clear_session_dismissed_peer(user: Any, peer: Any) -> bool:
-    target = str(peer or "").strip()
-    if user is None or not target:
-        return False
-    lock = getattr(user, "lock", None)
-    if lock is not None:
-        with lock:
-            store = getattr(user, "jd_dismissed_peers", None)
-            if isinstance(store, dict) and target in store:
-                store.pop(target, None)
-                return True
-            return False
-    store = getattr(user, "jd_dismissed_peers", None)
-    if isinstance(store, dict) and target in store:
-        store.pop(target, None)
-        return True
-    return False
-
-
-def _merge_dismissed_watermark_dicts(
-    left: Optional[Mapping[str, Any]],
-    right: Optional[Mapping[str, Any]],
-) -> Dict[str, Any]:
-    l_map = left if isinstance(left, Mapping) else {}
-    r_map = right if isinstance(right, Mapping) else {}
-    l_seq = _conversation_sequence_value(
-        l_map.get("sequence") or l_map.get("dismissed_through_sequence")
-    )
-    r_seq = _conversation_sequence_value(
-        r_map.get("sequence") or r_map.get("dismissed_through_sequence")
-    )
-    l_ts_raw = l_map.get("timestamp") or l_map.get("dismissed_through_at")
-    r_ts_raw = r_map.get("timestamp") or r_map.get("dismissed_through_at")
-    l_ts = _conversation_summary_time(l_ts_raw)
-    r_ts = _conversation_summary_time(r_ts_raw)
-    l_mid = str(l_map.get("message_id") or l_map.get("dismissed_message_id") or "").strip()[:256]
-    r_mid = str(r_map.get("message_id") or r_map.get("dismissed_message_id") or "").strip()[:256]
-    best_ts_raw = r_ts_raw if r_ts >= l_ts and r_ts > 0 else (l_ts_raw if l_ts > 0 else "")
-    best_mid = r_mid if (r_seq >= l_seq and r_mid) else (l_mid or r_mid)
-    return {
-        "timestamp": best_ts_raw if best_ts_raw is not None else "",
-        "sequence": max(l_seq, r_seq),
-        "message_id": best_mid,
-    }
-
-
-def _is_conversation_item_dismissed(
-    item: Mapping[str, Any],
-    watermark: Optional[Mapping[str, Any]],
-) -> bool:
-    if not isinstance(item, Mapping) or not isinstance(watermark, Mapping):
-        return False
-    d_seq = _conversation_sequence_value(
-        watermark.get("sequence") or watermark.get("dismissed_through_sequence")
-    )
-    d_time = _conversation_summary_time(
-        watermark.get("timestamp") or watermark.get("dismissed_through_at")
-    )
-    d_mid = str(
-        watermark.get("message_id") or watermark.get("dismissed_message_id") or ""
-    ).strip()
-    if d_seq <= 0 and d_time <= 0 and not d_mid:
-        return False
-    i_mid = str(
-        item.get("message_id")
-        or item.get("msg_uid")
-        or item.get("msg_key")
-        or ""
-    ).strip()
-    if d_mid and i_mid and d_mid == i_mid:
-        return True
-    i_seq = _conversation_sequence_value(
-        item.get("activity_sequence")
-        or item.get("preview_sequence")
-        or item.get("MsgSeq")
-    )
-    if i_seq > 0 and d_seq > 0:
-        return i_seq <= d_seq
-    i_time = _conversation_summary_time(
-        item.get("timestamp") or item.get("preview_timestamp")
-    )
-    if i_time > 0 and d_time > 0:
-        if abs(d_time - round(d_time)) < 1e-6:
-            limit_time = math.floor(d_time) + 0.999999
-        else:
-            limit_time = d_time + 0.001
-        return i_time <= limit_time
-    if i_time <= 0 and i_seq <= 0:
-        return True
-    return False
-
-
-def _filter_dismissed_conversation_items(
-    items: List[Dict[str, Any]],
-    dismissed_watermarks: Optional[Mapping[str, Any]],
-) -> Tuple[List[Dict[str, Any]], bool]:
-    if not isinstance(dismissed_watermarks, Mapping) or not dismissed_watermarks:
-        return items, False
-    filtered: List[Dict[str, Any]] = []
-    changed = False
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        peer = str(item.get("peer_id") or item.get("conversation_user") or "").strip()
-        wm = dismissed_watermarks.get(peer) if peer else None
-        if peer and isinstance(wm, Mapping) and _is_conversation_item_dismissed(item, wm):
-            changed = True
-            continue
-        filtered.append(item)
-    return filtered, changed
-
-
-def _tim_epoch_sort_value(value: Any) -> float:
-    raw = str(value or "").strip()
-    try:
-        parsed = float(raw)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    absolute = abs(parsed)
-    if absolute >= 10**15:
-        parsed /= 1_000_000
-    elif absolute >= 10**12:
-        parsed /= 1_000
-    return parsed
+def _remember_confirmed_send(user: Any, peer: str) -> None:
+    """Never promote an upload, failed validation or a pending write to a conversation."""
+    with getattr(user, "lock", None) or nullcontext():
+        dismissed = getattr(user, "jd_dismissed_peers", None)
+        if isinstance(dismissed, dict):
+            dismissed.pop(peer, None)
+        if getattr(user, "conversation_message_peers", None) is None:
+            user.conversation_message_peers = set()
+        user.conversation_message_peers.add(peer)
 
 
 def _tim_c2c_unread_counts(
@@ -3140,7 +2254,7 @@ def _tim_recent_conversation_envelope(
             if str(raw.get("Type") or "").strip().lower() not in {"1", "c2c"}:
                 continue
             peer = str(raw.get("To_Account") or "").strip()
-            activity_time = _tim_epoch_sort_value(raw.get("MsgTime"))
+            activity_time = epoch_seconds(raw.get("MsgTime"))
             if activity_time:
                 page_activity_times.append(activity_time)
             if (
@@ -3191,7 +2305,7 @@ def _tim_recent_conversation_envelope(
         timestamp, start_index, top_timestamp, top_start_index = cursor
 
     rows.sort(
-        key=lambda item: _tim_epoch_sort_value(item.get("timestamp")),
+        key=lambda item: epoch_seconds(item.get("timestamp")),
         reverse=True,
     )
     items = N.normalize_conversations(rows)
@@ -3231,407 +2345,12 @@ def _tim_recent_conversation_envelope(
 
 def _tim_message_sort_key(item: Mapping[str, Any]) -> Tuple[float, int, str]:
     return (
-        _tim_epoch_sort_value(item.get("timestamp") or item.get("time")),
-        _conversation_sequence_value(
+        epoch_seconds(item.get("timestamp") or item.get("time")),
+        provider_sequence(
             item.get("sequence") or item.get("msg_sequence") or item.get("MsgSeq")
         ),
         str(item.get("msg_key") or item.get("id") or ""),
     )
-
-
-def _jd_message_sort_key(item: Mapping[str, Any]) -> Tuple[int, int, float, int, str]:
-    seq = _conversation_sequence_value(
-        item.get("sequence") or item.get("msg_sequence") or item.get("MsgSeq")
-    )
-    return (
-        1 if seq > 0 else 0,
-        seq,
-        _tim_epoch_sort_value(item.get("timestamp") or item.get("time")),
-        seq,
-        str(item.get("msg_key") or item.get("id") or ""),
-    )
-
-
-def _jd_media_preview_label(message_type: Any) -> str:
-    type_lower = str(message_type or "").strip().lower()
-    if type_lower in {"image", "picture", "3"}:
-        return "[图片]"
-    if type_lower in {"audio", "voice", "sound", "4"}:
-        return "[语音]"
-    if type_lower in {"video", "5"}:
-        return "[视频]"
-    if type_lower in {"file", "6"}:
-        return "[文件]"
-    if type_lower in {"sticker", "emoji"}:
-        return "[表情]"
-    if type_lower in {"location"}:
-        return "[位置]"
-    if type_lower in {"link"}:
-        return "[链接]"
-    if type_lower in {"recall_message", "recalled", "user_recalled"}:
-        return "[已撤回消息]"
-    return ""
-
-
-def _jd_safe_http_url(value: Any) -> str:
-    text = str(value or "").strip()
-    if not text or len(text) > 4096 or any(ord(ch) < 32 for ch in text):
-        return ""
-    try:
-        parsed = urlparse(text)
-    except ValueError:
-        return ""
-    if parsed.scheme not in {"https", "http"} or not parsed.hostname:
-        return ""
-    if parsed.username or parsed.password:
-        return ""
-    return text
-
-
-def _jd_extract_media(raw: Mapping[str, Any], kind: str) -> Optional[Dict[str, Any]]:
-    if kind not in {"image", "audio", "video", "file"}:
-        return None
-    sources: List[Mapping[str, Any]] = []
-    raw_attachments = raw.get("attachments")
-    if isinstance(raw_attachments, str) and raw_attachments.strip().startswith("["):
-        try:
-            raw_attachments = json.loads(raw_attachments)
-        except Exception:
-            raw_attachments = None
-    if isinstance(raw_attachments, (list, tuple)):
-        for entry in raw_attachments[:8]:
-            if isinstance(entry, Mapping):
-                sources.append(entry)
-    raw_media = raw.get("media")
-    if isinstance(raw_media, Mapping):
-        sources.append(raw_media)
-    raw_payload = raw.get("payload")
-    if isinstance(raw_payload, Mapping):
-        sources.append(raw_payload)
-    sources.append(raw)
-
-    def first_url(keys: Tuple[str, ...]) -> str:
-        for src in sources:
-            candidate = _jd_safe_http_url(_jd_first(src, keys, ""))
-            if candidate:
-                return candidate
-        return ""
-
-    def first_str(keys: Tuple[str, ...], limit: int = 255) -> str:
-        for src in sources:
-            val = str(_jd_first(src, keys, "") or "").strip()
-            if val:
-                return val[:limit]
-        return ""
-
-    def first_int(keys: Tuple[str, ...]) -> int:
-        for src in sources:
-            val = _jd_number(_jd_first(src, keys, 0), 0)
-            if val > 0:
-                return val
-        return 0
-
-    if kind == "video":
-        url = first_url(("videoUrl", "video_url", "url", "fileUrl", "file_url"))
-    elif kind == "image":
-        url = first_url(("originalUrl", "original_url", "imageUrl", "image_url", "url", "fileUrl", "file_url"))
-    else:
-        url = first_url(("audioUrl", "audio_url", "fileUrl", "file_url", "url"))
-    thumbnail = first_url(("thumbnailUrl", "thumbnail_url", "thumbUrl", "thumb_url", "snapshotUrl", "snapshot_url", "thumbnail"))
-    if not url and not thumbnail:
-        return None
-    primary_url = url or thumbnail
-    thumb_url = thumbnail or (primary_url if kind == "image" else "")
-    width = first_int(("width", "imageWidth", "image_width", "snapshotWidth", "snapshot_width"))
-    height = first_int(("height", "imageHeight", "image_height", "snapshotHeight", "snapshot_height"))
-    size = first_int(("size", "fileSize", "file_size", "imageSize", "image_size", "videoSize", "video_size"))
-    duration = first_int(("duration", "second", "audioSecond", "audio_second", "videoSecond", "video_second"))
-    mime_type = first_str(("mimeType", "mime_type", "contentType", "content_type", "mime"), 160)
-    file_name = first_str(("fileName", "file_name", "filename", "name"), 255)
-    attachment_id = first_str(("id", "attachmentId", "attachment_id"), 128)
-    media: Dict[str, Any] = {
-        "url": primary_url,
-        "thumbnail": thumb_url,
-        "thumbnail_url": thumb_url,
-        "width": width,
-        "height": height,
-        "size": size,
-        "duration": duration,
-        "mime": mime_type,
-        "content_type": mime_type,
-        "name": file_name,
-        "file_name": file_name,
-    }
-    if kind == "image":
-        media["original_url"] = primary_url
-        media["image_url"] = primary_url
-    elif kind == "video":
-        media["video_url"] = primary_url
-    if attachment_id:
-        media["jd_attachment_id"] = attachment_id
-    return media
-
-
-def _jd_outgoing_peer_read(
-    raw: Mapping[str, Any], direction: str, raw_status: str
-) -> Optional[bool]:
-    if direction != "out":
-        return None
-    for key in ("isPeerRead", "is_peer_read", "read", "isRead"):
-        val = raw.get(key)
-        if isinstance(val, bool):
-            return val
-    status_upper = str(raw_status or "").strip().upper()
-    if status_upper == "READ":
-        return True
-    if status_upper in {"SENT", "DELIVERED", "UNREAD"}:
-        return False
-    return None
-
-
-def _jd_message_envelope(
-    result: Any, account_uid: str, peer_uid: str, *, require_exact_pair: bool = False,
-    page_size: int = 0,
-) -> Dict[str, Any]:
-    """Normalize v162 JD Chat history rows to the Web message envelope.
-
-    The endpoint returns ``List<ChatMessage>`` (not TIM's ``MsgBody`` shape),
-    and some reverse proxies wrap the list in ``data``/``items``.  Preserve the
-    provider's message id as the canonical identity and expose all fields the
-    browser's TIM-compatible normalizer understands.
-    """
-
-    payload = _jd_result_data(result)
-    rows = _jd_collection_rows(payload)
-    account = _jd_uid(account_uid)
-    peer = _jd_uid(peer_uid)
-    items_by_id: Dict[str, Dict[str, Any]] = {}
-    for raw in rows:
-        if not isinstance(raw, Mapping):
-            continue
-        sender = _jd_uid(
-            _jd_first(raw, ("fromUserId", "from_user_id", "senderId", "sender_id", "from"))
-        )
-        receiver = _jd_uid(
-            _jd_first(raw, ("toUserId", "to_user_id", "receiverId", "receiver_id", "to"))
-        )
-        # Require the row to belong to this C2C pair.  If one side is omitted
-        # by a legacy proxy, allow the explicit partner id only when it matches
-        # the requested peer.
-        if account and peer:
-            pair = {sender, receiver}
-            if account not in pair or peer not in pair:
-                # Reject mismatches before deduplication can merge another
-                # conversation's content into a valid row with the same id.
-                if require_exact_pair or (sender and receiver):
-                    continue
-                partner = _jd_uid(
-                    _jd_first(raw, ("partnerId", "partner_id", "peerId", "peer_id"), "")
-                )
-                if partner != peer:
-                    continue
-        mid = _jd_uid(
-            _jd_first(
-                raw,
-                ("messageId", "message_id", "msgUID", "msg_uid", "id", "messageKey", "message_key"),
-                "",
-            )
-        )
-        if not mid:
-            # A history row without a stable id cannot be safely reconciled
-            # with optimistic/archive rows; skip it rather than showing a
-            # duplicate on every refresh.
-            continue
-        timestamp = _jd_first(
-            raw,
-            ("timestamp", "msgTimestamp", "msg_timestamp", "createdAt", "created_at", "time"),
-            0,
-        )
-        sequence_raw = _jd_message_sequence(raw)
-        message_type = _jd_first(raw, ("type", "messageType", "message_type"), "TEXT")
-        object_name = _jd_message_object_name(message_type)
-        text = _jd_message_text(
-            _jd_first(raw, ("content", "text", "body", "message"), "")
-        )
-        direction = "out" if sender == account else "in" if sender else ""
-        kind = "text"
-        type_lower = str(message_type or "").strip().lower()
-        raw_status = str(_jd_first(raw, ("status", "messageStatus", "message_status"), "") or "")
-        is_recalled = (
-            raw_status.strip().upper() in {"RECALLED", "USER_RECALLED"}
-            or type_lower == "recall_message"
-        )
-        media = None
-        if type_lower in {"image", "picture", "3"}:
-            kind = "image"
-            media = _jd_extract_media(raw, kind)
-        elif type_lower in {"sticker", "emoji"}:
-            sticker_media = _jd_extract_media(raw, "image")
-            if sticker_media is not None:
-                kind = "image"
-                media = sticker_media
-            elif not text:
-                text = "[表情]"
-        elif type_lower in {"audio", "voice", "sound", "4"}:
-            kind = "audio"
-            media = _jd_extract_media(raw, kind)
-        elif type_lower in {"video", "5"}:
-            kind = "video"
-            media = _jd_extract_media(raw, kind)
-        elif type_lower in {"file", "6"}:
-            kind = "file"
-            media = _jd_extract_media(raw, kind)
-        elif type_lower == "location":
-            raw_loc = raw.get("location")
-            if isinstance(raw_loc, Mapping) and not text:
-                loc_parts = [
-                    str(raw_loc.get("name") or raw_loc.get("title") or "").strip(),
-                    str(raw_loc.get("address") or "").strip(),
-                ]
-                loc_label = " · ".join(p for p in loc_parts if p)
-                text = f"[位置] {loc_label}" if loc_label else "[位置]"
-            elif not text:
-                text = "[位置]"
-        elif type_lower == "link" and not text:
-            text = "[链接]"
-        peer_read = _jd_outgoing_peer_read(raw, direction, raw_status)
-        read_at = str(
-            _jd_first(raw, ("readAt", "read_at", "readTime", "read_time"), "") or ""
-        ).strip()
-        item: Dict[str, Any] = {
-            # ``canonical_message_id`` deliberately equals the JD id.  The
-            # browser archive projection stores the same upstream id, so this
-            # makes provider/archive reconciliation deterministic.
-            "id": mid,
-            "message_id": mid,
-            "message_key": mid,
-            "msg_key": mid,
-            "msg_uid": mid,
-            "canonical_message_id": mid,
-            "sequence": str(sequence_raw or ""),
-            "msg_sequence": str(sequence_raw or ""),
-            "MsgSeq": str(sequence_raw or ""),
-            "client_message_id": str(
-                _jd_first(raw, ("clientMessageId", "client_message_id", "clientMessageKey"), "")
-                or ""
-            ),
-            "from": sender,
-            "to": receiver,
-            "from_user_id": sender,
-            "to_user_id": receiver,
-            "from_account": sender,
-            "to_account": receiver,
-            "peer_id": peer,
-            "peer": peer,
-            "text": text,
-            "content": text,
-            "body": text,
-            "timestamp": timestamp,
-            "time": timestamp,
-            # Keep native type in ``type`` for diagnostics while ``kind`` /
-            # ``message_type`` provide the browser's normalized media kind.
-            "type": str(message_type or "TEXT"),
-            "kind": kind,
-            "message_type": kind,
-            "native_type": str(message_type or "TEXT"),
-            "direction": direction,
-            "flow": direction,
-            "status": raw_status,
-            "object_name": object_name,
-            "objectName": object_name,
-            "source": "jd_chat",
-            "provider": "jd-chat",
-            "raw_message_id": mid,
-            "rawMessageId": mid,
-            "unread_count": max(
-                0,
-                _jd_number(_jd_first(raw, ("unreadCount", "unread_count"), 0), 0),
-            ),
-        }
-        raw_quote = raw.get("quote")
-        if isinstance(raw_quote, Mapping):
-            norm_q = normalize_message_quote(
-                {
-                    "message_id": _jd_first(raw_quote, ("messageId", "message_id", "id"), ""),
-                    "sender_uid": _jd_uid(_jd_first(raw_quote, ("fromUserId", "from_user_id", "sender_uid"), "")),
-                    "sender_name": _jd_message_text(
-                        _jd_first(raw_quote, ("fromUserNickname", "sender_name", "senderName"), "")
-                    ),
-                    "text": _jd_message_text(_jd_first(raw_quote, ("content", "text", "preview"), "")),
-                    "kind": str(_jd_first(raw_quote, ("type", "kind"), "text") or "text").lower(),
-                    "thumbnail_url": _jd_safe_http_url(
-                        _jd_first(raw_quote, ("thumbnailUrl", "thumbnail_url"), "")
-                    ),
-                }
-            )
-            if norm_q:
-                item["quote"] = norm_q
-        if is_recalled:
-            item["revoked"] = True
-            item["isRevoked"] = True
-            item["is_revoked"] = True
-        if peer_read is not None:
-            item["is_peer_read"] = peer_read
-            item["isPeerRead"] = peer_read
-            item["read_state"] = "read" if peer_read else "unread"
-        if read_at:
-            item["read_at"] = read_at
-            item["read_time"] = read_at
-        if media is not None:
-            item["media"] = media
-            item["payload"] = dict(media)
-            item["url"] = media["url"]
-            if media.get("thumbnail"):
-                item["thumbnail_url"] = media["thumbnail"]
-            if kind == "image":
-                item["image_url"] = media["url"]
-            elif kind == "video":
-                item["video_url"] = media["url"]
-            elif kind == "file":
-                item["file_url"] = media["url"]
-                if media.get("name"):
-                    item["file_name"] = media["name"]
-        # Keep the richest row when a proxy repeats the same message id (for
-        # example, one copy with content and one copy with only status).
-        previous = items_by_id.get(mid)
-        if previous is None:
-            items_by_id[mid] = item
-        else:
-            merged = {**previous, **item}
-            if not item.get("text") and previous.get("text"):
-                merged["text"] = merged["content"] = merged["body"] = previous["text"]
-            if not item.get("sequence") and previous.get("sequence"):
-                merged["sequence"] = merged["msg_sequence"] = merged["MsgSeq"] = previous["sequence"]
-            if not item.get("media") and previous.get("media"):
-                for media_key in (
-                    "media", "payload", "url", "thumbnail_url", "image_url", "video_url", "file_url", "file_name"
-                ):
-                    if media_key in previous:
-                        merged[media_key] = previous[media_key]
-            if previous.get("is_peer_read") is True or item.get("is_peer_read") is True:
-                merged["is_peer_read"] = True
-                merged["isPeerRead"] = True
-                merged["read_state"] = "read"
-                if str(merged.get("status") or "").strip().upper() != "READ":
-                    merged["status"] = "READ"
-            items_by_id[mid] = merged
-    items = sorted(items_by_id.values(), key=_jd_message_sort_key)
-    # Pagination belongs to the provider page, not the deduplicated view.
-    # A full page may shrink after duplicate IDs or non-pair rows are removed.
-    more = _jd_first(payload, ("has_more", "hasMore"), None) if isinstance(payload, Mapping) else None
-    has_more = bool(page_size and items and (more if isinstance(more, bool) else len(rows) >= page_size))
-    return {
-        "ok": True,
-        "items": items,
-        "list": items,
-        "count": len(items),
-        "entity": "message",
-        "status": 200,
-        "source": "jd_chat",
-        "provider": "jd-chat",
-        "has_more": has_more,
-        "next_before": "",
-    }
 
 
 def _tim_roaming_message_envelope(
@@ -3742,7 +2461,7 @@ def _tim_roaming_message_envelope(
         )
     oldest_time = (
         int(
-            _tim_epoch_sort_value(
+            epoch_seconds(
                 items[0].get("timestamp") or items[0].get("time")
             )
         )
@@ -4612,6 +3331,17 @@ class Handler(BaseHTTPRequestHandler):
             },
             403,
         )
+
+    def finish_chat_send(self, user: Any, sender: ChatSender, reply: SendReply) -> None:
+        """Apply session effects only after the same positive receipt used by the archive."""
+        payload, status = reply
+        if confirmed_send(status, payload):
+            if payload.get("provider") == "jd-chat":
+                sequence = provider_sequence(payload.get("sequence"))
+                if sequence:
+                    _remember_jd_reads(user, {sender.peer: sequence})
+            _remember_confirmed_send(user, sender.peer)
+        return self.ok(payload, status)
 
     def broad_im_credentials_disabled_payload(
         self, capabilities: Dict[str, bool]
@@ -5548,7 +4278,7 @@ class Handler(BaseHTTPRequestHandler):
                         breakers=breakers,
                         request_id=str(getattr(self, "_request_id", "") or ""),
                     )
-                    if _jd_result_ok(jd_result):
+                    if jd_messages.result_ok(jd_result):
                         return self.ok({"ok": True, "source": "jd_chat", "provider": "jd-chat"})
                 except Exception:
                     pass
@@ -5741,9 +4471,9 @@ class Handler(BaseHTTPRequestHandler):
                             deadline=presence_deadline,
                             request_id=jd_req_id,
                         )
-                        if not _jd_result_ok(res):
+                        if not jd_messages.result_ok(res):
                             return target_uid, None
-                        raw_data = _jd_result_data(res)
+                        raw_data = jd_messages.result_data(res)
                         if isinstance(raw_data, Mapping):
                             inner = raw_data.get("data")
                             if isinstance(inner, Mapping):
@@ -5765,7 +4495,7 @@ class Handler(BaseHTTPRequestHandler):
                 for target_uid, p_data in jd_profiles:
                     if not isinstance(p_data, dict):
                         continue
-                    returned_uid = _jd_uid(_jd_first(p_data, ("userId", "user_id", "uid", "id")))
+                    returned_uid = jd_messages.uid(jd_messages.first(p_data, ("userId", "user_id", "uid", "id")))
                     if returned_uid and returned_uid != target_uid:
                         continue
                     hide_flag = _profile_hides_presence(p_data)
@@ -5886,7 +4616,7 @@ class Handler(BaseHTTPRequestHandler):
                             timeout=3.5,
                             request_id=str(getattr(self, "_request_id", "") or ""),
                         )
-                        jd_stickers_env = _normalize_jd_stickers_envelope(st_res)
+                        jd_stickers_env = jd_messages.stickers_envelope(st_res)
                         if jd_stickers_env is not None:
                             _JD_STICKERS_CACHE = (time.monotonic(), dict(jd_stickers_env))
                     except Exception:
@@ -6090,7 +4820,7 @@ class Handler(BaseHTTPRequestHandler):
                         item
                         for item in payload.get("items", [])
                         if isinstance(item, Mapping)
-                        and _conversation_summary_time(item.get("timestamp"))
+                        and conversation_time(item.get("timestamp"))
                         >= activity_since
                     ]
                     payload.update(
@@ -6121,7 +4851,7 @@ class Handler(BaseHTTPRequestHandler):
                     item
                     for item in payload.get("items", [])
                     if isinstance(item, Mapping)
-                    and _conversation_summary_time(item.get("timestamp"))
+                    and conversation_time(item.get("timestamp"))
                     >= activity_since
                 ]
                 payload.update(
@@ -6153,7 +4883,7 @@ class Handler(BaseHTTPRequestHandler):
                     ):
                         continue
                     c_peer = str(conv_item.get("peer_id") or conv_item.get("conversation_user") or "").strip()
-                    c_seq = _conversation_sequence_value(conv_item.get("activity_sequence"))
+                    c_seq = provider_sequence(conv_item.get("activity_sequence"))
                     if c_peer and c_seq > 0:
                         latest_seq_cache[c_peer] = max(int(latest_seq_cache.get(c_peer) or 0), c_seq)
                         if (
@@ -6267,7 +4997,7 @@ class Handler(BaseHTTPRequestHandler):
                         deadline=deadline,
                         request_id=request_id,
                     )
-                    if _jd_result_ok(jd_result):
+                    if jd_messages.result_ok(jd_result):
                         return self.ok(_jd_message_envelope(
                             jd_result, str(app.session.uid or ""), str(peer),
                             page_size=0 if summary_only else jd_hist_kwargs["limit"],
@@ -6754,7 +5484,7 @@ class Handler(BaseHTTPRequestHandler):
                 supports_jd = callable(getattr(getattr(u.native, "jd_chat", None), "mark_conversation_read", None))
                 for peer_uid in peer_uids:
                     seen = supplied_read_sequences.get(peer_uid, 0)
-                    cached = _conversation_sequence_value(latest.get(peer_uid)) if isinstance(latest, Mapping) else 0
+                    cached = provider_sequence(latest.get(peer_uid)) if isinstance(latest, Mapping) else 0
                     # The provider clears the whole peer, not a specific
                     # sequence. Reject a known-stale snapshot before writing
                     # either the local marker or a remote receipt.
@@ -6884,7 +5614,7 @@ class Handler(BaseHTTPRequestHandler):
                                 timeout=jd_timeout,
                                 request_id=request_id,
                             )
-                            return peer_uid, _jd_result_ok(outcome)
+                            return peer_uid, jd_messages.result_ok(outcome)
                         except Exception:
                             return peer_uid, False
 
@@ -6899,7 +5629,7 @@ class Handler(BaseHTTPRequestHandler):
                                 request_id=request_id,
                             )
                             jd_results = [
-                                (peer_uid, _jd_result_ok(all_result))
+                                (peer_uid, jd_messages.result_ok(all_result))
                                 for peer_uid in remote_read_peers
                             ]
                         except Exception:
@@ -6939,8 +5669,8 @@ class Handler(BaseHTTPRequestHandler):
                                 jd_read_peers,
                                 timeout=min(jd_timeout, 2.5),
                             )
-                            if _jd_result_ok(receipt_outcome):
-                                receipt_data = _jd_result_data(receipt_outcome)
+                            if jd_messages.result_ok(receipt_outcome):
+                                receipt_data = jd_messages.result_data(receipt_outcome)
                                 sent_list = (
                                     receipt_data.get("sent_peers")
                                     if isinstance(receipt_data, Mapping)
@@ -7176,7 +5906,7 @@ class Handler(BaseHTTPRequestHandler):
                             continue
                         supplied_entries[p_uid] = {
                             "timestamp": entry.get("timestamp"),
-                            "sequence": _conversation_sequence_value(entry.get("sequence")),
+                            "sequence": provider_sequence(entry.get("sequence")),
                             "message_id": str(entry.get("message_id") or "").strip()[:256],
                         }
                 raw_peers = data.get("peers")
@@ -7194,7 +5924,7 @@ class Handler(BaseHTTPRequestHandler):
                             p_uid,
                             {
                                 "timestamp": data.get("timestamp"),
-                                "sequence": _conversation_sequence_value(data.get("sequence")),
+                                "sequence": provider_sequence(data.get("sequence")),
                                 "message_id": str(data.get("message_id") or "").strip()[:256],
                             },
                         )
@@ -7211,7 +5941,7 @@ class Handler(BaseHTTPRequestHandler):
                         single_peer,
                         {
                             "timestamp": data.get("timestamp"),
-                            "sequence": _conversation_sequence_value(data.get("sequence")),
+                            "sequence": provider_sequence(data.get("sequence")),
                             "message_id": str(data.get("message_id") or "").strip()[:256],
                         },
                     )
@@ -7259,23 +5989,23 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     for p_uid in peer_uids:
                         raw_entry = supplied_entries[p_uid]
-                        parsed_ts = _conversation_summary_time(raw_entry.get("timestamp"))
+                        parsed_ts = conversation_time(raw_entry.get("timestamp"))
                         has_ts = parsed_ts > 0
                         eff_ts = parsed_ts if has_ts else now_epoch
-                        eff_seq = _conversation_sequence_value(raw_entry.get("sequence"))
+                        eff_seq = provider_sequence(raw_entry.get("sequence"))
                         if eff_seq <= 0 and not has_ts:
-                            eff_seq = _conversation_sequence_value(latest_map.get(p_uid))
+                            eff_seq = provider_sequence(latest_map.get(p_uid))
                         candidate_wm = {
                             "timestamp": eff_ts,
                             "sequence": eff_seq,
                             "message_id": str(raw_entry.get("message_id") or "").strip()[:256],
                         }
-                        merged_wm = _merge_dismissed_watermark_dicts(
+                        merged_wm = merge_dismissed_watermarks(
                             dismiss_store.get(p_uid),
                             candidate_wm,
                         )
-                        merged_ts = _conversation_summary_time(merged_wm.get("timestamp")) or eff_ts
-                        merged_seq = _conversation_sequence_value(merged_wm.get("sequence"))
+                        merged_ts = conversation_time(merged_wm.get("timestamp")) or eff_ts
+                        merged_seq = provider_sequence(merged_wm.get("sequence"))
                         merged_mid = str(merged_wm.get("message_id") or "").strip()[:256]
                         stored_wm = {
                             "timestamp": merged_ts,
@@ -7326,7 +6056,6 @@ class Handler(BaseHTTPRequestHandler):
                 capabilities = Handler.web_user_capabilities(self, u)
                 if not Handler.can_message_peer(self, u, to_uid):
                     return Handler.deny_private_message(self, capabilities)
-                _clear_session_dismissed_peer(u, to_uid)
                 quote = normalize_message_quote(data.get("quote"))
                 client_message_id = str(
                     data.get("client_message_id")
@@ -7342,335 +6071,19 @@ class Handler(BaseHTTPRequestHandler):
                         "legacy-web-" + hashlib.sha256(entropy).hexdigest()[:48]
                     )
 
-                local_fallback_reason = ""
-                local_sender = getattr(self, "_request_local_text_sender", None)
-                local_only_mode = (
-                    str(getattr(u, "authentication_source", "") or "")
-                    == "local"
+                def mirror_text() -> Dict[str, Any]:
+                    return R(app.im.history_message_insert(
+                        from_id=from_uid, to_id=to_uid, content=text, type="text",
+                    ))
+
+                sender = ChatSender(getattr(u, "native", None), from_uid, to_uid, client_message_id)
+                reply = sender.send_text(
+                    text, quote=quote,
+                    local_only=getattr(u, "authentication_source", "") == "local",
+                    local_sender=getattr(self, "_request_local_text_sender", None),
+                    history_mirror=mirror_text,
                 )
-                if local_only_mode and not callable(local_sender):
-                    return self.ok(
-                        {
-                            "ok": False,
-                            "code": "LOCAL_MESSAGE_SERVICE_UNAVAILABLE",
-                            "error": "Web 本地消息服务未就绪",
-                            "retryable": True,
-                        },
-                        503,
-                    )
-                if callable(local_sender):
-                    try:
-                        local_outcome = local_sender(
-                            to_uid,
-                            text,
-                            client_message_id,
-                            quote,
-                        )
-                    except Exception:
-                        return self.ok(
-                            {
-                                "ok": False,
-                                "code": "LOCAL_MESSAGE_SERVICE_UNAVAILABLE",
-                                "error": "Web 本地消息服务暂时不可用，请稍后重试",
-                                "retryable": True,
-                            },
-                            503,
-                        )
-                    if isinstance(local_outcome, Mapping):
-                        if local_outcome.get("handled") is True:
-                            local_payload = dict(local_outcome.get("payload") or {})
-                            local_status = int(local_outcome.get("status") or 200)
-                            if local_payload.get("ok") is True:
-                                conversation_peers = getattr(
-                                    u, "conversation_message_peers", None
-                                )
-                                if conversation_peers is None:
-                                    conversation_peers = set()
-                                    setattr(
-                                        u,
-                                        "conversation_message_peers",
-                                        conversation_peers,
-                                    )
-                                conversation_peers.add(to_uid)
-                            return self.ok(local_payload, local_status)
-                        local_fallback_reason = str(
-                            local_outcome.get("reason") or ""
-                        ).strip()
-
-                if local_only_mode:
-                    if not local_fallback_reason:
-                        return self.ok(
-                            {
-                                "ok": False,
-                                "code": "LOCAL_MESSAGE_SERVICE_UNAVAILABLE",
-                                "error": "Web 本地消息服务未返回有效结果",
-                                "retryable": True,
-                            },
-                            503,
-                        )
-                    peer_not_migrated = (
-                        local_fallback_reason == "peer_not_migrated"
-                    )
-                    return self.ok(
-                        {
-                            "ok": False,
-                            "code": (
-                                "PEER_NOT_MIGRATED"
-                                if peer_not_migrated
-                                else "LOCAL_MESSAGE_IDENTITY_NOT_READY"
-                            ),
-                            "error": (
-                                "对方尚未完成 Web 消息迁移，本地通道无法投递"
-                                if peer_not_migrated
-                                else "当前账号尚未完成 Web 消息迁移"
-                            ),
-                            "retryable": False,
-                        },
-                        409,
-                    )
-
-                # APK v162 switched to the independent JD Chat OpenAPI.  Try
-                # it before the legacy Tencent TIM REST fallback (which may be
-                # suspended while the new service remains healthy).
-                jd_chat = getattr(u.native, "jd_chat", None)
-                if jd_chat is not None and callable(getattr(jd_chat, "send_text", None)):
-                    try:
-                        jd_result = _jd_send_text_once(
-                            jd_chat.send_text,
-                            from_uid,
-                            to_uid,
-                            text,
-                            client_message_id,
-                            quote=quote,
-                        )
-                    except Exception as exc:
-                        # The sender may have written a WebSocket frame before
-                        # an adapter/proxy exception escaped (for example, a
-                        # post-send decode or callback failure).  Treat every
-                        # invocation exception as an indeterminate JD
-                        # delivery instead of falling through to TIM, whose
-                        # retry would create a second real message.  The
-                        # browser can reconcile this by refreshing history.
-                        message_id_factory = getattr(jd_chat, "message_id_for_client", None)
-                        try:
-                            provider_message_id = (
-                                str(message_id_factory(from_uid, to_uid, client_message_id))
-                                if callable(message_id_factory) else ""
-                            )
-                        except Exception:
-                            provider_message_id = ""
-                        jd_result = {
-                            "ok": False,
-                            "status": 502,
-                            "error": str(exc)[:300] or "JD 消息发送结果待确认",
-                            "delivery_uncertain": True,
-                            "ws_sent": True,
-                            "client_message_id": client_message_id,
-                            "message_id": provider_message_id,
-                            "data": {
-                                "delivery_uncertain": True,
-                                "ws_sent": True,
-                                "clientMessageId": client_message_id,
-                                "client_message_id": client_message_id,
-                                "messageId": provider_message_id,
-                            },
-                        }
-                    if jd_result is not None and _jd_result_ok(jd_result):
-                        payload = _jd_result_to_dict(jd_result)
-                        body = payload.get("data")
-                        message_body = (
-                            body.get("data")
-                            if isinstance(body, Mapping)
-                            and isinstance(body.get("data"), Mapping)
-                            else body
-                        )
-                        if isinstance(body, dict):
-                            msg_key = str(
-                                body.get("messageId")
-                                or body.get("message_id")
-                                or (
-                                    message_body.get("messageId")
-                                    if isinstance(message_body, Mapping)
-                                    else ""
-                                )
-                                or (
-                                    message_body.get("message_id")
-                                    if isinstance(message_body, Mapping)
-                                    else ""
-                                )
-                                or ""
-                            ).strip()
-                            if msg_key:
-                                payload["msg_key"] = msg_key
-                                payload["message_id"] = msg_key
-                        # capture_product_response queues the authoritative JD
-                        # message. The browser can fall back when that fails.
-                        # Writing an additional legacy ``insertTencentHistory``
-                        # row here creates a second projection which is then
-                        # rendered as a duplicate on the next history load.
-                        sent_seq = _conversation_sequence_value(
-                            (
-                                body.get("sequence")
-                                or (
-                                    message_body.get("sequence")
-                                    if isinstance(message_body, Mapping)
-                                    else ""
-                                )
-                            )
-                            if isinstance(body, dict)
-                            else ""
-                        )
-                        if sent_seq > 0:
-                            _remember_jd_reads(u, {to_uid: sent_seq})
-                        payload.update(
-                            {
-                                "from": from_uid,
-                                "to": to_uid,
-                                "message": "已发送",
-                                "client_message_id": client_message_id,
-                                "canonical_message_id": msg_key,
-                                "source": "jd_chat",
-                                "provider": "jd-chat",
-                                **(
-                                    {"sequence": str(sent_seq)}
-                                    if sent_seq > 0
-                                    else {}
-                                ),
-                                "timestamp": (
-                                    body.get("timestamp")
-                                    or (
-                                        message_body.get("timestamp")
-                                        if isinstance(message_body, Mapping)
-                                        else ""
-                                    )
-                                    if isinstance(body, dict)
-                                    else ""
-                                ),
-                                "history_mirror": None,
-                            }
-                        )
-                        conversation_peers = getattr(u, "conversation_message_peers", None)
-                        if conversation_peers is None:
-                            conversation_peers = set()
-                            setattr(u, "conversation_message_peers", conversation_peers)
-                        conversation_peers.add(to_uid)
-                        return self.ok(payload, 200)
-
-                    if jd_result is not None and _jd_delivery_rejected(jd_result):
-                        return self.ok(
-                            {
-                                "ok": False,
-                                "code": "JD_MESSAGE_REJECTED",
-                                "error": "消息服务拒绝了本次发送",
-                                "retryable": False,
-                                "source": "jd_chat",
-                                "provider": "jd-chat",
-                                "client_message_id": client_message_id,
-                                "message_id": _jd_result_message_id(jd_result),
-                            },
-                            409,
-                        )
-
-                    # Never fall through to TIM after a JD frame was handed to
-                    # the socket.  A missing ACK/connection close is not proof
-                    # that the message was rejected; issuing a second provider
-                    # send here is exactly what produced duplicate rows in the
-                    # history view.  Let the browser refresh/reconcile the
-                    # conversation instead of displaying a backup-channel hint.
-                    if jd_result is not None and _jd_delivery_uncertain(jd_result):
-                        canonical_id = _jd_result_message_id(jd_result)
-                        return self.ok(
-                            {
-                                # The JD WebSocket frame was already written.
-                                # A missing ACK only means that the final
-                                # provider result is unknown; reporting 502
-                                # makes the browser show a false failure and
-                                # invites a duplicate retry.  Keep this as an
-                                # accepted, pending operation so the client
-                                # can reconcile it from history.
-                                "ok": True,
-                                "accepted": True,
-                                "delivery": "pending",
-                                "delivery_uncertain": True,
-                                "code": "JD_MESSAGE_DELIVERY_UNCERTAIN",
-                                "error": None,
-                                "message": "消息已提交，正在确认",
-                                "retryable": False,
-                                "source": "jd_chat",
-                                "provider": "jd-chat",
-                                "client_message_id": client_message_id,
-                                "canonical_message_id": canonical_id,
-                                "message_id": canonical_id,
-                                "msg_key": canonical_id,
-                            },
-                            202,
-                        )
-
-                quote_cloud_data = encode_message_quote(quote)
-                send_options = (
-                    {"cloud_custom_data": quote_cloud_data}
-                    if quote_cloud_data
-                    else {}
-                )
-                r = u.native.tim_rest.send_text(
-                    from_uid,
-                    to_uid,
-                    text,
-                    **send_options,
-                    idempotency_key=client_message_id,
-                )
-                # Best-effort: also mirror into banghua history if action exists.
-                hist = None
-                try:
-                    hist = R(
-                        app.im.history_message_insert(
-                            from_id=from_uid,
-                            to_id=to_uid,
-                            content=text,
-                            type="text",
-                        )
-                    )
-                except Exception:
-                    hist = None
-                out = r.to_dict()
-                out["from"] = from_uid
-                out["to"] = to_uid
-                if isinstance(r.data, dict):
-                    msg_key = str(
-                        r.data.get("MsgKey")
-                        or r.data.get("msg_key")
-                        or r.data.get("MsgUID")
-                        or r.data.get("msg_uid")
-                        or ""
-                    ).strip()
-                    if msg_key:
-                        out["msg_key"] = msg_key
-                        out["message_id"] = msg_key
-                if hist is not None:
-                    out["history_mirror"] = hist
-                if r.ok:
-                    out["message"] = "已发送"
-                    conversation_peers = getattr(u, "conversation_message_peers", None)
-                    if conversation_peers is None:
-                        conversation_peers = set()
-                        setattr(u, "conversation_message_peers", conversation_peers)
-                    conversation_peers.add(to_uid)
-                elif local_fallback_reason:
-                    out["code"] = (
-                        "PEER_NOT_MIGRATED"
-                        if local_fallback_reason == "peer_not_migrated"
-                        else "LOCAL_MESSAGE_IDENTITY_NOT_READY"
-                    )
-                    out["error"] = (
-                        "对方尚未完成 Web 消息迁移，当前外部消息通道也无法投递"
-                        if local_fallback_reason == "peer_not_migrated"
-                        else "当前账号尚未完成 Web 消息迁移，且外部消息通道暂时不可用"
-                    )
-                    out["retryable"] = True
-                return self.ok(
-                    out,
-                    200 if r.ok else (409 if local_fallback_reason else 400),
-                )
+                return Handler.finish_chat_send(self, u, sender, reply)
 
             if path == "/api/im/rest/revoke":
                 to_uid = str(data.get("to") or data.get("peer") or data.get("uid") or "").strip()
@@ -7761,7 +6174,7 @@ class Handler(BaseHTTPRequestHandler):
                         timeout=jd_rev_timeout,
                         request_id=str(getattr(self, "_request_id", "") or ""),
                     )
-                    if _jd_result_ok(jd_rev_res):
+                    if jd_messages.result_ok(jd_rev_res):
                         return self.ok(
                             {
                                 "ok": True,
@@ -7824,7 +6237,6 @@ class Handler(BaseHTTPRequestHandler):
                     capabilities = Handler.web_user_capabilities(self, u)
                     if not Handler.can_message_peer(self, u, target_id):
                         return Handler.deny_private_message(self, capabilities)
-                    _clear_session_dismissed_peer(u, target_id)
                     uploaded = F.upload_image(app.im, flash_upload.data)
                     try:
                         result = app.im.flash_photo_send(
@@ -7842,11 +6254,7 @@ class Handler(BaseHTTPRequestHandler):
                     if unique_id:
                         payload["uniqueid"] = unique_id
                     if payload.get("ok"):
-                        conversation_peers = getattr(u, "conversation_message_peers", None)
-                        if conversation_peers is None:
-                            conversation_peers = set()
-                            setattr(u, "conversation_message_peers", conversation_peers)
-                        conversation_peers.add(target_id)
+                        _remember_confirmed_send(u, target_id)
                         payload.update(
                             {
                                 "path": uploaded["path"],
@@ -7884,7 +6292,6 @@ class Handler(BaseHTTPRequestHandler):
                     capabilities = Handler.web_user_capabilities(self, u)
                     if not Handler.can_message_peer(self, u, to_uid):
                         return Handler.deny_private_message(self, capabilities)
-                    _clear_session_dismissed_peer(u, to_uid)
                     if str(getattr(u, "authentication_source", "") or "") == "local":
                         return self.ok(
                             {
@@ -7940,21 +6347,21 @@ class Handler(BaseHTTPRequestHandler):
                         )
                     except Exception:
                         up_res = None
-                    if up_res is not None and _jd_result_ok(up_res):
-                        up_dict = _jd_result_to_dict(up_res)
+                    if up_res is not None and jd_messages.result_ok(up_res):
+                        up_dict = jd_messages.result_dict(up_res)
                         up_data = up_dict.get("data") if isinstance(up_dict.get("data"), Mapping) else up_dict
-                        raw_url = _jd_safe_http_url(up_data.get("url"))
+                        raw_url = jd_messages.safe_http_url(up_data.get("url"))
                         if raw_url:
                             raw_thumb = (
-                                _jd_safe_http_url(up_data.get("thumbnailUrl") or up_data.get("thumbnail_url"))
+                                jd_messages.safe_http_url(up_data.get("thumbnailUrl") or up_data.get("thumbnail_url"))
                                 or raw_url
                             )
                             raw_versions = up_data.get("versions")
                             clean_versions = (
                                 {
-                                    str(k): _jd_safe_http_url(v)
+                                    str(k): jd_messages.safe_http_url(v)
                                     for k, v in raw_versions.items()
-                                    if isinstance(k, str) and _jd_safe_http_url(v)
+                                    if isinstance(k, str) and jd_messages.safe_http_url(v)
                                 }
                                 if isinstance(raw_versions, Mapping)
                                 else {}
@@ -8056,165 +6463,24 @@ class Handler(BaseHTTPRequestHandler):
                 if upload_meta.get("versions"):
                     attachment_wire["versions"] = dict(upload_meta["versions"])
 
-                try:
-                    jd_result = jd_chat.send_image(
-                        from_uid,
-                        to_uid,
-                        image_url=upload_meta["url"],
-                        thumbnail_url=upload_meta["thumbnail_url"],
-                        mime_type=upload_meta["mime_type"],
-                        file_name=upload_meta["file_name"],
-                        size=media_payload["size"],
-                        width=media_payload["width"],
-                        height=media_payload["height"],
-                        versions=upload_meta.get("versions") or None,
-                        attachment_id=attachment_id,
-                        client_message_id=client_message_id,
-                    )
-                except Exception as exc:
-                    message_id_factory = getattr(jd_chat, "message_id_for_client", None)
-                    try:
-                        provider_message_id = (
-                            str(message_id_factory(from_uid, to_uid, client_message_id))
-                            if callable(message_id_factory)
-                            else ""
-                        )
-                    except Exception:
-                        provider_message_id = ""
-                    jd_result = {
-                        "ok": False,
-                        "status": 502,
-                        "error": str(exc)[:300] or "JD 图片发送结果待确认",
-                        "delivery_uncertain": True,
-                        "ws_sent": True,
-                        "client_message_id": client_message_id,
-                        "message_id": provider_message_id,
-                        "data": {
-                            "delivery_uncertain": True,
-                            "ws_sent": True,
-                            "clientMessageId": client_message_id,
-                            "client_message_id": client_message_id,
-                            "messageId": provider_message_id,
-                        },
-                    }
-
-                if jd_result is not None and _jd_result_ok(jd_result):
-                    payload = _jd_result_to_dict(jd_result)
-                    body = payload.get("data")
-                    message_body = (
-                        body.get("data")
-                        if isinstance(body, Mapping) and isinstance(body.get("data"), Mapping)
-                        else body
-                    )
-                    msg_key = _jd_result_message_id(jd_result)
-                    if not msg_key and isinstance(message_body, Mapping):
-                        msg_key = str(
-                            message_body.get("messageId") or message_body.get("message_id") or ""
-                        ).strip()
-                    timestamp_val = (
-                        (
-                            body.get("timestamp")
-                            or (
-                                message_body.get("timestamp")
-                                if isinstance(message_body, Mapping)
-                                else ""
-                            )
-                        )
-                        if isinstance(body, Mapping)
-                        else ""
-                    ) or int(time.time() * 1000)
-                    conversation_peers = getattr(u, "conversation_message_peers", None)
-                    if conversation_peers is None:
-                        conversation_peers = set()
-                        setattr(u, "conversation_message_peers", conversation_peers)
-                    conversation_peers.add(to_uid)
-                    payload.update(
-                        {
-                            "ok": True,
-                            "from": from_uid,
-                            "to": to_uid,
-                            "target_id": to_uid,
-                            "message": "图片已发送",
-                            "kind": "image",
-                            "message_type": "image",
-                            "native_type": "IMAGE",
-                            "object_name": "TIMImageElem",
-                            "client_message_id": client_message_id,
-                            "canonical_message_id": msg_key,
-                            "message_id": msg_key,
-                            "msg_key": msg_key,
-                            "source": "jd_chat",
-                            "provider": "jd-chat",
-                            "timestamp": timestamp_val,
-                            "media": media_payload,
-                            "attachments": [attachment_wire],
-                        }
-                    )
-                    return self.ok(payload, 200)
-
-                if jd_result is not None and _jd_delivery_rejected(jd_result):
-                    return self.ok(
-                        {
-                            "ok": False,
-                            "code": "JD_MESSAGE_REJECTED",
-                            "error": "消息服务拒绝了本次图片发送",
-                            "retryable": False,
-                            "source": "jd_chat",
-                            "provider": "jd-chat",
-                            "client_message_id": client_message_id,
-                            "message_id": _jd_result_message_id(jd_result),
-                        },
-                        409,
-                    )
-
-                if jd_result is not None and _jd_delivery_uncertain(jd_result):
-                    canonical_id = _jd_result_message_id(jd_result)
-                    conversation_peers = getattr(u, "conversation_message_peers", None)
-                    if conversation_peers is None:
-                        conversation_peers = set()
-                        setattr(u, "conversation_message_peers", conversation_peers)
-                    conversation_peers.add(to_uid)
-                    return self.ok(
-                        {
-                            "ok": True,
-                            "accepted": True,
-                            "delivery": "pending",
-                            "delivery_uncertain": True,
-                            "code": "JD_MESSAGE_DELIVERY_UNCERTAIN",
-                            "error": None,
-                            "message": "图片已提交，正在确认",
-                            "retryable": False,
-                            "from": from_uid,
-                            "to": to_uid,
-                            "target_id": to_uid,
-                            "kind": "image",
-                            "message_type": "image",
-                            "native_type": "IMAGE",
-                            "object_name": "TIMImageElem",
-                            "source": "jd_chat",
-                            "provider": "jd-chat",
-                            "client_message_id": client_message_id,
-                            "canonical_message_id": canonical_id,
-                            "message_id": canonical_id,
-                            "msg_key": canonical_id,
-                            "media": media_payload,
-                            "attachments": [attachment_wire],
-                        },
-                        202,
-                    )
-
-                return self.ok(
-                    {
-                        "ok": False,
-                        "code": "JD_IMAGE_SEND_FAILED",
-                        "error": "图片消息发送失败，请稍后重试",
-                        "retryable": True,
-                        "source": "jd_chat",
-                        "provider": "jd-chat",
-                        "client_message_id": client_message_id,
+                sender = ChatSender(u.native, from_uid, to_uid, client_message_id)
+                reply = sender.send_rich(
+                    jd_chat.send_image, label="图片",
+                    fields={
+                        "kind": "image", "message_type": "image", "native_type": "IMAGE",
+                        "object_name": "TIMImageElem", "media": media_payload, "attachments": [attachment_wire],
                     },
-                    502,
+                    image_url=upload_meta["url"],
+                    thumbnail_url=upload_meta["thumbnail_url"],
+                    mime_type=upload_meta["mime_type"],
+                    file_name=upload_meta["file_name"],
+                    size=media_payload["size"],
+                    width=media_payload["width"],
+                    height=media_payload["height"],
+                    versions=upload_meta.get("versions") or None,
+                    attachment_id=attachment_id,
                 )
+                return Handler.finish_chat_send(self, u, sender, reply)
 
             if path == "/api/im/media/send":
                 if chat_media_upload is None:
@@ -8241,7 +6507,6 @@ class Handler(BaseHTTPRequestHandler):
                 capabilities = Handler.web_user_capabilities(self, u)
                 if not Handler.can_message_peer(self, u, to_uid):
                     return Handler.deny_private_message(self, capabilities)
-                _clear_session_dismissed_peer(u, to_uid)
                 if str(getattr(u, "authentication_source", "") or "") == "local":
                     return self.ok(
                         {
@@ -8283,8 +6548,8 @@ class Handler(BaseHTTPRequestHandler):
                     req_duration = max(0.0, min(3600.0, float(data.get("duration") or 0.0)))
                 except (TypeError, ValueError):
                     req_duration = 0.0
-                req_width = max(0, min(16384, _jd_number(data.get("width"), 0)))
-                req_height = max(0, min(16384, _jd_number(data.get("height"), 0)))
+                req_width = max(0, min(16384, jd_messages.number(data.get("width"), 0)))
+                req_height = max(0, min(16384, jd_messages.number(data.get("height"), 0)))
                 client_message_id = str(
                     data.get("client_message_id")
                     or data.get("client_message_key")
@@ -8321,27 +6586,27 @@ class Handler(BaseHTTPRequestHandler):
                     timeout=up_timeout,
                     request_id=str(getattr(self, "_request_id", "") or ""),
                 )
-                if not _jd_result_ok(up_res):
+                if not jd_messages.result_ok(up_res):
                     err_info = str(getattr(up_res, "error_info", "") or f"{label_by_kind[req_kind]}上传失败，请稍后重试").strip()
                     return self.ok({"ok": False, "error": err_info, "retryable": True}, 502)
-                vo_raw = _jd_result_data(up_res)
+                vo_raw = jd_messages.result_data(up_res)
                 vo = dict(vo_raw.get("data")) if isinstance(vo_raw, Mapping) and isinstance(vo_raw.get("data"), Mapping) else (dict(vo_raw) if isinstance(vo_raw, Mapping) else {})
-                uploaded_url = _jd_safe_http_url(vo.get("url"))
+                uploaded_url = jd_messages.safe_http_url(vo.get("url"))
                 if not uploaded_url:
                     return self.ok({"ok": False, "error": f"{label_by_kind[req_kind]}上传地址无效"}, 502)
                 versions_map = vo.get("versions") if isinstance(vo.get("versions"), Mapping) else {}
-                thumb_url = _jd_safe_http_url(
+                thumb_url = jd_messages.safe_http_url(
                     vo.get("thumbnail_url")
                     or vo.get("thumbnailUrl")
                     or (versions_map.get("thumbnail") if isinstance(versions_map, Mapping) else "")
                 )
-                final_size = int(_jd_number(vo.get("size"), 0) or len(raw_bytes))
+                final_size = int(jd_messages.number(vo.get("size"), 0) or len(raw_bytes))
                 try:
                     final_duration = float(vo.get("duration") or req_duration or 0.0)
                 except (TypeError, ValueError):
                     final_duration = req_duration
-                final_width = int(_jd_number(vo.get("width"), 0) or req_width)
-                final_height = int(_jd_number(vo.get("height"), 0) or req_height)
+                final_width = int(jd_messages.number(vo.get("width"), 0) or req_width)
+                final_height = int(jd_messages.number(vo.get("height"), 0) or req_height)
                 final_mime = str(vo.get("mimeType") or vo.get("mime_type") or safe_mime).strip()[:160] or safe_mime
                 final_name = str(vo.get("originalName") or vo.get("file_name") or orig_name).strip()[:200] or orig_name
                 attachment_id = str(uuid.uuid4())
@@ -8359,9 +6624,13 @@ class Handler(BaseHTTPRequestHandler):
                     "file_name": final_name,
                     "jd_attachment_id": attachment_id,
                 }
-                jd_res = media_sender(
-                    from_uid,
-                    to_uid,
+                sender = ChatSender(u.native, from_uid, to_uid, client_message_id)
+                reply = sender.send_rich(
+                    media_sender, label=label_by_kind[req_kind],
+                    fields={
+                        "kind": req_kind, "message_type": req_kind, "native_type": jd_type_by_kind[req_kind],
+                        "object_name": obj_by_kind[req_kind], "media": media_payload,
+                    },
                     media_type=jd_type_by_kind[req_kind],
                     media_url=uploaded_url,
                     thumbnail_url=thumb_url,
@@ -8373,72 +6642,8 @@ class Handler(BaseHTTPRequestHandler):
                     height=final_height,
                     versions=versions_map if isinstance(versions_map, Mapping) else None,
                     attachment_id=attachment_id,
-                    client_message_id=client_message_id,
                 )
-                if _jd_result_ok(jd_res):
-                    msg_key = _jd_result_message_id(jd_res)
-                    conversation_peers = getattr(u, "conversation_message_peers", None)
-                    if conversation_peers is None:
-                        conversation_peers = set()
-                        setattr(u, "conversation_message_peers", conversation_peers)
-                    conversation_peers.add(to_uid)
-                    out_payload = _jd_result_to_dict(jd_res)
-                    out_payload.update(
-                        {
-                            "ok": True,
-                            "from": from_uid,
-                            "to": to_uid,
-                            "target_id": to_uid,
-                            "message": f"{label_by_kind[req_kind]}已发送",
-                            "kind": req_kind,
-                            "message_type": req_kind,
-                            "native_type": jd_type_by_kind[req_kind],
-                            "object_name": obj_by_kind[req_kind],
-                            "client_message_id": client_message_id,
-                            "canonical_message_id": msg_key,
-                            "message_id": msg_key,
-                            "msg_key": msg_key,
-                            "source": "jd_chat",
-                            "provider": "jd-chat",
-                            "timestamp": int(time.time() * 1000),
-                            "media": media_payload,
-                        }
-                    )
-                    return self.ok(out_payload, 200)
-                if _jd_delivery_uncertain(jd_res):
-                    canonical_id = _jd_result_message_id(jd_res)
-                    return self.ok(
-                        {
-                            "ok": True,
-                            "accepted": True,
-                            "delivery": "pending",
-                            "delivery_uncertain": True,
-                            "code": "JD_MESSAGE_DELIVERY_UNCERTAIN",
-                            "message": f"{label_by_kind[req_kind]}已提交，正在确认",
-                            "from": from_uid,
-                            "to": to_uid,
-                            "target_id": to_uid,
-                            "kind": req_kind,
-                            "native_type": jd_type_by_kind[req_kind],
-                            "object_name": obj_by_kind[req_kind],
-                            "source": "jd_chat",
-                            "provider": "jd-chat",
-                            "client_message_id": client_message_id,
-                            "canonical_message_id": canonical_id,
-                            "message_id": canonical_id,
-                            "msg_key": canonical_id,
-                            "media": media_payload,
-                        },
-                        202,
-                    )
-                return self.ok(
-                    {
-                        "ok": False,
-                        "error": str(getattr(jd_res, "error_info", "") or f"{label_by_kind[req_kind]}发送失败，请稍后重试"),
-                        "retryable": True,
-                    },
-                    502,
-                )
+                return Handler.finish_chat_send(self, u, sender, reply)
 
             if path == "/api/im/sticker/send":
                 from_uid = str(app.session.uid or "").strip()
@@ -8463,17 +6668,16 @@ class Handler(BaseHTTPRequestHandler):
                 capabilities = Handler.web_user_capabilities(self, u)
                 if not Handler.can_message_peer(self, u, to_uid):
                     return Handler.deny_private_message(self, capabilities)
-                _clear_session_dismissed_peer(u, to_uid)
                 raw_url = str(data.get("url") or data.get("data") or "").strip()
                 if raw_url.startswith("/") and not raw_url.startswith("//") and not raw_url.startswith("/static/"):
                     raw_url = "https://oss.banghua.xin" + raw_url
-                safe_sticker_url = _jd_safe_http_url(raw_url)
+                safe_sticker_url = jd_messages.safe_http_url(raw_url)
                 if safe_sticker_url:
                     parsed_st = urlparse(safe_sticker_url)
                     st_host = (parsed_st.hostname or "").lower()
                     if not (st_host.endswith(".banghua.xin") or st_host == "banghua.xin" or st_host.endswith(".aliyuncs.com")):
                         return self.ok({"ok": False, "error": "不支持的表情资源域名"}, 400)
-                sticker_name = _jd_message_text(data.get("name") or data.get("sticker_name") or "")[:80]
+                sticker_name = jd_messages.message_text(data.get("name") or data.get("sticker_name") or "")[:80]
                 sticker_id = str(data.get("sticker_id") or data.get("id") or "").strip()[:80]
                 if not safe_sticker_url and not sticker_name:
                     return self.ok({"ok": False, "error": "表情包数据不完整"}, 400)
@@ -8485,74 +6689,18 @@ class Handler(BaseHTTPRequestHandler):
                 sticker_sender = getattr(jd_chat, "send_sticker", None)
                 if jd_chat is None or not callable(sticker_sender):
                     return self.ok({"ok": False, "error": "表情消息通道暂时不可用，请稍后重试", "retryable": True}, 503)
-                jd_res = sticker_sender(
-                    from_uid,
-                    to_uid,
+                sender = ChatSender(u.native, from_uid, to_uid, client_message_id)
+                reply = sender.send_rich(
+                    sticker_sender, label="表情",
+                    fields={
+                        "kind": "face", "native_type": "STICKER", "object_name": "TIMFaceElem",
+                        "media": {"url": safe_sticker_url, "thumbnail": safe_sticker_url, "data": safe_sticker_url},
+                    },
                     sticker_url=safe_sticker_url,
                     sticker_name=sticker_name or "[表情]",
                     sticker_id=sticker_id,
-                    client_message_id=client_message_id,
                 )
-                if _jd_result_ok(jd_res):
-                    msg_key = _jd_result_message_id(jd_res)
-                    conversation_peers = getattr(u, "conversation_message_peers", None)
-                    if conversation_peers is None:
-                        conversation_peers = set()
-                        setattr(u, "conversation_message_peers", conversation_peers)
-                    conversation_peers.add(to_uid)
-                    return self.ok(
-                        {
-                            "ok": True,
-                            "from": from_uid,
-                            "to": to_uid,
-                            "target_id": to_uid,
-                            "message": "表情已发送",
-                            "kind": "face",
-                            "native_type": "STICKER",
-                            "object_name": "TIMFaceElem",
-                            "client_message_id": client_message_id,
-                            "canonical_message_id": msg_key,
-                            "message_id": msg_key,
-                            "msg_key": msg_key,
-                            "source": "jd_chat",
-                            "provider": "jd-chat",
-                            "timestamp": int(time.time() * 1000),
-                            "media": {"url": safe_sticker_url, "thumbnail": safe_sticker_url, "data": safe_sticker_url},
-                        },
-                        200,
-                    )
-                if _jd_delivery_uncertain(jd_res):
-                    canonical_id = _jd_result_message_id(jd_res)
-                    return self.ok(
-                        {
-                            "ok": True,
-                            "accepted": True,
-                            "delivery": "pending",
-                            "delivery_uncertain": True,
-                            "from": from_uid,
-                            "to": to_uid,
-                            "target_id": to_uid,
-                            "kind": "face",
-                            "native_type": "STICKER",
-                            "object_name": "TIMFaceElem",
-                            "source": "jd_chat",
-                            "provider": "jd-chat",
-                            "client_message_id": client_message_id,
-                            "canonical_message_id": canonical_id,
-                            "message_id": canonical_id,
-                            "msg_key": canonical_id,
-                            "media": {"url": safe_sticker_url, "thumbnail": safe_sticker_url, "data": safe_sticker_url},
-                        },
-                        202,
-                    )
-                return self.ok(
-                    {
-                        "ok": False,
-                        "error": str(getattr(jd_res, "error_info", "") or "表情发送失败，请稍后重试"),
-                        "retryable": True,
-                    },
-                    502,
-                )
+                return Handler.finish_chat_send(self, u, sender, reply)
 
             if path == "/api/im/flash/get":
                 if not self._allow_sensitive_action(

@@ -162,9 +162,14 @@ class ProviderBoundaryContractTests(unittest.TestCase):
             sys.meta_path.insert(0, BlockProtocol())
 
             from bbw_web import dependency_health
+            from bbw_web import jd_conversations, jd_live, jd_messages, message_sender
             from bbw_web.providers import contracts
             from bbw_web.transports import contracts as transport_contracts
 
+            assert "bbw_web.bff_server" not in sys.modules
+            assert jd_live.jd_messages is jd_messages
+            assert jd_conversations.jd_messages is jd_messages
+            assert message_sender.ChatSender is not None
             assert contracts.RuntimeProvider is not None
             assert dependency_health.DependencyStatusRegistry is not None
             assert transport_contracts.MessageHistoryTransport is not None

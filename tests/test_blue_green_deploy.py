@@ -39,7 +39,11 @@ docker() {
             ;;
         *"sha256sum /app/"*) echo "new  app.js" ;;
         *"backend-gateway sh -ec "*)
-            if [[ "$CASE" == stale ]]; then echo "old  -"; else echo "new  -"; fi
+            if [[ "$CASE" == stale || ( "$CASE" == stale_delivery && "$*" == *message-delivery.js* ) ]]; then
+                echo "old  -"
+            else
+                echo "new  -"
+            fi
             ;;
         *"healthcheck.py drain") [[ "$CASE" != pending ]] || return 1 ;;
         *" migrate") [[ "$CASE" != migration ]] || return 1 ;;
@@ -74,13 +78,15 @@ class BlueGreenTests(unittest.TestCase):
         commands, env = self.run_case("success", ok=True)
         self.assertIn("APP_IMAGE=bbw-app:test\nOTHER=value\n", env)
         self.assertEqual(commands.count("caddy reload "), 2)
+        self.assertLess(commands.index("sha256sum /app/bbw_web/static/message-delivery.js"),
+                        commands.index("healthcheck.py drain"))
         self.assertLess(commands.index("BACKEND_UPSTREAMS=app-green:8000 app:8000"), commands.index("healthcheck.py drain"))
         self.assertEqual(commands.count("--scale worker=3 worker"), 2)
         self.assertEqual(commands.count("stop -t 60 old"), 2)
         self.assertNotIn("rm extra", commands)
 
     def test_migration_or_asset_mismatch_never_drains_or_persists(self):
-        for case in ("migration", "stale"):
+        for case in ("migration", "stale", "stale_delivery"):
             with self.subTest(case=case):
                 commands, env = self.run_case(case)
                 self.assertEqual(env, "APP_IMAGE=old\nOTHER=value\n")

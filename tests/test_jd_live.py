@@ -344,6 +344,71 @@ class LiveApiTests(unittest.TestCase):
         self.assertEqual(self.call()[1]['count'], 50)
         self.assertEqual(len(self.persistence.archive_jd_live_messages.call_args.args[1]), 1)
 
+    def test_one_policy_batch_for_messages_and_controls_with_prior_block_filter(self):
+        self.poll.return_value['items'] = [
+            event(mid=str(i), sender=i+100) for i in range(50)
+        ]
+        self.user.native.jd_chat.poll_live_controls = Mock(return_value={
+            'items': [event(type='READ_RECEIPT', sender=i+149) for i in range(50)],
+            'cursor': 'a'*32 + ':50',
+        })
+        self.persistence.trusted_message_block_snapshot.return_value = {
+            'blacklist': ['102'], 'blacklisted_by': ['161'],
+        }
+        self.persistence.authorized_message_peers = Mock(return_value={'100', '149', '160'})
+        status, body = self.call()
+        self.assertEqual(status, 200)
+        self.persistence.authorized_message_peers.assert_called_once_with(
+            self.identity, {str(n) for n in range(100, 199)} - {'102', '161'},
+        )
+        self.persistence.can_message_peer.assert_not_called()
+        self.assertEqual({item['from'] for item in body['items']}, {'100', '149'})
+        self.assertEqual(body['read_receipt_peers'], ['149', '160'])
+        self.assertTrue(body['refresh_conversations'])
+
+    def test_policy_failure_cannot_expose_frames_or_advance_either_cursor(self):
+        self.persistence.authorized_message_peers = Mock(side_effect=RuntimeError('unavailable'))
+        self.user.native.jd_chat.poll_live_controls = Mock(return_value={
+            'items': [event(type='READ_RECEIPT')], 'cursor': 'a'*32 + ':1',
+        })
+        status, body = self.call()
+        self.assertEqual(status, 503)
+        self.assertFalse({'cursor', 'control_cursor', 'items', 'read_receipt_peers'}.intersection(body))
+        self.persistence.archive_jd_live_messages.assert_not_called()
+
+    def test_dismissal_lookup_failure_does_not_reveal_hidden_history_or_consume_cursor(self):
+        self.persistence.conversation_dismissed_watermarks = Mock(side_effect=RuntimeError('unavailable'))
+        status, body = self.call()
+        self.assertEqual(status, 503)
+        self.assertNotIn('items', body)
+        self.assertNotIn('cursor', body)
+        self.persistence.archive_jd_live_messages.assert_called_once()
+
+    def test_db_work_does_not_hold_general_lock_or_publish_after_runtime_retirement(self):
+        self.user.live_poll_lock = threading.Lock()
+        self.user.lock = threading.Lock()
+        lock_observations = []
+
+        def record_locks():
+            lock_observations.append((self.user.live_poll_lock.locked(), self.user.lock.locked()))
+
+        def authorize(_identity, peers):
+            record_locks()
+            return peers
+
+        def archive(_identity, _envelopes):
+            record_locks()
+            self.user.runtime_retired = True
+            return {'ok': True}
+
+        self.persistence.authorized_message_peers = authorize
+        self.persistence.archive_jd_live_messages = archive
+        status, body = self.call()
+        self.assertEqual(lock_observations, [(True, False), (True, False)])
+        self.assertEqual(status, 401)
+        self.assertNotIn('items', body)
+        self.assertNotIn('cursor', body)
+
 
 class ProductionDispatchTests(unittest.TestCase):
     def setUp(self):

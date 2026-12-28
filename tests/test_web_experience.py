@@ -68,17 +68,18 @@ class ExperienceMetricsTests(unittest.TestCase):
 
         identity = SimpleNamespace(upstream_uid="42")
         rows = {"ok": True, "items": [{"id": "m", "from": "88", "text": "example"}]}
-        for claimed, accepted, expected in ((True, True, True), (True, False, False), (False, False, True)):
+        for accepted in (True, False):
             owner = SimpleNamespace(
-                _claim_response_digest=Mock(return_value=claimed),
+                _claim_response_digest=Mock(return_value=False),
                 _queue_history_response=Mock(return_value=accepted),
             )
             result = RuntimePersistence.capture_product_response(
                 owner, sid="test", identity=identity, method="GET", path="/api/im/messages",
                 query={"peer": "88"}, request_data={}, response_data=rows, status=200, client_ip="127.0.0.1",
             )
-            self.assertIs(result, expected)
-            self.assertEqual(owner._queue_history_response.called, claimed)
+            self.assertIs(result, accepted)
+            owner._claim_response_digest.assert_not_called()
+            owner._queue_history_response.assert_called_once()
 
     def test_visitor_count_windows_do_not_queue_relationship_imports(self):
         from bbw_web.persistence import RuntimePersistence

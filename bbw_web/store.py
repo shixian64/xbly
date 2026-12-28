@@ -11,6 +11,7 @@ import json
 import secrets
 import threading
 import time
+from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -257,6 +258,8 @@ class WebUser:
         repr=False,
     )
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    live_poll_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    runtime_retired: bool = field(default=False, init=False, repr=False)
 
     def touch(self) -> None:
         self.last_seen = time.time()
@@ -416,6 +419,7 @@ class SessionStore:
     ):
         self._lock = threading.RLock()
         self.users: Dict[str, WebUser] = {}
+        self._restores: Dict[str, Future[Optional[WebUser]]] = {}
         self.ttl_sec = ttl_sec
         self.auto_heartbeat = auto_heartbeat
         self.heartbeat_interval = heartbeat_interval
@@ -491,6 +495,7 @@ class SessionStore:
         """
         with self._lock:
             old_sid = user.web_sid
+            self._finish_restore(old_sid, None)
             if self.users.get(old_sid) is user:
                 self.users.pop(old_sid, None)
             sid = self._new_sid()
@@ -517,6 +522,53 @@ class SessionStore:
                 return None
             u.touch()
             return u
+
+    def get_or_restore(
+        self, web_sid: str, load: Callable[[str], Optional[WebUser]]
+    ) -> Optional[WebUser]:
+        """Share one cold restore per SID, without serializing other users' I/O."""
+        if not web_sid:
+            return None
+        with self._lock:
+            current = self.get(web_sid)
+            if current is not None:
+                return current
+            flight = self._restores.get(web_sid)
+            leader = flight is None
+            if leader:
+                flight = self._restores[web_sid] = Future()
+        if not leader:
+            return flight.result()
+
+        try:
+            candidate = load(web_sid)
+        except BaseException as exc:
+            with self._lock:
+                if self._restores.get(web_sid) is flight:
+                    del self._restores[web_sid]
+                    flight.set_exception(exc)
+            raise
+
+        with self._lock:
+            # A drop, explicit put or shutdown invalidates the original flight.
+            # Never publish late clients over a newer runtime (or a logout).
+            if self._restores.get(web_sid) is flight:
+                if candidate is not None and getattr(candidate, "web_sid", None) == web_sid:
+                    self.users[web_sid] = candidate
+                self._finish_restore(web_sid, self.users.get(web_sid))
+            winner = flight.result()
+        if candidate is not None and candidate is not winner:
+            try:
+                candidate.stop_heartbeat()
+            finally:
+                close_web_runtime(candidate.app, candidate.native)
+        return winner
+
+    def _finish_restore(self, web_sid: str, user: Optional[WebUser]) -> None:
+        """Resolve any waiters while holding the map lock."""
+        flight = self._restores.pop(web_sid, None)
+        if flight is not None:
+            flight.set_result(user)
 
     def require(self, web_sid: Optional[str]) -> WebUser:
         u = self.get(web_sid)
@@ -545,9 +597,11 @@ class SessionStore:
         delete_persisted: bool = False,
         persisted_uid: Optional[str] = None,
     ) -> bool:
+        self._finish_restore(web_sid, None)
         u = self.users.pop(web_sid, None)
         if not u:
             return False
+        u.runtime_retired = True
         was_pending = u.pending_until is not None
         u.stop_heartbeat()
         if delete_persisted:
@@ -586,6 +640,8 @@ class SessionStore:
     def close(self) -> None:
         """Stop all background work without serializing credentials on shutdown."""
         with self._lock:
+            for sid in list(self._restores):
+                self._finish_restore(sid, None)
             for sid in list(self.users):
                 self._drop(sid)
 
@@ -834,6 +890,7 @@ class SessionStore:
         """Register / replace a WebUser in the store (e.g. after sms login)."""
         with self._lock:
             self.users[user.web_sid] = user
+            self._finish_restore(user.web_sid, user)
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:

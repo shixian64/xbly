@@ -136,7 +136,9 @@ class ProductionContractTests(unittest.TestCase):
         self.assertIn("self._queue_history_response(", capture)
         self.assertNotIn('"bbw_web.jobs.ingest_history_response"', capture)
         self.assertIn('"bbw_web.jobs.ingest_history_responses_batch"', worker)
-        self.assertIn('job_id=(\n                            f"history-response-batch-', worker)
+        self.assertIn('prefix = f"history-response-batch-{owner_user_id}-{external_account_id}-"', worker)
+        self.assertIn("job_id=history_job_id", worker)
+        self.assertNotIn('_claim_response_digest("history"', capture)
         self.assertIn("def ingest_history_responses_batch(", jobs)
         self.assertIn("_ingest_history_response_in_session(", jobs)
         self.assertIn("with session_scope() as db:", jobs)
@@ -198,19 +200,19 @@ class ProductionContractTests(unittest.TestCase):
 
         versioned_request = types.SimpleNamespace(query_params={"v": "content-hash"})
         plain_request = types.SimpleNamespace(query_params={})
-        versioned = api.static_asset(versioned_request, "app.js")
-        unversioned = api.static_asset(plain_request, "app.js")
+        for script in ("message-delivery.js", "app.js"):
+            with self.subTest(script=script):
+                versioned = api.static_asset(versioned_request, script)
+                unversioned = api.static_asset(plain_request, script)
+                self.assertEqual(versioned.headers["cache-control"], "public, max-age=31536000, immutable")
+                self.assertEqual(unversioned.headers["cache-control"], "no-cache")
+                self.assertIn("javascript", versioned.headers["content-type"])
         vendor = api.static_asset(
             plain_request,
             "vendor/tencent-cloud-chat-3.6.6.js",
         )
         image = api.static_asset(plain_request, "tuiemoji/emoji_3.png")
 
-        self.assertEqual(
-            versioned.headers["cache-control"],
-            "public, max-age=31536000, immutable",
-        )
-        self.assertEqual(unversioned.headers["cache-control"], "no-cache")
         self.assertEqual(
             vendor.headers["cache-control"],
             "public, max-age=31536000, immutable",

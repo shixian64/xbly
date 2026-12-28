@@ -11,6 +11,7 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -27,6 +28,7 @@ from bbw_prod.chat_session import restore_chat_session
 from bbw_prod.config import Settings
 from bbw_prod.crypto import CredentialCipher, normalize_phone
 from bbw_prod.db import session_scope
+from bbw_prod.message_delivery import MESSAGE_SEND_PATHS, confirmed_send_peer
 from bbw_prod.models import (
     Conversation,
     ExternalAccount,
@@ -168,6 +170,7 @@ class HistoryResponseQueueItem:
     response_data: Any
     digest: str
     digest_key: str
+    accepted: Future[bool] = field(default_factory=Future, compare=False)
 
 
 HISTORY_CONVERSATION_REFRESH_SECONDS = 120
@@ -484,7 +487,7 @@ class RuntimePersistence:
     PRODUCT_EVENT_SHUTDOWN_WAIT_SECONDS = 5.0
     HISTORY_RESPONSE_QUEUE_MAX = 64
     HISTORY_RESPONSE_BATCH_SIZE = 8
-    HISTORY_RESPONSE_BATCH_WAIT_SECONDS = 0.2
+    HISTORY_RESPONSE_ACK_WAIT_SECONDS = 0.050
     HISTORY_RESPONSE_SHUTDOWN_WAIT_SECONDS = 5.0
     FLASH_REVEAL_READ_SCRIPT = """
 local acknowledged = redis.call('EXISTS', KEYS[1])
@@ -579,6 +582,11 @@ return 1
         self._product_event_enqueued = 0
         self._product_event_dropped = 0
         self._product_event_failed = 0
+        self._init_history_response_queue()
+
+    def _init_history_response_queue(self) -> None:
+        self._history_response_lock = threading.Lock()
+        self._history_inflight: dict[str, Future[bool]] = {}
         self._history_response_queue: queue_module.Queue[HistoryResponseQueueItem] = (
             queue_module.Queue(maxsize=self.HISTORY_RESPONSE_QUEUE_MAX)
         )
@@ -588,6 +596,7 @@ return 1
         self._history_response_enqueued = 0
         self._history_response_dropped = 0
         self._history_response_failed = 0
+        self._history_response_ack_timeouts = 0
 
     def startup(self) -> None:
         with session_scope() as db:
@@ -851,8 +860,9 @@ return 1
         self._history_response_thread.start()
 
     def _stop_history_response_worker(self) -> None:
-        self._history_response_accepting = False
-        self._history_response_stop.set()
+        with self._history_response_lock:
+            self._history_response_accepting = False
+            self._history_response_stop.set()
         thread = self._history_response_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=self.HISTORY_RESPONSE_SHUTDOWN_WAIT_SECONDS)
@@ -867,17 +877,15 @@ return 1
         stop = self._history_response_stop
         while not stop.is_set() or not pending.empty():
             try:
-                first = pending.get(timeout=self.HISTORY_RESPONSE_BATCH_WAIT_SECONDS)
+                first = pending.get(timeout=0.1)
             except queue_module.Empty:
                 continue
             batch = [first]
-            deadline = time.monotonic() + self.HISTORY_RESPONSE_BATCH_WAIT_SECONDS
+            # Requests now wait for proof of handoff. Drain the available
+            # backlog in batches without delaying an isolated history read.
             while len(batch) < self.HISTORY_RESPONSE_BATCH_SIZE:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
                 try:
-                    batch.append(pending.get(timeout=remaining))
+                    batch.append(pending.get_nowait())
                 except queue_module.Empty:
                     break
             grouped: dict[
@@ -887,62 +895,93 @@ return 1
                 grouped.setdefault(
                     (item.owner_user_id, item.external_account_id), []
                 ).append(item)
-            for (owner_user_id, external_account_id), items in grouped.items():
+            for items in grouped.values():
                 try:
-                    digest = hashlib.sha256(
-                        "\n".join(sorted(item.digest for item in items)).encode(
-                            "utf-8"
-                        )
-                    ).hexdigest()
-                    history_job_id = f"history-response-batch-{owner_user_id}-{digest}"
-                    if self._job_already_active_or_finished(
-                        self.im_ingest_queue, history_job_id
-                    ):
-                        self._history_response_enqueued += len(items)
-                        continue
-                    self.im_ingest_queue.enqueue(
-                        "bbw_web.jobs.ingest_history_responses_batch",
-                        str(owner_user_id),
-                        str(external_account_id),
-                        [
-                            {
-                                "path": item.path,
-                                "query": item.query,
-                                "response_data": item.response_data,
-                            }
-                            for item in items
-                        ],
-                        job_id=(
-                            f"history-response-batch-{owner_user_id}-{digest}"
-                        ),
-                        description=f"ingest_history_responses_batch count={len(items)}",
-                        job_timeout=600,
-                        result_ttl=600,
-                        failure_ttl=86400,
-                    )
-                    self._history_response_enqueued += len(items)
-                except InvalidJobOperation:
-                    self._history_response_enqueued += len(items)
+                    self._handoff_history_batch(items)
                 except Exception as exc:
-                    if "already exists" in str(exc).lower():
-                        self._history_response_enqueued += len(items)
-                        continue
-                    self._history_response_failed += len(items)
-                    pipe = self.redis.pipeline(transaction=False)
-                    for item in items:
-                        pipe.delete(item.digest_key)
-                    try:
-                        pipe.execute()
-                    except Exception:
-                        LOGGER.exception(
-                            "failed to release history response dedupe claims"
-                        )
-                    LOGGER.exception(
-                        "history response batch enqueue failed; batch_size=%d",
-                        len(items),
+                    LOGGER.warning(
+                        "history response batch enqueue failed; batch_size=%d error_type=%s",
+                        len(items), type(exc).__name__,
                     )
-            for _item in batch:
-                pending.task_done()
+                finally:
+                    for item in items:
+                        if not item.accepted.done():
+                            self._finish_history_item(item, accepted=False)
+                        pending.task_done()
+
+    def _finish_history_item(self, item: HistoryResponseQueueItem, *, accepted: bool) -> None:
+        with self._history_response_lock:
+            # A later request must revalidate the RQ job, never reuse an
+            # already-completed future while the receipt index is being saved.
+            self._history_inflight.pop(item.digest_key, None)
+            if accepted:
+                self._history_response_enqueued += 1
+            else:
+                self._history_response_failed += 1
+            item.accepted.set_result(accepted)
+
+    def _handoff_history_batch(self, items: list[HistoryResponseQueueItem]) -> None:
+        """A digest is an index into RQ, never itself proof of acceptance."""
+        owner_user_id = items[0].owner_user_id
+        external_account_id = items[0].external_account_id
+        prefix = f"history-response-batch-{owner_user_id}-{external_account_id}-"
+        queue = self.im_ingest_queue
+        cached = self.redis.mget([item.digest_key for item in items])
+        verified: dict[str, bool] = {}
+        fresh: list[HistoryResponseQueueItem] = []
+        for item, receipt in zip(items, cached, strict=True):
+            if isinstance(receipt, bytes):
+                receipt = receipt.decode("ascii", errors="replace")
+            if isinstance(receipt, str) and receipt.startswith(prefix):
+                if receipt not in verified:
+                    verified[receipt] = self._job_already_active_or_finished(queue, receipt)
+                if verified[receipt]:
+                    self._finish_history_item(item, accepted=True)
+                    continue
+            fresh.append(item)
+        if not fresh:
+            return
+
+        digest = hashlib.sha256(
+            "\n".join(sorted(item.digest for item in fresh)).encode("utf-8")
+        ).hexdigest()
+        history_job_id = prefix + digest
+        if not self._job_already_active_or_finished(queue, history_job_id):
+            try:
+                job = self.im_ingest_queue.enqueue(
+                    "bbw_web.jobs.ingest_history_responses_batch",
+                    str(owner_user_id),
+                    str(external_account_id),
+                    [
+                        {"path": item.path, "query": item.query, "response_data": item.response_data}
+                        for item in fresh
+                    ],
+                    job_id=history_job_id,
+                    description=f"ingest_history_responses_batch count={len(fresh)}",
+                    job_timeout=600,
+                    result_ttl=600,
+                    failure_ttl=86400,
+                )
+                if getattr(job, "id", None) != history_job_id or not self._job_active_or_finished(job):
+                    raise RuntimeError("history queue did not confirm the requested job")
+            except Exception:
+                # Both a duplicate and a lost enqueue reply require evidence.
+                if not self._job_already_active_or_finished(queue, history_job_id):
+                    raise
+
+        for item in fresh:
+            self._finish_history_item(item, accepted=True)
+        try:
+            pipe = self.redis.pipeline(transaction=False)
+            for item in fresh:
+                pipe.set(item.digest_key, history_job_id, ex=600)
+            pipe.execute()
+        except Exception as exc:
+            # The job is already owned. A missing index only costs a later lookup.
+            LOGGER.warning(
+                "history receipt index write failed; batch_size=%d error_type=%s",
+                len(fresh), type(exc).__name__,
+            )
 
     def _queue_history_response(
         self,
@@ -953,19 +992,17 @@ return 1
         response_data: Any,
         digest: str,
     ) -> bool:
-        thread = self._history_response_thread
-        digest_key = self._response_digest_key("history", identity, digest)
-        if (
-            not self._history_response_accepting
-            or thread is None
-            or not thread.is_alive()
-        ):
-            self.redis.delete(digest_key)
-            self._history_response_dropped += 1
-            return False
-        try:
-            self._history_response_queue.put_nowait(
-                HistoryResponseQueueItem(
+        digest_key = self._response_digest_key(
+            "history-rq", identity, f"{identity.external_account_id}:{digest}"
+        )
+        with self._history_response_lock:
+            thread = self._history_response_thread
+            if not self._history_response_accepting or thread is None or not thread.is_alive():
+                self._history_response_dropped += 1
+                return False
+            accepted = self._history_inflight.get(digest_key)
+            if accepted is None:
+                item = HistoryResponseQueueItem(
                     owner_user_id=identity.user_id,
                     external_account_id=identity.external_account_id,
                     path=str(path or "")[:256],
@@ -974,20 +1011,23 @@ return 1
                     digest=digest,
                     digest_key=digest_key,
                 )
-            )
-            return True
-        except queue_module.Full:
-            self.redis.delete(digest_key)
-            self._history_response_dropped += 1
-            if (
-                self._history_response_dropped == 1
-                or self._history_response_dropped % 100 == 0
-            ):
-                LOGGER.warning(
-                    "history response queue full; dropped=%d queue_max=%d",
-                    self._history_response_dropped,
-                    self.HISTORY_RESPONSE_QUEUE_MAX,
-                )
+                try:
+                    self._history_response_queue.put_nowait(item)
+                except queue_module.Full:
+                    self._history_response_dropped += 1
+                    if self._history_response_dropped == 1 or self._history_response_dropped % 100 == 0:
+                        LOGGER.warning("history response queue full; dropped=%d", self._history_response_dropped)
+                    return False
+                accepted = self._history_inflight[digest_key] = item.accepted
+
+        # Bound request latency independently of the Redis connection timeout.
+        # A late worker may still archive the data, but the browser must be
+        # allowed to use its idempotent fallback until RQ actually owns it.
+        try:
+            return accepted.result(timeout=self.HISTORY_RESPONSE_ACK_WAIT_SECONDS)
+        except TimeoutError:
+            with self._history_response_lock:
+                self._history_response_ack_timeouts += 1
             return False
 
     def health(self) -> dict[str, Any]:
@@ -1038,6 +1078,7 @@ return 1
                 "enqueued": self._history_response_enqueued,
                 "dropped": self._history_response_dropped,
                 "failed": self._history_response_failed,
+                "ack_timeouts": self._history_response_ack_timeouts,
             },
         }
 
@@ -3172,6 +3213,40 @@ return 1
                 )
             )
 
+    @staticmethod
+    def authorized_message_peers(identity: UserIdentity, peers: Iterable[Any]) -> set[str]:
+        """Apply the single-send policy to a bounded live batch in one DB round trip."""
+        own = _message_peer_uid(identity.upstream_uid)
+        targets = {_message_peer_uid(peer) for peer in peers} - {"", own}
+        if not own or not targets:
+            return set()
+        if len(targets) > 100:
+            raise ValueError("live policy batch exceeds the two 50-frame windows")
+
+        # Keep targets without a local account: a server-owned grant or an
+        # existing direct conversation may still authorize such a recipient.
+        requested = union_all(
+            *(select(literal(peer).label("uid")) for peer in sorted(targets))
+        ).cte("requested_peers")
+        permission = private_message_permission_query(
+            sender_user_id=identity.user_id,
+            sender_upstream_uid=own,
+            recipient_user_id=ExternalAccount.user_id,
+            recipient_upstream_uid=requested.c.uid,
+            proactive_private_message=bool(identity.match_pool_online_list_enabled),
+        )
+        statement = (
+            select(requested.c.uid)
+            .select_from(requested)
+            .outerjoin(ExternalAccount, and_(
+                ExternalAccount.provider == SOCIAL_RELATIONSHIP_PROVIDER,
+                ExternalAccount.upstream_uid == requested.c.uid,
+            ))
+            .where(permission.scalar_subquery())
+        )
+        with session_scope() as db:
+            return set(db.scalars(statement))
+
     def message_policy_snapshot(
         self, identity: UserIdentity, *, limit: int = 2000
     ) -> dict[str, list[str]]:
@@ -3606,22 +3681,10 @@ return 1
                 },
                 complete_snapshot=response_data.get("snapshot_complete") is True,
             )
-        if method_upper == "POST" and path in {
-            "/api/im/rest/send",
-            "/api/im/flash/send",
-            "/api/im/image/send",
-            "/api/im/media/send",
-            "/api/im/sticker/send",
-        }:
-            peer = _message_peer_uid(
-                request_data.get("to")
-                or request_data.get("peer")
-                or request_data.get("uid")
-                or request_data.get("targetId")
-                or request_data.get("target_id")
-                or response_data.get("target_id")
-                or response_data.get("to")
-            )
+        if method_upper == "POST" and path in MESSAGE_SEND_PATHS:
+            peer = _message_peer_uid(confirmed_send_peer(status, response_data))
+            if not peer:
+                return []
             return self.grant_message_peers(
                 identity=identity,
                 peers=[peer],
@@ -3863,15 +3926,18 @@ return 1
             existing = fetch_job(job_id)
         except Exception:
             return False
-        if existing is None:
-            return False
-        get_status = getattr(existing, "get_status", None)
+        return RuntimePersistence._job_active_or_finished(existing)
+
+    @staticmethod
+    def _job_active_or_finished(job: Any) -> bool:
+        get_status = getattr(job, "get_status", None)
         if not callable(get_status):
             return False
         try:
-            status = get_status(refresh=False)
-        except TypeError:
-            status = get_status()
+            try:
+                status = get_status(refresh=False)
+            except TypeError:
+                status = get_status()
         except Exception:
             return False
         if not isinstance(status, str):
@@ -4065,29 +4131,18 @@ return 1
             and response_data
         ):
             digest = _history_response_digest(path, query, response_data)
-            if self._claim_response_digest("history", identity, digest):
-                archive_accepted = self._queue_history_response(
-                    identity=identity,
-                    path=path,
-                    query=query,
-                    response_data=response_data,
-                    digest=digest,
-                )
-            else:
-                # An identical response is already owned by the history queue.
-                archive_accepted = True
+            archive_accepted = self._queue_history_response(
+                identity=identity,
+                path=path,
+                query=query,
+                response_data=response_data,
+                digest=digest,
+            )
         if (
             method.upper() == "POST"
-            and path
-            in {
-                "/api/im/rest/send",
-                "/api/im/image/send",
-                "/api/im/media/send",
-                "/api/im/sticker/send",
-            }
-            and int(status) == 200
-            and response_data.get("ok") is True
-            and response_data.get("delivery_uncertain") is not True
+            and path in MESSAGE_SEND_PATHS
+            and path != "/api/im/flash/send"
+            and (sent_peer := confirmed_send_peer(status, response_data))
         ):
             provider_tag = str(
                 response_data.get("provider") or response_data.get("source") or ""
@@ -4095,19 +4150,11 @@ return 1
             sent_msg_id = str(
                 response_data.get("message_id") or response_data.get("msg_key") or ""
             ).strip()[:512]
-            sent_peer = str(
-                response_data.get("to")
-                or response_data.get("target_id")
-                or request_data.get("to")
-                or request_data.get("peer")
-                or request_data.get("uid")
-                or ""
-            ).strip()[:128]
             if (
                 provider_tag in {"jd-chat", "jd_chat"}
                 and sent_msg_id
                 and not sent_msg_id.startswith(("local-", "pending-", "legacy-web-"))
-                and sent_peer
+                and len(sent_peer) <= 128
                 and str(identity.upstream_uid or "").strip()
             ):
                 raw_sent_ts = response_data.get("timestamp")

@@ -272,9 +272,11 @@ class MessageQuoteTransportTests(unittest.TestCase):
 class FrontendMessageQuoteContracts(unittest.TestCase):
     def test_frontend_supports_quote_actions_transport_and_rendering(self) -> None:
         app_js = (ROOT / "bbw_web" / "static" / "app.js").read_text(encoding="utf-8-sig")
+        delivery_js = (ROOT / "bbw_web" / "static" / "message-delivery.js").read_text(encoding="utf-8")
         app_css = (ROOT / "bbw_web" / "static" / "app.css").read_text(encoding="utf-8-sig")
         index_html = (ROOT / "bbw_web" / "static" / "index.html").read_text(encoding="utf-8-sig")
         bff_source = (ROOT / "bbw_web" / "bff_server.py").read_text(encoding="utf-8-sig")
+        sender_source = (ROOT / "bbw_web" / "message_sender.py").read_text(encoding="utf-8")
 
         for marker in (
             'data-action="quote-chat-message"',
@@ -286,7 +288,6 @@ class FrontendMessageQuoteContracts(unittest.TestCase):
             "messageAbstract",
             "messageRootID",
             "data-quote-message-sequence",
-            "client_message_id: pendingID",
             "quote: messageQuote",
             "restoreChatMessageQuote(uid)",
             "function toggleChatMessageActions(row)",
@@ -294,6 +295,8 @@ class FrontendMessageQuoteContracts(unittest.TestCase):
             'class="chat-message-action quote"',
         ):
             self.assertIn(marker, app_js)
+        self.assertIn("client_message_id: clientId", delivery_js)
+        self.assertIn("quote: pending.quote", delivery_js)
         self.assertIn(".chat-message-quote", app_css)
         self.assertIn(".chat-compose-quote", app_css)
         self.assertIn(".chat-message-row.is-quote-target", app_css)
@@ -304,7 +307,7 @@ class FrontendMessageQuoteContracts(unittest.TestCase):
             index_html,
         )
         self.assertIn('normalize_message_quote(data.get("quote"))', bff_source)
-        self.assertIn('{"cloud_custom_data": quote_cloud_data}', bff_source)
+        self.assertIn('{"cloud_custom_data": quote_cloud_data}', sender_source)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
+ASSETS = ("app.js", "message-delivery.js", "app.css")
 
 
 class Origin(BaseHTTPRequestHandler):
@@ -27,7 +28,7 @@ class Origin(BaseHTTPRequestHandler):
         body = b'{"ok":true}'
         mime = "application/json"
         status = 200
-        if path in {"/static/app.js", "/static/app.css"}:
+        if path in {f"/static/{asset}" for asset in ASSETS}:
             body = (ROOT / "bbw_web" / path.lstrip("/")).read_bytes()
             mime = "text/javascript" if path.endswith(".js") else "text/css"
         elif path == "/api/im/messages":
@@ -86,7 +87,7 @@ def check(caddy: Path, config: str, origin_port: int, directory: str) -> None:
                 raise TimeoutError("Local Caddy not ready")
             time.sleep(.05)
         assert get("/internal/test")[0] == 404
-        for filename in ("app.js", "app.css"):
+        for filename in ASSETS:
             path = "/static/" + filename + "?v=local"
             raw = (ROOT / "bbw_web" / "static" / filename).read_bytes()
             status, encoding, body = get(path)

@@ -1,0 +1,285 @@
+"""Single-attempt outbound chat routing, independent of the HTTP server.
+
+The caller authorizes the pair before creating a sender and applies session
+effects only after a confirmed reply. An ambiguous write stops the chain.
+"""
+
+from __future__ import annotations
+
+import inspect
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping
+
+from bbw_prod.message_delivery import DeliveryState, jd_send_state, tim_send_state
+from bbw_web.conversation_state import provider_sequence
+from bbw_web.jd_messages import result_dict
+from bbw_web.message_quote import encode_message_quote
+
+
+SendReply = tuple[dict[str, Any], int]
+
+
+def jd_delivery_rejected(result: Any) -> bool:
+    return jd_send_state(result_dict(result)) is DeliveryState.REJECTED
+
+
+def _jd_rejection(result: Any, client_message_id: str) -> dict[str, Any]:
+    return {
+        "ok": False, "code": "JD_MESSAGE_REJECTED", "retryable": False,
+        "error": "消息服务拒绝了本次发送", "source": "jd_chat", "provider": "jd-chat",
+        "client_message_id": client_message_id, "message_id": jd_result_message_id(result),
+    }
+
+
+def _pending_send(client_message_id: str, *, provider: str, message_id: str = "") -> dict[str, Any]:
+    """An ambiguous provider write must be reconciled from history, not retried."""
+    return {
+        "ok": True, "accepted": True, "delivery": "pending", "delivery_uncertain": True,
+        "code": "JD_MESSAGE_DELIVERY_UNCERTAIN" if provider == "jd-chat" else "TIM_MESSAGE_DELIVERY_UNCERTAIN",
+        "error": None, "message": "消息已提交，正在确认", "retryable": False,
+        "source": "jd_chat" if provider == "jd-chat" else "tim_rest", "provider": provider,
+        "client_message_id": client_message_id, "canonical_message_id": message_id,
+        "message_id": message_id, "msg_key": message_id,
+    }
+
+
+def _unknown_jd_receipt(client: Any, sender: str, peer: str, client_message_id: str) -> dict[str, Any]:
+    """A sender exception can follow a write. Retain the ID for history reconciliation."""
+    receipt: dict[str, Any] = {"delivery_uncertain": True}
+    factory = getattr(client, "message_id_for_client", None)
+    if callable(factory):
+        try:
+            receipt["message_id"] = str(factory(sender, peer, client_message_id) or "")
+        except Exception:
+            pass
+    return receipt
+
+
+def jd_result_message_id(result: Any) -> str:
+    payload = result_dict(result)
+    candidates = [payload, payload.get("data")]
+    if isinstance(candidates[-1], Mapping):
+        candidates.append(candidates[-1].get("data"))
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            continue
+        value = str(
+            candidate.get("messageId")
+            or candidate.get("message_id")
+            or candidate.get("msg_uid")
+            or candidate.get("msg_key")
+            or ""
+        ).strip()
+        if value:
+            return value
+    return ""
+
+
+def _jd_send_text_once(
+    method: Any,
+    sender_uid: str,
+    receiver_uid: str,
+    text: str,
+    client_message_id: str,
+    quote: Mapping[str, Any] | None = None,
+) -> Any:
+    """Invoke a JD sender once, adapting old three-argument test doubles.
+
+    Signature binding happens before the call.  Retrying a live invocation
+    after catching ``TypeError`` is unsafe because the first call may already
+    have written a WebSocket frame.
+    """
+
+    kwargs: dict[str, Any] = {"client_message_id": client_message_id}
+    if quote:
+        kwargs["quote"] = quote
+    try:
+        signature = inspect.signature(method)
+        try:
+            signature.bind(sender_uid, receiver_uid, text, **kwargs)
+        except TypeError:
+            kwargs.pop("quote", None)
+            signature.bind(sender_uid, receiver_uid, text, **kwargs)
+    except (TypeError, ValueError, AttributeError):
+        return method(sender_uid, receiver_uid, text)
+    return method(
+        sender_uid,
+        receiver_uid,
+        text,
+        **kwargs,
+    )
+
+
+def _local_unavailable(message: str) -> SendReply:
+    return {
+        "ok": False, "code": "LOCAL_MESSAGE_SERVICE_UNAVAILABLE",
+        "error": message, "retryable": True,
+    }, 503
+
+
+def _migration_error(reason: str, *, external_failed: bool) -> dict[str, Any]:
+    if reason == "peer_not_migrated":
+        code = "PEER_NOT_MIGRATED"
+        error = (
+            "对方尚未完成 Web 消息迁移，当前外部消息通道也无法投递"
+            if external_failed else "对方尚未完成 Web 消息迁移，本地通道无法投递"
+        )
+    else:
+        code = "LOCAL_MESSAGE_IDENTITY_NOT_READY"
+        error = (
+            "当前账号尚未完成 Web 消息迁移，且外部消息通道暂时不可用"
+            if external_failed else "当前账号尚未完成 Web 消息迁移"
+        )
+    return {"ok": False, "code": code, "error": error, "retryable": external_failed}
+
+
+@dataclass(frozen=True, slots=True)
+class ChatSender:
+    """Bind the authorized pair and client ID once for the entire write."""
+
+    native: Any
+    sender: str
+    peer: str
+    client_id: str
+
+    def send_text(
+        self, text: str, *, quote: Mapping[str, Any], local_only: bool,
+        local_sender: Callable | None, history_mirror: Callable[[], dict[str, Any]],
+    ) -> SendReply:
+        fallback = ""
+        if callable(local_sender):
+            try:
+                outcome = local_sender(self.peer, text, self.client_id, quote)
+            except Exception:
+                return _local_unavailable("Web 本地消息服务暂时不可用，请稍后重试")
+            if isinstance(outcome, Mapping):
+                if outcome.get("handled") is True:
+                    return dict(outcome.get("payload") or {}), int(outcome.get("status") or 200)
+                if outcome.get("handled") is False:
+                    fallback = str(outcome.get("reason") or "").strip()
+            # Never infer non-delivery from a missing or malformed reply.
+            if fallback not in {"peer_not_migrated", "sender_not_migrated"}:
+                return _local_unavailable("Web 本地消息服务未返回有效结果")
+        if local_only:
+            if not fallback:
+                return _local_unavailable("Web 本地消息服务未就绪")
+            return _migration_error(fallback, external_failed=False), 409
+
+        client = getattr(self.native, "jd_chat", None)
+        method = getattr(client, "send_text", None)
+        if callable(method):
+            state, payload = self._write_jd(lambda: _jd_send_text_once(
+                method, self.sender, self.peer, text, self.client_id, quote=quote,
+            ))
+            if state is not DeliveryState.NOT_SENT:
+                return self._jd_reply(state, payload)
+        return self._send_tim_text(text, quote, fallback, history_mirror)
+
+    def send_rich(
+        self, send: Callable, *, label: str, fields: Mapping[str, Any], **options: Any,
+    ) -> SendReply:
+        state, payload = self._write_jd(lambda: send(
+            self.sender, self.peer, client_message_id=self.client_id, **options,
+        ))
+        if state is DeliveryState.NOT_SENT:
+            return {
+                "ok": False, "retryable": True, "client_message_id": self.client_id,
+                "source": "jd_chat", "provider": "jd-chat",
+                "code": "JD_IMAGE_SEND_FAILED" if fields["kind"] == "image" else "JD_MEDIA_SEND_FAILED",
+                "error": f"{label}发送失败，请稍后重试",
+            }, 502
+        return self._jd_reply(state, payload, fields=fields, label=label)
+
+    def _write_jd(self, write: Callable[[], Any]) -> tuple[DeliveryState, dict[str, Any]]:
+        try:
+            payload = result_dict(write())
+            return jd_send_state(payload), payload
+        except Exception:
+            # An adapter exception may occur *after* the write. The deterministic
+            # upstream ID can still reconcile this request with a later echo.
+            receipt = _unknown_jd_receipt(
+                getattr(self.native, "jd_chat", None), self.sender, self.peer, self.client_id,
+            )
+            return DeliveryState.PENDING, receipt
+
+    def _jd_reply(
+        self, state: DeliveryState, payload: dict[str, Any], *,
+        fields: Mapping[str, Any] | None = None, label: str = "",
+    ) -> SendReply:
+        if state is DeliveryState.REJECTED:
+            return _jd_rejection(payload, self.client_id), 409
+        key = jd_result_message_id(payload)
+        if state is DeliveryState.PENDING:
+            pending = _pending_send(self.client_id, provider="jd-chat", message_id=key)
+            if fields is not None:
+                pending.update(fields, message=f"{label}已提交，正在确认")
+                pending.update({"from": self.sender, "to": self.peer, "target_id": self.peer})
+            return pending, 202
+        if state is not DeliveryState.CONFIRMED:
+            raise ValueError("JD write did not produce a receipt")
+
+        body = payload.get("data")
+        body = body if isinstance(body, Mapping) else {}
+        inner = body.get("data")
+        inner = inner if isinstance(inner, Mapping) else {}
+        timestamp = body.get("timestamp") or inner.get("timestamp") or ""
+        if fields is not None:
+            if fields["kind"] == "face":
+                payload = {}  # Do not expose raw sticker frames.
+            payload.update(fields, target_id=self.peer)
+            timestamp = timestamp or int(time.time() * 1000)
+        else:
+            # JD is archived from the product response. A legacy TIM history
+            # insert here would create a second projection of this message.
+            payload["history_mirror"] = None
+            sequence = provider_sequence(body.get("sequence") or inner.get("sequence"))
+            if sequence:
+                payload["sequence"] = str(sequence)
+        if key or fields is not None:
+            payload.update(msg_key=key, message_id=key)
+        payload.update({
+            "ok": True, "from": self.sender, "to": self.peer, "message": f"{label}已发送",
+            "source": "jd_chat", "provider": "jd-chat", "client_message_id": self.client_id,
+            "canonical_message_id": key, "timestamp": timestamp,
+        })
+        return payload, 200
+
+    def _send_tim_text(
+        self, text: str, quote: Mapping[str, Any], fallback: str,
+        history_mirror: Callable[[], dict[str, Any]],
+    ) -> SendReply:
+        quote_cloud_data = encode_message_quote(quote)
+        options = {"cloud_custom_data": quote_cloud_data} if quote_cloud_data else {}
+        try:
+            result = self.native.tim_rest.send_text(
+                self.sender, self.peer, text, **options, idempotency_key=self.client_id,
+            )
+            state = tim_send_state(result)
+            if state is DeliveryState.PENDING:
+                return _pending_send(self.client_id, provider="tim-rest"), 202
+            out = dict(result.to_dict())
+        except Exception:
+            return _pending_send(self.client_id, provider="tim-rest"), 202
+        out.update({
+            "ok": state is DeliveryState.CONFIRMED, "client_message_id": self.client_id,
+            "from": self.sender, "to": self.peer,
+        })
+        if isinstance(result.data, Mapping):
+            key = str(
+                result.data.get("MsgKey") or result.data.get("msg_key")
+                or result.data.get("MsgUID") or result.data.get("msg_uid") or ""
+            ).strip()
+            if key:
+                out.update(msg_key=key, message_id=key)
+        if state is DeliveryState.CONFIRMED:
+            try:
+                out["history_mirror"] = history_mirror()
+            except Exception:
+                pass  # The original write is already confirmed.
+            out["message"] = "已发送"
+            return out, 200
+        if fallback:
+            out.update(_migration_error(fallback, external_failed=True))
+            return out, 409
+        return out, 400

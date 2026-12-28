@@ -18,6 +18,7 @@ from typing import Any, Mapping, Protocol
 from sqlalchemy import select
 
 from bbw_prod.db import session_scope
+from bbw_prod.message_delivery import DeliveryState, tim_send_state
 from bbw_prod.models import Relationship
 
 
@@ -272,14 +273,13 @@ def _identity_view(identity: ActionIdentity) -> Any:
 
 
 def _close_restored_web_user(web_user: Any) -> None:
+    from bbw_web.store import close_web_runtime
+
     try:
         web_user.stop_heartbeat()
     except Exception:
         pass
-    try:
-        web_user.app.client.close()
-    except Exception:
-        pass
+    close_web_runtime(getattr(web_user, "app", None), getattr(web_user, "native", None))
 
 
 def _provider_web_user(identity: ActionIdentity, persistence: Any) -> Any:
@@ -461,8 +461,9 @@ def _send_private_message(
                 status_code=502,
                 outcome_unknown=True,
             ) from exc
-        if not bool(getattr(result, "ok", False)):
-            if _provider_outcome_unknown(result):
+        delivery = tim_send_state(result)
+        if delivery is not DeliveryState.CONFIRMED:
+            if delivery is DeliveryState.PENDING or _provider_outcome_unknown(result):
                 raise AccountActionError(
                     "external_message_outcome_unknown",
                     "外部消息通道未返回明确结果，请先检查会话后再决定是否重试",

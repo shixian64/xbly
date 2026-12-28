@@ -3355,6 +3355,16 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
         self.assertEqual(response[0], 200)
         self.assertTrue(response[1]["ok"])
 
+    def test_invalid_local_outcome_cannot_replay_a_write_on_an_external_channel(self) -> None:
+        for outcome in (None, {}, {"handled": False}, {"handled": False, "reason": "unknown"}):
+            with self.subTest(outcome=outcome):
+                tim_calls, response = self._run_rest_send(
+                    friend_peers={"9"}, local_sender=lambda *_args: outcome,
+                )
+                self.assertEqual(tim_calls, [])
+                self.assertEqual(response[0], 503)
+                self.assertEqual(response[1]["code"], "LOCAL_MESSAGE_SERVICE_UNAVAILABLE")
+
     def test_local_password_mode_rejects_unmigrated_peer_without_tim(self) -> None:
         local_calls = []
 
@@ -6488,6 +6498,10 @@ function assert(condition, message) {
     def test_text_message_send_is_optimistic_without_button_spinner(self) -> None:
         root = Path(__file__).resolve().parents[1]
         app_js = (root / "bbw_web" / "static" / "app.js").read_text(encoding="utf-8")
+        delivery_js = (root / "bbw_web" / "static" / "message-delivery.js").read_text(encoding="utf-8")
+        rest_send = app_js.split("async function sendRestChatMessage", 1)[1].split(
+            "async function sendTimMediaFile", 1
+        )[0]
         send_text = app_js.split("async function sendTextMessage", 1)[1].split(
             "function progressRatio", 1
         )[0]
@@ -6506,27 +6520,22 @@ function assert(condition, message) {
         )
         self.assertLess(
             send_text.index("appendLocalMessage(pending)"),
-            send_text.index('await api("/api/im/rest/send"'),
+            send_text.index("await sendRestChatMessage(pending, policyGeneration)"),
         )
-        self.assertIn("client_message_id: pendingID", send_text)
+        self.assertIn("clientMessageId: pendingID", send_text)
         self.assertIn("quote: messageQuote", send_text)
         self.assertIn("S.chat.createTextMessage(options)", send_text)
         self.assertIn("S.chat.sendMessage(message)", send_text)
-        self.assertIn('api("/api/im/rest/send"', send_text)
-        self.assertIn('source: pendingConfirmation && !response.message_id && !response.msg_uid', send_text)
-        self.assertIn('? "local" : String(response.source || "rest")', send_text)
-        self.assertIn('provider: pendingConfirmation && !response.message_id && !response.msg_uid', send_text)
-        self.assertIn('? "" : String(response.provider || "tim-rest")', send_text)
-        self.assertIn('pendingConfirmation = response.delivery_uncertain === true', send_text)
-        self.assertIn('delivery: pendingConfirmation ? "pending" : "sent"', send_text)
-        self.assertIn('restSendAttempted = true', send_text)
-        self.assertIn('error instanceof ApiRequestError', send_text)
-        self.assertIn('delivery: "pending"', send_text)
-        self.assertIn("response.message_id", send_text)
-        self.assertIn("response.msg_uid", send_text)
-        self.assertNotIn("canonicalMessageID(response)", send_text)
-        self.assertNotIn("response.compatibility_sync", send_text)
-        self.assertNotIn("response.tim_mirror_status", send_text)
+        self.assertIn('path: "/api/im/rest/send"', delivery_js)
+        self.assertIn("ChatDelivery.requestFor(pending)", rest_send)
+        self.assertIn('await api(path, { method: "POST", body, timeout })', rest_send)
+        self.assertIn("ChatDelivery.receiptFor(pending, result)", rest_send)
+        self.assertIn("error instanceof ApiRequestError", rest_send)
+        self.assertIn("schedulePendingMessageReconciliation(pending.peer, replacement.id)", rest_send)
+        for source in (send_text, rest_send, delivery_js):
+            self.assertNotIn("canonicalMessageID(response)", source)
+            self.assertNotIn("response.compatibility_sync", source)
+            self.assertNotIn("response.tim_mirror_status", source)
         self.assertIn("updateLocalMessage(pendingID, replacement)", send_text)
         self.assertIn('delivery: "failed"', send_text)
         self.assertIn("consumeSubmittedChatDraft", send_form)
@@ -8063,7 +8072,14 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         static = Path(__file__).resolve().parents[1] / "bbw_web" / "static"
         for page, prefix in (("index.html", "app"), ("admin.html", "admin")):
             html = (static / page).read_text(encoding="utf-8")
-            for filename in ("theme.css", f"{prefix}.css", f"{prefix}.js", "favicon.svg"):
+            files = ["theme.css", f"{prefix}.css", f"{prefix}.js", "favicon.svg"]
+            if page == "index.html":
+                files.append("message-delivery.js")
+                self.assertLess(
+                    html.index('<script defer src="/static/message-delivery.js?'),
+                    html.index('<script defer src="/static/app.js?'),
+                )
+            for filename in files:
                 with self.subTest(page=page, filename=filename):
                     version = hashlib.sha256((static / filename).read_bytes()).hexdigest()[:16]
                     self.assertIn(f'/static/{filename}?v={version}"', html)

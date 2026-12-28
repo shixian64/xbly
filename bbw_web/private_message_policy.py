@@ -11,6 +11,7 @@ import uuid
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql import ColumnElement
 
 from bbw_prod.models import Conversation, Relationship
 
@@ -30,7 +31,7 @@ def private_message_permission_query(
     sender_user_id: uuid.UUID,
     sender_upstream_uid: str,
     recipient_user_id: object,
-    recipient_upstream_uid: str,
+    recipient_upstream_uid: str | ColumnElement[str],
     proactive_private_message: bool,
 ):
     """Return a scalar SELECT that authorizes one local private-message send.
@@ -43,10 +44,14 @@ def private_message_permission_query(
     never either direction of the blacklist.
     """
 
+    # A batch supplies recipient columns from the outer SELECT. Correlate
+    # through *all* EXISTS levels, including the nested tombstone checks;
+    # otherwise an override belonging to one peer could affect another.
     own_block_override = aliased(Relationship, name="policy_own_block_override")
     peer_block_override = aliased(Relationship, name="policy_peer_block_override")
     own_has_local_block = (
         select(own_block_override.id)
+        .correlate_except(own_block_override)
         .where(
             own_block_override.owner_user_id == sender_user_id,
             own_block_override.provider == LOCAL_RELATIONSHIP_PROVIDER,
@@ -57,6 +62,7 @@ def private_message_permission_query(
     )
     peer_has_local_block = (
         select(peer_block_override.id)
+        .correlate_except(peer_block_override)
         .where(
             peer_block_override.owner_user_id == recipient_user_id,
             peer_block_override.provider == LOCAL_RELATIONSHIP_PROVIDER,
@@ -67,6 +73,7 @@ def private_message_permission_query(
     )
     blocked_exists = (
         select(Relationship.id)
+        .correlate_except(Relationship)
         .where(
             Relationship.provider.in_(
                 (LEGACY_RELATIONSHIP_PROVIDER, LOCAL_RELATIONSHIP_PROVIDER)
@@ -131,6 +138,7 @@ def private_message_permission_query(
     )
     local_friend_override = (
         select(friend_override.id)
+        .correlate_except(friend_override)
         .where(
             friend_override.owner_user_id == sender_user_id,
             friend_override.provider == LOCAL_RELATIONSHIP_PROVIDER,
@@ -141,6 +149,7 @@ def private_message_permission_query(
     )
     peer_friend_tombstone = (
         select(peer_friend_override.id)
+        .correlate_except(peer_friend_override)
         .where(
             peer_friend_override.owner_user_id == recipient_user_id,
             peer_friend_override.provider == LOCAL_RELATIONSHIP_PROVIDER,
@@ -155,6 +164,7 @@ def private_message_permission_query(
     )
     grant_exists = (
         select(Relationship.id)
+        .correlate_except(Relationship)
         .where(
             or_(
                 and_(
@@ -201,6 +211,7 @@ def private_message_permission_query(
     )
     conversation_exists = (
         select(Conversation.id)
+        .correlate_except(Conversation)
         .where(
             Conversation.owner_user_id == sender_user_id,
             Conversation.provider == LOCAL_RELATIONSHIP_PROVIDER,

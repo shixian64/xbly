@@ -871,6 +871,7 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         from bbw_web import jd_live
 
         receiver = JdRealtimeReceiver(uid="42", token="tok", base_url="https://example.invalid")
+        self.addCleanup(receiver.close)
         receiver._start_locked = lambda: None
         receiver._accept(
             json.dumps(
@@ -1249,6 +1250,7 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         )
 
         adapter = JdChatClient("tok-test")
+        self.addCleanup(adapter.close)
         captured_frames = []
         adapter._send_ws_chat_message = lambda msg, **_kw: (
             captured_frames.append(msg)
@@ -1273,6 +1275,7 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         self.assertEqual(captured_frames[0]["quote"]["fromUserId"], 5279)
 
         rt = JdRealtimeReceiver(uid="42", token="tok", base_url="https://chat.banghua.xin")
+        self.addCleanup(rt.close)
         rt._accept(
             json.dumps({
                 "type": "TEXT",
@@ -1292,7 +1295,8 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
                 },
             })
         )
-        polled = rt.poll("")
+        with patch.object(rt, "_start_locked"):
+            polled = rt.poll("")
         self.assertEqual(len(polled["items"]), 1)
         rt_quote = polled["items"][0]["quote"]
         self.assertEqual(rt_quote["messageId"], "orig-uuid-99")

@@ -18,7 +18,12 @@ from bbw_prod.db import session_scope
 from bbw_prod.models import Conversation, ExternalAccount, MediaFlashClaim, Message, User
 from bbw_prod.repositories import ConversationRepository, MessageRepository
 from bbw_web import bff_server as legacy
-from bbw_web.conversation_state import archived_preview, metadata_time as _metadata_time
+from bbw_web.conversation_state import (
+    archived_preview,
+    is_conversation_dismissed,
+    merge_dismissed_watermarks,
+    metadata_time as _metadata_time,
+)
 from bbw_web.legacy_media_reference import (
     projected_message_media,
     projected_profile_avatar,
@@ -849,7 +854,7 @@ def archived_conversations(
             merged = {
                 **older,
                 **newest,
-                "_dismissed_watermark": legacy._merge_dismissed_watermark_dicts(
+                "_dismissed_watermark": merge_dismissed_watermarks(
                     older.get("_dismissed_watermark"),
                     newest.get("_dismissed_watermark"),
                 ),
@@ -891,7 +896,7 @@ def archived_conversations(
         visible_candidates = [
             item
             for item in merged_by_peer.values()
-            if not legacy._is_conversation_item_dismissed(
+            if not is_conversation_dismissed(
                 item,
                 item.get("_dismissed_watermark"),
             )

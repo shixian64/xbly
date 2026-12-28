@@ -10,16 +10,15 @@ from bbw_prod.chat_session import restore_chat_session
 from bbw_prod.config import Settings
 from bbw_prod.crypto import CredentialCipher
 from bbw_prod.repositories import ExternalAccountRepository
-from bbw_web import bff_server as bff
+from bbw_web import jd_messages
+from bbw_web.conversation_state import SYSTEM_CUSTOMER_SERVICE_UID, epoch_seconds
 from bbw_web.persistence import RuntimePersistence, UserIdentity
 from bbw_web.providers import ProviderSessionState
 from bbw_web.store import close_web_runtime
 
 
 _EARLIEST_MESSAGE = datetime(2000, 1, 1, tzinfo=UTC).timestamp()
-_HISTORY_ROW_KEYS = bff._JD_ROW_KEYS | {
-    "id", "messageKey", "message_key", "msgUID", "msg_uid", "from", "to",
-}
+_HISTORY_ROW_KEYS = jd_messages.ROW_KEYS | {"id", "from", "to"}
 
 
 class HistoryUnavailable(RuntimeError):
@@ -35,7 +34,7 @@ def _empty_page(value: Any) -> bool:
             return False
         # A row with empty content, or two competing collections, is not
         # an authoritative empty page. Fall through to the strict parser.
-        keys = [key for key in bff._JD_COLLECTION_KEYS if key in value]
+        keys = [key for key in jd_messages.COLLECTION_KEYS if key in value]
         if len(keys) != 1:
             return False
         value = value[keys[0]]
@@ -44,14 +43,9 @@ def _empty_page(value: Any) -> bool:
 
 def _unrelated_history_page(payload: Any, account: str, peer: str) -> bool:
     """Classify rejected pages only. Never use these fields to authorize a row."""
-    rows = bff._jd_collection_rows(payload)
+    rows = jd_messages.collection_rows(payload)
     for raw in rows:
-        sender = bff._jd_uid(bff._jd_first(
-            raw, ("fromUserId", "from_user_id", "senderId", "sender_id", "from"),
-        ))
-        receiver = bff._jd_uid(bff._jd_first(
-            raw, ("toUserId", "to_user_id", "receiverId", "receiver_id", "to"),
-        ))
+        sender, receiver = jd_messages.participants(raw)
         if not all(
             uid.isascii() and uid.isdecimal() and not uid.startswith("0")
             for uid in (sender, receiver)
@@ -156,7 +150,7 @@ class JdHistoryReader:
             raise HistoryUnavailable("jd_binding_unavailable")
         if (
             not peer.isascii() or not peer.isdecimal() or peer.startswith("0")
-            or peer in {account, bff.SYSTEM_CUSTOMER_SERVICE_UID} or peer in self._blocked
+            or peer in {account, SYSTEM_CUSTOMER_SERVICE_UID} or peer in self._blocked
         ):
             return None
         if not self._allowed(peer):
@@ -204,7 +198,7 @@ class JdHistoryReader:
         try:
             if _empty_page(result.data):
                 return []
-            items = bff._jd_message_envelope(
+            items = jd_messages.message_envelope(
                 result, account, peer, require_exact_pair=True,
             )["items"]
             mismatch = not items and _unrelated_history_page(result.data, account, peer)
@@ -217,7 +211,7 @@ class JdHistoryReader:
         valid = False
         for item in items:
             value = item.get("timestamp")
-            stamp = bff._tim_epoch_sort_value(value)
+            stamp = epoch_seconds(value)
             if not stamp:
                 # Same UTC convention as jobs._parse_time, without substituting
                 # "now" for unparseable rows (which would revive old messages).

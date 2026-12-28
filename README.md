@@ -22,11 +22,11 @@
 | v162 action catalog（历史分析保留） | ✅ 非商业 action 可调用 | `app.call*` · `call_url` · multipart；商业 action 统一停用 |
 | 匹配 / 任务 / 资料 / 社交 / 房间 | ✅ HTTP | 各 `modules/*` |
 | IM 凭证（腾讯 UserSig / 融云） | ✅ 凭证 | `app.native.im` |
-| Web 私聊（文本与富媒体） | ✅ TIM 权威 | 文字优先 TIM SDK、TIM REST 兜底；图片、语音、视频和文件走 TIM SDK；闪图走原 APK 接口 |
+| Web 私聊（文本与富媒体） | JD Chat 优先 | 文字优先走 JD WebSocket；仅确定未写出时尝试后备通道。图片、语音、视频、文件和表情走 JD 富媒体接口；闪图走原 APK 接口 |
 | Web 资料、关系、在线/附近、匹配与动态 | ✅ 原 APK 接口权威 | Web BFF 只做鉴权、参数归一和结果展示，不以 PostgreSQL 本地实现替代产品接口 |
 | v162 聊天记录导出 | ✅ | `POST /api/im/export`（`ExportChatRecord`，CSV） |
 | PostgreSQL / Redis / 私有 R2 | ✅ 辅助存储 | Session、缓存、聊天归档、权限镜像、历史兼容媒体及 Agent 数据；不作为产品社交与消息权威 |
-| 与 APK 账号互通 | ✅ 依赖原服务 | 资料、关系、发现、匹配和动态依赖 Banghua/APK 服务；私聊依赖 TIM，外部服务不可用时不切换到 Web 本地权威 |
+| 与 APK 账号互通 | 依赖原服务 | 资料、关系、发现、匹配和动态依赖 Banghua/APK 服务；私聊依赖 JD Chat 与兼容的 TIM 通道，不以本地归档替代上游确认 |
 | 刷脸实名 | ⚠️ 仅 HTTP 编排 | `app.native.face` · 活体靠阿里云 |
 | 服务端会员权益 | ✅ 只读保留 | 登录和资料响应中的 `vip` / `svip` 状态 |
 | 产品化 Web App（PC/手机） | ✅ 主流程 | 本地：`python -m bbw_web`；生产：`compose.yaml` + `bbw_web.api` |
@@ -404,13 +404,14 @@ cat docker/secrets/admin_initial_password
 ## 架构（简）
 
 ```
-Browser SPA（社交娱乐风 · PC 侧栏 / 手机五项底栏）
+Browser SPA（PC 侧栏 / 手机四项底栏）
         │ HttpOnly + SameSite=Strict Cookie
         ▼
-   bbw_web BFF（APK/TIM 适配 + PostgreSQL 缓存/归档 + 多用户）
+   bbw_web BFF（APK / JD Chat / TIM 适配 + PostgreSQL 缓存与归档 + 多用户）
         │
         ├── Legacy Banghua Provider ──► 登录、资料、社交、动态、发现与匹配
-        ├── TIM SDK / REST ──► 私聊、富媒体、已读与撤回
+        ├── JD Chat ──► 实时消息、历史、文本与富媒体、已读与撤回
+        ├── TIM SDK / REST ──► 兼容通道与历史同步
         ├── PostgreSQL / R2 ──► 会话、缓存、归档、权限镜像与 Agent 数据
         └── Agent Runner ──► 经固定动作调用 APK/TIM
 ```
@@ -419,8 +420,15 @@ Browser SPA（社交娱乐风 · PC 侧栏 / 手机五项底栏）
 - **产品与研究隔离**：普通用户登录页只提供密码和短信登录，不暴露仅凭手机号登录。完整生产入口仅允许已登录管理员在“用户管理”中输入手机号即时进入对应用户端；无需预先建立本地用户或上游绑定，也无需邀请码，但必须由上游认证成功后建立账号/绑定。已有账号仍须状态正常，已有上游 UID 必须严格匹配，绑定冲突拒绝登录，并记录操作理由。`--enable-lab` 不会恢复浏览器手机号登录入口。
 - **会话安全**：SID 只存在 HttpOnly Cookie；CORS 默认关闭。本地入口默认使用内存会话，生产 FastAPI 入口使用 PostgreSQL 与 Redis 持久 Session。
 - **会员边界**：项目不提供购买、充值、会员开通、试用或余额兑换入口；服务端下发的 `vip` / `svip` 状态继续持久化并展示。
-- **原生边界**：登录、资料、关系、在线用户、附近、粉丝、访客、匹配和动态均以原 APK 接口为权威；私聊以 TIM SDK/REST 为权威，闪图继续使用 APK 上传与发送接口。
+- **原生边界**：登录、资料、关系、在线用户、附近、粉丝、访客、匹配和动态均以原 APK 接口为权威。Web 私聊优先使用 JD Chat，闪图继续使用 APK 上传与发送接口；Agent 私信使用 TIM REST。
 - **数据边界**：PostgreSQL/R2 只保存 Web 会话、缓存、历史归档、权限镜像、兼容资产和 Agent 数据，不作为产品账号、社交、动态、匹配或聊天的业务权威。
+
+### 消息确认与恢复
+
+- [Web 消息模块与回归入口](bbw_web/README.md#消息处理边界)：实时、历史、会话列表共享消息身份和类型规则。浏览器与服务端按同一组测试样例判断发送是否已确认。
+- Web 文本发送的外部通道顺序为 JD WebSocket、JD HTTP、TIM REST。仅在前一通道不可用或明确未写出时才继续。明确拒绝不换通道；写入后超时、响应丢失或回执不明确时返回 `202`、`delivery=pending`、`retryable=false`，通过历史消息核对，不自动重发。只有确认成功才恢复隐藏会话、授予会话权限或写发送归档。
+- 历史查询的 `X-XBLY-Archive: accepted` 表示 RQ 已接管归档任务或已完成，并非对方已读，也不保证此刻已写入 PostgreSQL。进程内队列和 Redis 去重标记都不能单独触发该响应头。回执等待预算为 50 毫秒，未确认时保留浏览器的幂等归档兜底。可查看 `history_response_queue` 中的 `ack_timeouts`、`failed` 和 `dropped`。
+- 同一进程内，同一个 SID 的并发冷恢复共享一个运行时。实时游标仍绑定本进程的接收缓冲区；跨进程切换不能依赖内存中的游标连续性。`/api/im/live` 一次批量校验消息和控制帧中的对端权限，消息同步归档成功后才返回新游标。
 
 ---
 

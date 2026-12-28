@@ -97,13 +97,21 @@ python -m bbw_web --auto-heartbeat
 - 页面上的“读取 APK 房间列表”会显式触发该链路；凭证仅缓存在当前 BFF 用户的内存会话中，响应只返回房间 DTO 和非敏感连接状态。
 - 即使房间列表可读，浏览器进入房间收听、上麦和通话仍需要可用的融云 Web 实时音频能力。
 
+## 消息处理边界
+
+- `bff_server.py` 校验会话、接收人和私信权限。通过校验后，`message_sender.ChatSender` 固定发送方、接收方和客户端消息 ID，负责本地、JD、TIM 之间的路由。只有明确未写出时才允许切换通道。
+- `jd_messages.py` 负责识别消息双方、统一字段、合并重复记录和清除撤回内容；`jd_conversations.py` 负责按对端选取会话摘要。`jd_live.py` 与 `jd_history.py` 直接复用这些规则，不通过 HTTP 处理器读取消息。历史分页按上游原始条数判断，不按去重后的可见条数判断。
+- `conversation_state.py` 统一已读和隐藏水位。消息序号相同或可比较时优先依据序号，避免客户端时钟偏差让已隐藏的旧消息重新出现。
+- 浏览器先加载 `static/message-delivery.js`，再加载 `static/app.js`。前者负责文本、图片、音视频、文件和表情的 REST 请求及回执判定，后者处理会话、界面更新和历史核对。HTTP 202、空回执或网络中断均不算发送成功；已确认的实时消息不被迟到的回执覆盖。
+- 修改任一脚本后，同步更新 `static/index.html` 中该文件的 `?v=`（文件 SHA-256 的前 16 位小写十六进制）。前后端共用 `tests/fixtures/chat_delivery.json` 校验哪些回执可以触发归档。
+
 ## 验证
 
 无需构建：
 
 ```powershell
-python -m unittest discover -s tests -p "test*.py" -v
-node --check bbw_web/static/app.js
+python -B -m unittest discover -s tests -p "test*.py" -v
+node --test tests/frontend_runtime.test.cjs
 ```
 
 主要文件：

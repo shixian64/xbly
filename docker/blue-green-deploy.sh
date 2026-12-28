@@ -80,16 +80,19 @@ drain_slot() {
 }
 
 verify_gateway() {
-    local service="$1" expected actual
-    expected=$("${COMPOSE[@]}" --profile blue-green exec -T "$service" sha256sum /app/bbw_web/static/app.js)
-    actual=$("${COMPOSE[@]}" exec -T backend-gateway sh -ec '
-        wget -q -T 8 -t 1 -O /dev/null http://127.0.0.1:8000/readyz
-        wget -q -T 8 -t 1 -O - http://127.0.0.1:8000/static/app.js | sha256sum')
-    if [[ -z "$expected" || "${expected%% *}" != "${actual%% *}" ]]; then
-        echo "ERROR: Gateway is not serving the expected assets for '$service'; refusing to drain." >&2
-        return 1
-    fi
-    echo "Gateway ready: $service app.js=${expected%% *}"
+    local service="$1" asset expected actual
+    # Both deferred scripts must belong to the new slot before draining the old one.
+    for asset in app.js message-delivery.js; do
+        expected=$("${COMPOSE[@]}" --profile blue-green exec -T "$service" sha256sum "/app/bbw_web/static/$asset")
+        actual=$("${COMPOSE[@]}" exec -T backend-gateway sh -ec '
+            wget -q -T 8 -t 1 -O /dev/null http://127.0.0.1:8000/readyz
+            wget -q -T 8 -t 1 -O - "http://127.0.0.1:8000/static/$1" | sha256sum' sh "$asset")
+        if [[ -z "$expected" || "${expected%% *}" != "${actual%% *}" ]]; then
+            echo "ERROR: Gateway is not serving the expected $asset for '$service'; refusing to drain." >&2
+            return 1
+        fi
+        echo "Gateway ready: $service $asset=${expected%% *}"
+    done
 }
 
 reload_gateway() {

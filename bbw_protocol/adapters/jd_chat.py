@@ -348,9 +348,13 @@ class JdChatClient:
         params: Any = None,
         timeout: Optional[float] = None,
     ) -> JdChatResult:
+        sending_text = method == "POST" and path == "/api/im/messages/send"
         token = self._access_token()
         if not token:
-            return JdChatResult(False, error_info="当前会话缺少聊天 token")
+            return JdChatResult(
+                False, data={"delivery_not_sent": True} if sending_text else None,
+                error_info="当前会话缺少聊天 token",
+            )
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         if json_body is not None:
             headers["Content-Type"] = "application/json"
@@ -365,12 +369,17 @@ class JdChatClient:
                 response = self._http.request(
                     method, self.base_url + "/" + path.lstrip("/"),
                     headers=headers, json=json_body, params=params, timeout=request_timeout,
+                    # A redirect could replay the POST or fail connecting *after*
+                    # the first hop accepted it. Only classify a single attempt.
+                    **({"follow_redirects": False} if sending_text else {}),
                 )
             raw = response.text
             try:
                 payload = response.json()
             except Exception:
                 payload = {"raw": raw}
+            if sending_text:
+                return self._text_http_result(response.status_code, payload, raw)
             ok = 200 <= response.status_code < 300
             if isinstance(payload, dict):
                 # APIs in different deployments use either success/ok or code.
@@ -387,7 +396,53 @@ class JdChatClient:
                 error = "" if ok else raw[:500]
             return JdChatResult(ok, response.status_code, payload, error, raw)
         except Exception as exc:
+            if sending_text:
+                # A write timeout, a lost response, or a decode error does not
+                # prove the server failed to receive our non-idempotent POST.
+                before_write = isinstance(exc, (httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError))
+                marker = "delivery_not_sent" if before_write else "delivery_uncertain"
+                return JdChatResult(False, -1, {marker: True}, "聊天服务连接异常")
             return JdChatResult(False, -1, error_info=str(exc))
+
+    @staticmethod
+    def _text_http_result(status: int, payload: Any, raw: str) -> JdChatResult:
+        """Preserve the delivery boundary even when an intermediary replies."""
+        envelope = payload if isinstance(payload, Mapping) else {}
+        parts = [part for part in (envelope, envelope.get("data")) if isinstance(part, Mapping)]
+        message_id = ""
+        for part in parts:
+            value = part.get("messageId") or part.get("message_id")
+            if type(value) in (str, int) and str(value).strip():
+                message_id = str(value).strip()[:512]
+                break
+        receipt = {"messageId": message_id} if message_id else {}
+        if 400 <= status < 500 and status != 408:
+            return JdChatResult(False, status, {**receipt, "delivery_rejected": True}, "消息服务拒绝发送")
+        try:
+            code = int(str(envelope.get("code")))
+        except (TypeError, ValueError, OverflowError):
+            code = None
+        states = {str(part.get("delivery") or part.get("status") or "").strip().lower() for part in parts}
+        uncertain = (
+            code in (202, 408)
+            or (code is not None and 500 <= code < 600)
+            or states.intersection({"pending", "accepted", "processing", "unknown"})
+            or any(part.get("delivery_uncertain") is True for part in parts)
+        )
+        if 200 <= status < 300 and status != 202 and not uncertain:
+            if (
+                (code is not None and code >= 400)
+                or states.intersection({"rejected", "failed", "fail", "error"})
+                or any(
+                    part.get("ok") is False or part.get("success") is False or part.get("delivery_rejected") is True
+                    for part in parts
+                )
+            ):
+                return JdChatResult(False, status, {**receipt, "delivery_rejected": True}, "消息服务拒绝发送")
+            if message_id or envelope.get("ok") is True or envelope.get("success") is True or code in (0, 200):
+                return JdChatResult(True, status, payload, raw=raw)
+        # Empty/invalid 2xx, 202, redirects, 408 and 5xx are not negative ACKs.
+        return JdChatResult(False, status, {**receipt, "delivery_uncertain": True}, "消息发送结果待确认")
 
     def upload_single_file(
         self,
@@ -502,6 +557,27 @@ class JdChatClient:
         except Exception as exc:
             return JdChatResult(False, -1, error_info=str(exc))
 
+    @staticmethod
+    def _ws_definitely_unwritten(result: Any) -> bool:
+        """Only an explicit local pre-write failure permits the HTTP fallback."""
+        receipt = result.to_dict() if isinstance(result, JdChatResult) else result
+        if not isinstance(receipt, Mapping) or receipt.get("ok") is not False:
+            return False
+        status = receipt.get("status_code") or receipt.get("status")
+        data = receipt.get("data")
+        if status not in (0, None) or not isinstance(data, Mapping) or data.get("ws_sent") is not False:
+            return False
+        # A background send may still be in flight even when ws_sent is
+        # false. Any contradictory receipt takes precedence over that flag.
+        for part in (receipt, data, data.get("data")):
+            if not isinstance(part, Mapping):
+                continue
+            if part.get("ack") is not None or any(part.get(key) for key in (
+                "ws_sent", "wsSent", "delivery_uncertain", "deliveryUncertain", "delivery_rejected", "delivery",
+            )):
+                return False
+        return True
+
     def send_text(
         self,
         sender_id: str,
@@ -567,36 +643,10 @@ class JdChatClient:
                 },
                 str(exc),
             )
-        result_ok = bool(
-            result.get("ok", False)
-            if isinstance(result, Mapping)
-            else getattr(result, "ok", False)
-        )
-        if result_ok:
+        if result is None:
+            return JdChatResult(False, 502, {"delivery_uncertain": True}, "消息发送结果待确认")
+        if not self._ws_definitely_unwritten(result):
             return result
-
-        # A WebSocket write is not transactional from the caller's point of
-        # view: the server may have accepted and persisted the frame even when
-        # the ACK is lost (or the connection closes while ``send`` returns).
-        # Retrying through HTTP in that state creates a second message.  The
-        # WS adapter marks this condition explicitly; honour the marker before
-        # considering the legacy endpoint.  Keep the helper local/defensive so
-        # injected test doubles and older adapter results are handled too.
-        result_data = (
-            result.get("data")
-            if isinstance(result, Mapping)
-            else getattr(result, "data", None)
-        )
-        if isinstance(result_data, Mapping):
-            uncertain = result_data.get("delivery_uncertain") is True
-            sent = result_data.get("ws_sent") is True
-            if not (uncertain or sent):
-                nested = result_data.get("data")
-                if isinstance(nested, Mapping):
-                    uncertain = nested.get("delivery_uncertain") is True
-                    sent = nested.get("ws_sent") is True
-            if uncertain or sent:
-                return result
         try:
             sender, receiver = int(str(sender_id)), int(str(receiver_id))
         except (TypeError, ValueError):
@@ -624,9 +674,11 @@ class JdChatClient:
         try:
             sender, receiver = int(str(sender_id)), int(str(receiver_id))
         except (TypeError, ValueError):
-            return JdChatResult(False, error_info="聊天用户 ID 必须是数字")
-        if not token or not str(content or "").strip():
-            return JdChatResult(False, error_info="聊天凭证或消息内容为空")
+            return JdChatResult(False, 400, {"delivery_rejected": True}, "聊天用户 ID 必须是数字")
+        if not str(content or "").strip():
+            return JdChatResult(False, 400, {"delivery_rejected": True}, "消息内容为空")
+        if not token:
+            return JdChatResult(False, 0, {"ws_sent": False}, "聊天凭证为空")
         client_id = str(client_message_id or "").strip()[:512]
         message: dict[str, Any] = {
             "messageId": self.message_id_for_client(sender_id, receiver_id, client_id),
@@ -724,10 +776,10 @@ class JdChatClient:
         try:
             sender, receiver = int(str(sender_id)), int(str(receiver_id))
         except (TypeError, ValueError):
-            return JdChatResult(False, error_info="聊天用户 ID 必须是数字")
+            return JdChatResult(False, 400, {"delivery_rejected": True}, "聊天用户 ID 必须是数字")
         safe_url = _safe_jd_attachment_url(image_url)
         if not token or not safe_url:
-            return JdChatResult(False, error_info="聊天凭证或图片地址为空")
+            return JdChatResult(False, 0, {"delivery_not_sent": True}, "聊天凭证或图片地址为空")
         safe_thumb = _safe_jd_attachment_url(thumbnail_url) or safe_url
         safe_mime = str(mime_type or "image/jpeg").split(";", 1)[0].strip()[:160] or "image/jpeg"
         safe_name = str(file_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()[:255]
@@ -1470,10 +1522,10 @@ class JdChatClient:
         try:
             sender, receiver = int(str(sender_id)), int(str(receiver_id))
         except (TypeError, ValueError):
-            return JdChatResult(False, error_info="聊天用户 ID 必须是数字")
+            return JdChatResult(False, 400, {"delivery_rejected": True}, "聊天用户 ID 必须是数字")
         clean_url = str(media_url or "").strip()
         if not token or not clean_url or any(ord(ch) < 33 for ch in clean_url):
-            return JdChatResult(False, error_info="聊天凭证或媒体地址为空")
+            return JdChatResult(False, 0, {"delivery_not_sent": True}, "聊天凭证或媒体地址为空")
         upper_type = str(media_type or "").strip().upper()
         if upper_type == "AUDIO":
             upper_type = "VOICE"
@@ -1603,11 +1655,11 @@ class JdChatClient:
         try:
             sender, receiver = int(str(sender_id)), int(str(receiver_id))
         except (TypeError, ValueError):
-            return JdChatResult(False, error_info="聊天用户 ID 必须是数字")
+            return JdChatResult(False, 400, {"delivery_rejected": True}, "聊天用户 ID 必须是数字")
         clean_url = str(sticker_url or "").strip()
         clean_name = "".join(ch for ch in str(sticker_name or sticker_id or "").strip() if ord(ch) >= 32)[:120]
         if not token or (not clean_url and not clean_name):
-            return JdChatResult(False, error_info="表情数据不完整")
+            return JdChatResult(False, 0, {"delivery_not_sent": True}, "表情数据不完整")
         client_id = str(client_message_id or "").strip()[:512]
         message: dict[str, Any] = {
             "messageId": self.message_id_for_client(sender_id, receiver_id, client_id),

@@ -39,10 +39,17 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 
+from bbw_prod.message_delivery import MESSAGE_SEND_PATHS, confirmed_send_peer
 from bbw_prod.telemetry import request_telemetry_scope, snapshot_request_metrics
 from bbw_web.experience_metrics import ExperienceWindow
 from bbw_web import bff_server as legacy
-from bbw_web.conversation_state import read_sequences_for_peers
+from bbw_web.conversation_state import (
+    SYSTEM_CUSTOMER_SERVICE_UID,
+    apply_read_watermarks,
+    filter_dismissed_conversations,
+    merge_dismissed_watermarks,
+    read_sequences_for_peers,
+)
 from bbw_web.social_notices import SocialNotices
 from bbw_web.store import SessionStore, close_web_runtime
 
@@ -1279,9 +1286,7 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
             )
 
     if sid and identity is not None and legacy.STORE is not None and legacy.STORE.get(sid) is None:
-        restored = persistence.restore_web_user(sid)
-        if restored is not None:
-            legacy.STORE.put(restored)
+        legacy.STORE.get_or_restore(sid, persistence.restore_web_user)
 
     if request.method == "GET" and path == "/api/im/live":
         from bbw_web.jd_live import live_messages
@@ -1811,7 +1816,7 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 or request.query_params.get("yourid")
                 or ""
             ).strip()
-            if peer and peer != legacy.SYSTEM_CUSTOMER_SERVICE_UID:
+            if peer and peer != SYSTEM_CUSTOMER_SERVICE_UID:
                 try:
                     allowed = persistence.can_message_peer(identity, peer)
                 except Exception:
@@ -2103,7 +2108,7 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                                             d_store,
                                         )
                                     for p_key, p_wm in persisted_dismissals.items():
-                                        d_store[p_key] = legacy._merge_dismissed_watermark_dicts(
+                                        d_store[p_key] = merge_dismissed_watermarks(
                                             d_store.get(p_key),
                                             p_wm,
                                         )
@@ -2118,41 +2123,14 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 except Exception:
                     LOGGER.warning("conversation dismiss watermark persistence skipped", exc_info=True)
 
-    if (
-        identity is not None
-        and request.method == "POST"
-        and path
-        in {
-            "/api/im/rest/send",
-            "/api/im/flash/send",
-            "/api/im/image/send",
-            "/api/im/media/send",
-            "/api/im/sticker/send",
-        }
-        and status < 400
-        and response_data.get("ok") is True
-    ):
-        sent_peer = str(
-            (request_json.get("to") if isinstance(request_json, Mapping) else "")
-            or (request_json.get("peer") if isinstance(request_json, Mapping) else "")
-            or (request_json.get("uid") if isinstance(request_json, Mapping) else "")
-            or (request_json.get("targetId") if isinstance(request_json, Mapping) else "")
-            or (request_json.get("target_id") if isinstance(request_json, Mapping) else "")
-            or response_data.get("target_id")
-            or response_data.get("to")
-            or ""
-        ).strip()
-        if sent_peer:
-            web_user_for_send = (
-                legacy.STORE.get(sid) if sid and legacy.STORE is not None else None
-            )
-            if web_user_for_send is not None:
-                legacy._clear_session_dismissed_peer(web_user_for_send, sent_peer)
-            if hasattr(type(persistence), "clear_conversations_dismissed"):
-                try:
-                    persistence.clear_conversations_dismissed(identity, [sent_peer])
-                except Exception:
-                    LOGGER.warning("conversation dismiss clear on send skipped", exc_info=True)
+    sent_peer = ""
+    if identity is not None and request.method == "POST" and path in MESSAGE_SEND_PATHS:
+        sent_peer = confirmed_send_peer(status, response_data)
+        if sent_peer and hasattr(type(persistence), "clear_conversations_dismissed"):
+            try:
+                persistence.clear_conversations_dismissed(identity, [sent_peer])
+            except Exception:
+                LOGGER.warning("conversation dismiss clear on send skipped", exc_info=True)
 
     policy_response_data = response_data
 
@@ -2186,7 +2164,7 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                     if hasattr(type(persistence), "conversation_read_sequence_watermarks")
                     else {}
                 )
-                if (watermarks or seq_watermarks) and legacy._apply_conversation_read_watermarks(
+                if (watermarks or seq_watermarks) and apply_read_watermarks(
                     response_data["items"],
                     watermarks or {},
                     sequence_watermarks=seq_watermarks or None,
@@ -2250,12 +2228,12 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                         )
                     for d_peer, d_wm in mem_dismissed.items():
                         if isinstance(d_wm, Mapping):
-                            merged_dismissed[str(d_peer)] = legacy._merge_dismissed_watermark_dicts(
+                            merged_dismissed[str(d_peer)] = merge_dismissed_watermarks(
                                 merged_dismissed.get(str(d_peer)),
                                 d_wm,
                             )
                 if merged_dismissed:
-                    filtered_items, dismiss_changed = legacy._filter_dismissed_conversation_items(
+                    filtered_items, dismiss_changed = filter_dismissed_conversations(
                         response_data["items"],
                         merged_dismissed,
                     )
@@ -2287,13 +2265,8 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
         "/api/match/local",
         "/api/match/voice/start",
         "/api/im/conversations",
-        "/api/im/rest/send",
-        "/api/im/flash/send",
-        "/api/im/image/send",
-        "/api/im/media/send",
-        "/api/im/sticker/send",
     }
-    if identity is not None and path in message_policy_paths:
+    if identity is not None and (sent_peer or path in message_policy_paths):
         try:
             persistence.remember_message_policy_response(
                 identity=identity,
@@ -2461,6 +2434,10 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
     elif path == "/api/auth/logout":
         if sid:
             persistence.revoke_session(sid)
+            # The legacy handler has already detached the original runtime.
+            # A request may have begun restoring it before revocation committed.
+            if legacy.STORE is not None:
+                legacy.STORE.drop(sid)
 
     if status == 200 and response_data.get("ok") and (
         (request.method == "GET" and path == "/api/me") or (is_login_path and new_sid)

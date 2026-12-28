@@ -56,7 +56,7 @@ class ClientLayoutTests(unittest.TestCase):
             if url.netloc != "xbly.test":
                 return request.abort()
             if path in (
-                "/", "/static/theme.css", "/static/app.css", "/static/app.js",
+                "/", "/static/theme.css", "/static/app.css", "/static/message-delivery.js", "/static/app.js",
                 "/static/favicon.svg", "/static/avatar-default.svg", "/static/riverside.svg",
             ):
                 filename = "index.html" if path == "/" else path.rsplit("/", 1)[1]
@@ -1275,6 +1275,38 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.title(), "(1) XBLY")
         self.assertEqual(len(sends), 2)
         self.assertEqual(reads, [])
+
+    def test_confirmed_live_echo_wins_over_a_late_pending_http_receipt(self):
+        sends = []
+
+        def intercept(request, url):
+            if url.path == "/api/im/rest/send":
+                sends.append(request)
+                return True
+
+        page = self.open_page(intercept=intercept)
+        page.locator(".conversation-card").first.click()
+        page.wait_for_function("() => S.imMessageLoadedPeers.has('88002') && S.messagePolicyReady")
+        page.evaluate("""() => {
+          S.conversationAuthorityProvider = 'jd-chat';
+          window.pendingAction = sendTextMessage('88002', '回执顺序测试');
+        }""")
+        self.wait_for_held(page, sends)
+        client_id = sends[0].request.post_data_json["client_message_id"]
+        page.evaluate("""id => applyJdLiveMessages([{
+          id: 'live-101', message_id: 'live-101', client_message_id: id, sequence: '101',
+          from: '88001', to: '88002', timestamp: Date.now(), type: 'TEXT', text: '回执顺序测试',
+          source: 'jd_chat', provider: 'jd-chat', status: 'READ', is_peer_read: true
+        }])""", client_id)
+        page.wait_for_function("() => S.imMessages.some(m => m.id === 'live-101' && m.delivery === 'sent')")
+        sends[0].fulfill(status=202, json={
+            "ok": True, "delivery": "pending", "delivery_uncertain": True, "client_message_id": client_id,
+        })
+        self.assertEqual(page.evaluate("async () => (await pendingAction).id"), "live-101")
+        rows = page.evaluate("""id => S.imMessages.filter(m => m.clientMessageId === id)
+            .map(m => [m.id, m.delivery, m.peerRead])""", client_id)
+        self.assertEqual(rows, [["live-101", "sent", True]])
+        self.assertEqual(len(sends), 1)
 
     def test_message_sticker_reaches_fetch_as_json_and_respects_archive_ack(self):
         requests = []
