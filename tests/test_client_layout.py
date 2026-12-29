@@ -661,6 +661,37 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(p.evaluate("[S.imHistoryGapPeers.has('88002'), S.unreadTotal]"), [True, 2])
         self.assertFalse(reads)
 
+    def test_sync_new_summary_bypasses_fresh_archive_once_when_provider_fails(self):
+        archives, histories, reads = [], [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/messages":
+                histories.append(url.query)
+                if len(histories) > 1:
+                    request.fulfill(status=502, json={"ok": False})
+                    return True
+            if url.path == "/api/archive/messages":
+                archives.append(url.query)
+                request.fulfill(json={"ok": True, "items": [event(100 if len(archives) == 1 else 104)]})
+                return True
+            if url.path == "/api/im/read":
+                reads.append(request.request.post_data_json)
+
+        p, _, summary = self.open_sync_fixture(handle)
+        p.wait_for_function("() => !S.imArchiveLoadingPromises.size")
+        self.assertEqual(len(archives), 1)
+        row = summary(105, 2)
+        p.evaluate("row => applyConversationSummaries([row])", row)
+        p.wait_for_function("() => !S.imMessageLoadingPeers.size && !S.imArchiveLoadingPromises.size")
+        self.assertEqual(len(histories), 2)
+        self.assertEqual(len(archives), 2)
+        self.assertIn("同步消息 104", p.locator("#im-log").inner_text())
+        self.assertEqual(p.locator(".conversation-preview").first.text_content(), "同步消息 105")
+        p.evaluate("loadConversationMessages('88002', {force: true})")
+        self.assertEqual(len(archives), 2)
+        self.assertEqual(p.evaluate("S.unreadTotal"), 2)
+        self.assertFalse(reads)
+
     def test_sync_same_text_history_still_updates_the_rendered_card_clock(self):
         newer = []
 
@@ -1821,7 +1852,7 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(p.locator("#im-log .chat-message-row.mine").count(), 1)
 
     def test_delivery_unknown_can_only_check_history_and_never_promotes_a_similar_message(self):
-        writes, ready = [], []
+        writes, ready, checks = [], [], []
 
         def handle(request, url, event, summary):
             if url.path == "/api/im/rest/send":
@@ -1829,6 +1860,7 @@ class ClientLayoutTests(unittest.TestCase):
                 request.abort("failed")
                 return True
             if url.path == "/api/im/messages" and writes:
+                checks.append(request.request.headers.get("x-xbly-pending-sends"))
                 echo = {**event(101), "text": "相似的内容", "from": "88001", "to": "88002",
                         "timestamp": int(time.time() * 1000)}
                 if ready:
@@ -1854,6 +1886,7 @@ class ClientLayoutTests(unittest.TestCase):
         p.wait_for_function("() => !S.imMessageLoadingPeers.size && !S.imMessages.some(m => m.delivery === 'unconfirmed')")
         self.assertEqual(p.locator("#im-log").get_by_text("相似的内容", exact=True).count(), 1)
         self.assertEqual(len(writes), 1)
+        self.assertEqual(checks[-1], writes[0]["client_message_id"])
 
     def test_delivery_a_failed_earlier_message_keeps_its_retry_without_rolling_back_the_latest_reply(self):
         writes = []

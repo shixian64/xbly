@@ -147,6 +147,18 @@ def _ws_json_object(raw: Any) -> Optional[dict[str, Any]]:
     return raw if isinstance(raw, dict) else None
 
 
+def _ack_rejected(ack: Mapping[str, Any]) -> bool:
+    """A wrapped control frame may put the rejection alongside the original ID."""
+    for part in (ack, ack.get("data"), ack.get("content")):
+        if not isinstance(part, Mapping):
+            continue
+        kind = str(part.get("type") or part.get("messageType") or part.get("message_type") or "").upper()
+        status = str(part.get("status") or "").upper()
+        if kind in {"ERROR", "NACK"} or status in {"ERROR", "FAILED", "FAIL", "REJECTED", "NACK"}:
+            return True
+    return False
+
+
 def _ack_message_id(
     ack: Mapping[str, Any], expected_id: str, *, legacy_content: bool = True,
 ) -> str:
@@ -940,9 +952,7 @@ class JdChatClient:
                                         or ""
                                     ).upper()
                                 if kind in {"ACK", "ERROR", "NACK"}:
-                                    rejected = kind in {"ERROR", "NACK"} or str(
-                                        item.get("status") or ""
-                                    ).upper() in {"ERROR", "FAILED", "FAIL", "REJECTED"}
+                                    rejected = _ack_rejected(item)
                                     ack_id = _ack_message_id(
                                         item, message["messageId"], legacy_content=not rejected,
                                     )
@@ -1064,8 +1074,7 @@ class JdChatClient:
                     or ack.get("message_type")
                     or ""
                 ).upper()
-                ack_status = str(ack.get("status") or "").upper()
-                if ack_type in {"ERROR", "NACK"} or ack_status in {"ERROR", "FAILED", "FAIL", "REJECTED"}:
+                if _ack_rejected(ack):
                     return JdChatResult(
                         False,
                         502,
@@ -1325,8 +1334,7 @@ class JdChatClient:
                             or nested.get("message_type")
                             or ""
                         ).upper()
-                        status_val = str(nested.get("status") or "").upper()
-                        if kind in {"ERROR", "NACK"} or status_val in {"ERROR", "FAILED", "FAIL", "REJECTED"}:
+                        if _ack_rejected(nested):
                             ack_target = _ack_message_id(nested, sent_ids[-1], legacy_content=False)
                             if ack_target in sent_ids:
                                 return {"ok": False, "error": str(nested.get("content") or "已读回执被拒绝")[:200]}

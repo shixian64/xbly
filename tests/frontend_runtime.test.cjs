@@ -3014,7 +3014,7 @@ test("clicking into conversation after cold live replay: holds partial peer-only
 
   vm.createContext(context);
   vm.runInContext(["requireApiSuccess", "chatLogHtml", "conversationSequenceValue", "chatHistoryPages",
-    "chatPageBounds", "seedChatHistoryPage", "loadConversationMessages"].map((name) => fn(app, name)).join("\n"), context);
+    "chatPageBounds", "seedChatHistoryPage", "pendingSendHeaders", "loadConversationMessages"].map((name) => fn(app, name)).join("\n"), context);
 
   const loadTask = context.loadConversationMessages("9", { force: true });
 

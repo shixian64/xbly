@@ -14398,6 +14398,19 @@ function peerHistoryCoversSummary(peer, item) {
   return loadedAt > 0 && loadedAt >= Math.max(conversationTimestamp(item), conversationPreviewTimestamp(item));
 }
 
+function pendingSendHeaders(peer) {
+  // A dropped POST response can leave us without the server's message ID.
+  // Only send our own unresolved local keys, never text or attachment data.
+  const keys = [];
+  for (let i = S.imMessages.length - 1; i >= 0 && keys.length < 16; --i) {
+    const row = S.imMessages[i];
+    if (row.peer !== peer || row.type !== "mine" || row.source !== "local" || row.revoked ||
+        !["pending", "unconfirmed"].includes(row.delivery) || row.id !== row.clientMessageId) continue;
+    if (/^local-(?:text|image|audio|video|file|face|flash)-[a-zA-Z0-9-]{1,72}$/.test(row.id)) keys.push(row.id);
+  }
+  return keys.length ? { "X-XBLY-Pending-Sends": keys.join(",") } : {};
+}
+
 async function loadConversationMessages(peer, { force = false, automatic = false, reconcileSend = false } = {}) {
   const target = String(peer || "").trim();
   if (!target) return false;
@@ -14432,7 +14445,9 @@ async function loadConversationMessages(peer, { force = false, automatic = false
     let compatibilityOnly = false;
     const pages = chatHistoryPages(target);
     const tasks = [
-      api(`/api/im/messages?peer=${encodeURIComponent(target)}`, { timeout: 8000 }).then((result) => {
+      api(`/api/im/messages?peer=${encodeURIComponent(target)}`, {
+        timeout: 8000, headers: pendingSendHeaders(target),
+      }).then((result) => {
         const { data } = requireApiSuccess(result, "服务器聊天记录暂时不可用");
         historyAccepted = result.archiveAccepted === true;
         const entries = itemsOf(data).map((item) =>
@@ -14448,7 +14463,9 @@ async function loadConversationMessages(peer, { force = false, automatic = false
     // The archive can paint first, but it is not a lock on the next live
     // request. Reuse an outstanding lookup and never rewind its older cursor.
     let archiveTask = S.imArchiveLoadingPromises.get(target);
-    if (shouldLoadArchive && !archiveFresh && !archiveTask) {
+    const requestArchive = () => {
+      const summarySequence = isJdConversationRevisionItem(targetConversation)
+        ? conversationDisplaySequence(targetConversation) : 0;
       archiveTask = api(`/api/archive/messages?peer=${encodeURIComponent(target)}&limit=200`, { timeout: 6000 })
         .then((result) => {
           if (sessionGeneration !== S.sessionGeneration ||
@@ -14459,6 +14476,7 @@ async function loadConversationMessages(peer, { force = false, automatic = false
           );
           S.imArchiveLoadedPeers.add(target);
           archiveLoadedAtMap.set(target, Date.now());
+          pages.archiveCheckedSequence = summarySequence;
           seedChatHistoryPage(target, pages, "archive", entries, data);
           if (entries.length && mergePeerMessages(target, mergePendingMessageRevocations(target, entries, { keepMissing: true }))) {
             syncConversationCardFromHistory(target);
@@ -14471,7 +14489,8 @@ async function loadConversationMessages(peer, { force = false, automatic = false
           if (S.imArchiveLoadingPromises.get(target) === archiveTask) S.imArchiveLoadingPromises.delete(target);
         });
       S.imArchiveLoadingPromises.set(target, archiveTask);
-    }
+    };
+    if (shouldLoadArchive && !archiveFresh && !archiveTask) requestArchive();
     let sdkTaskIndex = -1;
     if (
       S.imMode === "sdk" &&
@@ -14500,6 +14519,17 @@ async function loadConversationMessages(peer, { force = false, automatic = false
       const fulfilled = results
         .filter((result) => result.status === "fulfilled")
         .map((result) => result.value);
+      // A recently cached page can predate a new card. Only bypass the TTL
+      // once per revision, and only if the live read failed or is behind.
+      if (!archiveTask && wasLoaded && isJdConversationRevisionItem(targetConversation)) {
+        const sequence = conversationDisplaySequence(targetConversation);
+        if (sequence > (pages.archiveCheckedSequence || 0) &&
+            sequence > latestLoadedPeerMessageSequence(target) &&
+            (!liveLoaded || !results[0].value?.some((entry) =>
+              isJdSequenceAuthoritativeMessage(entry) && conversationSequenceValue(entry.sequence) >= sequence))) {
+          requestArchive();
+        }
+      }
       if (archiveTask && !fulfilled.some((entries) => entries.length)) {
         await archiveTask;
         if (sessionGeneration !== S.sessionGeneration) return false;

@@ -244,6 +244,17 @@ class JdAckCorrelationRegressionTests(unittest.TestCase):
         self.assertFalse(unrelated.ok)
         self.assertTrue(unrelated.data["delivery_uncertain"])
 
+    def test_nested_negative_ack_is_neither_success_nor_a_rejection_of_another_write(self):
+        for negative in ({"type": "NACK"}, {"status": "REJECTED"}):
+            with self.subTest(negative=negative):
+                result = self.send([
+                    {"type": "ACK", "data": {"messageId": "previous", **negative}},
+                    lambda mid: {"type": "ACK", "messageId": "control", "data": {"messageId": mid, **negative}},
+                ])
+                self.assertFalse(result.ok)
+                self.assertTrue(result.data["delivery_rejected"])
+                self.assertNotEqual(result.data["ack"]["data"]["messageId"], "previous")
+
     def test_apk_content_identity_is_preserved_when_ack_has_own_id(self):
         result = self.send([
             lambda message_id: {"type": "ACK", "messageId": "ack-frame-id", "content": message_id},
@@ -1192,6 +1203,47 @@ class JdMessagingAndPresenceSystemicRegressionTests(unittest.TestCase):
         self.assertTrue(h.response[1]["ok"])
         self.assertEqual(h.response[1]["provider"], "jd-chat")
 
+
+    def test_im_messages_recovers_lost_receipts_by_outgoing_exact_id_only(self):
+        from bbw_protocol.adapters.jd_chat import JdChatResult
+        from bbw_web import bff_server
+
+        local = [f"local-text-1797497000000-unique{i}" for i in range(5)]
+        def row(i, sender=42, peer=9, **extra):
+            return {
+                "messageId": JdChatClient.message_id_for_client("42", "9", local[i]),
+                "fromUserId": sender, "toUserId": peer, "content": "相同的内容", "type": "TEXT",
+                "timestamp": 1797496999000, **extra,
+            }
+
+        history = [
+            row(0), row(1, 9, 42), row(2, clientMessageId="explicit"),
+            row(3), row(4, 42, 88),
+        ]
+        jd = SimpleNamespace(
+            history=lambda **kwargs: JdChatResult(True, 200, history),
+            message_id_for_client=JdChatClient.message_id_for_client,
+        )
+        account = SimpleNamespace(
+            uid="42", role="user", is_admin=False, authentication_source="upstream",
+            app=SimpleNamespace(session=SimpleNamespace(uid="42")), native=SimpleNamespace(jd_chat=jd),
+        )
+        handler = SimpleNamespace(
+            path="/api/im/messages?peer=9", _check_api_origin=lambda: True,
+            sid=lambda: "sid", user=lambda sid: account, ok=lambda payload, *a, **kw: payload,
+        )
+        with patch.object(bff_server, "STORE", SimpleNamespace()), patch.object(
+            bff_server.Handler, "can_view_message_peer", return_value=True
+        ):
+            for header in ("", ",".join([*local[:3], local[4]]), "x" * 4096):
+                handler.headers = {"X-XBLY-Pending-Sends": header}
+                payload = bff_server.Handler.do_GET(handler)
+                by_id = {item["id"]: item["client_message_id"] for item in payload["items"]}
+                self.assertEqual(len(by_id), 4)
+                self.assertEqual(by_id[history[0]["messageId"]], local[0] if header.startswith("local-") else "")
+                self.assertEqual(by_id[history[1]["messageId"]], "")
+                self.assertEqual(by_id[history[2]["messageId"]], "explicit")
+                self.assertEqual(by_id[history[3]["messageId"]], "")
 
     def test_im_messages_converts_before_seconds_to_jd_ms_and_forwards_before_seq(self):
         from unittest.mock import patch

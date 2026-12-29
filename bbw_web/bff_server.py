@@ -1910,6 +1910,30 @@ def _attach_cached_conversation_profiles(
         )
 
 
+def _match_pending_jd_sends(
+    client: Any, sender: str, peer: str, items: list[dict[str, Any]], header: str,
+) -> None:
+    """Repair a missing client ID only on an exact, already authorized history row."""
+    if not header or len(header) > 1536 or not sender or not peer:
+        return
+    make_id = getattr(client, "message_id_for_client", None)
+    if not callable(make_id):
+        return
+    # Never look up arbitrary messages or correlate by text or timestamp.
+    # No provider call is made; use the same pure ID function as the write.
+    pending = {
+        make_id(sender, peer, key): key
+        for key in header.split(",", 16)[:16]
+        if re.fullmatch(r"local-(?:text|image|audio|video|file|face|flash)-[a-zA-Z0-9-]{1,72}", key)
+    }
+    for item in items:
+        if (
+            item["id"] in pending and not item.get("client_message_id")
+            and item.get("direction") == "out" and item.get("from") == sender and item.get("to") == peer
+        ):
+            item["client_message_id"] = pending[item["id"]]
+
+
 def _jd_dependency_call(
     method: Any,
     *args: Any,
@@ -5069,10 +5093,16 @@ class Handler(BaseHTTPRequestHandler):
                         request_id=request_id,
                     )
                     if jd_messages.result_ok(jd_result):
-                        return self.ok(_jd_message_envelope(
-                            jd_result, str(app.session.uid or ""), str(peer),
+                        sender = str(app.session.uid or "")
+                        envelope = _jd_message_envelope(
+                            jd_result, sender, str(peer),
                             page_size=0 if summary_only else jd_hist_kwargs["limit"],
-                        ))
+                        )
+                        _match_pending_jd_sends(
+                            jd_chat, sender, str(peer), envelope["items"],
+                            getattr(self, "headers", {}).get("X-XBLY-Pending-Sends", ""),
+                        )
+                        return self.ok(envelope)
                 payload = _tim_roaming_message_envelope(
                     u.native.tim_rest,
                     str(app.session.uid or ""),
