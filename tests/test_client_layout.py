@@ -918,6 +918,7 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertTrue(online.is_disabled())
         self.assertTrue(local.is_disabled())
         self.assertTrue(page.locator('.match-filter-form input').first.is_disabled())
+        self.assertIn("已锁定", page.locator("#match-property-hint").text_content())
         page.evaluate("() => runMatch('/api/match/local')")
         self.assertEqual(len(attempts), 1)
         held[0].fulfill(status=503, json={"ok": False})
@@ -930,6 +931,275 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator("#match-hub-panel").wait_for()
         self.assertNotIn("迟到的匹配结果", page.locator("#match-hub-panel").inner_text())
         self.assertEqual(len(attempts), 1)
+
+    def test_match_filters_expose_selection_and_history_without_submitting_or_moving_tabs(self):
+        submissions = []
+        peer = {"user_id": "88002", "nickname": NAME, "city": "杭州"}
+
+        def intercept(r, url):
+            if url.path in ("/api/match/online", "/api/match/local", "/api/social/visit"):
+                submissions.append(url.path)
+            elif url.path == "/api/match/status":
+                r.fulfill(json={"ok": True, "display": {"online": 2, "local": 0, "card": 3},
+                                "latest_match": {"peer": peer, "matched_at": int(time.time())}})
+                return True
+            elif url.path == "/api/match/history":
+                r.fulfill(json={"ok": True, "items": [
+                    {**peer, "match_mode": "local", "matched_at": int(time.time()) - 120},
+                    {"user_id": "88003", "nickname": "小川", "match_mode": "online"},
+                ]})
+                return True
+            elif url.path == "/api/im/message-policy":
+                r.fulfill(json={"ok": True, "allowed_peers": ["88002"], "blocked_peers": ["88003"]})
+                return True
+
+        page = self.open_page(1280, 820, route="nearby", mobile=False, intercept=intercept)
+        tab = page.locator("#match-hub-tab-match")
+        tab.wait_for()
+        before = tab.bounding_box()
+        tab.click()
+        page.locator(".match-history-card").first.wait_for()
+        for key in ("x", "y", "width", "height"):
+            self.assertAlmostEqual(tab.bounding_box()[key], before[key], delta=1, msg=key)
+        setup = page.locator(".match-setup")
+        history = page.locator(".match-history-section")
+        self.assertLess(setup.bounding_box()["x"] + setup.bounding_box()["width"], history.bounding_box()["x"])
+        self.assertIn("同城匹配", history.locator(".match-history-mode").first.inner_text())
+        self.assertTrue(history.locator(".match-history-mode [title]").first.get_attribute("title"))
+        page.locator('#match-result [data-action="open-profile"]').wait_for()
+        self.assertTrue(history.locator(".profile-visit-notice").is_visible())
+        self.assertTrue(setup.locator(".profile-visit-notice").is_hidden())
+        self.assertTrue(history.locator('[data-uid="88003"][data-action="open-chat"]').is_hidden())
+        result_chat = setup.get_by_role("button", name=f"与{NAME}聊天")
+        result_chat.wait_for()
+        self.assertTrue(result_chat.locator("span").is_visible())
+        page.set_viewport_size({"width": 320, "height": 680})
+        self.assertTrue(setup.locator(".profile-visit-notice").is_visible())
+        self.assertTrue(history.locator(".profile-visit-notice").is_hidden())
+        self.assertTrue(result_chat.locator("span").is_hidden())
+        self.assertTrue(result_chat.locator("svg").is_visible())
+        self.assertLessEqual(setup.bounding_box()["y"] + setup.bounding_box()["height"], history.bounding_box()["y"] + 1)
+        form = page.locator(".match-filter-form")
+        picker = form.locator(".match-preferences summary")
+        self.assertIn("性别不限 · 双", picker.inner_text())
+        self.assertTrue(form.locator(".match-choices").is_hidden())
+        picker.click()
+        form.get_by_role("radio", name="女").check()
+        form.get_by_role("checkbox", name="Z").check()
+        self.assertIn("女 · 双/Z 轮换", picker.inner_text())
+        self.assertEqual(form.locator('input[type="radio"]:checked').input_value(), "女")
+        self.assertEqual(form.locator('input:checked + span svg[aria-hidden=true]:visible').count(), 2)
+        self.assertEqual(form.locator('input:not(:checked) + span svg:visible').count(), 0)
+        self.assertTrue(form.locator('input[type="checkbox"]').evaluate_all("""inputs=>inputs.every(input=>{
+          const marks = [...input.nextElementSibling.querySelectorAll("svg")].filter(s=>s.getClientRects().length);
+          if (!input.checked) return marks.length===0;
+          const expected = document.createElement("div");
+          expected.innerHTML = uiIcon("check");
+          return marks.length===1 && marks[0].isEqualNode(expected.firstElementChild);
+        })"""))
+        self.assertTrue(form.locator(".match-filter-option").evaluate_all(
+            "els=>els.length === 6 && els.every(e=>e.clientHeight >= 44 && e.clientWidth >= 44)"
+        ))
+        picker.click()
+        self.assertIn("女 · 双/Z 轮换", picker.inner_text())
+        self.assertTrue(form.locator(".match-choices").is_hidden())
+        self.assertEqual(submissions, [])
+
+    def test_match_preference_keys_and_empty_selection_do_not_start_a_match(self):
+        posts = []
+
+        def intercept(request, url):
+            if url.path == "/api/match/status":
+                request.fulfill(json={"ok": True, "display": {"online": 2, "local": 0, "card": 3}})
+                return True
+            if url.path in ("/api/match/online", "/api/match/local"):
+                posts.append((url.path, request.request.post_data_json))
+                request.fulfill(json={"ok": True, "matched": False})
+                return True
+
+        page = self.open_page(390, 844, route="match", intercept=intercept)
+        form = page.locator(".match-filter-form")
+        picker = form.locator(".match-preferences summary")
+        picker.press("Enter")
+        hint = form.get_by_role("status")
+        double = form.get_by_role("checkbox", name="双")
+        self.assertIn("可多选", hint.inner_text())
+        first_y = form.locator(".match-submit").first.bounding_box()["y"]
+        form.get_by_role("radio", name="不限").press("ArrowRight")
+        male = form.get_by_role("radio", name="男")
+        self.assertTrue(male.is_checked())
+        male.press("Enter")
+        double.press("Enter")
+        form.evaluate("f => f.requestSubmit()")
+        self.assertTrue(double.is_checked())
+        double.press("Space")
+        self.assertFalse(double.is_checked())
+        self.assertEqual(form.locator("fieldset[aria-invalid=true]").get_attribute("aria-describedby"), hint.get_attribute("id"))
+        self.assertIn("至少选一种", hint.inner_text())
+        self.assertEqual(form.locator(".match-submit:disabled").count(), 2)
+        self.assertEqual(form.locator("input:enabled").count(), 6)
+        self.assertTrue(double.evaluate("e=>e===document.activeElement"))
+        double.press("Escape")
+        self.assertTrue(picker.evaluate("e=>e===document.activeElement"))
+        self.assertIn("男 · 请选择属性", picker.inner_text())
+        self.assertTrue(form.locator(".match-choices").is_hidden())
+        # A temporary empty draft must survive a quota refresh and HTML-only
+        # cache restore, without resurrecting the server default or enabling a CTA.
+        form.locator(".match-balance summary").click()
+        page.get_by_role("button", name="刷新次数").click()
+        page.wait_for_function("() => !document.querySelector('.match-quota-retry').disabled")
+        page.locator("#discovery-tab-online").click()
+        page.locator("#discovery-panel").wait_for()
+        page.evaluate("() => { S.routeDomCache.clear(); S.panelDomCache.clear(); }")
+        page.locator("#match-hub-tab-match").click()
+        self.assertIn("男 · 请选择属性", picker.inner_text())
+        picker.click()
+        self.assertTrue(form.locator(".match-stats-grid").is_hidden())
+        double.wait_for()
+        self.assertTrue(male.is_checked())
+        self.assertFalse(double.is_checked())
+        self.assertEqual(form.locator(".match-submit:disabled").count(), 2)
+        form.get_by_role("checkbox", name="B").tap()
+        self.assertEqual(form.locator(".match-submit:enabled").count(), 2)
+        form.get_by_role("checkbox", name="Z").press("Space")
+        self.assertIn("男 · Z/B 轮换", picker.inner_text())
+        self.assertEqual(hint.inner_text(), "每次用一种")
+        self.assertEqual(form.locator("[aria-invalid=true]").count(), 0)
+        self.assertAlmostEqual(form.locator(".match-submit").first.bounding_box()["y"], first_y, delta=1)
+        picker.press("Space")
+        self.assertTrue(form.locator(".match-choices").is_hidden())
+        self.assertEqual(posts, [])
+        with page.expect_response("**/api/match/local"):
+            form.locator('.match-submit[value="local"]').press("Enter")
+        self.assertEqual(posts, [("/api/match/local", {"gender": "男", "properties": ["Z", "B"]})])
+
+    def test_match_draft_survives_new_prices_but_never_overrides_a_waiting_match(self):
+        status = {"ok": True, "display": {"online": 2, "local": 0, "card": 3}}
+        posts = []
+
+        def intercept(request, url):
+            if url.path == "/api/match/status":
+                request.fulfill(json=status)
+                return True
+            if url.path in ("/api/match/online", "/api/match/local"):
+                posts.append(url.path)
+                request.fulfill(json={"ok": True})
+                return True
+
+        page = self.open_page(390, 844, route="match", intercept=intercept)
+        form = page.locator(".match-filter-form")
+        picker = form.locator(".match-preferences summary")
+        picker.click()
+        female = form.get_by_role("radio", name="女")
+        female.check()
+        form.get_by_role("checkbox", name="双").uncheck()
+        page.locator("#discovery-tab-online").click()
+        page.locator("#discovery-panel").wait_for()
+        # Simulate the short-lived quota cache going stale in another tab.
+        page.evaluate("""() => {
+          for (const cache of [S.pageCache, S.panelCache])
+            cache.get("match:match").time -= FAST_VIEW_CACHE_TTL_MS + 1;
+        }""")
+        status["display"]["online"] = 0
+        page.locator("#match-hub-tab-match").click()
+        form.get_by_text("消耗 1 张匹配卡").wait_for()
+        self.assertIn("女 · 请选择属性", picker.inner_text())
+        picker.click()
+        self.assertTrue(female.is_checked())
+        self.assertEqual(form.locator("input[name=property]:checked").count(), 0)
+        self.assertEqual(form.locator(".match-submit:disabled").count(), 2)
+
+        status["filters"] = {"gender": "男", "properties": ["Z"]}
+        status["waiting"] = {"request_id": "queued", "status": "waiting",
+                             "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 300))}
+        for remaining in (1, 0):
+            status["display"]["local"] = remaining
+            page.evaluate("() => switchMatchHubTab('match', {force: true})")
+            self.assertIn("男 · Z", picker.inner_text())
+            picker.click()
+            self.assertTrue(form.get_by_role("radio", name="男").is_checked())
+            self.assertTrue(form.get_by_role("checkbox", name="Z").is_checked())
+            self.assertEqual(form.locator("input:disabled, button:disabled").count(), 8)
+            self.assertIn("匹配中", form.get_by_role("status").inner_text())
+        del status["waiting"]
+        page.evaluate("() => switchMatchHubTab('match', {force: true})")
+        picker.click()
+        self.assertTrue(form.get_by_role("checkbox", name="Z").is_checked())
+        self.assertEqual(form.locator(":disabled").count(), 0)
+        self.assertEqual(posts, [])
+
+    def test_match_filters_keep_touch_targets_and_visible_costs_with_large_type(self):
+        def quota(request, url):
+            if url.path == "/api/match/status":
+                request.fulfill(json={"ok": True, "display": {"online": 2, "local": 0, "card": 3}})
+                return True
+
+        page = self.open_page(320, 568, route="match", intercept=quota)
+        # Measure at rest, not mid-transition as the pressed summary returns from scale(.985).
+        page.emulate_media(reduced_motion="reduce")
+        form = page.locator(".match-filter-form")
+        picker = form.locator(".match-preferences summary")
+        picker.click()
+        form.get_by_role("checkbox", name="Z").check()
+        form.get_by_role("checkbox", name="B").check()
+        for width, height, zoom in ((320, 568, 100), (320, 568, 150), (320, 568, 200), (360, 740, 125),
+                                    (390, 844, 100), (568, 320, 100), (768, 1024, 100), (1280, 820, 100)):
+            picker.click()
+            page.set_viewport_size({"width": width, "height": height})
+            page.evaluate("z => {document.documentElement.style.fontSize=z+'%'; window.scrollTo(0,0)}", zoom)
+            collapsed = form.evaluate("""f=>{
+              const rect = el=>el.getBoundingClientRect();
+              const [a,b] = [...f.querySelectorAll('summary')].map(rect);
+              const [online,local] = [...f.querySelectorAll('.match-submit')].map(rect);
+              return {
+                tools: [a,b].every(r=>r.width>=44 && r.height>=44 && r.right<=innerWidth && r.bottom<=online.top) &&
+                  (a.right<=b.left || a.bottom<=b.top) && !f.querySelector('details[open]') &&
+                  document.documentElement.scrollWidth<=innerWidth,
+                height: online.top-rect(f).top, local: local.bottom,
+                fold: rect(document.querySelector('#bottom-nav')).top || innerHeight,
+              };
+            }""")
+            self.assertTrue(collapsed["tools"], (width, zoom, collapsed))
+            self.assertLessEqual(collapsed["local"], collapsed["fold"] + 1, (width, zoom))
+            if zoom == 100:
+                self.assertLessEqual(collapsed["height"], 60)
+            picker.click()
+            metrics = form.evaluate("""f=>{
+              const rect = el=>el.getBoundingClientRect();
+              const groups = Array.from(f.querySelectorAll('fieldset'));
+              const hint = rect(f.querySelector('#match-property-hint'));
+              const [online,local] = Array.from(f.querySelectorAll('.match-submit'), rect);
+              return {
+                safe: groups.every(g=>{
+                  const title = rect(g.querySelector('legend'));
+                  const options = [...g.querySelectorAll('input')].map(rect);
+                  return options.length===3 && options.every((r,i)=>
+                    r.width>=44 && r.height>=44 && r.right<=innerWidth &&
+                    (r.bottom<=hint.top || r.top>=hint.bottom) &&
+                    (title.right<=r.left || title.bottom<=r.top) && (!i || options[i-1].right<=r.left+.1));
+                }) && hint.bottom<=online.top && document.documentElement.scrollWidth<=innerWidth &&
+                  Array.from(f.querySelectorAll('[data-match-cost]')).every(el=>
+                    rect(el).height < 1.1*parseFloat(getComputedStyle(el).lineHeight) &&
+                    rect(el).right <= rect(el.closest('button')).right),
+                height: online.top - rect(f).top, online: online.bottom, local: local.bottom,
+                fold: rect(document.querySelector('#bottom-nav')).top || innerHeight,
+              };
+            }""")
+            self.assertTrue(metrics["safe"], (width, zoom, metrics))
+            self.assertLessEqual(metrics["online"], metrics["fold"] + 1, (width, zoom))
+            if zoom <= 150:
+                self.assertLessEqual(metrics["local"], metrics["fold"] + 1, (width, zoom))
+            if zoom == 100:
+                self.assertLessEqual(metrics["height"], 150)
+        page.set_viewport_size({"width": 320, "height": 568})
+        page.emulate_media(forced_colors="active")
+        page.evaluate("document.documentElement.style.fontSize = '200%'")
+        action = form.locator(".match-submit").first
+        first_y = action.bounding_box()["y"]
+        form.get_by_role("checkbox", name="Z").uncheck()
+        form.get_by_role("checkbox", name="双").uncheck()
+        form.get_by_role("checkbox", name="B").uncheck()
+        self.assertAlmostEqual(action.bounding_box()["y"], first_y, delta=1)
 
     def test_match_controls_are_distinct_tappable_surfaces_during_refresh(self):
         statuses, held = [], []
@@ -948,18 +1218,23 @@ class ClientLayoutTests(unittest.TestCase):
         summary = page.locator(".match-balance summary")
         retry = page.get_by_role("button", name="刷新次数")
         history = page.get_by_role("button", name="刷新历史")
-        retry.wait_for()
+        summary.wait_for()
         history.wait_for()
-        self.assertTrue(page.locator(".match-page").evaluate("""page=>{
-          const buttons = [...page.querySelectorAll('.match-submit, #match-stats :is(summary,button), .match-section-head button')];
-          const styles = buttons.map(b=>getComputedStyle(b));
-          return buttons.length === 5 && new Set(styles.map(s=>s.borderRadius)).size === 1 &&
-            buttons.every((b,i)=>b.offsetHeight >= 44 && styles[i].backgroundColor !== 'rgba(0, 0, 0, 0)') &&
-            styles.slice(2).every(s=>s.borderStyle === 'solid' && s.borderColor !== 'rgba(0, 0, 0, 0)');
-        }"""))
-        self.assertEqual(retry.bounding_box()["width"], history.bounding_box()["width"])
+        self.assertTrue(page.locator(".match-quota-retry").is_hidden())
+        page.locator(".match-preferences summary").click()
         summary.press("Enter")
         self.assertTrue(page.locator(".match-stats-grid").is_visible())
+        self.assertTrue(page.locator(".match-choices").is_hidden())
+        self.assertEqual(statuses, ["/api/match/status"])
+        self.assertTrue(page.locator(".match-page").evaluate("""page=>{
+          const buttons = [...page.querySelectorAll('.match-submit, .match-filter-form .btn, .match-section-head button')];
+          const styles = buttons.map(b=>getComputedStyle(b));
+          return buttons.length === 6 && new Set(styles.map(s=>s.borderRadius)).size === 1 &&
+            buttons.every((b,i)=>b.offsetHeight >= 44 && styles[i].backgroundColor !== 'rgba(0, 0, 0, 0)') &&
+            buttons.filter(b=>b.matches('.btn')).every(b=>getComputedStyle(b).borderStyle === 'solid' &&
+              getComputedStyle(b).borderColor !== 'rgba(0, 0, 0, 0)');
+        }"""))
+        self.assertEqual(retry.bounding_box()["width"], history.bounding_box()["width"])
         retry.tap()
         self.wait_for_held(page, held)
         self.assertTrue(retry.is_disabled())
@@ -967,7 +1242,8 @@ class ClientLayoutTests(unittest.TestCase):
             page.evaluate("size=>document.documentElement.style.fontSize=size", size)
             self.assertTrue(summary.evaluate("""s=>{
               const a=s.getBoundingClientRect(), b=document.querySelector('.match-quota-retry').getBoundingClientRect();
-              return (a.right < b.left || a.bottom < b.top) && b.right <= innerWidth &&
+                  const c=document.querySelector('.match-stats-grid').getBoundingClientRect();
+                  return a.bottom < b.top && c.right < b.left && b.right <= innerWidth &&
                 document.documentElement.scrollWidth <= innerWidth;
             }"""), size)
         held[0].fulfill(json={"ok": True, "display": {"online": 1, "local": 0, "card": 3}})
@@ -991,18 +1267,22 @@ class ClientLayoutTests(unittest.TestCase):
 
         page = self.open_page(route="match", intercept=intercept)
         retry = page.locator('[data-action="match-stats-refresh"]')
-        retry.wait_for()
         cost = page.locator('[data-match-cost="online"]')
+        cost.wait_for()
         self.assertEqual(cost.get_attribute("data-known"), "false")
         self.assertIn("次数未知", cost.inner_text())
         self.assertNotIn("在线免费", page.locator("#match-stats").inner_text())
         self.assertTrue(page.locator(".match-stats-grid").is_hidden())
-        page.locator(".match-balance summary").click()
-        retry.click()
+        summary = page.locator(".match-balance summary")
+        summary.click()
+        retry.press("Enter")
         page.locator("#match-stats").get_by_text("在线免费", exact=True).wait_for()
+        self.assertTrue(summary.evaluate("e=>e===document.activeElement"))
+        page.keyboard.press("Escape")
+        self.assertTrue(page.locator(".match-stats-grid").is_hidden())
         self.assertEqual(cost.get_attribute("data-known"), "true")
         self.assertIn("消耗 1 张匹配卡", cost.inner_text())
-        self.assertIn("本次免费 · 可用 2 次", page.locator('[data-match-cost="local"]').inner_text())
+        self.assertIn("免费 · 余 2 次", page.locator('[data-match-cost="local"]').inner_text())
         self.assertEqual(len(posts), 0)
         self.assertEqual(len(statuses), 2)
         other = page.context.new_page()
@@ -2359,10 +2639,53 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator('[data-action="message-search-back"]').click()
         self.assertTrue(trigger.evaluate("e=>e===document.activeElement"))
 
+    def test_landscape_menu_fits_large_text_and_returns_focus_without_covering_the_inbox(self):
+        page = self.open_page(568, 320)
+        page.evaluate("document.documentElement.style.fontSize='200%'")
+        opener = page.locator("#open-menu")
+        close = page.locator("#close-menu")
+        sidebar = page.locator("#sidebar")
+        row = page.locator(".conversation-card").first
+        row.wait_for()
+        self.assertTrue(close.is_hidden())
+        self.assertTrue(row.evaluate("""e=>{
+            const list=e.closest('.conversation-list-pane').getBoundingClientRect();
+            return e.querySelector('.conversation-title-line').getBoundingClientRect().bottom <= list.bottom;
+        }"""))
+        opener.click()
+        page.wait_for_function("""() => document.activeElement.id === 'close-menu' &&
+            document.querySelector('#sidebar').getBoundingClientRect().left >= -1""")
+        self.assertTrue(page.locator(".app-main").evaluate("e=>e.inert"))
+        self.assertTrue(sidebar.evaluate("""s=>{
+            const r=s.getBoundingClientRect(), button=s.querySelector('#close-menu').getBoundingClientRect();
+            return s.scrollWidth <= s.clientWidth + 1 && button.right <= r.right && button.height >= 44;
+        }"""))
+        sidebar.evaluate("e=>e.scrollTop=e.scrollHeight")
+        self.assertTrue(close.evaluate("b=>b.getBoundingClientRect().top >= -1"))
+        page.keyboard.press("Escape")
+        close.wait_for(state="hidden")
+        self.assertTrue(opener.evaluate("b=>document.activeElement === b"))
+        self.assertFalse(page.locator(".app-main").evaluate("e=>e.inert"))
+        opener.click()
+        close.wait_for()
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.wait_for_function("document.documentElement.dataset.navigationMode === 'bottom'")
+        self.assertFalse(page.locator(".app-main").evaluate("e=>e.inert"))
+        self.assertTrue(sidebar.evaluate("s=>s.inert"))
+        self.assertTrue(page.locator("#drawer-mask").is_hidden())
+
     def test_landscape_with_safe_area_and_short_keyboard(self):
         page = self.open_page(844, 390)
         page.add_style_tag(content=":root {--safe-left:47px; --safe-right:47px; --safe-bottom:21px;}")
         page.locator(".conversation-card").first.click()
+        page.locator(".chat-more-toggle").click()
+        actions = page.locator(".chat-more-action")
+        actions.first.wait_for()
+        self.assertTrue(actions.evaluate_all("""items=>items.every(b=>{
+            const r=b.getBoundingClientRect();
+            return r.left >= 46 && r.right <= innerWidth - 46 && r.bottom <= innerHeight - 20;
+        })"""))
+        page.locator(".chat-more-toggle").click()
         page.locator("#im-text").fill("多行草稿\n" * 8)
         self.visual_viewport(page, 174, 20)
         send = page.locator(".chat-send-button").bounding_box()
@@ -4979,6 +5302,120 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(calls, ["0"])
         self.assertTrue(page.evaluate("S.meStats.visitorsExact"))
 
+    def test_directory_search_keeps_number_lookup_local_until_an_explicit_visit(self):
+        profile_requests = []
+
+        def intercept(r, url):
+            if url.path == "/api/social/friends":
+                r.fulfill(json={"ok": True, "items": [
+                    {"user_id": "88002", "nickname": NAME, "city": "杭州"},
+                    {"user_id": "88003", "nickname": "小川", "city": "苏州"},
+                ]})
+                return True
+            if url.path in ("/api/profile/user", "/api/social/visit"):
+                profile_requests.append(url.path)
+
+        page = self.open_page(320, 680, route="social?tab=friends", intercept=intercept)
+        field = page.get_by_role("searchbox", name="搜索好友", exact=False)
+        clear = page.get_by_role("button", name="清空搜索")
+        total = page.locator(".contact-search [role=status]")
+        lookup = page.locator("[data-action=lookup-friend-number]")
+        field.wait_for()
+        self.assertTrue(clear.is_hidden())
+        field.fill("苏州")
+        total.filter(has_text="找到 1 位").wait_for()
+        self.assertEqual(page.locator("[data-friend-row]:visible").count(), 1)
+        for invalid in ("春天", "1e23", "9" * 129):
+            field.fill(invalid)
+            page.locator("#friend-search-empty").wait_for()
+            self.assertTrue(lookup.is_hidden())
+        field.fill("  001239  ")
+        lookup.wait_for()
+        self.assertEqual(total.inner_text(), "找到 0 位")
+        for scale in ("100%", "150%", "200%"):
+            page.evaluate("s=>document.documentElement.style.fontSize=s", scale)
+            self.assertTrue(lookup.evaluate("""b=>b.getBoundingClientRect().right <= innerWidth &&
+                document.documentElement.scrollWidth <= innerWidth"""), scale)
+        lookup.click()
+        number = page.locator("#social-uid")
+        self.assertEqual(number.input_value(), "001239")
+        self.assertTrue(number.evaluate("e=>document.activeElement === e"))
+        self.assertTrue(page.locator("#relationship-dialog").evaluate("""d=>{
+          const b=d.getBoundingClientRect();
+          return d.scrollWidth <= d.clientWidth + 1 && [...d.querySelectorAll('button:not([hidden]),input')]
+            .filter(e=>e.clientWidth).every(e=>e.getBoundingClientRect().right <= b.right + 1);
+        }"""))
+        number.press("Escape")
+        page.wait_for_function("!pendingLayerReturns.length && !screenLayers.length")
+        page.wait_for_function("document.activeElement?.dataset.action === 'lookup-friend-number'")
+        self.assertEqual(profile_requests, [])
+        self.assertEqual(field.input_value().strip(), "001239")
+        clear.click()
+        total.filter(has_text="2 位好友").wait_for()
+        self.assertTrue(field.evaluate("e=>document.activeElement === e && !e.value"))
+        self.assertTrue(clear.is_hidden())
+        self.assertEqual(page.locator("[data-friend-row]:visible").count(), 2)
+        page.locator("[data-action=relationship-find]").click()
+        self.assertEqual(number.input_value(), "")
+        self.assertEqual(profile_requests, [])
+
+    def test_sticky_directory_search_starts_at_the_first_result_and_clear_returns_to_reading(self):
+        def intercept(r, url):
+            if url.path == "/api/social/friends":
+                r.fulfill(json={"ok": True, "items": [
+                    {"user_id": str(3000 + i), "nickname": "小川", "city": "杭州" if i >= 12 else "苏州",
+                     "letter": "H" if i >= 12 else "A"} for i in range(32)
+                ]})
+                return True
+
+        page = self.open_page(375, 680, route="social?tab=friends", intercept=intercept)
+        field = page.locator("#friend-filter")
+        field.wait_for()
+        page.evaluate("window.scrollTo(0, 1530)")
+        field.click()
+        original = page.evaluate("window.scrollY")
+        self.assertGreater(original, 1200)
+        field.fill("杭州")
+        total = page.locator(".contact-search [role=status]")
+        total.filter(has_text="找到 20 位").wait_for()
+        self.assertEqual(page.locator(".contact-group h3:visible").all_inner_texts(), ["H"])
+        self.assertTrue(page.locator("[data-friend-row]:visible").first.evaluate("""row=>{
+          const first = row.getBoundingClientRect(), bar = document.querySelector('.contact-search').getBoundingClientRect();
+          return first.top >= bar.bottom && first.bottom <= innerHeight;
+        }"""))
+        page.locator("[data-action=clear-relationship-search]").click()
+        total.filter(has_text="32 位好友").wait_for()
+        self.assertAlmostEqual(page.evaluate("window.scrollY"), original, delta=2)
+        self.assertTrue(field.evaluate("e=>document.activeElement === e"))
+
+    def test_directory_tabs_keep_keyboard_focus_visible_when_a_late_count_arrives(self):
+        held = []
+
+        def intercept(r, url):
+            if url.path == "/api/social/friend-apply" and "summary=1" in url.query:
+                held.append(r)
+                return True
+
+        page = self.open_page(320, 650, route="social?tab=friends", intercept=intercept)
+        self.wait_for_held(page, held)
+        page.evaluate("document.documentElement.style.fontSize='175%'")
+        first = page.locator(".relationship-tabs [data-tab=friends]")
+        last = page.locator(".relationship-tabs [data-tab=black]")
+        first.press("End")
+        self.assertTrue(last.evaluate("b=>b === document.activeElement"))
+        self.assertEqual(first.get_attribute("aria-selected"), "true")
+        held[0].fulfill(json={"ok": True, "count": 123, "has_more": True})
+        page.locator(".relationship-tabs .application-count").filter(has_text="123+").wait_for()
+        page.wait_for_function("!tabLayoutFrame")
+        self.assertTrue(last.evaluate("""b=>{
+          const a=b.getBoundingClientRect(), c=b.parentElement.getBoundingClientRect();
+          return b === document.activeElement && a.left >= c.left - 1 && a.right <= c.right + 1;
+        }"""))
+        last.press("Enter")
+        page.locator(".relationship-tabs [data-tab=black][aria-selected=true]").wait_for()
+        self.assertEqual(page.locator('.relationship-tabs [tabindex="0"]').count(), 1)
+        self.assertEqual(last.get_attribute("tabindex"), "0")
+
     def test_relationship_tools_do_not_move_the_list_and_restore_the_current_tab(self):
         visits = []
 
@@ -5336,6 +5773,19 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(panel.locator("button").all_inner_texts(), expected)
         self.assertEqual(panel.locator(".chat-panel-head, span").count(), 0)
         self.assertTrue(panel.evaluate("p => p.clientHeight >= p.scrollHeight && p.getBoundingClientRect().bottom <= innerHeight + 1"))
+        self.assertEqual(panel.locator("button > svg.ui-icon[aria-hidden=true]").count(), len(expected))
+        page.set_viewport_size({"width": 320, "height": 568})
+        for size in ("100%", "150%", "200%"):
+            page.evaluate("z=>document.documentElement.style.fontSize=z", size)
+            self.assertTrue(panel.evaluate("""p=>{
+              const box = p.getBoundingClientRect();
+              return box.left >= -1 && box.right <= innerWidth + 1 && p.scrollHeight <= p.clientHeight + 1 &&
+                [...p.querySelectorAll('button')].every(b=>{
+                  const r = b.getBoundingClientRect();
+                  return r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= innerWidth &&
+                    b.scrollWidth <= b.clientWidth + 1;
+                });
+            }"""), size)
         page.evaluate("() => rememberPeerPresence([{uid:'88002',hide_online:true}])")
         chat_dot.wait_for(state="hidden")
         self.assertIsNone(chat_dot.get_attribute("aria-label"))

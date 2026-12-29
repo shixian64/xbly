@@ -217,6 +217,7 @@ const S = {
   meStats: null,
   meStatsAt: 0,
   matchTab: "match",
+  matchFilterDraft: null,
   matchPollTimer: null,
   matchPollGeneration: 0,
   matchPollRequestId: "",
@@ -3468,6 +3469,17 @@ const UI_ICONS = {
   back: '<path d="m15 5-7 7 7 7"/>',
   verified: '<path d="M4 6.5 12 3l8 3.5v5.1c0 4.6-3 7.5-8 9.4-5-1.9-8-4.8-8-9.4Z"/><path d="m8.5 12 2.3 2.3 4.8-5"/>',
   expand: '<path d="m6 9 6 6 6-6"/>',
+  close: '<path d="m6.5 6.5 11 11m0-11-11 11"/>',
+  lookup: '<circle cx="9" cy="7" r="3.8"/><path d="M2.5 20c.2-4 3.1-6.3 6.5-6.3M19 19l3 3"/><circle cx="16" cy="16" r="4.2"/>',
+  check: '<path d="m4 12 5 5L20 6" stroke-width="2.7"/>',
+  sliders: '<path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/>',
+  refresh: '<path d="M20.7 11A8.75 8.75 0 1 0 19 17M20.7 5v6h-6"/>',
+  picture: '<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="8.7" cy="8.7" r="1.6"/><path d="m3.5 17 4-4 4 4 5.5-6 4 4"/>',
+  film: '<rect x="2.5" y="5" width="13" height="14" rx="3"/><path d="m15.5 10 5-3a.7.7 0 0 1 1 .6v8.8a.7.7 0 0 1-1 .6l-5-3"/>',
+  folder: '<path d="M3 7V6a2 2 0 0 1 2-2h4l2.5 3H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10.5h18"/>',
+  flash: '<path d="M13.8 2 4.5 13.5h6.6L9.9 22l9.6-12h-6.6Z"/>',
+  sticker: '<path d="M14 21H7a4 4 0 0 1-4-4V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4v7Zm0 0v-4a3 3 0 0 1 3-3h4M8 9h8m-8 4h2"/>',
+  mic: '<rect x="8.5" y="2" width="7" height="12" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-3.5 0h7"/>',
 };
 
 function uiIcon(key) {
@@ -3516,13 +3528,15 @@ function mineSubnavHtml(activeRoute = S.route) {
   const active = items.find((item) => item.id === activeRoute);
   const home = activeRoute === "me";
   const contacts = activeRoute === "social" && history.state?.bbwMineOrigin === "msg";
+  const menuLinks = items.filter((item) => item.id !== activeRoute && item.id !== "me").map((item) =>
+    `<button type="button" id="mine-tab-${item.id}" data-action="mine-tab" data-tab="${item.id}">${esc(item.name)}</button>`
+  ).join("");
   const switcher = home
     ? `<button type="button" class="utility-btn" id="mine-tab-settings" data-action="mine-tab" data-tab="settings">${uiIcon("settings")}设置</button>`
+    : activeRoute === "social" ? relationshipToolsHtml(menuLinks)
     : `<details class="action-disclosure mine-switcher">
         <summary class="utility-btn" aria-label="我的功能菜单" title="我的功能菜单">${uiIcon("more")}</summary>
-        <div class="action-popover">${items.filter((item) => item.id !== activeRoute && item.id !== "me").map((item) =>
-          `<button type="button" id="mine-tab-${item.id}" data-action="mine-tab" data-tab="${item.id}">${esc(item.name)}</button>`
-        ).join("")}</div></details>`;
+        <div class="action-popover">${menuLinks}</div></details>`;
   return `<nav class="mine-subnav" aria-label="我的功能" data-section="${activeRoute}" data-contacts="${contacts}">
     ${home ? "" : `<button type="button" class="utility-btn" data-action="mine-return" aria-label="${contacts ? "返回消息" : "返回我的"}">${uiIcon("back")}<span>返回${contacts ? "消息" : "我的"}</span></button>`}
     <h2 id="mine-page-title">${home ? "我的" : esc(active?.name || "我的")}</h2>
@@ -5953,14 +5967,15 @@ function syncVisibleTabs() {
         const index = item === selected ? 0 : -1;
         if (item.tabIndex !== index) item.tabIndex = index;
       });
-      revealTab(selected);
+      // A keyboard user may be previewing another tab before pressing Enter.
+      revealTab(list.querySelector('[role="tab"]:focus') || selected);
     });
   });
 }
 
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.isComposing) return;
-  const filters = event.target.closest?.("details.discovery-filters[open]");
+  const filters = event.target.closest?.('details.discovery-filters[open], details[name="match-tools"][open]');
   if (event.key === "Escape" && filters) {
     event.preventDefault();
     filters.open = false;
@@ -5971,6 +5986,12 @@ document.addEventListener("keydown", (event) => {
 document.addEventListener("toggle", (event) => {
   const filters = event.target;
   if (filters.matches?.("details.discovery-filters") && !filters.open) filters.querySelector("form")?.reset();
+  // Older embedded browsers do not yet group details by name.
+  if (filters.open && !("name" in filters) && filters.matches?.('details[name="match-tools"]')) {
+    for (const other of filters.parentElement.querySelectorAll("details[open]")) {
+      if (other !== filters) other.open = false;
+    }
+  }
 }, true);
 
 // Manual activation: arrow keys move focus, Enter/Space use the existing action.
@@ -6011,6 +6032,8 @@ function applyNavigationAccessibility(mode = navigationMode()) {
   bottomNav.inert = mode !== "bottom";
   bottomNav.setAttribute("aria-hidden", String(mode !== "bottom"));
   openMenu.inert = mode !== "drawer";
+  document.querySelector(".app-main").inert = drawerOpen;
+  $("skip-content").inert = drawerOpen;
   $("drawer-mask").setAttribute("aria-hidden", String(!drawerOpen));
 }
 
@@ -6573,6 +6596,7 @@ function clearViewCachePrefix(prefix) {
 }
 
 function clearAllViewCaches() {
+  if (S.matchFilterDraft?.generation !== S.sessionGeneration) S.matchFilterDraft = null;
   S.pageCache.clear();
   S.panelCache.clear();
   S.routeDomCache.clear();
@@ -7761,16 +7785,10 @@ function userCard(item, options = {}) {
   const chatOrigin = String(options.chatOrigin || "").trim();
   const discoveryProfile = options.className === "discovery-user-card" && options.profile !== false && id;
   const renderChatAction = options.chat !== false && options.profile !== false;
-  if (renderChatAction && id) {
-    const chatAllowed = canOpenPrivateChatEntry(id, chatOrigin);
-    actions.push(`<button type="button" class="btn primary small${chatAllowed ? "" : " hide"}" data-action="open-chat" data-uid="${esc(id)}" data-name="${esc(
-      name
-    )}" data-avatar="${esc(user.avatar || user.portrait || "")}" data-avatar-fallback="${esc(
-      user.avatar_fallback || user.avatarFallback || ""
-    )}"${
-      chatOrigin ? ` data-chat-origin="${esc(chatOrigin)}"` : ""
-    } aria-disabled="${String(!chatAllowed)}"${chatAllowed ? "" : " hidden"}>聊天</button>`);
-  }
+  const chatAction = renderChatAction && id
+    ? userChatButtonHtml({ user, id, name, chatOrigin, directory: options.directory })
+    : "";
+  if (!options.directory && chatAction) actions.push(chatAction);
   if (options.follow && id) {
     actions.push(`<button type="button" class="btn soft small" data-action="follow-user" data-uid="${esc(id)}">关注</button>`);
   }
@@ -7792,15 +7810,16 @@ function userCard(item, options = {}) {
     }
     actions.push(`<button type="button" class="btn primary small" data-action="agree-friend" ${target}><span>同意</span></button>`);
   }
+  if (options.directory && chatAction) actions.push(chatAction);
   const titleMetaHtml = String(options.titleMetaHtml || "");
-  const actionHint = options.actionHint ? `<span class="card-action-note">${esc(options.actionHint)}</span>` : "";
+  const detailMetaHtml = String(options.detailMetaHtml || "");
   const relation = relationship ? `<span class="relationship-label">${relationship}</span>` : "";
   const presence = options.presence && id ? presenceBadgeHtml(id, user) : "";
   const avatar = avatarHtml(
     user.avatar || user.portrait,
     user.avatar_fallback || user.avatarFallback
   );
-  const cardClass = ["user-card", avatar ? "has-avatar" : "", String(options.className || "").trim()]
+  const cardClass = ["user-card", avatar ? "has-avatar" : "", options.directory ? "directory-row" : "", String(options.className || "").trim()]
     .filter(Boolean)
     .join(" ");
   const classifyMetaKind = (value) => {
@@ -7824,7 +7843,7 @@ function userCard(item, options = {}) {
   ]
     .filter(Boolean)
     .join(" ");
-  const actionsHtml = actions.length || actionHint ? `<div class="card-actions">${actionHint}${actions.join("")}</div>` : "";
+  const actionsHtml = actions.length ? `<div class="card-actions">${actions.join("")}</div>` : "";
   if (discoveryProfile) {
     // Only the identity opens a profile. Reading or selecting a bio must not register a visit.
     return `<article ${cardAttrs}>
@@ -7845,9 +7864,22 @@ function userCard(item, options = {}) {
     : `<span${options.subtitleTitle ? ` title="${esc(options.subtitleTitle)}"` : ""}>${esc(subtitle)}</span>`;
   return `<article ${cardAttrs}>
     ${avatar}
-    <div class="card-copy"><div class="card-title-line"><div class="card-identity"><strong>${esc(name)}</strong>${presence}</div>${titleMetaHtml}${relation}</div>${detailsHtml}</div>
+    <div class="card-copy"><div class="card-title-line"><div class="card-identity"><strong>${esc(name)}</strong>${presence}</div>${titleMetaHtml}${relation}</div>${detailMetaHtml}${detailsHtml}</div>
     ${actionsHtml}
   </article>`;
+}
+
+function userChatButtonHtml({ user = {}, id, name, chatOrigin, directory }) {
+  const chatAllowed = canOpenPrivateChatEntry(id, chatOrigin);
+  const chatLabel = directory ? `${uiIcon("chat")}<span>聊天</span>` : "聊天";
+  const description = directory ? ` aria-label="与${esc(name)}聊天" title="聊天"` : "";
+  return `<button type="button" class="btn primary small${chatAllowed ? "" : " hide"}" data-action="open-chat" data-uid="${esc(id)}" data-name="${esc(
+    name
+  )}" data-avatar="${esc(user.avatar || user.portrait || "")}" data-avatar-fallback="${esc(
+    user.avatar_fallback || user.avatarFallback || ""
+  )}"${
+    chatOrigin ? ` data-chat-origin="${esc(chatOrigin)}"` : ""
+  }${description} aria-disabled="${String(!chatAllowed)}"${chatAllowed ? "" : " hidden"}>${chatLabel}</button>`;
 }
 
 // A history page formats hundreds of dates. Reuse the locale formatters
@@ -9365,15 +9397,15 @@ function visitorCard(item, visitType = "seen_me") {
   const timeLabel = visitType === "seen_by_me" ? "访问时间" : "来访时间";
   if (visitTime) copy.subtitle = [user.city, visitTime.label].filter(Boolean).join(" · ");
   return userCard(copy, {
-    chat: true, profile: true, presence: true, chatOrigin: "visitors",
+    chat: true, profile: true, directory: true, presence: true, chatOrigin: "visitors",
     subtitleTitle: visitTime ? `${timeLabel} ${visitTime.full}` : "",
   });
 }
 
 function friendListHtml(items) {
   if (!items.length) {
-    return `<div class="empty-state welcome-state"><div><strong>还没有好友</strong>
-      <span>成为好友后，就能在这里找到对方。</span>
+    return `<div class="empty-state welcome-state empty-contacts"><div><strong>还没有好友</strong>
+      <span>你可以按编号找人，也可以看看附近有谁在线。</span>
       <div class="welcome-actions" data-empty-contacts>
         <button type="button" class="btn primary" data-route="nearby">去身边看看</button>
         <button type="button" class="btn quiet" data-action="social-open-tab" data-tab="apply" hidden>查看好友申请</button>
@@ -9390,23 +9422,23 @@ function friendListHtml(items) {
   const letters = [...groups.keys()].sort((a, b) =>
     a === "其他" ? 1 : b === "其他" ? -1 : a.localeCompare(b)
   );
-  const groupTitles = items.length >= 12 && letters.length > 1;
-  return `<div class="contact-book">${letters
-    .map(
-      (letter) => `<section class="contact-group">${groupTitles ? `<h3>${esc(letter)}</h3>` : ""}<div class="stack">${groups
-        .get(letter)
-        .map((item) => {
-          const searchText = [item.nickname, item.name, item.id, item.uid, item.user_id, item.city].filter(Boolean).join(" ").toLowerCase();
-          return `<div data-friend-row data-search-text="${esc(searchText)}">${userCard(item, {
-            chat: true,
-            profile: true,
-            presence: true,
-            chatOrigin: "friends",
-          })}</div>`;
-        })
-        .join("")}</div></section>`
-    )
-    .join("")}</div><div id="friend-search-empty" class="empty-state compact-empty hide"><div><strong>没有找到好友</strong><span>换一个昵称或 UID 试试</span></div></div>`;
+  const renderFriend = (item) => {
+    const searchText = [item.nickname, item.name, item.id, item.uid, item.user_id, item.city].filter(Boolean).join(" ").toLowerCase();
+    return `<div data-friend-row data-search-text="${esc(searchText)}">${userCard(item, {
+      directory: true, chat: true, profile: true, presence: true, chatOrigin: "friends",
+    })}</div>`;
+  };
+  const list = items.length >= 12 && letters.length > 1
+    ? letters.map((letter) => `<section class="contact-group">
+        <h3>${esc(letter)}</h3><div class="stack">${groups.get(letter).map(renderFriend).join("")}</div>
+      </section>`).join("")
+    : `<div class="stack">${letters.flatMap((letter) => groups.get(letter)).map(renderFriend).join("")}</div>`;
+  return `<div class="contact-book">${list}</div>
+    <div id="friend-search-empty" class="empty-state compact-empty hide">
+      <div><strong>没有找到好友</strong><span>试试昵称、城市或用户编号</span>
+        <button type="button" class="btn soft" data-action="lookup-friend-number" aria-haspopup="dialog" hidden>按编号查找</button>
+      </div>
+    </div>`;
 }
 
 function friendApplicationDirection(item) {
@@ -9452,7 +9484,10 @@ function friendApplicationCard(item) {
   return `<div class="friend-application-card" data-friend-application-key="${esc(friendApplicationKey(item))}"
     data-page="${esc(item.source_page || "1")}" data-application-status="${pending ? "pending" : "record"}">${userCard(
       { ...item, user_id: uid, subtitle: message || `编号 ${uid}` },
-      { profile: true, presence: true, chat: status === "accepted", decision: pending, titleMetaHtml }
+      {
+        profile: true, presence: true, directory: true, decision: pending, titleMetaHtml,
+        chat: status === "accepted", chatOrigin: status === "accepted" ? "friends" : "",
+      }
     )}</div>`;
 }
 
@@ -9524,10 +9559,8 @@ function syncApplicationGroups(section) {
 function markFriendApplicationAccepted(button) {
   const card = button.closest("[data-friend-application-key]");
   const name = card.querySelector("strong")?.textContent || "";
-  card.querySelector(".card-actions").insertAdjacentHTML("afterbegin",
-    `<button type="button" class="btn primary small" data-action="open-chat" data-chat-origin="friends" data-uid="${esc(
-      button.dataset.uid
-    )}" data-name="${esc(name)}">聊天</button>`);
+  const chat = userChatButtonHtml({ id: button.dataset.uid, name, chatOrigin: "friends", directory: true });
+  card.querySelector(".card-actions").insertAdjacentHTML("beforeend", chat);
   syncPrivateMessageControls({ refreshChat: false });
 }
 
@@ -9618,6 +9651,7 @@ async function decideFriendRequest(button, reject) {
 function socialCardForTab(item, tab) {
   if (tab === "follows") {
     return userCard(item, {
+      directory: true,
       chat: true,
       profile: true,
       presence: true,
@@ -9628,6 +9662,7 @@ function socialCardForTab(item, tab) {
   if (tab === "fans") {
     const mutual = flagEnabled(item?.is_follower);
     return userCard(item, {
+      directory: true,
       chat: true,
       profile: true,
       presence: true,
@@ -9637,7 +9672,7 @@ function socialCardForTab(item, tab) {
     });
   }
   if (tab === "apply") return friendApplicationCard(item);
-  if (tab === "black") return userCard(item, { chat: false, profile: true, unblock: true });
+  if (tab === "black") return userCard(item, { chat: false, profile: true, directory: true, unblock: true });
   return userCard(item, { profile: true, presence: true });
 }
 
@@ -9662,6 +9697,8 @@ function syncFriendApplicationCount(count, hasMore = false) {
   tab.innerHTML = applicationTabLabel(summary?.count, summary?.hasMore);
   const value = friendApplicationCountText(summary?.count, summary?.hasMore);
   tab.setAttribute("aria-label", value ? `好友申请，${value} 条待处理` : "好友申请");
+  // A late count can push the selected tab beyond the edge on narrow screens.
+  syncVisibleTabs();
   // Counts may arrive after an empty list or a cached panel. Keep the main
   // discovery action stationary while updating just the secondary choice.
   const choices = root().querySelector("[data-empty-contacts]");
@@ -10917,7 +10954,7 @@ function matchCost(data, mode) {
   const count = matchCount(matchQuota(data)[mode]);
   const cards = mode === "online" ? 1 : 2;
   if (count === null) return { known: false, free: false, label: "次数未知，先核对" };
-  return { known: true, free: count > 0, label: count > 0 ? `本次免费 · 可用 ${count} 次` : `消耗 ${cards} 张匹配卡` };
+  return { known: true, free: count > 0, label: count > 0 ? `免费 · 余 ${count} 次` : `消耗 ${cards} 张匹配卡` };
 }
 
 function matchSubmitHtml(data, mode) {
@@ -10930,9 +10967,7 @@ function matchSubmitHtml(data, mode) {
 }
 
 function updateMatchQuota(data) {
-  const expanded = $("match-stats")?.querySelector("details")?.open;
-  setPanel("match-stats", matchStatsHtml(data));
-  if (expanded) $("match-stats").querySelector("details").open = true;
+  setPanel("match-quota-panel", matchStatsHtml(data));
   document.querySelectorAll("[data-match-cost]").forEach((label) => {
     const cost = matchCost(data, label.dataset.matchCost);
     label.textContent = cost.label;
@@ -10944,15 +10979,13 @@ function updateMatchQuota(data) {
 function matchStatsHtml(data = {}) {
   const { online, local, cards, money } = matchQuota(data);
   const incomplete = [online, local, cards].some((item) => matchCount(item) === null);
-  return `<details class="match-balance">
-    <summary class="btn quiet small">次数与余额</summary>
-    <div class="stats-grid match-stats-grid">
+  return `<div class="stats-grid match-stats-grid">
       ${matchQuotaCard(online, "在线")}${matchQuotaCard(local, "同城")}
       ${statCard(matchCount(cards) ?? "—", "匹配卡")}${statCard(money ?? "—", "乐园币")}
     </div>
-  </details>
-  <button type="button" class="btn quiet small match-quota-retry" data-action="match-stats-refresh">刷新次数</button>
-  ${incomplete ? '<span class="match-quota-note" role="status">部分数据未更新</span>' : ""}`;
+    <button type="button" class="btn quiet small match-quota-retry" data-action="match-stats-refresh"
+      aria-label="刷新次数" title="刷新次数">${uiIcon("refresh")}</button>
+    ${incomplete ? '<span class="match-quota-note" role="status">部分数据未更新</span>' : ""}`;
 }
 
 function voiceMatchStatsHtml(status = {}, display = {}) {
@@ -11042,9 +11075,21 @@ function selectedMatchProperties(form) {
 
 function matchFilterOption(name, value, selected, type = "radio") {
   const checked = Array.isArray(selected) ? selected.includes(value) : value === selected;
+  const mark = type === "checkbox" ? uiIcon("check") : "";
   return `<label class="match-filter-option"><input type="${esc(type)}" name="${esc(name)}" value="${esc(value)}" ${
     checked ? "checked" : ""
-  } /><span>${esc(value)}</span></label>`;
+  } /><span>${mark}${esc(value)}</span></label>`;
+}
+
+function matchFilterSummary(gender, properties) {
+  const what = properties.length ? properties.join("/") : "请选择属性";
+  return `${gender} · ${what}${properties.length > 1 ? " 轮换" : ""}`;
+}
+
+function matchPropertyHint(count, locked = false) {
+  if (locked) return "匹配中，已锁定";
+  if (!count) return "请至少选一种";
+  return count === 1 ? "可多选" : "每次用一种";
 }
 
 function membershipText(value) {
@@ -16389,17 +16434,17 @@ function chatComposerPanelHtml() {
   }
   if (S.imComposerPanel === "more") {
     const directMediaActions = S.messagePolicyReady ? [
-      '<button type="button" class="chat-more-action" data-action="pick-chat-file" data-kind="image" aria-label="图片与动图">图片</button>',
-      '<button type="button" class="chat-more-action" data-action="pick-chat-file" data-kind="video">视频</button>',
-      '<button type="button" class="chat-more-action" data-action="pick-chat-file" data-kind="file">文件</button>',
-      '<button type="button" class="chat-more-action" data-action="pick-chat-file" data-kind="flash">闪图</button>',
+      `<button type="button" class="chat-more-action" data-action="pick-chat-file" data-kind="image" aria-label="图片与动图">${uiIcon("picture")}图片</button>`,
+      `<button type="button" class="chat-more-action" data-action="pick-chat-file" data-kind="video">${uiIcon("film")}视频</button>`,
+      `<button type="button" class="chat-more-action" data-action="pick-chat-file" data-kind="file">${uiIcon("folder")}文件</button>`,
+      `<button type="button" class="chat-more-action" data-action="pick-chat-file" data-kind="flash">${uiIcon("flash")}闪图</button>`,
     ] : [];
     const stickerAction = S.directImCredentialsEnabled && S.messagePolicyReady
-      ? '<button type="button" class="chat-more-action" data-action="toggle-chat-panel" data-panel="sticker">表情包</button>'
+      ? `<button type="button" class="chat-more-action" data-action="toggle-chat-panel" data-panel="sticker">${uiIcon("sticker")}表情包</button>`
       : "";
     const actions = [...directMediaActions, stickerAction].filter(Boolean);
     if (voiceRecordingAvailability().available && !S.imQuote && !S.imComposerDraft) {
-      actions.push('<button type="button" class="chat-more-action" data-action="begin-voice-note">录音</button>');
+      actions.push(`<button type="button" class="chat-more-action" data-action="begin-voice-note">${uiIcon("mic")}录音</button>`);
     }
     if (!actions.length) return "";
     return `<section class="chat-composer-panel chat-more-panel ui-scrollbar" aria-label="更多消息功能"><div class="chat-more-grid">${actions.join("")}</div></section>`;
@@ -16804,6 +16849,14 @@ function chatPaneHtml() {
           ? chatComposerHtml()
           : '<div class="chat-readonly-notice">该私信入口需要管理员授权；成为好友或匹配成功后可以继续聊天</div>'
     }`;
+}
+
+function resetConversationListScroll() {
+  const list = $("conversation-list");
+  if (!list) return;
+  list.scrollTop = 0;
+  // On a short landscape screen the controls scroll with the list.
+  list.closest(".conversation-list-pane").scrollTop = 0;
 }
 
 function renderConversationList(list) {
@@ -21567,7 +21620,7 @@ function discoveryFilterFormHtml(activeTab, filters, { count, location, loading 
       <span class="visit-hint">查看资料<wbr>可能留下访客记录</span>
     </div>
     <details class="discovery-filters">
-      <summary class="utility-btn"><span class="collapse-filter">收起</span>筛选</summary>
+      <summary class="utility-btn">${uiIcon("settings")}<span class="collapse-filter">收起</span>筛选</summary>
       <form class="discovery-filter-form${showCity ? " has-city-field" : ""}" data-form="nearby-filter" data-tab="${activeTab}">
         ${field("gender", "性别", MATCH_GENDERS)}
         ${field("property", "属性", ["不限", ...MATCH_PROPERTIES])}
@@ -21581,7 +21634,7 @@ function discoveryFilterFormHtml(activeTab, filters, { count, location, loading 
         </div>
       </form>
     </details>
-    <button type="button" class="btn quiet" data-action="nearby-refresh">刷新</button>
+    <button type="button" class="btn quiet" data-action="nearby-refresh">${uiIcon("refresh")}刷新</button>
     ${summary ? `<span class="filter-summary">${esc(summary)}</span>` : ""}
   </div>`;
 }
@@ -22033,10 +22086,16 @@ function matchHistoryModeLabel(mode) {
   return "在线匹配";
 }
 
+function matchRecordMetaHtml(label, rawTime) {
+  const time = formatVisitorTime(rawTime);
+  return `<span class="match-history-mode">${esc(label)}${
+    time ? `<span title="${esc(time.full)}">${esc(time.label)}</span>` : ""
+  }</span>`;
+}
+
 function matchHistoryCard(item) {
   const profile = item && typeof item === "object" ? { ...item } : {};
   const uid = String(profile.user_id || profile.uid || profile.id || "").trim();
-  const matchedAt = formatRecordTime(profile.matched_at || profile.occurred_at || "");
   const originalSubtitle = String(profile.subtitle || "").trim();
   profile.subtitle = originalSubtitle ||
     [profile.city || profile.region, profile.signature].filter(Boolean).join(" · ") || (uid && `UID ${uid}`);
@@ -22046,8 +22105,8 @@ function matchHistoryCard(item) {
     chatOrigin: "match",
     presence: true,
     className: "match-history-card",
-    actionHint: matchedAt,
-    titleMetaHtml: `<span class="match-history-mode">${esc(matchHistoryModeLabel(profile.match_mode))}</span>`,
+    directory: true,
+    detailMetaHtml: matchRecordMetaHtml(matchHistoryModeLabel(profile.match_mode), profile.matched_at || profile.occurred_at),
   });
 }
 
@@ -22065,8 +22124,8 @@ function matchHistoryHtml(data) {
     return errorState(info.title || "匹配历史加载失败", "match");
   }
   const items = itemsOf(data);
-  if (!items.length) return emptyState("还没有匹配记录", "成功匹配到用户后会保存在这里");
-  return `<div class="match-history-list"><div class="stack" data-match-history-items>${items
+  if (!items.length) return emptyState("还没有匹配记录", "匹配成功后，可以在这里再次找到对方。");
+  return `<div class="match-history-list directory-list"><div class="stack" data-match-history-items>${items
     .map(matchHistoryCard)
     .join("")}</div>${matchHistoryMoreHtml(data)}</div>`;
 }
@@ -22135,22 +22194,22 @@ function matchLatestResult(data) {
 }
 
 function matchResultUserCard(item) {
-  return userCard(item, { chat: true, profile: true, presence: true, chatOrigin: "match" });
+  return userCard(item, {
+    chat: true, profile: true, presence: true, chatOrigin: "match", directory: true,
+    detailMetaHtml: matchRecordMetaHtml("匹配结果", item?.matched_at),
+  });
 }
 
 function matchWaitingHtml(queue, message = "") {
   const requestId = String(queue?.request_id || "").trim();
   const expiresAt = String(queue?.expires_at || "").trim();
   const expiresLabel = expiresAt ? formatRecordTime(expiresAt) : "";
-  const detail = [
-    String(message || "匹配请求处理中，请保持页面在线").trim(),
-    expiresLabel ? `等待有效期至 ${expiresLabel}` : "匹配完成后会自动显示对方资料",
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const messageText = String(message || "").trim() || "请保持页面在线";
+  const note = expiresLabel ? `等待有效期至 ${expiresLabel}` : "匹配完成后会自动显示对方资料";
   return `<div class="empty-state match-waiting-state" data-match-waiting data-request-id="${esc(
     requestId
-  )}" data-expires-at="${esc(expiresAt)}"><div><strong>正在等待匹配</strong><span>${esc(detail)}</span></div></div>`;
+  )}" data-expires-at="${esc(expiresAt)}"><div><strong>正在等待匹配</strong>
+    <span>${esc(messageText)}</span><span>${esc(note)}</span></div></div>`;
 }
 
 function matchLatestResultHtml(latest) {
@@ -22192,28 +22251,57 @@ async function pageMatching(signal) {
   if (latest) rememberMatchMessagePeers({ ok: true, items: [latest.peer], target: latest.peer });
   const resultHtml = matchStatusResultHtml(data);
   return `<div class="match-page">
-    <section class="section match-workbench" aria-label="设置匹配条件">
-      <form class="surface-card match-filter-form" data-form="match-filter">
-        <fieldset class="match-filter-group"><legend><strong>性别偏好</strong></legend><div class="match-filter-options">${MATCH_GENDERS.map((value) =>
-          matchFilterOption("gender", value, gender)
-        ).join("")}</div></fieldset>
-        <fieldset class="match-filter-group"><legend><strong>匹配属性</strong><span>可多选，每次按一种属性轮换</span></legend><div class="match-filter-options">${MATCH_PROPERTIES.map((value) =>
-          matchFilterOption("property", value, properties, "checkbox")
-        ).join("")}</div></fieldset>
-        <div class="match-filter-actions">
-          ${matchSubmitHtml(data, "online")}
-          ${matchSubmitHtml(data, "local")}
-        </div>
-      </form>
+    <div class="match-setup">
+      <section class="section match-workbench" aria-label="设置匹配条件">
+        <form class="surface-card match-filter-form" data-form="match-filter">
+          <details class="match-preferences" name="match-tools">
+            <summary class="btn quiet small">${uiIcon("sliders")}<span class="sr-only">筛选条件：</span>
+              <span><span class="match-gender-prefix">性别</span><span id="match-filter-summary">${esc(matchFilterSummary(gender, properties))}</span></span>
+            </summary>
+            <div class="match-choices">
+              <fieldset class="match-filter-group">
+                <legend><span class="sr-only">对方</span>性别</legend>
+                <div class="match-filter-options">${MATCH_GENDERS.map((value) =>
+                  matchFilterOption("gender", value, gender)
+                ).join("")}</div>
+              </fieldset>
+              <fieldset class="match-filter-group" aria-describedby="match-property-hint">
+                <legend><span class="sr-only">匹配</span>属性</legend>
+                <div class="match-property-controls">
+                  <p id="match-property-hint" role="status" aria-atomic="true">${matchPropertyHint(properties.length)}</p>
+                  <div class="match-filter-options">${MATCH_PROPERTIES.map((value) =>
+                    matchFilterOption("property", value, properties, "checkbox")
+                  ).join("")}</div>
+                </div>
+              </fieldset>
+            </div>
+          </details>
+          <details id="match-stats" class="match-balance" name="match-tools">
+            <summary class="btn quiet small">次数与余额</summary>
+            <div class="match-overview" id="match-quota-panel">${matchStatsHtml(data)}</div>
+          </details>
+          <div class="match-filter-actions">
+            ${matchSubmitHtml(data, "online")}
+            ${matchSubmitHtml(data, "local")}
+          </div>
+        </form>
+      </section>
+
+      <section class="section match-result-section" aria-label="匹配结果">
+        ${profileVisitHintHtml()}
+        <div id="match-result" class="match-result-surface directory-list" aria-live="polite">${resultHtml}</div>
+      </section>
+    </div>
+
+    <section class="section match-history-section" aria-labelledby="match-history-title">
+      <div class="section-head match-section-head">
+        <h2 id="match-history-title">匹配历史</h2>
+        <button type="button" class="btn quiet small" data-action="match-history-refresh"
+          aria-label="刷新历史" title="刷新历史">${uiIcon("refresh")}</button>
+      </div>
+      ${profileVisitHintHtml()}
+      <div id="match-history" class="match-history-surface" data-history-pending="true">${loadingState("正在读取匹配历史…")}</div>
     </section>
-
-    <section class="match-overview">
-      <div id="match-stats">${matchStatsHtml(data)}</div>
-    </section>
-
-    <section class="section match-result-section" aria-label="匹配结果"><div id="match-result" class="match-result-surface" aria-live="polite">${resultHtml}</div></section>
-
-    <section class="section match-history-section"><div class="section-head match-section-head"><h2>匹配历史</h2><button type="button" class="btn quiet small" data-action="match-history-refresh">刷新历史</button></div><div id="match-history" class="match-history-surface" data-history-pending="true">${loadingState("正在读取匹配历史…")}</div></section>
   </div>`;
 }
 
@@ -22609,14 +22697,17 @@ async function switchMomentsTab(tab, { force = false, search = S.momentsSearch }
   }
 }
 
-function relationshipToolsHtml() {
+function relationshipToolsHtml(menuLinks) {
   return `<div class="relationship-tools">
-    <button type="button" class="btn soft small" data-action="relationship-find" aria-label="查找用户" aria-haspopup="dialog"><span class="long-label">查找用户</span><span class="short-label">找人</span></button>
-    <details class="action-disclosure">
-      <summary class="utility-btn" aria-label="更多关系操作">更多</summary>
+    <button type="button" class="utility-btn" data-action="relationship-find" aria-label="查找用户" title="按编号查找用户" aria-haspopup="dialog">
+      ${uiIcon("lookup")}<span>找人</span>
+    </button>
+    <details class="action-disclosure mine-switcher">
+      <summary class="utility-btn" aria-label="更多关系操作" title="更多关系操作">${uiIcon("more")}</summary>
       <div class="action-popover">
         <button type="button" data-action="relationship-refresh">刷新列表</button>
         <button type="button" data-action="relationship-report" aria-haspopup="dialog">按编号举报</button>
+        ${menuLinks}
       </div>
     </details>
   </div>`;
@@ -22654,7 +22745,12 @@ function resetRelationshipResult(form) {
   form.querySelectorAll('[name="intent"]').forEach((button) => { button.hidden = false; });
 }
 
-function openRelationshipTool(button, report) {
+function friendLookupNumber(value) {
+  const number = String(value || "").trim();
+  return /^\d{1,128}$/.test(number) ? number : "";
+}
+
+function openRelationshipTool(button, report, number = "") {
   const dialog = $("relationship-dialog");
   const findForm = dialog.querySelector('[data-form="social-user"]');
   const reportForm = dialog.querySelector('[data-form="social-report"]');
@@ -22665,6 +22761,8 @@ function openRelationshipTool(button, report) {
   reportForm.hidden = !report;
   form.reset();
   resetRelationshipResult(findForm);
+  // A local miss may prefill the dialog, but only an explicit submit visits a profile.
+  if (number && !report) $("social-uid").value = number;
   const closed = showRelationshipDialog(dialog, button);
   form.querySelector("input").focus({ preventScroll: true });
   return closed.then((result) => {
@@ -22683,25 +22781,24 @@ function socialNoticeAttribute(tab) {
 function socialSubtabs(action, label, entries, selected) {
   return `<div class="relationship-bar"><div class="tab-row visitor-tabs" role="tablist" aria-label="${label}">${entries.map(
     ([id, name]) => `<button type="button" class="tab-chip${id === selected ? " on" : ""}" data-action="${action}" data-tab="${id}" role="tab"${socialNoticeAttribute(id)} aria-selected="${id === selected}" tabindex="${id === selected ? 0 : -1}">${name}</button>`
-  ).join("")}</div>${relationshipToolsHtml()}</div>`;
+  ).join("")}</div></div>`;
 }
 
 function socialSearchBar(tab, count, countLabel = "") {
   const friends = tab === "friends";
   const visitors = tab === "visitors";
   const title = { friends: "搜索好友", visitors: "筛选访客", follows: "筛选关注", fans: "筛选粉丝", black: "搜索黑名单" }[tab];
-  if (visitors && !count) return "";
-  if (friends && !count) {
-    return `<div class="contact-search"><span class="contact-lookup-hint">知道对方的编号？</span>${relationshipToolsHtml()}</div>`;
-  }
-  return `<div class="contact-search${visitors ? " visitor-search" : ""}">
+  if (!count) return "";
+  return `<div class="contact-search${visitors ? " visitor-search" : ""}" role="search" aria-label="${title}">
     <div class="relationship-search-box">
-      <input ${friends ? 'id="friend-filter"' : "data-social-filter"} type="search" placeholder="${title}" aria-label="${title}，支持昵称、城市或用户编号" autocomplete="off" />
-      <span ${friends ? 'class="contact-total"' : "data-social-count"} role="status" aria-atomic="true">${
-        friends ? `${count} 位好友` : esc(countLabel || `共 ${count} 人`)
-      }</span>
+      ${uiIcon("search")}
+      <input ${friends ? 'id="friend-filter"' : "data-social-filter"} type="search" enterkeyhint="search"
+        placeholder="${title}" aria-label="${title}，支持昵称、城市或用户编号" autocomplete="off" />
+      <button type="button" data-action="clear-relationship-search" aria-label="清空搜索">${uiIcon("close")}</button>
     </div>
-    ${visitors ? "" : relationshipToolsHtml()}
+    <span ${friends ? 'class="contact-total"' : "data-social-count"} role="status" aria-atomic="true">${
+      friends ? `${count} 位好友` : esc(countLabel || `共 ${count} 人`)
+    }</span>
   </div>`;
 }
 
@@ -22814,7 +22911,7 @@ async function loadSocialTab(tab, signal) {
     seedEntityPresence(friends);
     rememberMessagePolicyAllowedPeers(friends);
     syncPrivateMessageControls({ refreshChat: false });
-    body = `<section class="section contact-surface">${socialSearchBar("friends", friends.length)}${friendListHtml(friends)}</section>`;
+    body = `<section class="section contact-surface directory-list">${socialSearchBar("friends", friends.length)}${friendListHtml(friends)}</section>`;
   } else if (activeTab === "apply") {
     const { data } = requireApiSuccess(await api("/api/social/friend-apply", { signal }), "好友申请暂时无法加载");
     if (signal.aborted) throw new DOMException("Aborted", "AbortError");
@@ -22823,7 +22920,7 @@ async function loadSocialTab(tab, signal) {
     seedEntityPresence(itemsOf(data));
     applyCount = Number(data.pending_incoming_count ?? itemsOf(data).filter(isPendingIncoming).length);
     applyHasMore = data.has_more === true;
-    body = `<section class="section contact-surface friend-application-section" data-notice-revision="${revision}">${
+    body = `<section class="section contact-surface directory-list friend-application-section" data-notice-revision="${revision}">${
       socialSubtabs("application-tab", "好友申请方向", [["incoming", "收到的"], ["outgoing", "已发出"]], S.applicationTab)
     }${friendApplicationsHtml(data)}</section>`;
   } else if (activeTab === "visitors") {
@@ -22833,7 +22930,7 @@ async function loadSocialTab(tab, signal) {
       ["seen_me", "谁看过我"],
       ["seen_by_me", "我看过谁"],
     ];
-    body = `<section class="section contact-surface social-filter-surface" data-visitor-type="${type}" data-notice-revision="${revision}" data-relationship-list="${type}" data-list-total="${total ?? ""}">${
+    body = `<section class="section contact-surface directory-list social-filter-surface" data-visitor-type="${type}" data-notice-revision="${revision}" data-relationship-list="${type}" data-list-total="${total ?? ""}">${
       socialSubtabs("visitor-tab", "访客记录", visitorTabs, type)
     }${socialSearchBar(activeTab, items.length, relationshipCountLabel(type, items.length, total))}${envelopeHtml(
       { items }, (item) => wrapFilterRow(item, visitorCard(item, type)),
@@ -22851,7 +22948,7 @@ async function loadSocialTab(tab, signal) {
       ({ items, total, next } = await relationshipPage(activeTab, "0", signal));
     }
     const label = relationshipCountLabel(activeTab, items.length, total);
-    body = `<section class="section contact-surface social-filter-surface" data-relationship-list="${activeTab}" data-list-total="${total ?? ""}">${
+    body = `<section class="section contact-surface directory-list social-filter-surface" data-relationship-list="${activeTab}" data-list-total="${total ?? ""}">${
       socialSearchBar(activeTab, items.length, label)
     }${envelopeHtml(
       { items }, (item) => wrapFilterRow(item, socialCardForTab(item, activeTab)), empty[activeTab], ""
@@ -22872,13 +22969,13 @@ const RELATIONSHIP_SECTIONS = [
 
 function socialTabsHtml(tab, applyCount = 0, applyHasMore = false) {
   return RELATIONSHIP_SECTIONS
-      .map(([id, label]) => {
-        const text = id === "apply" ? applicationTabLabel(applyCount, applyHasMore) : label;
-        return `<button type="button" class="tab-chip${tab === id ? " on" : ""}" data-action="social-tab" data-tab="${id}" role="tab"${socialNoticeAttribute(id)} aria-controls="social-tab-panel" aria-selected="${
-          tab === id
-        }">${text}</button>`;
-      })
-      .join("");
+    .map(([id, label]) => {
+      const text = id === "apply" ? applicationTabLabel(applyCount, applyHasMore) : label;
+      return `<button type="button" class="tab-chip${tab === id ? " on" : ""}" data-action="social-tab" data-tab="${id}" role="tab"${socialNoticeAttribute(id)} tabindex="${tab === id ? 0 : -1}" aria-controls="social-tab-panel" aria-selected="${
+        tab === id
+      }">${text}</button>`;
+    })
+    .join("");
 }
 
 async function pageSocial(signal, { force = false } = {}) {
@@ -24572,10 +24669,25 @@ async function openProfile(uid, { chatOrigin = "", momentExcerpt = "" } = {}) {
 }
 
 function syncMatchSubmit() {
+  const form = document.querySelector('[data-form="match-filter"]');
+  if (!form) return;
   const locked = Boolean(S.matchPollRequestId || S.matchSubmitting?.generation === S.sessionGeneration);
-  document.querySelectorAll('[data-form="match-filter"] :is(.match-submit, input)').forEach((control) => {
-    control.dataset.locked = String(locked);
-    control.disabled = locked;
+  const properties = selectedMatchProperties(form);
+  const count = properties.length;
+  const summary = form.querySelector("#match-filter-summary");
+  const selection = matchFilterSummary(form.elements.gender.value, properties);
+  if (summary.textContent !== selection) summary.textContent = selection;
+  const hint = form.querySelector("#match-property-hint");
+  const message = matchPropertyHint(count, locked);
+  if (hint.textContent !== message) hint.textContent = message;
+  hint.closest("fieldset").setAttribute("aria-invalid", String(!count));
+  form.querySelectorAll(".match-submit, input").forEach((control) => {
+    // HTML snapshots serialize the attribute, not a live input's checked state.
+    if (control.type !== "submit" && control.defaultChecked !== control.checked) control.defaultChecked = control.checked;
+    // Empty is a valid editing step, never a valid chargeable request.
+    const disabled = locked || (!count && control.type === "submit");
+    control.dataset.locked = String(disabled);
+    control.disabled = disabled;
   });
 }
 
@@ -24600,6 +24712,14 @@ function hydrateMatchStatusPolling() {
   if ($("match-history")?.dataset.historyPending) void loadMatchHistory(1, { initial: true });
   const waiting = $("match-result")?.querySelector("[data-match-waiting]");
   if (!waiting) {
+    // A refresh can replace the form to show new prices. Restore only the
+    // unsent choices, never a cached price, queue state or another user's draft.
+    const draft = S.matchFilterDraft;
+    if (draft?.generation === S.sessionGeneration) {
+      document.querySelectorAll(".match-filter-form input").forEach((input) => {
+        input.checked = input.name === "gender" ? input.value === draft.gender : draft.properties.includes(input.value);
+      });
+    }
     stopMatchStatusPolling();
     return;
   }
@@ -24616,12 +24736,15 @@ function startMatchStatusPolling(queue) {
     stopMatchStatusPolling();
     return;
   }
+  S.matchFilterDraft = null;
   const parsedExpiry = Date.parse(String(queue?.expires_at || ""));
   const expiresAt = Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 2 * 60 * 1000;
   if (
     S.matchPollRequestId === requestId &&
     S.matchPollExpiresAt === expiresAt
   ) {
+    // The timer is already running, but a refreshed form still needs locking.
+    syncMatchSubmit();
     return;
   }
 
@@ -24741,6 +24864,7 @@ async function runMatch(path, body = {}) {
     }
     if (!result.ok) requireApiSuccess(result, "请求未成功");
     data = result.data;
+    if (data?.ok && S.matchFilterDraft?.generation === generation) S.matchFilterDraft = null;
   } catch (error) {
     if (!current()) return;
     // Never replay a chargeable action after a timeout: offer a read only.
@@ -27668,8 +27792,7 @@ async function handleAction(action, button, activation = null) {
     S.previewAllConversations = action === "preview-all-conversations";
     S.unreadOnly = false;
     const refresh = refreshConversationRange();
-    const list = $("conversation-list");
-    if (list) list.scrollTop = 0;
+    resetConversationListScroll();
     document.querySelector(S.previewAllConversations ? ".conversation-range button" : ".message-search-trigger")?.focus({ preventScroll: true });
     await refresh;
     return;
@@ -27679,8 +27802,7 @@ async function handleAction(action, button, activation = null) {
     cancelOpeningConversation();
     S.unreadOnly = !S.unreadOnly;
     refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
-    const list = $("conversation-list");
-    if (list) list.scrollTop = 0;
+    resetConversationListScroll();
     document.querySelector(".unread-filter")?.focus({ preventScroll: true });
     return;
   }
@@ -28072,6 +28194,18 @@ async function handleAction(action, button, activation = null) {
       }
     });
   }
+  if (action === "clear-relationship-search") {
+    const input = button.closest(".relationship-search-box").querySelector("input");
+    input.value = "";
+    input.focus({ preventScroll: true });
+    scheduleFriendFilter(input);
+    return;
+  }
+  if (action === "lookup-friend-number") {
+    const number = friendLookupNumber($("friend-filter")?.value);
+    if (number) return openRelationshipTool(button, false, number);
+    return;
+  }
   if (action === "relationship-find" || action === "relationship-report") {
     return openRelationshipTool(button, action === "relationship-report");
   }
@@ -28232,7 +28366,11 @@ async function handleAction(action, button, activation = null) {
   if (action === "match-online") return runMatch("/api/match/online");
   if (action === "match-local") return runMatch("/api/match/local");
   if (action === "match-history-refresh") return loadMatchHistory(1);
-  if (action === "match-stats-refresh") return refreshMatchStats({ manual: true });
+  if (action === "match-stats-refresh") {
+    // Refresh replaces the button. Keep keyboard focus on the disclosure.
+    if (activation?.detail === 0) button.closest("details")?.querySelector("summary")?.focus({ preventScroll: true });
+    return refreshMatchStats({ manual: true });
+  }
   if (action === "match-history-load-more") {
     return loadMatchHistory(button.dataset.page, { append: true });
   }
@@ -29319,6 +29457,26 @@ function removeRelationshipRow(button, tab) {
   if (count) count.textContent = `共 ${remaining} 人`;
 }
 
+// A sticky search field can be several screens past the first result.
+// Keep the original reading position local to this list, never to the account.
+const CONTACT_SEARCH_POSITIONS = new WeakMap();
+function contactSearchScrollTarget(input, query) {
+  const previous = CONTACT_SEARCH_POSITIONS.get(input);
+  if (input !== document.activeElement || query === (previous?.query || "")) return null;
+  if (!query) {
+    CONTACT_SEARCH_POSITIONS.delete(input);
+    return previous?.returnY ?? null;
+  }
+  const top = window.scrollY;
+  CONTACT_SEARCH_POSITIONS.set(input, { query, returnY: previous?.returnY ?? top });
+  if (top <= 0) return null;
+  const bar = input.closest(".contact-search");
+  const list = bar?.nextElementSibling;
+  if (!list) return null;
+  const offset = list.getBoundingClientRect().top - bar.getBoundingClientRect().bottom;
+  return offset < -1 ? Math.max(0, top + offset) : null;
+}
+
 function scheduleFriendFilter(input) {
   if (S.friendFilterFrame) cancelAnimationFrame(S.friendFilterFrame);
   const query = String(input?.value || "").trim().toLowerCase();
@@ -29328,6 +29486,7 @@ function scheduleFriendFilter(input) {
     if (!surface?.isConnected) return;
     const rows = surface.querySelectorAll("[data-friend-row]");
     if (!rows.length) return;
+    const scrollTarget = contactSearchScrollTarget(input, query);
     let visible = 0;
     rows.forEach((row) => {
       const match = !query || String(row.dataset.searchText || "").includes(query);
@@ -29350,8 +29509,15 @@ function scheduleFriendFilter(input) {
     }
     const total = surface.querySelector(".contact-total");
     if (total) total.textContent = query ? `找到 ${visible} 位` : `${visible} 位好友`;
-    surface.querySelector("#friend-search-empty")?.classList.toggle("hide", visible > 0);
+    const empty = surface.querySelector("#friend-search-empty");
+    if (empty) {
+      const lookup = empty.querySelector('[data-action="lookup-friend-number"]');
+      lookup.hidden = visible > 0 || !friendLookupNumber(query);
+      if (!visible) empty.querySelector("strong").textContent = lookup.hidden ? "没有找到好友" : "通讯录中没有这个编号";
+      empty.classList.toggle("hide", visible > 0);
+    }
     surface.querySelector("[data-social-search-empty]")?.classList.toggle("hide", visible > 0);
+    if (scrollTarget != null) window.scrollTo({ top: scrollTarget, behavior: "instant" });
   });
 }
 
@@ -29526,12 +29692,12 @@ document.addEventListener("change", (event) => {
   }
   const matchInput = event.target.closest && event.target.closest(".match-filter-form input");
   if (matchInput) {
-    const form = matchInput.closest("form");
-    const selected = selectedMatchProperties(form);
-    if (!selected.length && matchInput.name === "property") {
-      matchInput.checked = true;
-      toast("请至少保留一种匹配属性", "info");
-    }
+    S.matchFilterDraft = {
+      generation: S.sessionGeneration,
+      gender: matchInput.form.elements.gender.value,
+      properties: selectedMatchProperties(matchInput.form),
+    };
+    syncMatchSubmit();
     return;
   }
   const input = event.target.closest && event.target.closest("input[data-chat-upload]");
@@ -29859,6 +30025,8 @@ document.addEventListener("click", (event) => {
       "add-friend",
       "agree-friend",
       "reject-friend",
+      "clear-relationship-search",
+      "lookup-friend-number",
       "relationship-find",
       "relationship-report",
       "relationship-close",
@@ -29897,6 +30065,7 @@ document.addEventListener("submit", (event) => {
   const form = event.target.closest("form[data-form]");
   if (!form) return;
   event.preventDefault();
+  if (form.dataset.form === "match-filter" && !event.submitter?.matches(".match-submit:enabled")) return;
   const submitter = event.submitter || form.querySelector('button[type="submit"]');
   if (form.dataset.form === "social-user" && submitter?.value === "unfollow") {
     if (!confirmInlineAction(submitter, "确认取关")) return;
@@ -29918,6 +30087,12 @@ document.addEventListener("submit", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
+  // Enter on a preference can implicitly submit the first (potentially paid)
+  // mode. Keep native Space/arrow navigation and require an explicit button.
+  if (event.key === "Enter" && event.target.matches?.(".match-filter-form input")) {
+    event.preventDefault();
+    return;
+  }
   // Return still sends a comment; Shift+Return inserts a line break. Never
   // treat a Chinese input method's candidate selection as submission.
   if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing ||

@@ -8,9 +8,9 @@
   <title>XBLY</title>
   <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/theme.css?v=be0bce2af26656a4" />
-  <link rel="stylesheet" href="/static/app.css?v=dbf72cf776e1e8d3" />
+  <link rel="stylesheet" href="/static/app.css?v=97955718bbf2d71d" />
   <script defer src="/static/message-delivery.js?v=eea9a5d51f13c96e"></script>
-  <script defer src="/static/app.js?v=e4032ea6f944633b"></script>
+  <script defer src="/static/app.js?v=5ec7524c7f229460"></script>
 </head>
 <body>
   <div id="toast" class="toast hide" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -91,7 +91,9 @@
       <div class="side-brand">
         <img src="/static/favicon.svg?v=be8601900dea3508" alt="" width="32" height="32" />
         <strong>XBLY</strong>
-        <button type="button" class="utility-btn side-close mobile-only" id="close-menu">关闭</button>
+        <button type="button" class="utility-btn side-close mobile-only" id="close-menu" aria-label="关闭菜单" title="关闭菜单">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+        </button>
       </div>
 
       <div class="side-navigation ui-scrollbar">
@@ -116,7 +118,9 @@
 
     <div class="app-main">
       <header class="topbar">
-        <button type="button" class="utility-btn mobile-only" id="open-menu" aria-controls="sidebar" aria-expanded="false">菜单</button>
+        <button type="button" class="utility-btn mobile-only" id="open-menu" aria-controls="sidebar" aria-expanded="false">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>菜单
+        </button>
       </header>
 
       <h1 id="screen-heading" class="sr-only" aria-live="polite" aria-atomic="true">消息</h1>
@@ -142,12 +146,14 @@
     <div class="relationship-tool-panel">
       <div class="relationship-dialog-head">
         <h2 id="relationship-dialog-title">查找用户</h2>
-        <button type="button" class="utility-btn" data-action="relationship-close">关闭</button>
+        <button type="button" class="utility-btn" data-action="relationship-close" aria-label="关闭" title="关闭">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+        </button>
       </div>
       <form class="relationship-tool-form" data-form="social-user">
         <label for="social-uid">用户编号</label>
-        <input id="social-uid" name="uid" inputmode="numeric" maxlength="128" autocomplete="off" required />
-        <span class="visit-hint">查看资料<wbr>可能留下访客记录</span>
+        <input id="social-uid" name="uid" aria-describedby="lookup-visit-hint" placeholder="输入对方的编号" inputmode="numeric" maxlength="128" autocomplete="off" required />
+        <span class="visit-hint" id="lookup-visit-hint">查看资料<wbr>可能留下访客记录</span>
         <div class="relationship-tool-actions">
           <button type="submit" class="btn primary" name="intent" value="view">查看资料</button>
           <button type="submit" class="btn secondary" name="intent" value="follow">关注</button>
@@ -157,9 +163,9 @@
       </form>
       <form class="relationship-tool-form" data-form="social-report" hidden>
         <label for="report-id">用户编号</label>
-        <input id="report-id" name="itemid" inputmode="numeric" maxlength="128" autocomplete="off" required />
+        <input id="report-id" name="itemid" placeholder="输入对方的编号" inputmode="numeric" maxlength="128" autocomplete="off" required />
         <label for="report-reason">举报原因</label>
-        <textarea id="report-reason" name="reason" rows="3" maxlength="120" required></textarea>
+        <textarea id="report-reason" name="reason" placeholder="请描述需要核实的情况" rows="3" maxlength="120" required></textarea>
         <button type="submit" class="btn danger">提交举报</button>
       </form>
     </div>

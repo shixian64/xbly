@@ -4987,10 +4987,17 @@ class SocialFrontendContractTests(unittest.TestCase):
             'matchFilterOption("property", value, properties, "checkbox")',
             'matchSubmitHtml(data, "online")',
             'matchSubmitHtml(data, "local")',
-            "可多选，每次按一种属性轮换",
+            'class="match-preferences" name="match-tools"',
+            'class="match-balance" name="match-tools"',
+            'id="match-filter-summary"',
+            'aria-describedby="match-property-hint"',
+            'id="match-property-hint" role="status"',
+            'aria-label="刷新次数"',
+            'aria-label="刷新历史"',
+            'matchFilterSummary(gender, properties)',
             'data-known="${known}"',
             'cost?.dataset.known !== "true"',
-            "本次免费 · 可用 ${count} 次",
+            "免费 · 余 ${count} 次",
         ):
             self.assertIn(marker, app_js)
         match_header = app_js.split("function matchHubHeader", 1)[1].split(
@@ -5166,7 +5173,8 @@ class SocialFrontendContractTests(unittest.TestCase):
         self.assertIn("const renderChatAction = options.chat !== false", user_card)
         self.assertIn("const chatAllowed = canOpenPrivateChatEntry(id, chatOrigin)", user_card)
         self.assertIn('aria-disabled="${String(!chatAllowed)}"', user_card)
-        self.assertIn('${chatAllowed ? "" : " hidden"}>聊天</button>', user_card)
+        self.assertIn('${chatAllowed ? "" : " hidden"}>${chatLabel}</button>', user_card)
+        self.assertIn('uiIcon("chat")}<span>聊天</span>', user_card)
         self.assertIn("button.hidden = !allowed", app_js)
         self.assertIn("button.dataset.chatOrigin", app_js)
         self.assertIn("chatOrigin: button.dataset.chatOrigin", app_js)
@@ -7043,7 +7051,7 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertIn('name: "内置表情"', app_js)
         self.assertIn('data-action="insert-chat-tui-emoji"', app_js)
         self.assertIn('emoji?.url', app_js)
-        self.assertIn('data-panel="sticker">表情包</button>', app_js)
+        self.assertIn('data-panel="sticker">${uiIcon("sticker")}表情包</button>', sticker_panel)
         self.assertNotIn('选择要发送的内容', app_js)
         self.assertNotIn('会留下访客记录', app_js)
         self.assertNotIn('data-panel="emoji"', app_js)

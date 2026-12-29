@@ -10,6 +10,9 @@ const root = path.resolve(__dirname, '..');
 const app = fs.readFileSync(path.join(root, 'bbw_web/static/app.js'), 'utf8');
 const delivery = fs.readFileSync(path.join(root, 'bbw_web/static/message-delivery.js'), 'utf8');
 const admin = fs.readFileSync(path.join(root, 'bbw_web/static/admin.js'), 'utf8');
+const iconSource = app.slice(app.indexOf("const UI_ICONS ="), app.indexOf("function navButton("));
+const userCardSource = app.slice(app.indexOf("function userCard(item, options = {})"), app.indexOf("function formatSocialTime"));
+const discoverySource = iconSource + "\n" + app.slice(app.indexOf("function normalizeDiscoveryTab(value)"), app.indexOf("async function pageMessages"));
 function fn(source, name) {
   const match = new RegExp(`^(?:async )?function ${name}\\(`, 'm').exec(source);
   assert.ok(match, `Missing function ${name}`);
@@ -3236,9 +3239,7 @@ test("discovery nearby UI: human-first tag hierarchy, semantic meta kinds, and c
   };
   vm.createContext(context);
   vm.runInContext(
-    app.slice(app.indexOf("function userCard(item, options = {})"), app.indexOf("function formatSocialTime")) +
-      "\n" +
-      app.slice(app.indexOf("function normalizeDiscoveryTab(value)"), app.indexOf("async function pageMessages")),
+    userCardSource + "\n" + discoverySource,
     context
   );
 
@@ -3391,9 +3392,7 @@ test("discovery nearby UI: active filter highlights, reset action, actionable lo
   };
   vm.createContext(context);
   vm.runInContext(
-    app.slice(app.indexOf("function userCard(item, options = {})"), app.indexOf("function formatSocialTime")) +
-      "\n" +
-      app.slice(app.indexOf("function normalizeDiscoveryTab(value)"), app.indexOf("async function pageMessages")),
+    userCardSource + "\n" + discoverySource,
     context
   );
 
@@ -3528,7 +3527,7 @@ test("moments UI: collapsible long content, interactive topics, active visibilit
   vm.runInContext(
     [
       fn(app, "momentMediaHtml"),
-      app.slice(app.indexOf("const UI_ICONS ="), app.indexOf("function navButton(")),
+      iconSource,
       fn(app, "momentOwnershipMenu"),
       fn(app, "momentReactionContent"),
       fn(app, "renderMomentCard"),
@@ -4014,7 +4013,7 @@ test("native discovery filters commit together, preserve other tabs and enforce 
     S: state, esc: String, DISCOVERY_TABS: ["online", "nearby"],
     MATCH_GENDERS: ["不限", "男", "女"], MATCH_PROPERTIES: ["双"], DISCOVERY_AGES: ["不限", "25-34"],
   });
-  vm.runInContext(app.slice(app.indexOf("function normalizeDiscoveryTab(value)"), app.indexOf("async function pageMessages")), c);
+  vm.runInContext(discoverySource, c);
   const filters = c.applyDiscoveryFilterValues("online", { gender: "女", property: "双", age: "25-34" });
   const form = c.discoveryFilterFormHtml("online", filters);
   assert.equal((form.match(/<select name=/g) || []).length, 3);
