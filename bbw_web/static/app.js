@@ -13119,9 +13119,11 @@ function chatHistoryStatusHtml(hiddenCount = hiddenChatMessageCount()) {
   return "";
 }
 
-function sameChatMinute(entry, previous) {
+function sameChatTimeGroup(entry, previous) {
   const stamp = messageTimestampMs(entry);
-  return stamp > 0 && Math.floor(stamp / 60000) === Math.floor(messageTimestampMs(previous) / 60000);
+  const prior = messageTimestampMs(previous);
+  return prior > 0 && stamp >= prior && stamp - prior < 5 * 60_000 &&
+    new Date(stamp).toDateString() === new Date(prior).toDateString();
 }
 
 function chatMessageRowHtml(entry, previous = null) {
@@ -13182,7 +13184,7 @@ function chatMessageRowHtml(entry, previous = null) {
     readTime
       ? `<time class="chat-message-time is-read-time"${readTime.datetime ? ` datetime="${esc(readTime.datetime)}"` : ""} title="${esc(
           `消息已读时间：${readTime.title}`
-        )}">已读 ${esc(readTime.label)}</time>`
+        )}">已读<span class="chat-read-clock">${esc(readTime.label)}</span></time>`
       : ""
   }${showStateText ? `<span class="chat-message-state ${esc(state.className)}"${retryReasonText ? ` title="${esc(retryReasonText)}"` : ""}>${esc(state.label)}</span>` : ""}${
     showRetryReason ? `<span class="chat-retry-reason" title="${esc(retryReasonText)}">${esc(retryReasonText)}</span>` : ""
@@ -13199,7 +13201,7 @@ function chatMessageRowHtml(entry, previous = null) {
       : ""
   }`;
   const hasContextActions = Boolean(contextualActionsHtml);
-  return `<div class="chat-message-row${mineClass}${hasContextActions ? " has-context-actions" : ""}${sameChatMinute(entry, previous) ? " same-minute" : ""}" data-message-id="${esc(
+  return `<div class="chat-message-row${mineClass}${hasContextActions ? " has-context-actions" : ""}${sameChatTimeGroup(entry, previous) ? " same-time-group" : ""}" data-message-id="${esc(
     entry.id
   )}" data-message-random="${esc(
     entry.messageRandom || timMessageRandom(entry)
@@ -13582,7 +13584,7 @@ function renderChatMessageIncrementally(log, entry, previousEntry = null) {
     previousRow.replaceWith(nextRow);
     // Acknowledgements can correct the sent time without changing row order.
     const following = adjacentRenderedChatMessageRow(nextRow, "nextElementSibling");
-    if (following) following.classList.toggle("same-minute", sameChatMinute(renderedChatMessageOrderEntry(following), entry));
+    if (following) following.classList.toggle("same-time-group", sameChatTimeGroup(renderedChatMessageOrderEntry(following), entry));
     restoreReusableChatMedia(nextRow, reusableMedia);
     registerChatMessageNode(log, nextRow);
     return true;

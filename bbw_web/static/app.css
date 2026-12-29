@@ -230,7 +230,8 @@ summary:focus-visible {
 }
 
 .sr-only,
-.chat-message-row + .chat-message-row.same-minute > .chat-sent-time,
+.chat-message-row + .chat-message-row.same-time-group > .chat-sent-time,
+.chat-message-row:not(.is-actions-open) .chat-read-clock,
 .chat-message-row:nth-last-child(n+2 of .chat-message-row.mine) .chat-message-state.is-sent,
 .skip-content:not(:focus),
 .chat-message-toggle[aria-expanded="true"],
@@ -5041,13 +5042,13 @@ body:not(.visit-hint-seen) .profile-visit-notice:has(+ :is(.moments-tab-panel, .
   padding: 0 0.18rem;
 }
 
-/* One heading per minute. The first visible row stays labelled when older rows drop out. */
+/* Label the start of a conversation burst, including the first row after trimming. */
 .chat-sent-time {
   align-self: center;
   margin: 0.35rem 0 0.85rem;
 }
 
-.same-minute .chat-message-actions[data-clock]:not([data-clock=""])::after {
+.same-time-group .chat-message-actions[data-clock]:not([data-clock=""])::after {
   content: attr(data-clock);
   align-self: center;
   padding-inline: 0.6rem;
@@ -5071,7 +5072,14 @@ body:not(.visit-hint-seen) .profile-visit-notice:has(+ :is(.moments-tab-panel, .
 }
 
 .chat-message-time.is-read-time {
+  position: relative;
   color: var(--message-read);
+}
+
+.is-actions-open .chat-read-clock {
+  position: absolute;
+  inset-inline-end: 100%;
+  padding-inline-end: 0.35em;
 }
 
 .chat-message-action {

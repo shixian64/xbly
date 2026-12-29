@@ -4046,16 +4046,16 @@ class ClientLayoutTests(unittest.TestCase):
         field.fill("")
         self.assertTrue(send.is_disabled())
 
-    def test_same_minute_messages_keep_one_visible_clock_and_accessible_individual_times(self):
+    def test_chat_time_groups_follow_pauses_and_midnight_with_individual_times_on_tap(self):
         def intercept(request, url):
             if url.path != "/api/im/messages":
                 return False
-            start = int(time.time() // 60) * 60 - 180
+            start = int(time.mktime((2026, 1, 5, 23, 48, 0, 0, 0, -1)))
             request.fulfill(json={"ok": True, "items": [
                 {"id": str(9990 + i), "peer": "88002", "from_user_id": "88002",
                  "to_user_id": "88001", "type": "text", "text": f"第 {i} 条消息",
                  "timestamp": start + offset}
-                for i, offset in enumerate([0, 1, 28, 59, 60, 61])
+                for i, offset in enumerate([0, 60, 359, 659, 719, 720])
             ]})
             return True
 
@@ -4065,12 +4065,37 @@ class ClientLayoutTests(unittest.TestCase):
         labels = page.locator("#im-log .chat-sent-time[datetime][title]")
         self.assertEqual(labels.count(), 6)
         self.assertEqual(labels.evaluate_all("els => els.map(e => e.clientWidth > 1)"),
-                         [True, False, False, False, True, False])
+                         [True, False, False, True, False, True])
         before = self.chat_geometry(page)
         page.locator("#im-log [data-chat-message-bubble]").nth(1).tap()
         menu = page.locator("#im-log .is-actions-open .chat-message-actions")
         menu.wait_for()
-        self.assertEqual(menu.get_attribute("data-clock"), labels.first.inner_text())
+        self.assertEqual(menu.get_attribute("data-clock"), "23:49")
+        self.assertEqual(self.chat_geometry(page), before)
+        page.evaluate("""() => {
+          closeChatMessageActions();
+          const item = S.imMessages.find(m => m.id === '9992');
+          const previous = {...item};
+          item.timestamp += 1000;
+          refreshChatMessageEntry(item, {previousEntry: previous});
+        }""")
+        self.assertEqual(labels.evaluate_all("els => els.map(e => e.clientWidth > 1)"),
+                         [True, False, True, False, False, True])
+
+    def test_chat_time_read_clock_is_only_shown_on_demand(self):
+        page, _ = self.open_mobile_chat(393, 750)
+        page.evaluate("""() => addImMessage('时间详情', 'mine', '88002', {
+            id: 'read-when', peer: '88002', type: 'mine', kind: 'text', text: '时间详情',
+            timestamp: Date.now() - 2000, delivery: 'sent', peerRead: true,
+            readAt: Date.now() - 1000, source: 'tim', provider: 'tim'
+        })""")
+        row = page.locator('#im-log .chat-message-row[data-message-id="read-when"]')
+        clock = row.locator(".is-read-time[title] .chat-read-clock")
+        self.assertEqual(clock.count(), 1)
+        self.assertFalse(clock.evaluate("e => e.offsetWidth > 1"))
+        before = self.chat_geometry(page)
+        row.locator("[data-chat-message-bubble]").tap()
+        self.assertTrue(clock.evaluate("e => e.offsetWidth > 1"))
         self.assertEqual(self.chat_geometry(page), before)
 
     def test_voice_release_before_permission_swipe_cancel_and_leave_are_local(self):
