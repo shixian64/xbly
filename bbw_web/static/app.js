@@ -64,11 +64,6 @@ const MESSAGE_PREVIEW_BUDGET = 4;
 // without coalescing two unrelated messages sent much later.
 const MESSAGE_COMPATIBILITY_DEDUPE_WINDOW_MS = 15 * 1000;
 const MESSAGE_COMPATIBILITY_BUCKET_MS = 5 * 1000;
-// JD history can briefly expose the same frame twice with different UUIDs
-// (for example while a websocket echo and a database read overlap).  Only
-// coalesce a same-provider pair when the server's ordering metadata agrees;
-// repeated text sent later remains two distinct messages.
-const JD_SAME_SOURCE_DEDUPE_WINDOW_MS = 1000;
 const CONVERSATION_REFRESH_MIN_MS = 8 * 1000;
 const CONVERSATION_FIRST_PAINT_GRACE_MS = 300;
 const CONVERSATION_REFRESH_ERROR_MS = 30 * 1000;
@@ -4276,6 +4271,7 @@ function latestLoadedPeerMessageSequence(peer) {
   for (let i = 0; i < S.imMessages.length; i += 1) {
     const msg = S.imMessages[i];
     if (String(msg?.peer || "") !== target) continue;
+    if (chatMessageAwaitingDelivery(msg)) continue;
     if (S.conversationAuthorityProvider === "jd-chat" &&
         ["archive", "tim", "tim_rest"].includes(msg.source) &&
         !isJdSequenceAuthoritativeMessage(msg)) continue;
@@ -4295,6 +4291,7 @@ function latestLoadedPeerMessageTimestamp(peer) {
   for (let i = 0; i < S.imMessages.length; i += 1) {
     const msg = S.imMessages[i];
     if (String(msg?.peer || "") !== target) continue;
+    if (chatMessageAwaitingDelivery(msg) || msg.type === "system") continue;
     const ts = Number(msg?.timestamp || 0);
     if (Number.isFinite(ts) && ts > latest) latest = ts;
   }
@@ -4863,6 +4860,8 @@ async function loadConversationPreview(peer, activityTimestamp, { refreshList = 
       ...current,
       last_message: preview,
       content: preview,
+      preview_delivery: "",
+      preview_client_id: "",
       preview_timestamp: previewTimestamp,
       preview_sequence: latest.sequence || "",
       preview_source: latest.source || "tim_rest",
@@ -8558,8 +8557,8 @@ function conversationDisplaySequence(item) {
 }
 
 function compareConversationListOrder(a, b) {
-  const aSeq = conversationDisplaySequence(a);
-  const bSeq = conversationDisplaySequence(b);
+  const aSeq = a.preview_source === "local" ? 0 : conversationDisplaySequence(a);
+  const bSeq = b.preview_source === "local" ? 0 : conversationDisplaySequence(b);
   if (aSeq && bSeq && aSeq !== bSeq) return bSeq - aSeq;
   return Math.max(conversationTimestamp(b), conversationPreviewTimestamp(b)) -
     Math.max(conversationTimestamp(a), conversationPreviewTimestamp(a));
@@ -8921,6 +8920,8 @@ function mergeConversationPair(preferred, fallback) {
     preview_timestamp: previewWinner ? conversationPreviewTimestamp(previewWinner) : 0,
     preview_sequence: previewWinner?.preview_sequence || previewWinner?.previewSequence || "",
     preview_message_id: previewWinner?.preview_message_id || "",
+    preview_client_id: previewWinner?.preview_client_id || "",
+    preview_delivery: previewWinner?.preview_delivery || "",
     preview_provider: previewWinner?.preview_provider || "",
     preview_revoked: previewWinner?.preview_revoked === true,
     preview_source: previewWinner?.preview_source || previewWinner?.source || "",
@@ -9348,6 +9349,10 @@ function conversationCard(item) {
     "打开对话继续聊聊"
   );
   const unread = conversationUnreadCount(conversation);
+  const delivery = conversation.preview_revoked ? "" : conversation.preview_delivery;
+  const sendState = delivery ? chatMessageState({ type: "mine", delivery }) : null;
+  const deliveryLabel = sendState?.persistent
+    ? `<span class="conversation-send-state ${esc(sendState.className)}">${esc(sendState.label)}</span> ` : "";
   const active = peer && peer === S.activePeer;
   const hasDraft = Boolean(S.imComposerDrafts?.get(peer)?.trim());
   const chatAllowed = canSelectConversation(peer);
@@ -9393,7 +9398,7 @@ function conversationCard(item) {
       ${avatarMarkup}
       <span class="conversation-copy">
         <span class="conversation-title-line"><strong>${esc(name)}</strong>${presence}<span class="conversation-draft" ${hasDraft ? "" : "hidden"}>有草稿</span></span>
-        <span class="conversation-preview">${esc(preview)}</span>
+        <span class="conversation-preview">${deliveryLabel}${esc(preview)}</span>
       </span>
       <span class="conversation-meta">
         ${conversationTimeHtml(conversation)}
@@ -12422,6 +12427,13 @@ function messageCompatibilityTimestamp(entry) {
 
 function messagesShareCompatibilityProjection(left, right) {
   if (!left || !right) return false;
+  // A second submission can have identical text and a timestamp only a
+  // millisecond away. Content is not proof of delivery for a local write.
+  if ([left, right].some(row => row.source === "local" || chatMessageAwaitingDelivery(row))) return false;
+  if (left.clientMessageId && right.clientMessageId && left.clientMessageId !== right.clientMessageId) return false;
+  if (left.id && right.id && left.id !== right.id &&
+      isJdSequenceAuthoritativeMessage(left) && isJdSequenceAuthoritativeMessage(right) &&
+      left.sequence && right.sequence && String(left.sequence) !== String(right.sequence)) return false;
   const leftArchive = messageIsArchiveProjection(left);
   const rightArchive = messageIsArchiveProjection(right);
   if (leftArchive === rightArchive) return false;
@@ -12446,38 +12458,7 @@ function messagesShareCompatibilityProjection(left, right) {
   const leftTime = messageCompatibilityTimestamp(left);
   const rightTime = messageCompatibilityTimestamp(right);
   if (!leftTime || !rightTime) return false;
-  const pendingProjection = [left, right].some((entry) =>
-    ["pending", "unconfirmed"].includes(String(entry?.delivery || ""))
-  );
-  return Math.abs(leftTime - rightTime) <=
-    (pendingProjection ? 3000 : MESSAGE_COMPATIBILITY_DEDUPE_WINDOW_MS);
-}
-
-function messagesShareSameJdProviderDuplicate(left, right) {
-  if (!left || !right) return false;
-  if (messageIsArchiveProjection(left) || messageIsArchiveProjection(right)) return false;
-  const leftProvider = String(left.provider || left.source || "").trim().toLowerCase();
-  const rightProvider = String(right.provider || right.source || "").trim().toLowerCase();
-  const jdProviders = new Set(["jd-chat", "jd_chat", "jd"]);
-  if (!jdProviders.has(leftProvider) || !jdProviders.has(rightProvider)) return false;
-  const leftPeer = String(left.peer || "").trim();
-  const rightPeer = String(right.peer || "").trim();
-  if (!leftPeer || leftPeer !== rightPeer) return false;
-  if (timMessageDirection(left) !== timMessageDirection(right)) return false;
-  const leftKind = String(left.kind || "text").trim().toLowerCase() || "text";
-  const rightKind = String(right.kind || "text").trim().toLowerCase() || "text";
-  if (leftKind !== "text" || rightKind !== "text") return false;
-  if (messageComparableText(left) !== messageComparableText(right)) return false;
-  const leftTime = messageCompatibilityTimestamp(left);
-  const rightTime = messageCompatibilityTimestamp(right);
-  if (!leftTime || !rightTime || Math.abs(leftTime - rightTime) > JD_SAME_SOURCE_DEDUPE_WINDOW_MS) {
-    return false;
-  }
-  const leftSequence = conversationSequenceValue(left.sequence || timMessageSequence(left));
-  const rightSequence = conversationSequenceValue(right.sequence || timMessageSequence(right));
-  // Sequence is decisive: without it two legitimate quick messages with the
-  // same text must remain visible.
-  return Boolean(leftSequence && rightSequence && Math.abs(leftSequence - rightSequence) <= 1);
+  return Math.abs(leftTime - rightTime) <= MESSAGE_COMPATIBILITY_DEDUPE_WINDOW_MS;
 }
 
 function messageCompatibilityLookupKeys(entry, lookup = false) {
@@ -12494,16 +12475,6 @@ function messageCompatibilityLookupKeys(entry, lookup = false) {
     const radius = lookup ? Math.ceil(MESSAGE_COMPATIBILITY_DEDUPE_WINDOW_MS / MESSAGE_COMPATIBILITY_BUCKET_MS) : 0;
     for (let offset = -radius; offset <= radius; offset++) {
       keys.push(`compat|${side}|${fingerprint}|${bucket + offset}`);
-    }
-  }
-  // A separate JD mirror rule requires adjacent sequences and can apply
-  // even without comparable text. The exact checks still run on candidates.
-  const provider = String(entry?.provider || entry?.source || "").trim().toLowerCase();
-  if (!archive && ["jd-chat", "jd_chat", "jd"].includes(provider)) {
-    const seq = Math.floor(conversationSequenceValue(entry.sequence || timMessageSequence(entry)));
-    if (seq > 0) {
-      keys.push(`jd-seq|${seq}`);
-      if (lookup) keys.push(`jd-seq|${seq - 1}`, `jd-seq|${seq + 1}`);
     }
   }
   return keys;
@@ -12536,9 +12507,7 @@ function messagesReferToSameMessage(left, right) {
     const first = String(leftValue || "").trim();
     const second = String(rightValue || "").trim();
     return Boolean(first && second && first === second);
-  }) ||
-    messagesShareSameJdProviderDuplicate(left, right) ||
-    messagesShareCompatibilityProjection(left, right);
+  }) || messagesShareCompatibilityProjection(left, right);
 }
 
 function compareMessageOrder(a, b) {
@@ -12797,7 +12766,9 @@ function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.
     revoked,
     peerRead: timPeerReadState(message, outgoing),
     readAt: timMessageReadTimestamp(message),
-    delivery: status.includes("fail") ? "failed" : status.includes("sending") || status.includes("unsend") ? "sending" : "sent",
+    delivery: status.includes("fail") || status === "rejected" ? "failed" :
+      status.includes("sending") || status.includes("unsend") ? "sending" :
+      message?.delivery_uncertain || ["pending", "unconfirmed", "processing"].includes(status) ? "pending" : "sent",
     progress: numericMessageValue(message?.progress, status.includes("sending") ? 0 : 1),
     compatibility_sync: message?.compatibility_sync ?? message?.compatibilitySync ?? null,
     tim_mirror_status: String(message?.tim_mirror_status || message?.timMirrorStatus || ""),
@@ -13221,7 +13192,11 @@ function chatMessageRowHtml(entry, previous = null) {
       ? `<button type="button" class="chat-message-action retry" data-action="retry-chat-message" data-message-id="${esc(
           entry.id
         )}" aria-label="重试发送" title="重新发送这条消息">重试</button>`
-      : ""
+      : entry.type === "mine" && entry.delivery === "unconfirmed" && !entry.revoked
+        ? `<button type="button" class="chat-message-action retry" data-action="check-chat-delivery" data-message-id="${esc(
+            entry.id
+          )}" aria-label="核对发送结果" title="只查看最新记录，不会重发">核对结果</button>`
+        : ""
   }${
     contextualActionsHtml
       ? `<button type="button" class="chat-message-toggle" data-chat-actions-toggle aria-expanded="false">消息操作</button>
@@ -14221,6 +14196,12 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
     const authoritativeID = isTimAuthoritativeMessage(authority)
       ? String(authority.id || authority.msgKey || "")
       : "";
+    // A retired web-local projection must not supply another provider's
+    // edit draft. Within the same authority a stale body cannot undo recall.
+    const authorityOwnsRevocationState = Boolean(
+      authority && previous && Boolean(previous.revoked) !== Boolean(entry.revoked) &&
+      isWebLocalCanonicalMessage(previous) !== isWebLocalCanonicalMessage(entry)
+    );
     const merged = previous
       ? {
             ...previous,
@@ -14279,7 +14260,9 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
             preview: authority
               ? String(authority.preview ?? messagePreview(authority))
               : String(entry.preview ?? previous.preview ?? ""),
-            recalledText: entry.recalledText || previous.recalledText || "",
+            recalledText: authorityOwnsRevocationState
+              ? String(authority.recalledText || "")
+              : entry.recalledText || previous.recalledText || "",
             peerRead: previous.peerRead === true || entry.peerRead === true ? true : entry.peerRead ?? previous.peerRead,
             readAt: Math.max(Number(previous.readAt || 0), Number(entry.readAt || 0)),
             retryFile: entry.delivery === "sent" ? null : entry.retryFile ?? previous.retryFile ?? null,
@@ -14308,6 +14291,16 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
                 : Number(previous.voiceTextStatus || 0),
           }
         : entry;
+    if (previous?.type === "mine" && previous.delivery === "sent" && chatMessageAwaitingDelivery(merged)) {
+      Object.assign(merged, { delivery: "sent", progress: 1, retryError: "", retryFile: null, retryMeta: null });
+    }
+    // A receipt-only echo has no image URLs. Keep a usable upload preview
+    // until a richer media projection replaces it, never after revocation.
+    if (previous?.kind === "image" && merged.kind === "image" && merged.type === "mine") {
+      const remote = authority?.media || entry.media;
+      const existing = authority === previous ? entry.media : previous.media;
+      merged.media = replaceUploadedLocalMediaUrl(existing?.url, mergeMediaResult(existing, remote), remote);
+    }
     if (merged.revoked || (recalledId && (merged.id === recalledId || merged.msgKey === recalledId) &&
         isJdSequenceAuthoritativeMessage(merged))) redactRevokedContent(merged);
     else if (merged.recalledText) merged.recalledText = "";
@@ -14315,13 +14308,30 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
       removeIndexedMessage(identityIndex, aliasesByKey, orderByKey, previousKey);
       byKey.delete(previousKey);
     }
+    // A sparse echo may arrive first with only the remote ID. Once a
+    // subsequent outgoing receipt links both IDs, collapse its optimistic
+    // row as well. Never use a text/time match for this second identity.
+    let optimistic = null;
+    if (merged.type === "mine" && merged.delivery === "sent" && merged.clientMessageId) {
+      const aliases = identityIndex.get(`client-message|${merged.clientMessageId}`);
+      for (const alias of aliases || []) {
+        const pending = byKey.get(alias);
+        if (!pending || !chatMessageAwaitingDelivery(pending) || pending.kind !== merged.kind) continue;
+        optimistic = pending;
+        if (!merged.revoked && merged.kind === "image" && !merged.media?.url) {
+          merged.media = mergeMediaResult(pending.media, merged.media);
+        }
+        removeIndexedMessage(identityIndex, aliasesByKey, orderByKey, alias);
+        byKey.delete(alias);
+      }
+    }
     const mergedKey = messageIdentityKey(merged);
     if (byKey.has(mergedKey)) {
       removeIndexedMessage(identityIndex, aliasesByKey, orderByKey, mergedKey);
     }
     byKey.set(mergedKey, merged);
     addIndexedMessage(identityIndex, aliasesByKey, orderByKey, mergedKey, merged);
-    if (onIncoming && index >= targetMessages.length) onIncoming(entry, merged, previous);
+    if (onIncoming && index >= targetMessages.length) onIncoming(entry, merged, optimistic || previous);
   });
   S.imMessages = [...otherPeers, ...byKey.values()];
   trimChatMessages();
@@ -14388,7 +14398,7 @@ function peerHistoryCoversSummary(peer, item) {
   return loadedAt > 0 && loadedAt >= Math.max(conversationTimestamp(item), conversationPreviewTimestamp(item));
 }
 
-async function loadConversationMessages(peer, { force = false, automatic = false } = {}) {
+async function loadConversationMessages(peer, { force = false, automatic = false, reconcileSend = false } = {}) {
   const target = String(peer || "").trim();
   if (!target) return false;
   if (S.imMessageLoadingPeers.has(target)) {
@@ -14406,6 +14416,7 @@ async function loadConversationMessages(peer, { force = false, automatic = false
   const shouldLoadArchive = force || !S.imArchiveLoadedPeers.has(target);
   const archiveLoadedAtMap = S.imArchiveLoadedAt || (S.imArchiveLoadedAt = new Map());
   const archiveFresh =
+    !reconcileSend &&
     S.imArchiveLoadedPeers.has(target) &&
     Date.now() - Number(archiveLoadedAtMap.get(target) || 0) < 45000;
   S.imMessageLoadingPeers.add(target);
@@ -14869,6 +14880,7 @@ function updateConversationActivity(
     avatar = "",
     avatarFallback = "",
     lastMessage = "",
+    optimistic = null,
     unreadCount,
     replaceName = false,
   } = {}
@@ -14889,13 +14901,19 @@ function updateConversationActivity(
     priorActivityMs > nowActivityMs && priorActivityMs <= nowActivityMs + 10 * 60 * 1000
       ? priorActivityMs + 1
       : 0;
-  conversation.timestamp = Math.max(nowActivityMs, skewFloorMs);
+  // A local send moves the card, not the provider's unread snapshot.
+  const previewAt = Math.max(nowActivityMs, skewFloorMs);
+  if (!optimistic) conversation.timestamp = previewAt;
   if (conversation.last_message) {
-    conversation.activity_sequence = "";
-    conversation.message_id = "";
-    conversation.preview_timestamp = conversation.timestamp;
+    if (!optimistic) {
+      conversation.activity_sequence = "";
+      conversation.message_id = "";
+    }
+    conversation.preview_timestamp = previewAt;
     conversation.preview_sequence = "";
-    conversation.preview_message_id = "";
+    conversation.preview_message_id = optimistic?.id || "";
+    conversation.preview_client_id = optimistic?.clientMessageId || "";
+    conversation.preview_delivery = optimistic?.delivery || "";
     conversation.preview_provider = "";
     conversation.preview_revoked = false;
     conversation.preview_source = "local";
@@ -17991,6 +18009,7 @@ function updateLocalMessage(id, patch) {
   S.imMessages[index] = next;
   if (next.peer) mergePeerMessages(next.peer, []);
   const merged =
+    findChatMessage(next.id, next.peer) ||
     findChatMessageByIdentity(
       next.id,
       next.messageRandom || timMessageRandom(next),
@@ -17999,6 +18018,9 @@ function updateLocalMessage(id, patch) {
     ) ||
     findChatMessageByClientMessageId(next.clientMessageId || next.client_message_id, next.peer) ||
     next;
+  if (merged.peer && (current.delivery !== merged.delivery || current.id !== merged.id)) {
+    syncConversationCardFromHistory(merged.peer);
+  }
   if ((!merged.peer || merged.peer === S.activePeer) && !refreshChatMessageEntry(merged, { previousEntry: current })) {
     refreshChatLog();
   }
@@ -18200,7 +18222,8 @@ function updateConversationPreviewFromMessages(peer) {
     conversation.last_message || conversation.content || ""
   ).trim();
   const preview = messagePreview(latest);
-  if (existingPreview && typeof compareConversationPreviewRevision === "function") {
+  const sameSubmission = Boolean(conversation.preview_client_id && conversation.preview_client_id === latest.clientMessageId);
+  if (!sameSubmission && existingPreview && typeof compareConversationPreviewRevision === "function") {
     const candidate = {
       last_message: preview,
       source: latest.source,
@@ -18216,18 +18239,22 @@ function updateConversationPreviewFromMessages(peer) {
     const revision = compareConversationPreviewRevision(candidate, conversation);
     if (revision < 0 || (revision === 0 && latest._unloadedLiveBuffer && !latest.revoked &&
         !conversation._liveActivity && conversation.preview_authoritative)) return;
-  } else if (existingPreview && (convSeq && latestSeq ? latestSeq < convSeq : latestTs < convTs)) {
+  } else if (!sameSubmission && existingPreview && (convSeq && latestSeq ? latestSeq < convSeq : latestTs < convTs)) {
     return;
   }
+  const delivery = latest.type === "mine" && latest.delivery !== "sent" ? latest.delivery || "" : "";
   const changed = conversation.last_message !== preview || conversation.preview_timestamp !== latestTs ||
     conversation.preview_message_id !== (latest.id || "") || conversation.preview_sequence !== (latest.sequence || "") ||
-    Boolean(conversation.preview_revoked) !== Boolean(latest.revoked);
+    Boolean(conversation.preview_revoked) !== Boolean(latest.revoked) ||
+    (conversation.preview_delivery || "") !== delivery;
   conversation.last_message = preview;
   conversation.content = conversation.last_message;
   conversation.preview_timestamp = latestTs;
   conversation.preview_sequence = latest.sequence || "";
   conversation.preview_provider = latest.provider || "";
   conversation.preview_message_id = latest.id || "";
+  conversation.preview_client_id = delivery ? latest.clientMessageId || "" : "";
+  conversation.preview_delivery = delivery;
   conversation.preview_revoked = latest.revoked === true;
   conversation.preview_source = latest.source || "message";
   conversation.preview_authoritative = true;
@@ -18309,6 +18336,7 @@ function findChatMessageByClientMessageId(clientMessageId, peer = S.activePeer) 
   return (
     S.imMessages.find(
       (entry) =>
+        entry.type === "mine" &&
         String(entry.peer || "") === target &&
         String(entry.clientMessageId || entry.client_message_id || "") === clientID
     ) || null
@@ -18496,7 +18524,11 @@ function schedulePendingMessageReconciliation(peer, messageId) {
     setTimeout(async () => {
       if (generation !== S.sessionGeneration || !S.authenticated) return;
       if (findChatMessage(messageId, peer)?.delivery !== "pending") return;
-      await loadConversationMessages(peer, { force: true, automatic: true }).catch(() => false);
+      // Allow time for the archive queue; don't consider the pre-send
+      // 45-second cache fresh when looking for this specific write.
+      await loadConversationMessages(peer, {
+        force: true, automatic: true, reconcileSend: index === 0 || delay >= 15000,
+      }).catch(() => false);
       if (generation !== S.sessionGeneration || index !== delays.length - 1) return;
       const unresolved = findChatMessage(messageId, peer);
       if (!unresolved || unresolved.delivery !== "pending") return;
@@ -18505,7 +18537,6 @@ function schedulePendingMessageReconciliation(peer, messageId) {
         delivery: "unconfirmed",
         retryError: "发送结果未确认；请先核对对方是否收到，不要直接重发",
       });
-      if (String(S.activePeer || "") === String(peer)) refreshChatLog();
     }, delay);
   });
 }
@@ -18520,12 +18551,13 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
   if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
   const policyGeneration = S.messagePolicyGeneration;
   const previous = retryMessageId ? findChatMessage(retryMessageId, target) : null;
+  if (retryMessageId && !canRetryFailedChatMessage(previous)) return previous;
   const messageQuote = normalizeMessageQuote(quote || previous?.quote);
   const pendingID = previous?.id || localMessageID("text");
   const pending = {
     ...(previous || {}),
     id: pendingID,
-    clientMessageId: pendingID,
+    clientMessageId: previous?.clientMessageId || pendingID,
     localSequenceFloor: previous?.localSequenceFloor || nextLocalPeerSequenceFloor(target),
     msgKey: "",
     text: content,
@@ -18547,9 +18579,10 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
   };
   if (previous) updateLocalMessage(pendingID, pending);
   else appendLocalMessage(pending);
-  updateConversationActivity(target, {
+  if (!previous) updateConversationActivity(target, {
     name: peerName || S.activePeerName || `用户 ${target}`,
     lastMessage: content,
+    optimistic: pending,
   });
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
 
@@ -18613,13 +18646,7 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
     return replacement;
   } catch (error) {
     if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
-    updateLocalMessage(pendingID, {
-      ...pending,
-      delivery: "failed",
-      progress: 0,
-      retryError: String(error?.message || error || "消息发送失败"),
-    });
-    throw error;
+    return handleChatSendFailure(pending, error, "消息发送失败");
   }
 }
 
@@ -18828,13 +18855,7 @@ async function handleChatComposerPaste(event) {
   if (typeof window.confirm === "function" && !window.confirm(promptText)) {
     return true;
   }
-  for (const selected of files) {
-    const file = normalizeChatPickerFile("image", selected);
-    validateChatFile("image", file);
-    const meta = await readImageMetadata(file);
-    if (meta.metadataWarning) toast(meta.metadataWarning, "info", 4200);
-    await sendTimMediaFile("image", file, { ...meta, peer });
-  }
+  await sendChatUploadBatch("image", files, peer, S.sessionGeneration);
   return true;
 }
 
@@ -18860,6 +18881,18 @@ function applyChatSendMedia(entry, pending, response) {
     entry.retryFile = null;
   }
   entry.retryMeta = null;
+}
+
+function handleChatSendFailure(pending, error, fallback) {
+  // Rendering, a secondary archive or a late response must never turn a
+  // confirmed write (or an uncertain one) into an invitation to send twice.
+  const current = findChatMessageByClientMessageId(pending.clientMessageId, pending.peer);
+  if (current?.revoked || ["sent", "pending", "unconfirmed"].includes(current?.delivery)) return current;
+  updateLocalMessage(pending.id, {
+    ...pending, delivery: "failed", progress: 0,
+    retryError: String(error?.message || error || fallback),
+  });
+  throw error;
 }
 
 async function sendRestChatMessage(pending, policyGeneration) {
@@ -18901,32 +18934,40 @@ async function sendRestChatMessage(pending, policyGeneration) {
     rawMessage: null,
     timestamp: timMessageTimestamp({ timestamp: response.timestamp || pending.timestamp }),
   };
-  if (accepted) {
-    if (pending.kind !== "text") applyChatSendMedia(replacement, pending, response);
-    if (wasDisconnected && (pending.kind === "text" || pending.kind === "image")) {
-      S.imConnected = true;
-      S.imMode = "rest";
-      S.imLastError = "";
-      S.messageLastPeerSyncAt = 0;
-      updateImConnectionStatus();
+  if (accepted && pending.kind !== "text") {
+    try {
+      applyChatSendMedia(replacement, pending, response);
+    } catch {
+      // Attachment metadata can be incomplete even after a positive ACK.
+      // Keep the local preview; a later history row can restore its URL.
+      replacement.media = pending.media;
+      replacement.retryFile = null;
+      replacement.retryMeta = null;
     }
-  } else {
-    replacement.retryError = "发送结果待确认，请勿重复发送";
   }
-  updateLocalMessage(pending.id, replacement);
-  if (pending.retryFile && !mediaReferencesUrl(replacement.media, pending.media.url)) {
+  if (!accepted) replacement.retryError = "发送结果待确认，请勿重复发送";
+  const merged = updateLocalMessage(pending.id, replacement) || replacement;
+  if (pending.retryFile && !mediaReferencesUrl(merged.media, pending.media.url)) {
     revokeChatObjectUrl(pending.media.url);
   }
-  if (receipt.delivery === "pending") {
-    schedulePendingMessageReconciliation(pending.peer, replacement.id);
+  if (merged.revoked || (receipt.delivery === "pending" && merged.delivery === "sent")) return merged;
+  if (merged.delivery === "pending") {
+    schedulePendingMessageReconciliation(pending.peer, merged.id);
     if (!accepted) {
       refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
       toast(`${label}发送结果待确认，请勿重复发送`, "info", 4200);
     }
   } else if (!archiveAccepted) {
-    archiveMessageBestEffort(replacement, "outgoing");
+    archiveMessageBestEffort(merged, "outgoing");
   }
-  return replacement;
+  if (accepted && wasDisconnected && (pending.kind === "text" || pending.kind === "image")) {
+    S.imConnected = true;
+    S.imMode = "rest";
+    S.imLastError = "";
+    S.messageLastPeerSyncAt = 0;
+    updateImConnectionStatus();
+  }
+  return merged;
 }
 
 async function sendTimMediaFile(kind, file, meta = {}) {
@@ -18954,6 +18995,7 @@ async function sendTimMediaFile(kind, file, meta = {}) {
   const policyGeneration = S.messagePolicyGeneration;
   const retryMessageID = String(meta.retryMessageId || "");
   const previous = retryMessageID ? findChatMessage(retryMessageID, peer) : null;
+  if (retryMessageID && !canRetryFailedChatMessage(previous)) return previous;
   const pendingID = previous?.id || localMessageID(kind);
   const localMedia = previous?.media || createLocalMedia(file, kind, meta);
   const reusableMeta = {
@@ -18991,9 +19033,10 @@ async function sendTimMediaFile(kind, file, meta = {}) {
   pending.preview = messagePreview(pending);
   if (previous) updateLocalMessage(pendingID, pending);
   else appendLocalMessage(pending);
-  updateConversationActivity(peer, {
+  if (!previous) updateConversationActivity(peer, {
     name: S.activePeer === peer ? S.activePeerName : "",
     lastMessage: pending.preview,
+    optimistic: pending,
   });
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   try {
@@ -19062,13 +19105,7 @@ async function sendTimMediaFile(kind, file, meta = {}) {
     return replacement;
   } catch (error) {
     if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
-    updateLocalMessage(pendingID, {
-      ...pending,
-      delivery: "failed",
-      progress: 0,
-      retryError: String(error?.message || error || "媒体发送失败"),
-    });
-    throw error;
+    return handleChatSendFailure(pending, error, "媒体发送失败");
   }
 }
 
@@ -19343,21 +19380,38 @@ async function handleChatUploadInput(input) {
     await sendFlashPhoto(file, { peer });
     return;
   }
+  await sendChatUploadBatch(kind, files, peer, generation);
+}
+
+async function sendChatUploadBatch(kind, files, peer, generation) {
+  let failed = 0;
+  let reason = "";
   for (const selectedFile of files) {
-    const file = normalizeChatPickerFile(kind, selectedFile);
-    validateChatFile(kind, file);
-    let meta = {};
-    if (kind === "image") {
-      meta = await readImageMetadata(file);
-      if (meta.metadataWarning) toast(meta.metadataWarning, "info", 4200);
-    } else if (kind === "video") {
-      meta = await readVideoMetadata(file);
-      defineFileMetadata(file, "duration", meta.duration);
-      if (meta.metadataWarning) toast(meta.metadataWarning, "info", 4200);
-    }
     if (!isCurrentAuthenticatedSession(generation)) return;
-    await sendTimMediaFile(kind, file, { ...meta, peer });
+    try {
+      const file = normalizeChatPickerFile(kind, selectedFile);
+      validateChatFile(kind, file);
+      let meta = {};
+      if (kind === "image") {
+        meta = await readImageMetadata(file);
+      } else if (kind === "video") {
+        meta = await readVideoMetadata(file);
+        defineFileMetadata(file, "duration", meta.duration);
+      }
+      if (!isCurrentAuthenticatedSession(generation)) {
+        revokeChatObjectUrl(meta.localUrl);
+        return;
+      }
+      if (meta.metadataWarning) toast(meta.metadataWarning, "info", 4200);
+      await sendTimMediaFile(kind, file, { ...meta, peer });
+    } catch (error) {
+      if (!isCurrentAuthenticatedSession(generation) || error?.name === "AbortError") return;
+      if (files.length === 1) throw error;
+      failed += 1;
+      reason ||= String(error?.message || "文件不可用");
+    }
   }
+  if (failed) throw new Error(`${files.length} 个文件中有 ${failed} 个未发送：${reason}`);
 }
 
 async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
@@ -19369,6 +19423,7 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
   if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
   const policyGeneration = S.messagePolicyGeneration;
   const previous = retryMessageId ? findChatMessage(retryMessageId, peer) : null;
+  if (retryMessageId && !canRetryFailedChatMessage(previous)) return previous;
   const pendingID = previous?.id || localMessageID("face");
   const numericIndex = Math.max(0, Math.trunc(Number(index) || 0));
   const pending = {
@@ -19394,7 +19449,9 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
   };
   if (previous) updateLocalMessage(pendingID, pending);
   else appendLocalMessage(pending);
-  updateConversationActivity(peer, { name: S.activePeer === peer ? S.activePeerName : "", lastMessage: pending.preview });
+  if (!previous) updateConversationActivity(peer, {
+    name: S.activePeer === peer ? S.activePeerName : "", lastMessage: pending.preview, optimistic: pending,
+  });
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   try {
     if (
@@ -19404,8 +19461,7 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
       !S.chat ||
       !resolveTimApi()
     ) {
-      await sendRestChatMessage(pending, policyGeneration);
-      return;
+      return await sendRestChatMessage(pending, policyGeneration);
     }
     const { chat, TIM } = await ensureTimMediaReady();
     if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
@@ -19437,14 +19493,10 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
     };
     updateLocalMessage(pendingID, archived);
     archiveMessageBestEffort(archived, "outgoing");
+    return archived;
   } catch (error) {
     if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
-    updateLocalMessage(pendingID, {
-      ...pending,
-      delivery: "failed",
-      retryError: String(error?.message || error || "表情包发送失败"),
-    });
-    throw error;
+    return handleChatSendFailure(pending, error, "表情包发送失败");
   }
 }
 
@@ -20443,6 +20495,15 @@ function handleChatMediaError(image) {
   if (!image?.isConnected || image.dataset.mediaRetryPending === "1") return;
   const source = String(image.dataset.mediaSource || "").trim();
   if (!source) return;
+  // A missing generated thumbnail is not a failed send. Only fall back to
+  // our own, already uploaded original, never a protected incoming attachment.
+  const ownImage = image.closest("#im-log .chat-line.mine .chat-image-button");
+  const original = String(ownImage?.dataset.url || "");
+  if (original && original !== source && /^https:\/\//i.test(original)) {
+    image.dataset.mediaSource = original;
+    image.src = original;
+    return;
+  }
   const retryState = chatMediaRetryState(source);
   const attempt = Math.max(0, Number(retryState.attempt || 0));
   image.hidden = true;
@@ -28234,9 +28295,23 @@ async function handleAction(action, button, activation = null) {
     document.querySelector(".unread-filter")?.focus({ preventScroll: true });
     return;
   }
+  if (action === "check-chat-delivery") {
+    const peer = S.activePeer;
+    const id = button.dataset.messageId;
+    const entry = findChatMessage(id, peer);
+    if (entry?.type !== "mine" || entry.delivery !== "unconfirmed") return;
+    const generation = S.sessionGeneration;
+    await loadConversationMessages(peer, { force: true, reconcileSend: true });
+    await S.imArchiveLoadingPromises.get(peer);
+    if (!isCurrentAuthenticatedSession(generation) || S.activePeer !== peer) return;
+    const current = findChatMessageByClientMessageId(entry.clientMessageId, peer) || findChatMessage(id, peer);
+    if (current?.delivery === "sent") toast("已确认发送");
+    else toast("暂未找到回执，请勿重复发送", "info", 4000);
+    return;
+  }
   if (action === "retry-chat-message") {
-    await retryFailedChatMessage(button.dataset.messageId);
-    toast("已重新发送");
+    const result = await retryFailedChatMessage(button.dataset.messageId);
+    if (result?.delivery === "sent") toast("已重新发送");
     return;
   }
   if (action === "export-chat-record") {

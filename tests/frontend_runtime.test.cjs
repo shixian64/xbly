@@ -25,7 +25,7 @@ function loadChatDelivery(ctx) {
   vm.runInContext(delivery, ctx);
   vm.runInContext([
     'isCurrentAuthenticatedSession', 'findChatMessageByClientMessageId',
-    'applyChatSendMedia', 'sendRestChatMessage',
+    'applyChatSendMedia', 'handleChatSendFailure', 'sendRestChatMessage',
   ].map((name) => fn(app, name)).join('\n'), ctx);
 }
 function deferred() {
@@ -1452,7 +1452,7 @@ test('handleChatComposerPaste sends clipboard screenshot only when plain text is
   const sentFiles = [];
   let prevented = 0;
   const ctx = {
-    S: { activePeer: '5279' },
+    S: { activePeer: '5279', authenticated: true, sessionGeneration: 1 },
     Blob,
     File,
     TIM_IMAGE_FILE_EXTENSION_RE: /\.(?:jpe?g|png|gif|webp|avif)$/i,
@@ -1468,7 +1468,8 @@ test('handleChatComposerPaste sends clipboard screenshot only when plain text is
   };
   vm.createContext(ctx);
   vm.runInContext(
-    ['normalizePastedChatImageFile', 'handleChatComposerPaste'].map((name) => fn(app, name)).join('\n'),
+    ['isCurrentAuthenticatedSession', 'sendChatUploadBatch', 'normalizePastedChatImageFile',
+      'handleChatComposerPaste'].map((name) => fn(app, name)).join('\n'),
     ctx
   );
 

@@ -3,6 +3,7 @@
 Set XBLY_LAYOUT_ENGINE=webkit or chromium to require a given Playwright engine.
 Requests are fulfilled in an isolated context; no login, server, or live data is needed.
 """
+from base64 import b64decode
 from itertools import permutations
 import os
 from pathlib import Path
@@ -12,6 +13,9 @@ from urllib.parse import parse_qs, urlsplit
 
 STATIC = Path(__file__).resolve().parents[1] / "bbw_web" / "static"
 NAME = "海边日落和一只小猫"
+PIXEL_PNG = b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
 
 
 class ClientLayoutTests(unittest.TestCase):
@@ -1685,6 +1689,239 @@ class ClientLayoutTests(unittest.TestCase):
             .map(m => [m.id, m.delivery, m.peerRead])""", client_id)
         self.assertEqual(rows, [["live-101", "sent", True]])
         self.assertEqual(len(sends), 1)
+
+    def test_delivery_identical_rapid_sends_keep_distinct_rows_and_late_first_ack_never_wins(self):
+        sends = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                sends.append(request)
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        p.evaluate("""() => {
+          window.rapid = [sendTextMessage('88002', '收到'), sendTextMessage('88002', '收到')];
+        }""")
+        self.wait_for_held(p, sends, 2)
+        ids = [req.request.post_data_json["client_message_id"] for req in sends]
+        self.assertNotEqual(ids[0], ids[1])
+        timestamp = int(time.time() * 1000)
+        for i in (1, 0):
+            sends[i].fulfill(headers={"X-XBLY-Archive": "accepted"}, json={
+                "ok": True, "provider": "jd-chat", "source": "jd_chat", "client_message_id": ids[i],
+                "sequence": 101 + i, "timestamp": timestamp + i, "message_id": event(101 + i)["id"],
+            })
+            p.evaluate("async i => { await rapid[i]; }", i)
+        self.assertEqual(p.evaluate("""() => peerChatMessageEntries('88002')
+            .filter(m => m.type === 'mine').map(m => [m.clientMessageId, m.sequence, m.delivery])"""),
+                         [[ids[0], "101", "sent"], [ids[1], "102", "sent"]])
+        self.assertEqual(p.locator("#im-log").get_by_text("收到", exact=True).count(), 2)
+        self.assertEqual(p.evaluate("activeConversation().preview_message_id"), event(102)["id"])
+        self.assertEqual(p.evaluate("activeConversation().activity_sequence"), "100")
+
+    def test_delivery_echo_without_client_id_resolves_queued_ack_and_remains_read(self):
+        sends = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                sends.append(request)
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        p.evaluate("""() => {
+          window.reconciles = [];
+          schedulePendingMessageReconciliation = (_, id) => reconciles.push(id);
+          window.sent = sendTextMessage('88002', '先到的回显');
+        }""")
+        self.wait_for_held(p, sends)
+        echo = {**event(101), "from": "88001", "to": "88002", "text": "先到的回显", "status": "READ",
+                "is_peer_read": True, "canonical_message_id": event(101)["id"], "msg_key": event(101)["id"]}
+        p.evaluate("row => applyJdLiveMessages([row])", echo)
+        sends[0].fulfill(status=202, json={
+            "ok": True, "delivery": "pending", "message_id": echo["id"], "provider": "jd-chat",
+        })
+        self.assertEqual(p.evaluate("""async () => {
+            const result = await sent;
+            return [result.delivery, result.peerRead, reconciles.length, S.imMessages.filter(m => m.type==='mine').length];
+        }"""), ["sent", True, 0, 1])
+        self.assertEqual(p.locator("#im-log").get_by_text("先到的回显", exact=True).count(), 1)
+        self.assertEqual(p.locator("#im-log .chat-message-state.is-pending").count(), 0)
+
+    def test_delivery_confirmed_message_survives_local_post_send_failure(self):
+        writes = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                writes.append(request.request.post_data_json)
+                request.fulfill(json={"ok": True, "provider": "jd-chat", "message_id": event(101)["id"]})
+                return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        self.assertEqual(p.evaluate("""async () => {
+          archiveMessageBestEffort = () => { throw new Error('offline cache unavailable'); };
+          const row = await sendTextMessage('88002', '已确认的消息').catch(() => null);
+          return [row?.delivery, S.imMessages.find(m => m.type === 'mine').delivery];
+        }"""), ["sent", "sent"])
+        self.assertEqual(p.locator("#im-log [data-action=retry-chat-message]").count(), 0)
+        self.assertEqual(len(writes), 1)
+
+    def test_delivery_pending_rechecks_a_fresh_archive_when_provider_read_fails_without_resending(self):
+        writes, archives, histories = [], [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                writes.append(request.request.post_data_json)
+                request.fulfill(status=202, json={"ok": True, "provider": "jd-chat", "delivery": "pending",
+                                                "message_id": event(101)["id"]})
+                return True
+            if url.path == "/api/archive/messages":
+                archives.append(url.query)
+                items = [] if not writes else [{**event(101), "from": "88001", "to": "88002",
+                                                "text": "待回执", "canonical_message_id": event(101)["id"]}]
+                request.fulfill(json={"ok": True, "items": items})
+                return True
+            if url.path == "/api/im/messages" and writes:
+                histories.append(url.query)
+                request.fulfill(status=502, json={"ok": False})
+                return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        p.wait_for_function("() => S.imArchiveLoadedPeers.has('88002')")
+        p.evaluate("() => sendTextMessage('88002', '待回执')")
+        self.assertEqual(p.locator("#im-log .chat-message-state.is-pending").count(), 1)
+        self.assertIn("等待确认", p.locator(".conversation-preview").first.text_content())
+        p.wait_for_function("() => S.imMessages.some(m => m.text === '待回执' && m.delivery === 'sent')")
+        self.assertEqual((len(writes), len(archives), len(histories)), (1, 2, 1))
+        self.assertEqual(p.locator(".conversation-preview").first.text_content(), "待回执")
+        self.assertEqual(p.locator("#im-log").get_by_text("待回执", exact=True).count(), 1)
+
+    def test_delivery_failed_send_is_marked_on_card_and_double_retry_only_issues_one_write(self):
+        sends = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                sends.append(request)
+                if len(sends) == 1:
+                    request.fulfill(status=409, json={"ok": False, "delivery_rejected": True, "error": "明确拒绝"})
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        p.evaluate("() => sendTextMessage('88002', '重试一次').catch(() => false)")
+        self.assertIn("发送失败", p.locator(".conversation-preview").first.text_content())
+        client = sends[0].request.post_data_json["client_message_id"]
+        p.evaluate("""id => {
+          window.retries = Promise.allSettled([retryFailedChatMessage(id), retryFailedChatMessage(id)]);
+        }""", client)
+        self.wait_for_held(p, sends, 2)
+        self.assertEqual(sends[1].request.post_data_json["client_message_id"], client)
+        sends[1].fulfill(json={"ok": True, "message_id": event(101)["id"], "provider": "jd-chat", "sequence": 101})
+        p.wait_for_function("() => S.imMessages.some(m => m.text === '重试一次' && m.delivery === 'sent')")
+        self.assertEqual(len(sends), 2)
+        self.assertEqual(p.locator(".conversation-preview").first.text_content(), "重试一次")
+        self.assertEqual(p.locator("#im-log .chat-message-row.mine").count(), 1)
+
+    def test_delivery_unknown_can_only_check_history_and_never_promotes_a_similar_message(self):
+        writes, ready = [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                writes.append(request.request.post_data_json)
+                request.abort("failed")
+                return True
+            if url.path == "/api/im/messages" and writes:
+                echo = {**event(101), "text": "相似的内容", "from": "88001", "to": "88002",
+                        "timestamp": int(time.time() * 1000)}
+                if ready:
+                    echo["client_message_id"] = writes[0]["client_message_id"]
+                request.fulfill(headers={"X-XBLY-Archive": "accepted"}, json={"ok": True, "items": [echo]})
+                return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        p.evaluate("""async () => {
+          const timer = window.setTimeout;
+          let last;
+          window.setTimeout = (callback, delay, ...args) => {
+            if (delay === 45000) { last = callback; return 0; }
+            return timer(callback, delay, ...args);
+          };
+          try { await sendTextMessage('88002', '相似的内容'); } finally { window.setTimeout = timer; }
+          await last();
+        }""")
+        self.assertEqual(p.locator("#im-log [data-action=retry-chat-message]").count(), 0)
+        self.assertIn("未确认", p.locator("#im-log").inner_text())
+        ready.append(True)
+        p.locator("#im-log [data-action=check-chat-delivery]").tap()
+        p.wait_for_function("() => !S.imMessageLoadingPeers.size && !S.imMessages.some(m => m.delivery === 'unconfirmed')")
+        self.assertEqual(p.locator("#im-log").get_by_text("相似的内容", exact=True).count(), 1)
+        self.assertEqual(len(writes), 1)
+
+    def test_delivery_a_failed_earlier_message_keeps_its_retry_without_rolling_back_the_latest_reply(self):
+        writes = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                writes.append(request)
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        p.evaluate("""() => {
+          window.done = Promise.allSettled([sendTextMessage('88002', '第一条'), sendTextMessage('88002', '第二条')]);
+        }""")
+        self.wait_for_held(p, writes, 2)
+        writes[1].fulfill(headers={"X-XBLY-Archive": "accepted"},
+                          json={"ok": True, "message_id": event(102)["id"], "sequence": "102", "provider": "jd-chat"})
+        p.wait_for_function("() => S.imMessages.some(m => m.text === '第二条' && m.delivery === 'sent')")
+        writes[0].fulfill(status=409, json={"ok": False, "delivery_rejected": True})
+        p.evaluate("async () => { await done; }")
+        self.assertEqual(p.locator(".conversation-preview").first.text_content(), "第二条")
+        self.assertEqual(p.locator("#im-log .chat-message-row.mine").count(), 2)
+        self.assertEqual(p.locator("#im-log .chat-message-row.mine").first.locator("[data-action=retry-chat-message]").count(), 1)
+        self.assertEqual(p.evaluate("latestLoadedPeerMessageSequence('88002')"), 102)
+        self.assertEqual(len(writes), 2)
+
+    def test_delivery_image_picker_continues_after_rejection_and_preserves_confirmed_media(self):
+        uploads, images = [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/image/send":
+                uploads.append(request.request.post_data_buffer)
+                if len(uploads) == 1:
+                    request.fulfill(status=413, json={"ok": False, "error": "图片过大"})
+                else:
+                    request.fulfill(headers={"X-XBLY-Archive": "accepted"}, json={
+                        "ok": True, "message_id": event(102)["id"], "provider": "jd-chat", "sequence": 102,
+                        "media": {"url": "https://xbly.test/api/test/image", "thumbnail": "https://xbly.test/api/test/thumb"},
+                    })
+                return True
+            if url.path in ("/api/test/image", "/api/test/thumb"):
+                images.append(url.path)
+                if url.path.endswith("thumb"):
+                    request.fulfill(status=404, body="")
+                else:
+                    request.fulfill(content_type="image/png", body=PIXEL_PNG)
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        p.locator("#im-file-image").set_input_files([
+            {"name": name, "mimeType": "image/png", "buffer": PIXEL_PNG} for name in ("one.png", "two.png")
+        ])
+        p.wait_for_function("() => !document.querySelector('#im-file-image').disabled")
+        self.assertEqual(len(uploads), 2)
+        for body, name in zip(uploads, (b"one.png", b"two.png")):
+            self.assertIn(name, body)
+            self.assertIn(b'client_message_id', body)
+        self.assertEqual(p.locator("#im-log [data-action=retry-chat-message]").count(), 1)
+        ok = p.locator('#im-log .chat-line[data-message-id="' + event(102)["id"] + '"]')
+        p.wait_for_function("""id => document.querySelector('#im-log .chat-line[data-message-id="' + id +
+            '"] img')?.naturalWidth === 1""", arg=event(102)["id"])
+        self.assertIn("/api/test/image", images)
+        p.evaluate("row => applyJdLiveMessages([row])", {
+            **event(102), "from": "88001", "to": "88002", "type": "IMAGE", "kind": "image",
+            "text": "", "canonical_message_id": event(102)["id"], "status": "DELIVERED",
+        })
+        self.assertEqual(ok.locator("img").count(), 1)
+        self.assertEqual(p.locator(".conversation-preview").first.text_content(), "[图片]")
+        self.assertEqual(len(uploads), 2)
 
     def test_revoke_text_survives_refresh_and_a_stale_history_response_without_leaking(self):
         message = {

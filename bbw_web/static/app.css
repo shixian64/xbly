@@ -4025,6 +4025,19 @@ body:not(.visit-hint-seen) .profile-visit-notice:has(+ :is(.moments-tab-panel, .
   color: var(--brand-dark);
 }
 
+.conversation-send-state {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.conversation-send-state.is-failed {
+  color: var(--danger);
+}
+
+.conversation-send-state.is-pending {
+  color: var(--orange);
+}
+
 .conversation-card:has(.unread-badge) time {
   color: var(--primary-fill);
 }
@@ -5228,7 +5241,13 @@ body:not(.visit-hint-seen) .profile-visit-notice:has(+ :is(.moments-tab-panel, .
 }
 
 .chat-message-action.retry {
-  color: var(--brand-dark);
+  min-height: 32px;
+  padding: 0.25rem 0.625rem;
+  border: 1px solid var(--action-border);
+  border-radius: 9px;
+  color: var(--action-ink);
+  background: var(--surface-solid);
+  opacity: 1;
 }
 
 .chat-message-action:enabled:is(:hover, :focus-visible, :active) {

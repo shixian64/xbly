@@ -6582,7 +6582,7 @@ function assert(condition, message) {
             send_text.index("appendLocalMessage(pending)"),
             send_text.index("await sendRestChatMessage(pending, policyGeneration)"),
         )
-        self.assertIn("clientMessageId: pendingID", send_text)
+        self.assertIn("clientMessageId: previous?.clientMessageId || pendingID", send_text)
         self.assertIn("quote: messageQuote", send_text)
         self.assertIn("S.chat.createTextMessage(options)", send_text)
         self.assertIn("S.chat.sendMessage(message)", send_text)
@@ -6591,13 +6591,16 @@ function assert(condition, message) {
         self.assertIn('await api(path, { method: "POST", body, timeout })', rest_send)
         self.assertIn("ChatDelivery.receiptFor(pending, result)", rest_send)
         self.assertIn("error instanceof ApiRequestError", rest_send)
-        self.assertIn("schedulePendingMessageReconciliation(pending.peer, replacement.id)", rest_send)
+        self.assertIn("schedulePendingMessageReconciliation(pending.peer, merged.id)", rest_send)
         for source in (send_text, rest_send, delivery_js):
             self.assertNotIn("canonicalMessageID(response)", source)
             self.assertNotIn("response.compatibility_sync", source)
             self.assertNotIn("response.tim_mirror_status", source)
         self.assertIn("updateLocalMessage(pendingID, replacement)", send_text)
-        self.assertIn('delivery: "failed"', send_text)
+        self.assertIn("handleChatSendFailure(pending, error", send_text)
+        failure = self._app_fragment(app_js, "function handleChatSendFailure(", "async function sendRestChatMessage(")
+        self.assertIn('delivery: "failed"', failure)
+        self.assertIn('["sent", "pending", "unconfirmed"].includes(current?.delivery)', failure)
         self.assertIn("consumeSubmittedChatDraft", send_form)
         own_pending = 'if (form.dataset.form === "im-send" || form.dataset.form === "moment-publish")'
         self.assertIn(own_pending, submit_listener)

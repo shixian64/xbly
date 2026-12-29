@@ -18,13 +18,13 @@ const ChatDelivery = (() => {
     const target = { to: peer, client_message_id: clientId };
     if (kind === "text") {
       return {
-        path: "/api/im/rest/send", label: "消息", timeout: 15000,
+        path: "/api/im/rest/send", label: "消息", timeout: 25000,
         body: JSON.stringify({ ...target, text: pending.text, quote: pending.quote }),
       };
     }
     if (kind === "face") {
       return {
-        path: "/api/im/sticker/send", label: "表情", timeout: 15000,
+        path: "/api/im/sticker/send", label: "表情", timeout: 25000,
         body: JSON.stringify({
           ...target, peer, target_id: peer, data: payload.data,
           url: pending.media.url, index: payload.index,
