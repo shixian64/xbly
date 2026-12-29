@@ -100,9 +100,19 @@ def _participant_classes(payload: Any, account: str, now: datetime) -> tuple[str
             groups.add("native_notice")
             continue
         sender, receiver = jd_messages.participants(row)
-        groups.add(_participant_issue(sender, receiver, account) or (
-            "different_peer" if account in (sender, receiver) else "foreign_pair"
-        ))
+        issue = _participant_issue(sender, receiver, account)
+        if issue:
+            groups.add(issue)
+        elif account not in (sender, receiver):
+            groups.add("foreign_pair")
+        elif sender == receiver:
+            groups.add("self_pair")
+        elif receiver == account and sender == SYSTEM_CUSTOMER_SERVICE_UID:
+            groups.add("service_sender")
+        elif receiver == account and row.get("type") in ("SYSTEM", "OFFENSE_REVIEW"):
+            groups.add("positive_sender_notice")
+        else:
+            groups.add("different_peer")
     return tuple(sorted(groups))
 
 

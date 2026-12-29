@@ -544,6 +544,29 @@ class JdHistorySyncTests(unittest.TestCase):
                 self.assertEqual(result["items"], [])
                 self.assertIs(result.get("history_verified"), False)
 
+    def test_mixed_notice_diagnostics_never_admit_other_positive_senders(self):
+        self.peers("51", "52")
+        for sender, kind, label in (
+            (1, "TEXT", "service_sender"), (42, "TEXT", "self_pair"),
+            (741111, "SYSTEM", "positive_sender_notice"),
+            (741111, "OFFENSE_REVIEW", "positive_sender_notice"),
+            (741111, "TEXT", "different_peer"),
+        ):
+            self.jd.history.reset_mock()
+            with self.subTest(label=label), self.assertLogs("rq.worker", level="WARNING") as logs:
+                result = self.sync_for_data([
+                    self.row(type="SYSTEM", fromUserId=0),
+                    self.row(type=kind, fromUserId=sender, messageId="private-id"),
+                ])
+            event = json.loads(logs.records[-1].getMessage())
+            self.assertCountEqual(event["jd_participant_classes"], ["native_notice", label])
+            self.assertEqual(result["history_reason"], "jd_invalid_response")
+            self.assertEqual(self.requested(), ["51"])
+            self.assertEqual(result["next_peer_offset"], 0)
+            self.assertNotIn("741111", str(logs.output))
+            self.assertNotIn("private-id", str(logs.output))
+        self.ingest.assert_not_called()
+
     def test_invalid_page_stops_then_yields_one_turn_after_the_full_hold(self):
         self.peers("51", "52", "53", "54", "55", "56")
         self.cursor.return_value = SimpleNamespace(
