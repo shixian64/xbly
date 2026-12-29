@@ -83,7 +83,7 @@ class _RequestGateLease:
 
 
 class RequestGate:
-    """Reads and one text sender can overlap; account mutations stay exclusive."""
+    """Reads and one chat sender can overlap; account mutations stay exclusive."""
 
     def __init__(self) -> None:
         self._condition = threading.Condition(threading.Lock())

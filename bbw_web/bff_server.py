@@ -90,6 +90,9 @@ PRESENCE_LOCK_FREE_PATHS = frozenset(
     }
 )
 PEER_SCOPED_MUTATION_PATHS = frozenset({"/api/im/read", "/api/im/conversations/dismiss"})
+CHAT_SEND_PATHS = frozenset({
+    "/api/im/rest/send", "/api/im/image/send", "/api/im/media/send", "/api/im/sticker/send",
+})
 
 
 def _is_tim_rest_suspended() -> bool:
@@ -132,9 +135,10 @@ def _request_lock_mode(method: str, path: str) -> str:
         return "none"
     if normalized_path in PEER_SCOPED_MUTATION_PATHS:
         return "peer"
-    if normalized_method == "POST" and normalized_path == "/api/im/rest/send":
-        # One send socket per account/device, compatible with simultaneous
-        # history/list reads. Account mutations (including blocks) stay exclusive.
+    if normalized_method == "POST" and normalized_path in CHAT_SEND_PATHS:
+        # All ChatSender writes use one FIFO lane. Slow attachment uploads must
+        # not freeze list, history or live reads. Account changes, flash-photo
+        # lifecycle operations and revocations still require an exclusive lease.
         return "send"
     if normalized_method in {"GET", "HEAD"}:
         return "read"
@@ -156,7 +160,7 @@ def _dependency_retryable(result: Any) -> bool:
         if bool(result.get("retryable")):
             return True
         try:
-            mapped_status = int(result.get("status") or 0)
+            mapped_status = int(result.get("status") or result.get("status_code") or 0)
         except (TypeError, ValueError, OverflowError):
             mapped_status = 0
         try:
@@ -5715,7 +5719,7 @@ class Handler(BaseHTTPRequestHandler):
                                 jd_read_one,
                                 peer_id=peer_uid,
                                 provider="jd-chat",
-                                domain="im-read",
+                                domain="im-read-receipt",
                                 breakers=breakers,
                                 timeout=jd_timeout,
                                 request_id=request_id,
@@ -5729,7 +5733,7 @@ class Handler(BaseHTTPRequestHandler):
                             all_result = _jd_dependency_call(
                                 jd_read_all,
                                 provider="jd-chat",
-                                domain="im-read",
+                                domain="im-read-receipt",
                                 breakers=breakers,
                                 timeout=jd_timeout,
                                 request_id=request_id,
@@ -5789,6 +5793,24 @@ class Handler(BaseHTTPRequestHandler):
                                 )
                         except Exception:
                             jd_receipt_peers = []
+
+                # A JD-only read has no TIM message to acknowledge. Replaying a
+                # compatibility write hours later after a TIM suspension could
+                # mark newer, unseen legacy messages as read. The hint alone is
+                # never a receipt: require the authorized JD operation to have
+                # succeeded for every peer and keep explicit TIM receipts.
+                if (
+                    data.get("read_provider") == "jd-chat" and not supplied_receipts
+                    and jd_read_peers and set(jd_read_peers) == set(remote_read_peers)
+                ):
+                    confirmed = list(dict.fromkeys(local_read_peers + jd_read_peers))
+                    return self.ok({
+                        "ok": True, "read": True, "read_peers": confirmed, "count": len(confirmed),
+                        "local_read_peers": local_read_peers, "local_read_counts": local_read_counts,
+                        "jd_read_peers": jd_read_peers, "jd_receipt_peers": jd_receipt_peers,
+                        "compatibility_sync": "not_required",
+                        "compatibility_sync_skipped_peers": confirmed,
+                    })
 
                 read_sync_enqueuer = getattr(
                     self,

@@ -54,13 +54,45 @@ class ExperienceMetricsTests(unittest.TestCase):
                 future.result(timeout=2)
         self.assertEqual(order, list(range(count)))
 
-    def test_text_send_shares_reads_but_serializes_with_sends_and_account_mutations(self):
+    def test_slow_image_request_leaves_history_and_list_readable_without_parallel_senders(self):
+        from bbw_web import bff_server
+        from bbw_web.store import RequestGate
+
+        account = SimpleNamespace(request_gate=RequestGate())
+
+        def acquire(method, path):
+            handler = SimpleNamespace(command=method, path=path, _held_user_lock=None)
+            self.assertIs(bff_server.Handler.user(handler, "offline"), account)
+            self.assertIsNotNone(handler._held_user_lock)
+            return handler._held_user_lock
+
+        def request(method, path, started):
+            started.set()
+            acquire(method, path).release()
+
+        with patch.object(bff_server, "STORE", SimpleNamespace(require=lambda sid: account)), \
+                ThreadPoolExecutor(max_workers=4) as pool:
+            upload = acquire("POST", "/api/im/image/send")
+            try:
+                waiting = Event()
+                text = pool.submit(request, "POST", "/api/im/rest/send", waiting)
+                self.assertTrue(waiting.wait(2))
+                for path in ("/api/im/messages?peer=9", "/api/im/conversations", "/api/im/live"):
+                    pool.submit(request, "GET", path, Event()).result(timeout=2)
+                self.assertFalse(text.done())
+            finally:
+                upload.release()
+            text.result(timeout=2)
+
+    def test_chat_send_shares_reads_but_serializes_with_sends_and_account_mutations(self):
         from bbw_web.bff_server import _request_lock_mode
         from bbw_web.store import RequestGate
 
-        self.assertEqual(_request_lock_mode("POST", "/api/im/rest/send"), "send")
+        for kind in ("rest", "image", "media", "sticker"):
+            self.assertEqual(_request_lock_mode("POST", f"/api/im/{kind}/send"), "send")
         self.assertEqual(_request_lock_mode("POST", "/api/social/blacklist-add"), "write")
-        self.assertEqual(_request_lock_mode("POST", "/api/im/image/send"), "write")
+        self.assertEqual(_request_lock_mode("POST", "/api/im/flash/send"), "write")
+        self.assertEqual(_request_lock_mode("POST", "/api/im/rest/revoke"), "write")
         self.assertEqual(_request_lock_mode("GET", "/api/im/messages"), "read")
         gate = RequestGate()
 

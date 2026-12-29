@@ -3211,6 +3211,8 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
         mark_all=False,
         latest=None,
         seen=None,
+        body_patch=None,
+        breakers=None,
     ):
         conversation_calls = []
         receipt_calls = []
@@ -3260,6 +3262,7 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
             def __init__(self):
                 self.response = None
                 self._request_match_pool_online_list_enabled = False
+                self._request_dependency_breakers = breakers
                 if local_marker is not None:
                     self._request_local_read_marker = local_marker
                 if read_enqueuer is not None:
@@ -3270,7 +3273,7 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
 
             def body(self):
                 return (
-                    {"peers": peers, "all": mark_all, "read_sequences": seen}
+                    {"peers": peers, "all": mark_all, "read_sequences": seen, **(body_patch or {})}
                     if peers is not None
                     else {
                         "peer": "9",
@@ -3284,6 +3287,7 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
                                 "time": 1710000000,
                             }
                         ],
+                        **(body_patch or {}),
                     }
                 )
 
@@ -3547,6 +3551,67 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
         self.assertEqual(receipt_calls, [])
         self.assertEqual(response[0], 202)
         self.assertEqual(response[1]["jd_read_peers"], ["9"])
+
+    def test_confirmed_jd_only_reads_do_not_queue_unrelated_tim_writes(self):
+        for peers in (None, ["9", "10"]):
+            with self.subTest(peers=peers):
+                observed, enqueued = [], []
+                calls, receipts, (status, result) = self._run_mark_read(
+                    jd_read=lambda **kw: observed.append(kw["peer_id"]) or {"ok": True},
+                    jd_read_all=lambda **kw: observed.append("all") or {"ok": True},
+                    peers=peers, mark_all=bool(peers),
+                    body_patch={"read_provider": "jd-chat", "receipt_messages": []},
+                    read_enqueuer=lambda **kw: enqueued.append(kw) or {"durable": True},
+                )
+                self.assertEqual(observed, ["all"] if peers else ["9"])
+                self.assertEqual((calls, receipts, enqueued), ([], [], []))
+                self.assertEqual(status, 200)
+                self.assertEqual(result["read_peers"], peers or ["9"])
+                self.assertEqual(result["jd_read_peers"], peers or ["9"])
+                self.assertEqual(result["compatibility_sync"], "not_required")
+                self.assertNotIn("queued", result)
+
+    def test_read_provider_hint_cannot_override_receipts_authorization_or_a_missing_jd_ack(self):
+        for options, code in (
+            ({"authorized": False}, 403),
+            ({"jd_read": lambda **kw: {"ok": False, "status": 503}}, 502),
+            ({"jd_read": lambda **kw: {"ok": True}, "latest": {"9": 44}, "seen": 43}, 409),
+            ({}, 202),
+            ({"jd_read": lambda **kw: {"ok": True}, "has_tim_receipts": True}, 202),
+        ):
+            with self.subTest(options=options):
+                enqueued = []
+                body_patch = {"read_provider": "jd-chat"}
+                if not options.pop("has_tim_receipts", False):
+                    body_patch["receipt_messages"] = []
+                _, _, (status, _) = self._run_mark_read(
+                    body_patch=body_patch, **options,
+                    read_enqueuer=lambda **kw: enqueued.append(kw) or {"durable": True},
+                )
+                self.assertEqual(status, code)
+                self.assertEqual(len(enqueued), int(code == 202))
+
+    def test_read_receipt_circuit_is_independent_from_list_and_history_failures(self):
+        for peers in (None, ["9", "10"]):
+            with self.subTest(peers=peers):
+                breakers = DependencyCircuitBreakerRegistry(failure_threshold=1)
+                breakers.record_failure("jd-chat", "im-read")
+                _, _, (status, _) = self._run_mark_read(
+                    jd_read=lambda **kw: {"ok": True}, jd_read_all=lambda **kw: {"ok": True},
+                    mark_all=bool(peers), peers=peers, breakers=breakers,
+                    read_enqueuer=lambda **kw: {"durable": True},
+                )
+                self.assertEqual(status, 202)
+                self.assertGreater(breakers.retry_after("jd-chat", "im-read"), 0)
+                breakers.record_success("jd-chat", "im-read")
+                _, _, (status, _) = self._run_mark_read(
+                    jd_read=lambda **kw: {"ok": False, "status_code": 503},
+                    jd_read_all=lambda **kw: {"ok": False, "status_code": 503},
+                    mark_all=bool(peers), peers=peers, breakers=breakers,
+                )
+                self.assertEqual(status, 502)
+                self.assertGreater(breakers.retry_after("jd-chat", "im-read-receipt"), 0)
+                self.assertEqual(breakers.retry_after("jd-chat", "im-read"), 0)
 
     def test_stale_read_does_not_clear_a_newer_jd_sequence(self) -> None:
         for peers, seen in [(None, 7), (["9", "10"], {"9": 7, "10": 14})]:
@@ -6389,7 +6454,8 @@ if (merged.profile_resolved !== false) throw new Error("partial merged profile m
         self.assertIn("function scheduleConversationReadReport(peer", app_js)
         self.assertIn("function reportSdkMessageReadReceipts(peer)", app_js)
         self.assertIn("function sdkMessageReadReceiptReport(entry)", app_js)
-        self.assertIn("receipt_messages: conversationReadReceiptReports(target)", app_js)
+        self.assertIn("const receipts = conversationReadReceiptReports(target);", app_js)
+        self.assertIn("receipt_messages: receipts,", app_js)
         self.assertIn("chat.sendMessageReadReceipt(entries.map((entry) => entry.rawMessage))", app_js)
         self.assertIn("scheduleSdkMessageReadReceipts(target);", app_js)
         self.assertIn("width: fit-content", app_css)

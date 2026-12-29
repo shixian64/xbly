@@ -567,7 +567,7 @@ function summaryHarness(storage = new Map()) {
     app.slice(app.indexOf('function isC2CConversation('), app.indexOf('function applyCachedConversationProfile(')),
     app.slice(app.indexOf('function readConversationStorageKey('), app.indexOf('const INCOMING_NOTIFIED_PEER_LIMIT')),
     app.slice(app.indexOf('const JD_UUID_MESSAGE_KEY_RE'), app.indexOf('function effectiveJdMessageSequence(')),
-    fn(app, 'conversationReadSnapshot'), fn(app, 'updateConversationPreviewFromMessages'),
+    fn(app, 'isJdOnlyRead'), fn(app, 'conversationReadSnapshot'), fn(app, 'updateConversationPreviewFromMessages'),
     fn(app, 'applyJdLiveControls'),
   ].join('\n'), context);
   context.syncReadConversationAccount();

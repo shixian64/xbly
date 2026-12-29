@@ -17693,6 +17693,26 @@ function scheduleSdkMessageReadReceipts(peer, delay = 80) {
   S.sdkMessageReadReceiptTimers.set(target, timer);
 }
 
+function isJdOnlyRead(peers) {
+  if (S.conversationAuthorityProvider !== "jd-chat" || !peers.length) return false;
+  const targets = new Set(peers);
+  const known = new Set();
+  for (const item of S.conversations) {
+    const peer = conversationPeer(item);
+    if (!targets.has(peer)) continue;
+    if (!isJdConversationAuthority(item)) return false;
+    known.add(peer);
+  }
+  if (known.size !== targets.size) return false;
+  // Preserve legacy per-message receipts in mixed or uncertain histories.
+  return !S.imMessages.some(entry => targets.has(entry.peer) &&
+    entry.type !== "mine" && entry.type !== "system" && (
+      ["tim", "tim_rest", "tim-rest"].includes(entry.source) ||
+      ["tim", "tim_rest", "tim-rest"].includes(entry.provider) ||
+      !isJdSequenceAuthoritativeMessage(entry)
+    ));
+}
+
 function conversationReadSnapshot(peer) {
   const target = String(peer || "").trim();
   const current = S.conversations.find((item) => conversationPeer(item) === target);
@@ -17701,10 +17721,12 @@ function conversationReadSnapshot(peer) {
     conversationReceiptSequence(current),
     typeof latestLoadedPeerMessageSequence === "function" ? latestLoadedPeerMessageSequence(target) : 0
   );
+  const receipts = conversationReadReceiptReports(target);
   return {
     peer: target,
     ...(readSequence > 0 ? { read_sequence: readSequence } : {}),
-    receipt_messages: conversationReadReceiptReports(target),
+    ...(!receipts.length && isJdOnlyRead([target]) ? { read_provider: "jd-chat" } : {}),
+    receipt_messages: receipts,
   };
 }
 
@@ -17756,6 +17778,7 @@ async function reportConversationsRead(peers) {
           body: JSON.stringify({
             peers: batch,
             all: true,
+            ...(isJdOnlyRead(batch) ? { read_provider: "jd-chat" } : {}),
             ...(Object.keys(batchSeqs).length ? { read_sequences: batchSeqs } : {}),
           }),
           timeout: 7000,

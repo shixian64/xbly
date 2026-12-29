@@ -1564,6 +1564,30 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.locator("#moment-feed [data-post-card]").count(), 1)
         self.assertNotIn("search", requests[-1])
 
+    def test_jd_read_scope_is_explicit_only_for_known_unmixed_conversations(self):
+        reports = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/read":
+                reports.append(request.request.post_data_json)
+                request.fulfill(json={"ok": True, "read": True})
+                return True
+
+        page, _, _ = self.open_sync_fixture(handle)
+        page.evaluate("""async () => {
+          const peer = '88002';
+          await reportConversationRead(conversationReadSnapshot(peer));
+          await reportConversationsRead([peer]);
+          S.imMessages.push({type:'other', peer, source:'tim_rest', provider:'tim-rest', id:'old-tim'});
+          await reportConversationRead(conversationReadSnapshot(peer));
+          await reportConversationsRead([peer]);
+          S.imMessages.pop();
+          await reportConversationsRead([peer, '88099']);
+          S.conversationAuthorityProvider = 'tim-rest';
+          await reportConversationRead(conversationReadSnapshot(peer));
+        }""")
+        self.assertEqual([row.get("read_provider") for row in reports], ["jd-chat", "jd-chat", None, None, None, None])
+
     def test_read_all_does_not_consume_a_new_conversation_during_receipt(self):
         held = []
 
