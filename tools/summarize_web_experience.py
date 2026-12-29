@@ -14,6 +14,7 @@ from bbw_web.experience_metrics import BOUNDS_MS, EXPERIENCE_ROUTES
 
 
 _COUNTERS = ("count", "4xx", "5xx", "429", "499", "total_ms", "gate_wait_ms", "upstream_ms", "upstream_calls")
+_STATUS_CODES = frozenset(str(code) for code in range(100, 600)) | {"other"}
 
 
 def _bucket(hist: list[int], percentile: int) -> str:
@@ -35,6 +36,13 @@ def _valid(row: Any) -> bool:
         return False
     if not all(type(n) is int and 0 <= n < 2**63 for n in hist + [row.get(k) for k in _COUNTERS]):
         return False
+    if "statuses" in row:
+        codes = row["statuses"]
+        if not isinstance(codes, dict) or not all(
+            code in _STATUS_CODES and type(n) is int and 0 < n <= row["count"]
+            for code, n in codes.items()
+        ) or sum(codes.values()) != row["count"]:
+            return False
     return (
         sum(hist) == row["count"] > 0
         and row["4xx"] + row["5xx"] <= row["count"]
@@ -44,6 +52,7 @@ def _valid(row: Any) -> bool:
 
 def summarize(lines: Iterable[str]) -> dict[str, Any]:
     totals: dict[str, Counter[str]] = {}
+    statuses: dict[str, Counter[str]] = {}
     histograms: dict[str, list[int]] = {}
     windows = rejected = 0
     for line in lines:
@@ -68,6 +77,9 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
                 continue
             total = totals.setdefault(route, Counter())
             total.update({key: row[key] for key in _COUNTERS})
+            # Older windows only counted broad error classes, not individual
+            # status codes. Never infer a confirmed 200 from their remainder.
+            statuses.setdefault(route, Counter()).update(row.get("statuses", {"untracked": row["count"]}))
             hist = histograms.setdefault(route, [0] * (len(BOUNDS_MS) + 1))
             for index, count in enumerate(row["hist"]):
                 hist[index] += count
@@ -79,6 +91,7 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
         slow = sum(hist[BOUNDS_MS.index(1000) + 1:])
         report[route] = {
             **{key: total[key] for key in ("count", "4xx", "5xx", "429", "499")},
+            "statuses": dict(sorted(statuses[route].items())),
             "slow_ge_1s": slow, "slow_pct": round(slow * 100 / count, 2),
             "p50_ms": _bucket(hist, 50), "p95_ms": _bucket(hist, 95),
             **{f"mean_{key}": round(total[key] / count, 2) for key in _COUNTERS[5:]},

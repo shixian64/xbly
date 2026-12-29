@@ -194,7 +194,28 @@ class ExperienceMetricsTests(unittest.TestCase):
         self.assertEqual(row["p50_ms"], "[0,50)")
         self.assertEqual(row["p95_ms"], "[1000,1500)")
         self.assertEqual(row["mean_upstream_calls"], 2)
+        self.assertEqual(row["statuses"], {"200": 19, "502": 1})
         self.assertEqual(summarize([])["routes"], {})
+
+    def test_send_report_separates_pending_and_legacy_windows_and_rejects_untrusted_codes(self):
+        now = 0
+        metrics = ExperienceWindow(lambda: now)
+        route = "POST /api/im/rest/send"
+        for status in (200, 202, 200, 409):
+            metrics.observe("POST", "/api/im/rest/send", status, 123, {})
+        now = 301
+        data = metrics.observe("GET", "/readyz", 200, 1, {})
+        lines = [json.dumps(data)]
+        row = data["routes"][route]
+        del row["statuses"]
+        lines.append(json.dumps(data))
+        for statuses in ({"private": 4}, {"202": 3}, {"200": True, "202": 3}, ["private"]):
+            row["statuses"] = statuses
+            lines.append(json.dumps(data))
+        result = summarize(lines)
+        self.assertEqual(result["routes"][route]["statuses"], {"200": 2, "202": 1, "409": 1, "untracked": 4})
+        self.assertEqual(result["rejected_windows_or_rows"], 4)
+        self.assertNotIn("private", json.dumps(result))
 
     def test_entry_comparison_uses_a_fresh_connection_then_keepalive_without_credentials(self):
         home, live = Mock(status=200), Mock(status=200)
