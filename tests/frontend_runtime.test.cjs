@@ -144,7 +144,7 @@ function listContext() {
   vm.createContext(context);
   const helpers = [
     'beginAdminListRequest', 'isCurrentAdminListRequest', 'firstValue', 'paginationMeta',
-    'readAdminListPage', 'userPermissionCell', 'userMediaCell',
+    'readAdminListPage', 'userIdentityCell', 'userPermissionCell', 'userMediaCell',
   ];
   const code = helpers.filter((name) => admin.includes(`function ${name}(`)).map((name) => fn(admin, name));
   vm.runInContext([...code, ...['queryString', 'loadUsers', 'loadInvites', 'loadAudits'].map((name) => fn(admin, name))].join('\n'), context);
@@ -3125,13 +3125,14 @@ test("admin invite policy switch renders state and defers checkbox toggle until 
       return nodes.get(id);
     },
     element: (tag, cls, text = "") => makeNode(tag, cls, text),
-    dataMetric: (label, value) => makeNode("div", "metric", `${label}:${value}`),
     formatDate: (v) => String(v),
     clearInputValues: () => {},
   };
   vm.createContext(context);
   vm.runInContext(
     [
+      fn(admin, "confirmationSwitch"),
+      fn(admin, "featurePanel"),
       fn(admin, "renderInvitePolicyControl"),
       fn(admin, "syncInvitePolicyFromListResponse"),
       fn(admin, "openInvitePolicyDialog"),
@@ -3169,6 +3170,10 @@ test("admin invite policy switch renders state and defers checkbox toggle until 
   assert.match(collectText(controlNode), /免邀请码直接登录/);
   switchInput = findSwitchInput(controlNode);
   assert.equal(switchInput.checked, false);
+
+  context.syncInvitePolicyFromListResponse({ items: [] });
+  assert.match(collectText(controlNode), /未获取到首次登录限制状态/);
+  assert.ok(!findSwitchInput(controlNode));
 });
 
 test("discovery nearby UI: human-first tag hierarchy, semantic meta kinds, and cross-tab friend-apply persistence", () => {

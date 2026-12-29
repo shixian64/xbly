@@ -3937,7 +3937,11 @@ def list_user_conversations(
                 db.scalars(
                     select(Conversation)
                     .where(Conversation.owner_user_id == user_id)
-                    .order_by(Conversation.last_message_at.desc().nullslast(), Conversation.created_at.desc())
+                    .order_by(
+                        Conversation.last_message_at.desc().nullslast(),
+                        Conversation.created_at.desc(),
+                        Conversation.id.desc(),
+                    )
                     .offset(_offset(page, limit))
                     .limit(limit)
                 )

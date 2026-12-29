@@ -159,7 +159,6 @@ const ADMIN_STATE = {
   selectedUserTab: "profile",
   userDetailGeneration: 0,
   selectedConversation: null,
-  conversationListPage: 1,
   userListReturnFocus: null,
   detailPage: 1,
   detailFilters: defaultDetailFilters(),
@@ -320,6 +319,17 @@ function element(tagName, className = "", text = "") {
   return result;
 }
 
+function adminIcon(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "admin-icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", "#icon-" + name);
+  svg.appendChild(use);
+  return svg;
+}
+
 function isCompactNavigation() {
   return ADMIN_COMPACT_NAV_QUERY.matches;
 }
@@ -339,15 +349,41 @@ function setViewHash(view, { replace = false } = {}) {
   else window.history.pushState(null, "", url);
 }
 
+function timestamp(value) {
+  const date = parseAdminDate(value);
+  if (!date) return null;
+  const time = document.createElement("time");
+  time.dateTime = date.toISOString();
+  time.title = adminDateFormat.format(date);
+  time.textContent = date.toDateString() === new Date().toDateString() ? adminTimeFormat.format(date) : time.title;
+  return time;
+}
+
 function markPageUpdated(value = Date.now()) {
   const target = $("admin-page-updated");
   if (!target) return;
-  target.textContent = `最近更新 ${formatDate(value)}`;
+  const time = timestamp(value);
+  if (time) target.replaceChildren("更新于 ", time);
+  else target.textContent = "更新时间未提供";
 }
 
 function updateViewContext(view) {
   const meta = ADMIN_VIEW_META[view] || ADMIN_VIEW_META.overview;
   document.title = `${meta.title} - XBLY 管理工作台`;
+  // Keep a single live region, beside the heading of the visible page.
+  const heading = view === "users" && ADMIN_STATE.selectedUserId
+    ? document.querySelector(".admin-detail-header")
+    : $("admin-view-" + view).querySelector(".admin-section-header > div");
+  const updated = $("admin-page-updated");
+  if (updated.parentElement !== heading) heading.appendChild(updated);
+}
+
+function setCompactSearch(open) {
+  const toggle = $("admin-search-toggle");
+  toggle.setAttribute("aria-expanded", String(open));
+  const label = open ? "收起用户搜索" : "搜索用户";
+  toggle.title = label;
+  toggle.setAttribute("aria-label", label);
 }
 
 function applyNavigationState() {
@@ -371,18 +407,19 @@ function applyNavigationState() {
   if (compact) {
     shell.dataset.sidebarOpen = ADMIN_STATE.sidebarOpen ? "true" : "false";
     delete shell.dataset.sidebarCollapsed;
-    toggle.textContent = ADMIN_STATE.sidebarOpen ? "关闭导航" : "打开导航";
+    toggle.title = ADMIN_STATE.sidebarOpen ? "关闭导航" : "打开导航";
     toggle.setAttribute("aria-expanded", ADMIN_STATE.sidebarOpen ? "true" : "false");
     backdrop.hidden = !ADMIN_STATE.sidebarOpen;
     document.body.classList.toggle("admin-navigation-open", ADMIN_STATE.sidebarOpen);
   } else {
     shell.dataset.sidebarCollapsed = ADMIN_STATE.sidebarCollapsed ? "true" : "false";
     delete shell.dataset.sidebarOpen;
-    toggle.textContent = ADMIN_STATE.sidebarCollapsed ? "展开导航" : "收起导航";
+    toggle.title = ADMIN_STATE.sidebarCollapsed ? "展开导航" : "收起导航";
     toggle.setAttribute("aria-expanded", ADMIN_STATE.sidebarCollapsed ? "false" : "true");
     backdrop.hidden = true;
     document.body.classList.remove("admin-navigation-open");
   }
+  toggle.setAttribute("aria-label", toggle.title);
 }
 
 function toggleNavigation() {
@@ -485,10 +522,13 @@ const adminDateFormat = new Intl.DateTimeFormat("zh-CN", {
   year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
 });
+const adminTimeFormat = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+});
 const adminNumberFormat = new Intl.NumberFormat("zh-CN");
 
-function formatDate(value) {
-  if (value === null || value === undefined || value === "") return "未提供";
+function parseAdminDate(value) {
+  if (value == null || value === "") return null;
   let date;
   if (typeof value === "number" || /^\d{10,13}$/.test(String(value))) {
     const numeric = Number(value);
@@ -496,8 +536,12 @@ function formatDate(value) {
   } else {
     date = new Date(String(value));
   }
-  if (Number.isNaN(date.getTime())) return String(value);
-  return adminDateFormat.format(date);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function formatDate(value) {
+  const date = parseAdminDate(value);
+  return date ? adminDateFormat.format(date) : textOrDash(value);
 }
 
 function formatNumber(value) {
@@ -518,7 +562,7 @@ function formatBytes(value) {
     index += 1;
   }
   const digits = index === 0 ? 0 : current >= 100 ? 0 : current >= 10 ? 1 : 2;
-  return `${current.toFixed(digits)} ${units[index]}`;
+  return `${Number(current.toFixed(digits))} ${units[index]}`;
 }
 
 function formatStatus(value) {
@@ -555,8 +599,8 @@ function formatRelationshipKind(value) {
 function statusTone(value) {
   const raw = String(value || "").toLowerCase();
   if (["active", "enabled", "available", "completed", "succeeded", "success", "archived"].includes(raw)) return "success";
-  if (["pending", "used", "exhausted", "expired"].includes(raw)) return "warning";
-  if (["disabled", "failed", "error", "deleted", "revoked"].includes(raw)) return "danger";
+  if (["pending", "used", "exhausted", "expired", "degraded"].includes(raw)) return "warning";
+  if (["disabled", "failed", "error", "deleted", "revoked", "unavailable"].includes(raw)) return "danger";
   return "neutral";
 }
 
@@ -1146,12 +1190,12 @@ function clearDataViewDom() {
   ADMIN_STATE.selectedUserId = "";
   ADMIN_STATE.selectedUser = null;
   ADMIN_STATE.selectedConversation = null;
-  ADMIN_STATE.conversationListPage = 1;
   ADMIN_STATE.userListReturnFocus = null;
   ADMIN_STATE.rawDetailVisible = false;
   clearFieldValues("admin-global-search");
+  setCompactSearch(false);
   for (const id of ["admin-user-summary", "admin-invite-summary", "admin-audit-summary",
-    "admin-user-detail-title", "admin-user-detail-subtitle"]) $(id).textContent = "";
+    "admin-user-detail-title", "admin-user-detail-status", "admin-user-detail-subtitle"]) $(id).textContent = "";
   ADMIN_STATE.selectedUserTab = "profile";
   $("admin-user-tabs").querySelectorAll(".admin-tab-count").forEach((count) => count.remove());
   $("admin-user-detail").hidden = true;
@@ -1184,6 +1228,7 @@ function clearSensitiveDom({ clearData = true } = {}) {
   clearInputValues($("admin-totp-start-form"));
   if (clearData) {
     $("admin-invite-create-form")?.reset();
+    setInviteComposer(false);
     ADMIN_STATE.appliedFilters = {};
     LIST_FILTERS.forEach((scope) => {
       $(`admin-${scope}-filter-form`).reset();
@@ -1213,7 +1258,6 @@ function resetAdminState() {
   ADMIN_STATE.needsRefresh = false;
   $("admin-identity").textContent = "管理员";
   $("admin-session-status").textContent = "会话未验证";
-  $("admin-totp-indicator").textContent = "身份验证器状态待确认";
   applyNavigationState();
 }
 
@@ -1280,9 +1324,6 @@ function applyAdminMe(data) {
     : idle
       ? `空闲会话于 ${formatDate(idle)} 失效`
       : "会话已验证";
-  $("admin-totp-indicator").textContent = admin.totp_enabled
-    ? "身份验证器已启用"
-    : "身份验证器未启用";
   const unlockedUntil = firstValue(admin, ["sensitive_unlocked_until", "credentials_unlocked_until"], firstValue(data, ["unlocked_until"], ""));
   if (unlockedUntil && new Date(unlockedUntil).getTime() > Date.now()) {
     setUnlockUntil(unlockedUntil, ADMIN_STATE.unlockReason);
@@ -1507,32 +1548,150 @@ function renderDefinitionList(container, values, preferredKeys = []) {
   container.appendChild(list);
 }
 
-function metricCard(label, value, note = "") {
+function metricCard(icon, label, value, note = "") {
   const card = element("article", "admin-metric");
-  card.append(element("span", "", label), element("strong", "", value));
+  const title = element("span");
+  title.append(adminIcon(icon), label);
+  card.append(title, element("strong", "", value));
   if (note) card.appendChild(element("small", "", note));
   return card;
 }
 
-function healthCard(title, description, state, tone = "neutral") {
-  const card = element("article", "admin-health-card");
-  card.dataset.tone = tone;
-  const copy = element("div");
-  copy.append(element("strong", "", title), element("span", "", description));
-  card.append(copy, element("span", "admin-health-state", state));
-  return card;
+function overviewNotice(message, tone, action, onClick) {
+  const notice = element("div", "admin-overview-notice");
+  notice.dataset.tone = tone;
+  const button = element("button", "admin-button admin-button-small", action);
+  button.type = "button";
+  button.addEventListener("click", onClick);
+  notice.append(adminIcon("notice"), element("span", "", message), button);
+  $("admin-overview-alerts").appendChild(notice);
 }
 
-function dataMetric(label, value) {
-  const card = element("article", "admin-data-metric");
+function focusOverviewPanel(content) {
+  const panel = content.closest(".admin-panel");
+  panel.focus({ preventScroll: true });
+  panel.scrollIntoView({ block: "start" });
+}
+
+function renderOverviewStorage(container, storage) {
+  const used = knownMetric(storage, ["used_bytes", "media_used_bytes"]);
+  const quota = knownMetric(storage, ["quota_bytes", "media_quota_bytes"]);
+  const ratio = quota > 0 && used != null ? used / quota : null;
+  const remaining = ratio == null ? null : quota - used;
+  const tone = ratio == null ? "neutral" : ratio < 0.8 ? "normal" : ratio < 0.95 ? "warning" : "danger";
+  container.replaceChildren();
+  container.dataset.tone = tone;
+  if (ratio != null) {
+    // The ring saturates at 100%, but the number and overage remain exact.
+    const ring = element("div", "admin-storage-ring");
+    const percent = ratio * 100;
+    const label = percent > 0 && percent < 0.1 ? "<0.1%"
+      : percent < 100 && percent > 99.9 ? ">99.9%"
+        : percent > 100 && percent < 100.1 ? ">100%"
+          : formatNumber(Number(percent.toFixed(1))) + "%";
+    ring.style.setProperty("--used", Math.min(100, percent) + "%");
+    ring.append(element("strong", "", label), element("span", "", "已使用"));
+    container.appendChild(ring);
+    if (ratio >= 0.8) {
+      const note = remaining < 0 ? "媒体存储已超出额度 " + formatBytes(-remaining)
+        : remaining === 0 ? "媒体存储额度已用尽" : "媒体存储仅剩 " + formatBytes(remaining);
+      overviewNotice(note, tone, "查看存储", () => focusOverviewPanel(container));
+    }
+  }
+  const list = element("dl", "admin-storage-values");
+  const add = (name, value) => list.append(element("dt", "", name), element("dd", "", formatBytes(value)));
+  add("已使用", used);
+  add("总额度", quota);
+  if (remaining != null) add(remaining < 0 ? "超出额度" : "剩余可用", Math.abs(remaining));
+  container.appendChild(list);
+  if (ratio == null) {
+    container.appendChild(element("p", "admin-field-note", quota === 0
+      ? "总额度为零，无法计算使用比例。" : "存储数据不完整，暂时无法计算剩余额度。"));
+  }
+}
+
+const DEPENDENCY_ISSUES = new Map([
+  ["timeout", "请求超时"], ["connection", "连接失败"], ["rate_limited", "请求受限"],
+  ["authentication", "认证失败"], ["authorization", "授权失败"], ["configuration", "配置异常"],
+  ["contract", "接口格式变化"], ["upstream", "上游异常"], ["unknown", "原因未知"],
+]);
+
+function renderOverviewDependencies(container, dependencies) {
+  container.replaceChildren();
+  if (!Array.isArray(dependencies) || !dependencies.length) {
+    container.appendChild(element("p", "admin-field-note", "尚无依赖采样，暂时无法判断服务状态。"));
+    return;
+  }
+  // Group in severity order; only healthy rows may be collapsed.
+  const labels = { unavailable: "不可用", degraded: "降级", unknown: "未知", available: "可用" };
+  const groups = new Map(Object.keys(labels).map((key) => [key, []]));
+  for (const item of dependencies) {
+    const group = groups.get(item?.status) || groups.get("unknown");
+    group.push(item);
+  }
+  const alerts = [];
+  const list = element("ul", "admin-dependencies");
+  list.setAttribute("aria-label", "外部依赖");
+  const extra = [];
+  for (const [status, entries] of groups) {
+    if (entries.length && (status === "unavailable" || status === "degraded")) {
+      alerts.push(formatNumber(entries.length) + " 项" + labels[status]);
+    }
+    for (const entry of entries) {
+      const item = element("li");
+      const name = element("span", "", `${entry?.provider || "外部服务"} / ${entry?.domain || "能力"}`);
+      if (status !== "available") {
+        // Only show the public category, never a provider's raw error message.
+        const issue = DEPENDENCY_ISSUES.get(entry?.error?.kind);
+        const checked = timestamp(entry?.checked_at);
+        if (issue || checked) {
+          const hint = element("small", "", issue || "");
+          if (checked) hint.append(issue ? " · 检查于 " : "检查于 ", checked);
+          name.appendChild(hint);
+        }
+      }
+      const badge = element("span", "admin-status", labels[status]);
+      badge.dataset.tone = statusTone(status);
+      item.append(name, badge);
+      if (status === "available" && list.childElementCount >= 4) {
+        item.hidden = true;
+        extra.push(item);
+      }
+      list.appendChild(item);
+    }
+  }
+  if (alerts.length) {
+    const tone = groups.get("unavailable").length ? "danger" : "warning";
+    overviewNotice("外部依赖：" + alerts.join("、"), tone, "查看依赖", () => focusOverviewPanel(container));
+  }
+  container.appendChild(list);
+  if (extra.length) {
+    const toggle = element("button", "admin-button admin-button-quiet admin-button-small");
+    const more = "展开其余 " + formatNumber(extra.length) + " 项可用依赖";
+    toggle.type = "button";
+    toggle.textContent = more;
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.addEventListener("click", () => {
+      const expand = toggle.getAttribute("aria-expanded") === "false";
+      extra.forEach((item) => { item.hidden = !expand; });
+      toggle.setAttribute("aria-expanded", String(expand));
+      toggle.textContent = expand ? "收起其余依赖" : more;
+    });
+    container.appendChild(toggle);
+  }
+}
+
+function dataMetric(label, value, className = "admin-data-metric") {
+  const card = element("article", className);
   card.append(element("span", "", label), element("strong", "", value));
   return card;
 }
 
 function knownMetric(source, keys) {
   const value = firstValue(source, keys, null);
+  if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return null;
   const number = Number(value);
-  return value != null && Number.isFinite(number) && number >= 0 ? number : null;
+  return Number.isFinite(number) && number >= 0 ? number : null;
 }
 
 async function loadOverview() {
@@ -1562,125 +1721,31 @@ async function loadOverview() {
     const totalInvites = knownMetric(invites, ["total"]);
     const inviteSummary = totalInvites == null ? "总数未提供" : `共 ${formatNumber(totalInvites)} 个`;
     const messageCount = knownMetric(archivedData, ["messages"]);
-    const storageData = overview.storage || {};
-    const dependencies = Array.isArray(overview.dependencies) ? overview.dependencies : [];
-    const unavailableDependencies = dependencies.filter((item) => item?.status === "unavailable");
-    const degradedDependencies = dependencies.filter((item) => item?.status === "degraded");
-    const verifiedDependencies = dependencies.length && dependencies.every((item) => item?.status === "available");
-    const dependencyTone = unavailableDependencies.length
-      ? "danger"
-      : degradedDependencies.length
-        ? "warning"
-        : verifiedDependencies
-          ? "success"
-          : "neutral";
-    const dependencySummary = unavailableDependencies.length
-      ? `${formatNumber(unavailableDependencies.length)} 项不可用`
-      : degradedDependencies.length
-        ? `${formatNumber(degradedDependencies.length)} 项降级`
-        : verifiedDependencies
-          ? "已观测依赖均可用"
-          : "依赖状态不完整";
-    const used = knownMetric(storageData, ["used_bytes", "media_used_bytes"]);
-    const quota = knownMetric(storageData, ["quota_bytes", "media_quota_bytes"]);
-    const storagePercent = quota > 0 && used != null ? (used / quota) * 100 : null;
-    const storageTone = storagePercent == null ? "neutral" : storagePercent < 80 ? "success" : storagePercent < 95 ? "warning" : "danger";
-    const storageLabel = storagePercent == null ? (quota === 0 ? "待配置" : "未提供") :
-      `${storagePercent.toFixed(storagePercent >= 10 ? 0 : 1)}%`;
-    alerts.replaceChildren(
-      healthCard(
-        "用户状态",
-        `正常 ${formatNumber(activeUsers)} · 停用 ${formatNumber(disabledUsers)}`,
-        totalUsers && activeUsers != null ? `${Math.round((activeUsers / totalUsers) * 100)}% 正常` : "暂无",
-        disabledUsers == null ? "neutral" : disabledUsers > 0 ? "warning" : "success"
-      ),
-      healthCard(
-        "存储水位",
-        storagePercent == null ? "暂时无法计算剩余额度" : `剩余 ${formatBytes(Math.max(0, quota - used))}`,
-        storageLabel,
-        storageTone
-      ),
-      healthCard(
-        "敏感保护",
-        ADMIN_STATE.me?.totp_enabled ? "TOTP 验证器已绑定" : "未绑定 TOTP 验证器",
-        ADMIN_STATE.me?.totp_enabled ? "已保护" : "待配置",
-        ADMIN_STATE.me?.totp_enabled ? "success" : "warning"
-      ),
-      healthCard(
-        "外部依赖",
-        dependencySummary,
-        dependencies.length ? `${formatNumber(dependencies.length)} 项` : "待采样",
-        dependencyTone
-      )
-    );
+    alerts.replaceChildren();
     replaceLoaded(metrics,
-      metricCard("用户总数", formatNumber(totalUsers), `正常 ${formatNumber(activeUsers)} · 停用 ${formatNumber(disabledUsers)}`),
-      metricCard("活跃会话", formatNumber(knownMetric(sessions, ["web_active"])), `管理会话 ${formatNumber(knownMetric(sessions, ["admin_active"]))}`),
-      metricCard("归档会话", formatNumber(knownMetric(archivedData, ["conversations"])), messageCount == null ? "消息数未提供" : `消息 ${formatNumber(messageCount)} 条`),
+      metricCard("users", "用户总数", formatNumber(totalUsers), "正常 " + formatNumber(activeUsers) + " · 停用 " + formatNumber(disabledUsers)),
+      metricCard("sessions", "有效用户会话", formatNumber(knownMetric(sessions, ["web_active"])), "管理端 " + formatNumber(knownMetric(sessions, ["admin_active"]))),
+      metricCard("chat", "归档会话", formatNumber(knownMetric(archivedData, ["conversations"])), messageCount == null ? "消息数未提供" : "消息 " + formatNumber(messageCount) + " 条"),
       metricCard(
-        "可用邀请码",
-        formatNumber(activeInvites),
+        "ticket", "可用邀请码", formatNumber(activeInvites),
         typeof invites.invite_required === "boolean"
-          ? invites.invite_required
-            ? `需邀请码 · ${inviteSummary}`
-            : `免邀请码 · ${inviteSummary}`
+          ? (invites.invite_required ? "需邀请码" : "免邀请码") + " · " + inviteSummary
           : inviteSummary
       )
     );
-    storage.replaceChildren();
-    const storageSummary = element("div", "admin-storage-summary");
-    storageSummary.append(
-      element("strong", "", storageLabel),
-      element("span", "", quota > 0 ? `已使用 ${formatBytes(used)}` : `当前使用 ${formatBytes(used)}`)
-    );
-    storage.appendChild(storageSummary);
-    if (storagePercent != null) {
-      const progress = element("progress", "admin-progress");
-      progress.max = quota;
-      progress.value = Math.min(used, quota);
-      progress.setAttribute("aria-label", "媒体存储使用比例");
-      storage.appendChild(progress);
-      const storageMeta = element("p", "admin-storage-meta");
-      storageMeta.append(
-        element("span", "", `已使用 ${formatBytes(used)}`),
-        element("span", "", `总额度 ${formatBytes(quota)}`)
-      );
-      storage.appendChild(storageMeta);
-    } else {
-      storage.appendChild(element("p", "admin-field-note", "暂时无法计算使用比例，请核对已用空间与总额度。"));
+    renderOverviewDependencies(health, overview.dependencies);
+    renderOverviewStorage(storage, overview.storage);
+    if (ADMIN_STATE.me?.totp_enabled === false) {
+      overviewNotice("当前管理员尚未绑定身份验证器", "warning", "安全设置", () => void activateView("security"));
     }
-    health.replaceChildren();
-    const healthGrid = element("div", "admin-data-metric-grid");
-    healthGrid.append(
-      dataMetric("用户端有效会话", formatNumber(knownMetric(sessions, ["web_active"]))),
-      dataMetric("管理端有效会话", formatNumber(knownMetric(sessions, ["admin_active"]))),
-      dataMetric("快照时间", overview.generated_at ? formatDate(overview.generated_at) : "未提供")
-    );
-    const dependencyStatusLabels = {
-      available: "可用",
-      degraded: "降级",
-      unavailable: "不可用",
-    };
-    for (const dependency of dependencies.slice(0, 12)) {
-      const provider = String(dependency?.provider || "外部服务");
-      const domain = String(dependency?.domain || "能力");
-      const status = dependencyStatusLabels[dependency?.status] || "未知";
-      healthGrid.append(dataMetric(`${provider} / ${domain}`, status));
+    const dataGrid = element("div", "admin-archive-grid");
+    for (const [key, label] of [
+      ["media", "媒体资源"], ["relationships", "关系"], ["activities", "活动"],
+      ["raw_responses_active", "有效原始响应"], ["audit_logs_active", "有效审计日志"],
+    ]) {
+      dataGrid.appendChild(dataMetric(label, formatNumber(knownMetric(archivedData, [key]))));
     }
-    health.appendChild(healthGrid);
-    jobs.replaceChildren();
-    const dataGrid = element("div", "admin-data-metric-grid");
-    dataGrid.append(
-      dataMetric("会话", formatNumber(knownMetric(archivedData, ["conversations"]))),
-      dataMetric("消息", formatNumber(knownMetric(archivedData, ["messages"]))),
-      dataMetric("媒体", formatNumber(knownMetric(archivedData, ["media"]))),
-      dataMetric("关系", formatNumber(knownMetric(archivedData, ["relationships"]))),
-      dataMetric("活动", formatNumber(knownMetric(archivedData, ["activities"]))),
-      dataMetric("有效原始响应", formatNumber(knownMetric(archivedData, ["raw_responses_active"]))),
-      dataMetric("有效审计日志", formatNumber(knownMetric(archivedData, ["audit_logs_active"]))),
-      dataMetric("媒体存储", formatBytes(used))
-    );
-    jobs.appendChild(dataGrid);
+    jobs.replaceChildren(dataGrid);
     sections.forEach((section) => { section.hidden = false; });
     markPageUpdated(overview.generated_at || Date.now());
     return true;
@@ -1697,11 +1762,50 @@ function inviteStatus(invite) {
   return invite.status === "active" ? "available" : invite.status || "available";
 }
 
+// All access switches display the confirmed value until the server accepts a change.
+function confirmationSwitch({ label, enabled, disabled = false, field, descriptionId, status, onChange }) {
+  const toggle = element("label", "admin-feature-switch");
+  const featureInput = document.createElement("input");
+  featureInput.type = "checkbox";
+  featureInput.checked = enabled;
+  featureInput.disabled = disabled;
+  featureInput.setAttribute("role", "switch");
+  featureInput.setAttribute("aria-label", label);
+  featureInput.setAttribute("aria-describedby", descriptionId);
+  if (field) featureInput.dataset.userFeature = field;
+  featureInput.addEventListener("change", () => {
+    const requested = featureInput.checked;
+    featureInput.checked = enabled;
+    if (!featureInput.disabled && requested !== enabled) onChange(requested);
+  });
+  const track = element("span", "admin-feature-switch-track");
+  track.setAttribute("aria-hidden", "true");
+  toggle.append(featureInput, track);
+  if (status) toggle.appendChild(element("span", "admin-feature-switch-label", status));
+  return toggle;
+}
+
+function featurePanel({ title, summary, ...options }) {
+  const panel = element("section", "admin-feature-panel");
+  const copy = element("div", "admin-feature-panel-copy");
+  const note = element("p", "", summary);
+  note.id = "admin-feature-description-" + (options.field || "invite-policy");
+  copy.append(element("h4", "", title), note);
+  panel.append(copy, confirmationSwitch({ ...options, descriptionId: note.id }));
+  return panel;
+}
+
 function prepareInvitePolicyLoading() {
   const target = $("admin-invite-policy-control");
-  if (!target || ADMIN_STATE.invitePolicyControl) return;
+  if (!target) return;
+  target.setAttribute("aria-busy", "true");
+  const previous = target.querySelector("input");
+  if (previous) {
+    previous.disabled = true;
+    return;
+  }
   target.replaceChildren(
-    element("p", "admin-field-note", "正在同步登录邀请码准入策略状态")
+    element("p", "admin-field-note", "正在读取邀请码设置…")
   );
 }
 
@@ -1711,75 +1815,42 @@ function renderInvitePolicyControl() {
   target.replaceChildren();
   target.removeAttribute("aria-busy");
   const policy = ADMIN_STATE.invitePolicyControl;
-  if (!policy || typeof policy !== "object") {
+  if (typeof policy?.invite_required !== "boolean") {
     target.appendChild(
-      element("p", "admin-field-note", "正在同步登录邀请码准入策略状态")
+      element("p", "admin-field-note", "未获取到首次登录限制状态，请刷新后重试。")
     );
     return;
   }
 
-  const inviteRequired = policy.invite_required !== false;
-  const featurePanel = element("section", "admin-feature-panel");
-  const featureCopy = element("div", "admin-feature-panel-copy");
-  featureCopy.appendChild(
-    element("h4", "", inviteRequired ? "首次登录邀请码限制已开启" : "首次登录邀请码限制已关闭")
-  );
-  featureCopy.appendChild(
-    element(
-      "p",
-      "",
-      inviteRequired
-        ? "新手机号首次登录需校验邀请码，已绑定老用户不受影响。"
-        : "所有用户免邀请码直接登录，可随时重新开启限制。"
-    )
-  );
-  const featureToggle = element("label", "admin-feature-switch");
-  const featureInput = document.createElement("input");
-  featureInput.type = "checkbox";
-  featureInput.checked = inviteRequired;
-  featureInput.setAttribute("role", "switch");
-  featureInput.setAttribute("aria-label", "控制登录邀请码准入限制全局开关");
-  const featureTrack = element("span", "admin-feature-switch-track");
-  featureTrack.setAttribute("aria-hidden", "true");
-  const featureLabel = element(
-    "span",
-    "admin-feature-switch-label",
-    inviteRequired ? "已开启" : "已关闭"
-  );
-  featureInput.addEventListener("change", () => {
-    const targetRequired = featureInput.checked;
-    featureInput.checked = !targetRequired;
-    openInvitePolicyDialog(targetRequired);
-  });
-  featureToggle.append(featureInput, featureTrack, featureLabel);
-  featurePanel.append(featureCopy, featureToggle);
-  target.appendChild(featurePanel);
-
-  const metrics = element("div", "admin-data-metric-grid admin-data-metric-grid-3");
-  metrics.append(
-    dataMetric("准入要求", inviteRequired ? "需验证邀请码" : "免邀请码直接登录"),
-    dataMetric("配置来源", policy.source === "database" ? "管理端配置" : "系统默认"),
-    dataMetric("最近变更", policy.updated_at ? formatDate(policy.updated_at) : "未变更")
-  );
-  target.appendChild(metrics);
+  const enabled = policy.invite_required;
+  target.appendChild(featurePanel({
+    enabled,
+    title: enabled ? "首次登录邀请码限制已开启" : "首次登录邀请码限制已关闭",
+    summary: enabled
+      ? "新手机号首次登录需校验邀请码，已绑定用户不受影响。"
+      : "所有用户免邀请码直接登录，可随时重新开启限制。",
+    label: "控制登录邀请码准入限制全局开关",
+    onChange: openInvitePolicyDialog,
+  }));
+  const source = policy.source === "database" ? "管理端配置" : policy.source === "default" ? "系统默认" : "来源未提供";
+  const updated = policy.updated_at ? "最近变更 " + formatDate(policy.updated_at) : "";
+  target.appendChild(element("p", "admin-policy-source", [source, updated].filter(Boolean).join(" · ")));
 }
 
 function syncInvitePolicyFromListResponse(data) {
   const rawPolicy = data?.policy || data?.data?.policy;
-  if (rawPolicy && typeof rawPolicy === "object") {
-    ADMIN_STATE.invitePolicyControl = { ...rawPolicy };
-  } else if (!ADMIN_STATE.invitePolicyControl) {
-    ADMIN_STATE.invitePolicyControl = { invite_required: true, source: "default" };
-  }
+  // A missing policy is not a confirmed default and must not offer a switch.
+  ADMIN_STATE.invitePolicyControl = typeof rawPolicy?.invite_required === "boolean" ? { ...rawPolicy } : null;
   renderInvitePolicyControl();
 }
 
 function syncInvitePolicyLoadError() {
   const target = $("admin-invite-policy-control");
-  if (!target || ADMIN_STATE.invitePolicyControl) return;
+  if (!target) return;
+  ADMIN_STATE.invitePolicyControl = null;
   target.removeAttribute("aria-busy");
   target.replaceChildren(
-    element("p", "admin-field-note", "准入策略状态暂未加载，请点击下方重试或右上角刷新。")
+    element("p", "admin-field-note", "首次登录限制未更新，请重试或刷新。")
   );
 }
 
@@ -1828,7 +1899,7 @@ async function loadInvites(page = ADMIN_STATE.invitePage) {
         },
         { label: "状态", render: (row) => statusBadge(inviteStatus(row)) },
         {
-          label: "已用 / 上限",
+          label: "使用次数",
           render: (row) => {
             const used = Number(row.use_count || 0);
             const maximum = Number(row.max_uses || 1);
@@ -1836,8 +1907,8 @@ async function loadInvites(page = ADMIN_STATE.invitePage) {
           },
         },
         { label: "失效时间", render: (row) => (row.expires_at ? formatDate(row.expires_at) : "长期有效") },
-        { label: "最近使用", render: (row) => (row.last_used_at ? formatDate(row.last_used_at) : "未使用") },
-        { label: "创建时间", render: (row) => formatDate(row.created_at) },
+        { label: "最近使用", render: (row) => (row.last_used_at ? formatDate(row.last_used_at) : "未使用"), compactDetail: () => true },
+        { label: "创建时间", render: (row) => formatDate(row.created_at), compactDetail: () => true },
         {
           label: "操作",
           render: (row) => {
@@ -1893,6 +1964,48 @@ function userUpstreamUid(user) {
   );
 }
 
+function userIdCopyButton(user, fullId) {
+  const id = String(user.id);
+  const button = element("button", "admin-copy-id");
+  button.type = "button";
+  button.title = "复制内部编号：" + id;
+  button.setAttribute("aria-label", `复制 ${userDisplayName(user)} 的内部编号 ${id}`);
+  button.appendChild(adminIcon("copy"));
+  button.addEventListener("click", () => {
+    void withPending(button, async () => {
+      try {
+        await copyText(id, "已复制内部编号");
+      } catch (error) {
+        // A blocked clipboard must not leave only an abbreviation to copy.
+        if (!button.isConnected || button.closest("[hidden]")) return;
+        button.closest(".admin-user-key")?.querySelector(".admin-id-short")?.remove();
+        const selection = window.getSelection();
+        if (!selection || fullId.textContent !== id) throw error;
+        selection.selectAllChildren(fullId);
+        throw new AdminApiError("无法自动复制，已选中完整内部编号，请手动复制。");
+      }
+    });
+  });
+  return button;
+}
+
+function userIdentityCell(user) {
+  const cell = primaryCell(userDisplayName(user), user.id || "");
+  if (!user.id) return cell;
+  cell.classList.add("admin-user-key");
+  // Keep both distinguishing ends in the desktop column. The full value
+  // stays available on narrow screens, in the detail view and for copying.
+  const id = String(user.id);
+  if (id.length > 18) {
+    const short = element("span", "admin-id-short", id.slice(0, 6) + "…" + id.slice(-6));
+    short.title = id;
+    short.setAttribute("aria-hidden", "true");
+    cell.appendChild(short);
+  }
+  cell.appendChild(userIdCopyButton(user, cell.querySelector(".admin-table-secondary")));
+  return cell;
+}
+
 function userPermissionCell(user) {
   const permissions = [];
   if (user?.match_pool_online_list_enabled) permissions.push("主动私信");
@@ -1902,7 +2015,7 @@ function userPermissionCell(user) {
   if (user?.byok_account_actions_enabled) permissions.push("动作执行");
   if (user?.byok_autonomous_agent_enabled) permissions.push("无人值守");
   if (!permissions.length) return element("span", "admin-table-muted", "默认权限");
-  return primaryCell(permissions.join(" · "), `共 ${permissions.length} 项附加授权`);
+  return element("span", "admin-permissions-text", permissions.join(" · "));
 }
 
 function userMediaCell(row) {
@@ -1939,7 +2052,7 @@ async function loadUsers(page = ADMIN_STATE.userPage, returnUser = "") {
       [
         {
           label: "用户",
-          render: (row) => primaryCell(userDisplayName(row), row.id || ""),
+          render: userIdentityCell,
         },
         {
           label: "上游 UID",
@@ -1977,9 +2090,8 @@ async function loadUsers(page = ADMIN_STATE.userPage, returnUser = "") {
       rows,
       "没有符合条件的用户"
     );
-    const statusLabel = status === "active" ? "正常用户" : status === "disabled" ? "已停用用户" : "全部状态";
-    const queryLabel = q ? `，关键词“${q}”` : "";
-    summary.textContent = resultSummaryText(meta, rows.length, `筛选条件：${statusLabel}${queryLabel}`);
+    const statusLabel = status === "active" ? "正常用户" : status === "disabled" ? "已停用用户" : "";
+    summary.textContent = resultSummaryText(meta, rows.length, [statusLabel, q ? `“${q}”` : ""].filter(Boolean).join(" · "));
     renderPagination($("admin-user-pagination"), meta, (nextPage) => void loadUsers(nextPage));
     // WebKit focuses the enclosing main on a pointer click; don't displace
     // an input or button the admin has reached while the list was loading.
@@ -2042,7 +2154,6 @@ async function openUserDetail(userId, seed = null, trigger = null) {
   }
   ADMIN_STATE.selectedUserId = requestedUserId;
   ADMIN_STATE.detailFilters = defaultDetailFilters();
-  ADMIN_STATE.conversationListPage = 1;
   ADMIN_STATE.selectedUser = seed;
   ADMIN_STATE.selectedUserTab = "profile";
   ADMIN_STATE.selectedConversation = null;
@@ -2051,6 +2162,7 @@ async function openUserDetail(userId, seed = null, trigger = null) {
   ADMIN_STATE.detailPage = 1;
   $("admin-user-list-panel").hidden = true;
   $("admin-user-detail").hidden = false;
+  updateViewContext("users");
   updateUserTabButtons();
   renderUserDetailHeader();
   $("admin-user-detail-close").focus({ preventScroll: true });
@@ -2093,10 +2205,12 @@ function closeUserDetail({ restoreFocus = false } = {}) {
   ADMIN_STATE.userListReturnFocus = null;
   $("admin-user-detail-content").replaceChildren();
   $("admin-user-detail-title").textContent = "";
+  $("admin-user-detail-status").textContent = "";
   $("admin-user-detail-subtitle").textContent = "";
   $("admin-user-detail-pagination").replaceChildren();
   $("admin-user-detail").hidden = true;
   $("admin-user-list-panel").hidden = false;
+  if (ADMIN_STATE.currentView === "users") updateViewContext("users");
   if (restoreFocus && returnFocus?.isConnected) {
     window.scrollTo({ top: ADMIN_STATE.userListScroll || 0, behavior: "instant" });
     returnFocus.focus({ preventScroll: true });
@@ -2107,8 +2221,18 @@ function renderUserDetailHeader() {
   const user = ADMIN_STATE.selectedUser || {};
   $("admin-user-detail-title").textContent = userDisplayName(user);
   const uid = userUpstreamUid(user);
-  const status = formatStatus(user.status || (user.disabled_at ? "disabled" : "active"));
-  $("admin-user-detail-subtitle").textContent = [uid ? `UID ${uid}` : "", user.id ? `ID ${user.id}` : "", status].filter(Boolean).join(" · ");
+  const subtitle = $("admin-user-detail-subtitle");
+  $("admin-user-detail-status").replaceChildren(statusBadge(user.status || (user.disabled_at ? "disabled" : "active")));
+  subtitle.replaceChildren();
+  if (uid) subtitle.appendChild(element("span", "", "上游 UID " + uid));
+  if (user.id) {
+    const internal = element("span", "admin-detail-id");
+    const value = element("span", "", user.id);
+    const label = element("span", "", "内部编号 ");
+    label.appendChild(value);
+    internal.append(label, userIdCopyButton(user, value));
+    subtitle.appendChild(internal);
+  }
 }
 
 function updateUserTabButtons() {
@@ -2156,13 +2280,15 @@ function renderUserProfile() {
   const profileHeader = element("header", "admin-user-profile-header");
   const counts = user.counts || {};
   const metricGrid = element("div", "admin-detail-metric-grid");
+  const detailMetric = (label, value) => dataMetric(label, formatNumber(value), "admin-detail-metric");
+  const relationships = knownMetric(counts, ["relationships"]);
+  const activities = knownMetric(counts, ["activities"]);
   metricGrid.append(
-    dataMetric("有效会话", formatNumber(counts.active_sessions)),
-    dataMetric("归档消息", formatNumber(counts.messages)),
-    dataMetric("媒体资源", formatNumber(counts.media)),
-    dataMetric("关系与活动", counts.relationships == null || counts.activities == null ? "未提供" : formatNumber(Number(counts.relationships) + Number(counts.activities)))
+    detailMetric("有效会话", knownMetric(counts, ["active_sessions"])),
+    detailMetric("归档消息", knownMetric(counts, ["messages"])),
+    detailMetric("媒体资源", knownMetric(counts, ["media"])),
+    detailMetric("关系与活动", relationships == null || activities == null ? null : relationships + activities)
   );
-  metricGrid.querySelectorAll(".admin-data-metric").forEach((item) => item.className = "admin-detail-metric");
   profileHeader.appendChild(metricGrid);
   container.appendChild(profileHeader);
 
@@ -2175,14 +2301,13 @@ function renderUserProfile() {
   renderDefinitionList(
     accountContent,
     {
-      status: currentStatus,
       provider: user.provider,
-      sync_enabled: user.sync_enabled,
+      sync_enabled: typeof user.sync_enabled === "boolean" ? (user.sync_enabled ? "已开启" : "已关闭") : null,
       last_login_at: user.last_login_at,
       last_sync_at: user.last_sync_at,
       created_at: user.created_at,
     },
-    ["status", "provider", "sync_enabled", "last_login_at", "last_sync_at", "created_at"]
+    ["provider", "sync_enabled", "last_login_at", "last_sync_at", "created_at"]
   );
   accountSection.appendChild(accountContent);
   leftColumn.appendChild(accountSection);
@@ -2230,190 +2355,56 @@ function renderUserProfile() {
   permissionsSection.appendChild(element("h3", "", "功能授权"));
   const accountActive = user.status !== "disabled" && !user.disabled_at;
 
-  const onlineListEnabled = Boolean(user.match_pool_online_list_enabled);
-  const featurePanel = element("section", "admin-feature-panel");
-  const featureCopy = element("div", "admin-feature-panel-copy");
-  featureCopy.appendChild(element("h4", "", "非匹配主动私信"));
-  featureCopy.appendChild(
-    element(
-      "p",
-      "",
-      "在线用户列表、资料、动态和好友申请始终可用；开启后可从非匹配入口主动私信。"
-    )
-  );
-  const featureToggle = element("label", "admin-feature-switch");
-  const featureInput = document.createElement("input");
-  featureInput.dataset.userFeature = "match_pool_online_list_enabled";
-  featureInput.type = "checkbox";
-  featureInput.checked = onlineListEnabled;
-  featureInput.disabled = !ADMIN_STATE.selectedUserId;
-  featureInput.setAttribute("role", "switch");
-  featureInput.setAttribute("aria-label", "允许该用户从非匹配入口主动发起私信");
-  const featureTrack = element("span", "admin-feature-switch-track");
-  featureTrack.setAttribute("aria-hidden", "true");
-  const featureLabel = element(
-    "span",
-    "admin-feature-switch-label",
-    onlineListEnabled ? "已授权" : "未授权"
-  );
-  featureInput.addEventListener("change", () => {
-    const targetEnabled = featureInput.checked;
-    featureInput.checked = !targetEnabled;
-    openMatchPoolOnlineListDialog(targetEnabled);
+  const addPermission = ({ field, title, summary, label, blockedReason, onChange, authorization = true }) => {
+    const enabled = user[field] === true;
+    // Missing prerequisites block a new grant, not the revocation of an existing one.
+    const blocked = !enabled && Boolean(blockedReason);
+    const status = authorization ? (enabled ? "已授权" : "未授权") : (enabled ? "已开启" : "未开启");
+    permissionsSection.appendChild(featurePanel({
+      field, title, summary, label, enabled, onChange,
+      disabled: !ADMIN_STATE.selectedUserId || blocked,
+      status: blocked ? blockedReason : status,
+    }));
+  };
+  addPermission({
+    field: "match_pool_online_list_enabled",
+    title: "非匹配主动私信",
+    summary: "在线用户列表、资料、动态和好友申请始终可用；开启后可从非匹配入口主动私信。",
+    label: "允许该用户从非匹配入口主动发起私信",
+    onChange: openMatchPoolOnlineListDialog,
   });
-  featureToggle.append(featureInput, featureTrack, featureLabel);
-  featurePanel.append(featureCopy, featureToggle);
-  permissionsSection.appendChild(featurePanel);
-
   for (const feature of USER_FEATURES) {
-    const enabled = user[feature.field] === true;
-    const panel = element("section", "admin-feature-panel");
-    const copy = element("div", "admin-feature-panel-copy");
-    copy.append(element("h4", "", feature.label), element("p", "", feature.enable));
-    const toggle = element("label", "admin-feature-switch");
-    const input = document.createElement("input");
-    input.type = "checkbox";
-    input.checked = enabled;
-    input.disabled = !ADMIN_STATE.selectedUserId;
-    input.setAttribute("role", "switch");
-    input.dataset.userFeature = feature.field;
-    input.setAttribute("aria-label", feature.label);
-    input.addEventListener("change", () => {
-      input.checked = enabled;
-      openUserFeatureDialog(feature, !enabled);
+    addPermission({
+      ...feature,
+      authorization: false,
+      onChange: (enabled) => openUserFeatureDialog(feature, enabled),
     });
-    const track = element("span", "admin-feature-switch-track");
-    track.setAttribute("aria-hidden", "true");
-    toggle.append(input, track, element("span", "admin-feature-switch-label", enabled ? "已开启" : "未开启"));
-    panel.append(copy, toggle);
-    permissionsSection.appendChild(panel);
   }
-
-  const byokModelRunnerEnabled = Boolean(user.byok_model_runner_enabled);
-  const byokModelRunnerPanel = element("section", "admin-feature-panel");
-  const byokModelRunnerCopy = element("div", "admin-feature-panel-copy");
-  byokModelRunnerCopy.appendChild(element("h4", "", "BYOK 模型运行器"));
-  byokModelRunnerCopy.appendChild(
-    element("p", "", "允许配置个人兼容模型接口，使用风格分析与回复草稿。")
-  );
-  const byokModelRunnerToggle = element("label", "admin-feature-switch");
-  const byokModelRunnerInput = document.createElement("input");
-  byokModelRunnerInput.dataset.userFeature = "byok_model_runner_enabled";
-  byokModelRunnerInput.type = "checkbox";
-  byokModelRunnerInput.checked = byokModelRunnerEnabled;
-  byokModelRunnerInput.disabled = !ADMIN_STATE.selectedUserId;
-  byokModelRunnerInput.setAttribute("role", "switch");
-  byokModelRunnerInput.setAttribute("aria-label", "允许该用户使用 BYOK 模型运行器");
-  const byokModelRunnerTrack = element("span", "admin-feature-switch-track");
-  byokModelRunnerTrack.setAttribute("aria-hidden", "true");
-  const byokModelRunnerLabel = element(
-    "span",
-    "admin-feature-switch-label",
-    byokModelRunnerEnabled ? "已授权" : "未授权"
-  );
-  byokModelRunnerInput.addEventListener("change", () => {
-    const targetEnabled = byokModelRunnerInput.checked;
-    byokModelRunnerInput.checked = !targetEnabled;
-    openUserByokModelRunnerDialog(targetEnabled);
+  const hasRunner = user.byok_model_runner_enabled === true;
+  const hasActions = user.byok_account_actions_enabled === true;
+  addPermission({
+    field: "byok_model_runner_enabled",
+    title: "BYOK 模型运行器",
+    summary: "允许配置个人兼容模型接口，使用风格分析与回复草稿。",
+    label: "允许该用户使用 BYOK 模型运行器",
+    onChange: openUserByokModelRunnerDialog,
   });
-  byokModelRunnerToggle.append(
-    byokModelRunnerInput,
-    byokModelRunnerTrack,
-    byokModelRunnerLabel
-  );
-  byokModelRunnerPanel.append(byokModelRunnerCopy, byokModelRunnerToggle);
-  permissionsSection.appendChild(byokModelRunnerPanel);
-
-  const byokAccountActionsEnabled = Boolean(user.byok_account_actions_enabled);
-  const byokAccountActionsPanel = element("section", "admin-feature-panel");
-  const byokAccountActionsCopy = element("div", "admin-feature-panel-copy");
-  byokAccountActionsCopy.appendChild(element("h4", "", "模型账号动作执行"));
-  byokAccountActionsCopy.appendChild(
-    element("p", "", "允许模型在门禁通过后请求发送私信、发布动态或关注操作。")
-  );
-  const byokAccountActionsToggle = element("label", "admin-feature-switch");
-  const byokAccountActionsInput = document.createElement("input");
-  byokAccountActionsInput.dataset.userFeature = "byok_account_actions_enabled";
-  byokAccountActionsInput.type = "checkbox";
-  byokAccountActionsInput.checked = byokAccountActionsEnabled;
-  byokAccountActionsInput.disabled =
-    !ADMIN_STATE.selectedUserId ||
-    ((!byokModelRunnerEnabled || !accountActive) && !byokAccountActionsEnabled);
-  byokAccountActionsInput.setAttribute("role", "switch");
-  byokAccountActionsInput.setAttribute("aria-label", "允许该用户执行模型请求的社交账号动作");
-  const byokAccountActionsTrack = element("span", "admin-feature-switch-track");
-  byokAccountActionsTrack.setAttribute("aria-hidden", "true");
-  const byokAccountActionsLabel = element(
-    "span",
-    "admin-feature-switch-label",
-    byokAccountActionsEnabled
-      ? "已授权"
-      : !accountActive
-        ? "已停用"
-      : byokModelRunnerEnabled
-        ? "未授权"
-        : "需先开运行器"
-  );
-  byokAccountActionsInput.addEventListener("change", () => {
-    const targetEnabled = byokAccountActionsInput.checked;
-    byokAccountActionsInput.checked = !targetEnabled;
-    openUserByokAccountActionsDialog(targetEnabled);
+  addPermission({
+    field: "byok_account_actions_enabled",
+    title: "模型账号动作执行",
+    summary: "经授权后，允许模型请求发私信、发动态或关注用户。",
+    label: "允许该用户执行模型请求的社交账号动作",
+    blockedReason: !accountActive ? "已停用" : hasRunner ? "" : "需先开运行器",
+    onChange: openUserByokAccountActionsDialog,
   });
-  byokAccountActionsToggle.append(
-    byokAccountActionsInput,
-    byokAccountActionsTrack,
-    byokAccountActionsLabel
-  );
-  byokAccountActionsPanel.append(byokAccountActionsCopy, byokAccountActionsToggle);
-  permissionsSection.appendChild(byokAccountActionsPanel);
-
-  const byokAutonomousAgentEnabled = Boolean(user.byok_autonomous_agent_enabled);
-  const byokAutonomousAgentPanel = element("section", "admin-feature-panel");
-  const byokAutonomousAgentCopy = element("div", "admin-feature-panel-copy");
-  byokAutonomousAgentCopy.appendChild(element("h4", "", "无人值守运营 Agent"));
-  byokAutonomousAgentCopy.appendChild(
-    element("p", "", "允许后台按个人自治策略处理自动回复、定时动态或关系动作。")
-  );
-  const byokAutonomousAgentToggle = element("label", "admin-feature-switch");
-  const byokAutonomousAgentInput = document.createElement("input");
-  byokAutonomousAgentInput.dataset.userFeature = "byok_autonomous_agent_enabled";
-  byokAutonomousAgentInput.type = "checkbox";
-  byokAutonomousAgentInput.checked = byokAutonomousAgentEnabled;
-  byokAutonomousAgentInput.disabled =
-    !ADMIN_STATE.selectedUserId ||
-    ((!byokModelRunnerEnabled || !byokAccountActionsEnabled || !accountActive) &&
-      !byokAutonomousAgentEnabled);
-  byokAutonomousAgentInput.setAttribute("role", "switch");
-  byokAutonomousAgentInput.setAttribute("aria-label", "允许该用户使用无人值守运营 Agent");
-  const byokAutonomousAgentTrack = element("span", "admin-feature-switch-track");
-  byokAutonomousAgentTrack.setAttribute("aria-hidden", "true");
-  const byokAutonomousAgentLabel = element(
-    "span",
-    "admin-feature-switch-label",
-    byokAutonomousAgentEnabled
-      ? "已授权"
-      : !accountActive
-        ? "已停用"
-        : byokModelRunnerEnabled && byokAccountActionsEnabled
-          ? "未授权"
-          : "需前置授权"
-  );
-  byokAutonomousAgentInput.addEventListener("change", () => {
-    const targetEnabled = byokAutonomousAgentInput.checked;
-    byokAutonomousAgentInput.checked = !targetEnabled;
-    openUserByokAutonomousAgentDialog(targetEnabled);
+  addPermission({
+    field: "byok_autonomous_agent_enabled",
+    title: "无人值守运营 Agent",
+    summary: "允许后台按个人自治策略处理自动回复、定时动态或关系动作。",
+    label: "允许该用户使用无人值守运营 Agent",
+    blockedReason: !accountActive ? "已停用" : hasRunner && hasActions ? "" : "需前置授权",
+    onChange: openUserByokAutonomousAgentDialog,
   });
-  byokAutonomousAgentToggle.append(
-    byokAutonomousAgentInput,
-    byokAutonomousAgentTrack,
-    byokAutonomousAgentLabel
-  );
-  byokAutonomousAgentPanel.append(
-    byokAutonomousAgentCopy,
-    byokAutonomousAgentToggle
-  );
-  permissionsSection.appendChild(byokAutonomousAgentPanel);
-
   overviewGrid.append(leftColumn, permissionsSection);
   container.appendChild(overviewGrid);
 
@@ -2566,6 +2557,8 @@ function openMatchPoolOnlineListDialog(enabled) {
 const USER_FEATURES = [
   {
     field: "nearby_custom_city_enabled",
+    title: "自选附近城市",
+    summary: "可在「附近」查看其他城市，不改变在线列表。",
     label: "附近的人自定义城市",
     endpoint: ADMIN_ENDPOINTS.userNearbyCustomCity,
     enable: "允许此用户在附近的人中输入其他城市，不改变在线列表。",
@@ -2573,6 +2566,8 @@ const USER_FEATURES = [
   },
   {
     field: "moment_view_task_enabled",
+    title: "浏览任务自动领奖",
+    summary: "实际浏览动态后同步进度，确认达标才领取一次。结果不明时不重试。",
     label: "浏览动态任务进度同步与自动领奖",
     endpoint: ADMIN_ENDPOINTS.userMomentViewTask,
     enable: "此用户实际浏览动态后，系统核对任务进度。任务方确认达标后自动领取一次奖励。不重复上报浏览，领取结果不明时不重试。",
@@ -2803,10 +2798,24 @@ function optionSelect(options, value = "") {
   return select;
 }
 
-async function loadUserConversations(page = 1) {
+async function readConversationPage(userId, page) {
+  const data = await adminApi(
+    `${ADMIN_ENDPOINTS.userConversations(userId)}${queryString({ page, limit: ADMIN_DETAIL_LIMIT })}`
+  );
+  // Retain just the displayed page, not the conversation metadata or message bodies.
+  const rows = extractItems(data).map((row) => ({
+    id: String(firstValue(row, ["id", "conversation_id", "upstream_conversation_id"])).trim(),
+    title: row?.title || row?.peer_name || "未命名会话",
+    peerUid: row?.peer_upstream_uid || row?.peer_uid || "未提供",
+    unread: row?.unread_count,
+    lastMessageAt: row?.last_message_at,
+  }));
+  return { rows, meta: paginationMeta(data, page, ADMIN_DETAIL_LIMIT, rows.length) };
+}
+
+async function loadUserConversations(page = 1, returnId = "") {
   const requestedPage = Math.max(1, Number(page) || 1);
   ADMIN_STATE.selectedConversation = null;
-  ADMIN_STATE.conversationListPage = requestedPage;
   ADMIN_STATE.detailPage = requestedPage;
   const requestState = beginUserDetailRequest("messages");
   if (!requestState.userId) return;
@@ -2814,30 +2823,26 @@ async function loadUserConversations(page = 1) {
   renderLoading(container, "正在加载聊天会话");
   $("admin-user-detail-pagination").replaceChildren();
   try {
-    const data = await adminApi(
-      `${ADMIN_ENDPOINTS.userConversations(requestState.userId)}${queryString({
-        page: requestedPage,
-        limit: ADMIN_DETAIL_LIMIT,
-      })}`
-    );
+    const { rows, meta } = await readConversationPage(requestState.userId, requestedPage);
     if (!isCurrentUserDetailRequest(requestState)) return;
-    const rows = extractItems(data);
+    ADMIN_STATE.detailPage = meta.page;
     const shell = detailTableShell(container, "会话列表");
+    let returnButton;
     renderTable(
       shell.region,
       [
-        { label: "会话名称", render: (row) => row.title || row.peer_name || "未命名会话" },
-        { label: "对方用户编号", render: (row) => row.peer_upstream_uid || row.peer_uid || "未提供" },
-        { label: "未读数量", render: (row) => formatNumber(row.unread_count) },
-        { label: "最近消息时间", render: (row) => formatDate(row.last_message_at) },
+        { label: "会话名称", render: (row) => row.title },
+        { label: "对方用户编号", render: (row) => row.peerUid },
+        { label: "未读数量", render: (row) => formatNumber(row.unread) },
+        { label: "最近消息时间", render: (row) => formatDate(row.lastMessageAt) },
         {
           label: "操作",
           render: (row) => {
             const button = element("button", "admin-button admin-button-primary admin-button-small", "查看消息");
             button.type = "button";
-            const conversationId = row.id || row.conversation_id || row.upstream_conversation_id;
-            button.disabled = !conversationId;
-            button.addEventListener("click", () => void loadConversationMessages(row, 1));
+            button.disabled = !row.id;
+            if (returnId && row.id === returnId) returnButton = button;
+            button.addEventListener("click", () => void loadConversationMessages({ rows, meta, index: rows.indexOf(row) }));
             return button;
           },
         },
@@ -2845,8 +2850,11 @@ async function loadUserConversations(page = 1) {
       rows,
       "该用户暂无聊天会话"
     );
-    const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
     renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadUserConversations(nextPage));
+    if (returnButton) {
+      returnButton.focus({ preventScroll: true });
+      returnButton.closest("tr").scrollIntoView({ block: "nearest" });
+    }
     markPageUpdated();
     return true;
   } catch (error) {
@@ -2854,40 +2862,115 @@ async function loadUserConversations(page = 1) {
   }
 }
 
-async function loadConversationMessages(conversation, page = 1) {
-  ADMIN_STATE.selectedConversation = conversation;
+function adjacentConversationIndex(rows, start, step) {
+  for (let i = start + step; i >= 0 && i < rows.length; i += step) {
+    if (rows[i].id && rows[i].id !== rows[start]?.id) return i;
+  }
+  return -1;
+}
+
+async function crossConversationPage(selection, step, controls) {
+  const { rows, index, meta } = selection;
+  const requestState = beginUserDetailRequest("messages");
+  const position = controls.querySelector(".admin-conversation-position");
+  const count = position.textContent;
+  position.textContent = "切换中";
+  controls.disabled = true;
+  controls.setAttribute("aria-busy", "true");
+  try {
+    const page = meta.page + step;
+    const next = await readConversationPage(requestState.userId, page);
+    if (!isCurrentUserDetailRequest(requestState)) return;
+    // New activity can push the current conversation across the page boundary.
+    const anchor = next.rows.findIndex((row) => row.id === rows[index].id);
+    const start = anchor >= 0 ? anchor : (step < 0 ? next.rows.length : -1);
+    const target = adjacentConversationIndex(next.rows, start, step);
+    if (target < 0 || next.meta.page !== page) {
+      toast("会话列表已变化，请返回列表查看最新顺序。");
+      return;
+    }
+    return loadConversationMessages({ ...next, index: target }, 1, step);
+  } catch (error) {
+    if (isCurrentUserDetailRequest(requestState)) toast(error.message || "会话加载失败，请重试", "error");
+  } finally {
+    position.textContent = count;
+    controls.removeAttribute("aria-busy");
+    controls.disabled = false;
+  }
+}
+
+function conversationHeader(selection) {
+  const { rows, index, meta } = selection;
+  const current = rows[index];
+  const toolbar = element("div", "admin-conversation-header");
+  const identity = element("div", "admin-detail-toolbar-copy");
+  const title = element("h3", "", current.title);
+  title.title = current.title;
+  title.tabIndex = -1;
+  identity.append(title, element("p", "", `对方用户编号 ${current.peerUid}`));
+
+  const controls = element("fieldset", "admin-conversation-nav");
+  controls.setAttribute("aria-label", "切换会话");
+  const position = formatNumber((meta.page - 1) * meta.limit + index + 1);
+  const count = meta.total === null ? `第 ${position} 个` : `${position} / ${formatNumber(meta.total)}`;
+  const stepButton = (step, label) => {
+    const button = element("button", "admin-button admin-button-secondary", label);
+    button.type = "button";
+    const arrow = adminIcon("back");
+    if (step < 0) button.prepend(arrow);
+    else button.append(arrow);
+    const target = adjacentConversationIndex(rows, index, step);
+    const hasPage = step < 0 ? meta.page > 1 : meta.hasMore;
+    button.disabled = target < 0 && !hasPage;
+    button.addEventListener("click", () => {
+      if (target >= 0) void loadConversationMessages({ ...selection, index: target }, 1, step);
+      else if (hasPage) void crossConversationPage(selection, step, controls);
+    });
+    return button;
+  };
+  const previous = stepButton(-1, "上一个会话");
+  const next = stepButton(1, "下一个会话");
+  controls.append(previous, element("span", "admin-conversation-position", count), next);
+  const back = element("button", "admin-button admin-button-quiet", "返回会话列表");
+  back.type = "button";
+  back.addEventListener("click", () => void loadUserConversations(meta.page, current.id));
+  toolbar.append(identity, controls, back);
+  return { toolbar, title, controls, previous, next };
+}
+
+async function loadConversationMessages(selection, page = 1, step = 0) {
+  const conversation = selection.rows[selection.index];
+  if (!conversation?.id) return;
+  const changing = ADMIN_STATE.selectedConversation !== selection;
+  ADMIN_STATE.selectedConversation = selection;
   const requestedPage = Math.max(1, Number(page) || 1);
   ADMIN_STATE.detailPage = requestedPage;
   const requestState = beginUserDetailRequest("messages");
   if (!requestState.userId) return;
   const container = $("admin-user-detail-content");
-  renderLoading(container, "正在加载聊天消息");
+  const { toolbar, title, controls, previous, next } = conversationHeader(selection);
+  const tableRegion = element("div", "admin-table-region");
+  controls.disabled = true;
+  renderLoading(tableRegion, "正在加载聊天消息");
+  replaceLoaded(container, toolbar, tableRegion);
   $("admin-user-detail-pagination").replaceChildren();
-  const conversationId = conversation.id || conversation.conversation_id || conversation.upstream_conversation_id;
+  if (changing) {
+    title.focus({ preventScroll: true });
+    toolbar.scrollIntoView({ block: "nearest" });
+  }
   try {
     const data = await adminApi(
       `${ADMIN_ENDPOINTS.userMessages(requestState.userId)}${queryString({
-        conversation_id: conversationId,
+        conversation_id: conversation.id,
         page: requestedPage,
         limit: ADMIN_DETAIL_LIMIT,
       })}`
     );
     if (!isCurrentUserDetailRequest(requestState)) return;
     const rows = extractItems(data);
-    replaceLoaded(container);
-    const toolbar = element("div", "admin-panel-heading");
-    const title = element("div");
-    title.append(
-      element("h3", "", conversation.title || conversation.peer_name || "聊天消息"),
-      element("p", "admin-record-meta", `对方用户编号 ${conversation.peer_upstream_uid || conversation.peer_uid || "未提供"}`)
-    );
-    const back = element("button", "admin-button admin-button-secondary", "返回会话列表");
-    back.type = "button";
-    back.addEventListener("click", () => void loadUserConversations(ADMIN_STATE.conversationListPage));
-    toolbar.append(title, back);
-    container.appendChild(toolbar);
-    const tableRegion = element("div", "admin-table-region");
-    container.appendChild(tableRegion);
+    if (rows.some((row) => row.conversation_id && String(row.conversation_id) !== conversation.id)) {
+      throw new AdminApiError("返回的消息与所选会话不一致，请重新加载。");
+    }
     renderTable(
       tableRegion,
       [
@@ -2901,11 +2984,18 @@ async function loadConversationMessages(conversation, page = 1) {
       "该会话暂无已归档消息"
     );
     const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
-    renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadConversationMessages(conversation, nextPage));
+    renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadConversationMessages(selection, nextPage));
     markPageUpdated();
     return true;
   } catch (error) {
-    if (isCurrentUserDetailRequest(requestState)) renderError(container, error);
+    if (isCurrentUserDetailRequest(requestState)) renderError(tableRegion, error);
+  } finally {
+    if (isCurrentUserDetailRequest(requestState)) {
+      controls.disabled = false;
+      if (step && document.activeElement === title) {
+        (step < 0 ? previous : next).focus({ preventScroll: true });
+      }
+    }
   }
 }
 
@@ -3658,8 +3748,9 @@ function populateAuditActionOptions() {
 function auditActionCell(value) {
   const raw = String(value || "");
   const wrapper = element("div", "admin-audit-action");
-  wrapper.append(element("strong", "", auditActionLabel(raw)));
-  if (raw) wrapper.appendChild(element("span", "", raw));
+  const label = auditActionLabel(raw);
+  wrapper.append(element("strong", "", label));
+  if (raw && raw !== label) wrapper.appendChild(element("span", "", raw));
   return wrapper;
 }
 
@@ -3667,6 +3758,16 @@ function auditActorLabel(value) {
   const labels = { admin: "管理员", system: "系统任务", user: "用户" };
   return labels[String(value || "").toLowerCase()] || textOrDash(value);
 }
+
+const AUDIT_RESOURCE_LABELS = new Map([
+  ["user", "用户"], ["user_quota", "用户额度"], ["user_feature", "用户权限"],
+  ["admin_user", "管理员"], ["admin_session", "管理会话"], ["external_account", "上游账号"],
+  ["system_overview", "运行概览"], ["system_feature", "全局设置"], ["invite_code", "邀请码"],
+  ["conversation", "会话"], ["message", "消息"], ["media_object", "媒体资源"],
+  ["relationship", "关系"], ["activity_event", "活动"], ["audit_log", "审计日志"],
+  ["raw_upstream_response", "原始响应"], ["ai_agent_run", "AI 助手运行记录"],
+  ["ai_agent_action_execution", "AI 助手动作"], ["ai_agent_autonomy_task", "AI 助手自治任务"],
+]);
 
 async function loadAudits(page = ADMIN_STATE.auditPage) {
   ADMIN_STATE.auditPage = Math.max(1, Number(page) || 1);
@@ -3689,11 +3790,23 @@ async function loadAudits(page = ADMIN_STATE.auditPage) {
         { label: "时间", render: (row) => formatDate(row.created_at) },
         {
           label: "操作者",
-          render: (row) => primaryCell(row.admin_username || row.username || row.admin_user_id || auditActorLabel(row.actor_type), `类型 ${auditActorLabel(row.actor_type)}`),
+          render: (row) => {
+            const actor = row.admin_username || row.username || row.admin_user_id;
+            const type = auditActorLabel(row.actor_type);
+            return primaryCell(actor || type, actor && row.actor_type ? type : "");
+          },
         },
         { label: "操作", render: (row) => auditActionCell(row.action) },
         { label: "目标用户", render: (row) => row.target_display_name || row.target_user_id || "无" },
-        { label: "资源", render: (row) => primaryCell(row.resource_type || "无", row.resource_id ? `编号 ${row.resource_id}` : "") },
+        {
+          label: "资源",
+          render: (row) => {
+            const label = AUDIT_RESOURCE_LABELS.get(row.resource_type);
+            const cell = primaryCell(label || row.resource_type || "无", row.resource_id || "");
+            if (label) cell.firstElementChild.title = row.resource_type;
+            return cell;
+          },
+        },
         {
           label: "详细信息",
           render: (row) => tableRowDetails(row.reason
@@ -3736,11 +3849,8 @@ function renderSecurityStatus() {
 
 function securityCard(label, value, description) {
   const card = element("article", "admin-security-card");
-  card.append(
-    element("span", "", label),
-    element("strong", "", value),
-    element("small", "", description)
-  );
+  card.append(element("span", "", label), element("strong", "", value));
+  if (description) card.appendChild(element("small", "", description));
   return card;
 }
 
@@ -3765,90 +3875,59 @@ function renderSecuritySummary() {
     securityCard(
       "当前管理员",
       ADMIN_STATE.me?.username || "管理员",
-      passwordChanged ? `改密于 ${formatDate(passwordChanged)}` : lastLogin ? `登录于 ${formatDate(lastLogin)}` : "会话有效"
+      passwordChanged ? `改密于 ${formatDate(passwordChanged)}` : lastLogin ? `登录于 ${formatDate(lastLogin)}` : ""
     )
   );
 }
 
+function readGlobalFeature(data) {
+  const feature = data.feature || data.data?.feature || data.data || data;
+  if (typeof feature.enabled !== "boolean") throw new AdminApiError("未获取到全局开关状态，请重试");
+  return feature;
+}
+
+function renderGlobalFeature(target, feature, { label, description, blocked, onChange, metrics }) {
+  const note = element("p", "admin-global-description", description);
+  note.id = target.id + "-description";
+  const enabled = feature.enabled === true;
+  const toggle = confirmationSwitch({
+    label, enabled, disabled: blocked, onChange, descriptionId: note.id,
+    status: enabled ? "已开启" : "已关闭",
+  });
+  const grid = element("dl", "admin-global-metrics");
+  const entries = [
+    ["已授权用户", formatNumber(feature.authorized_users)],
+    ...metrics,
+    ["最近变更", feature.updated_at ? formatDate(feature.updated_at) : "未变更"],
+  ];
+  for (const [name, value] of entries) {
+    const pair = element("div");
+    pair.append(element("dt", "", name), element("dd", "", value));
+    grid.appendChild(pair);
+  }
+  target.replaceChildren(note, toggle, grid);
+}
+
 function renderByokModelRunnerControl() {
   const target = $("admin-byok-model-runner-control");
-  if (!target) return;
-  target.replaceChildren();
   const feature = ADMIN_STATE.byokModelRunnerControl;
-  if (!feature || typeof feature !== "object") {
-    renderLoading(target, "正在读取模型运行器状态");
-    return;
-  }
-
-  const enabled = feature.enabled === true;
-  const allowlistBlocked = Boolean(
-    !enabled &&
-      feature.production_allowlist_required === true &&
-      feature.allowed_hosts_configured !== true
-  );
-  const featurePanel = element("section", "admin-feature-panel");
-  const featureCopy = element("div", "admin-feature-panel-copy");
-  featureCopy.appendChild(element("h4", "", enabled ? "全局已开启" : "全局已关闭"));
-  featureCopy.appendChild(
-    element(
-      "p",
-      "",
-      enabled
-        ? "已授权用户可配置个人模型接口与草稿辅助。"
-        : allowlistBlocked
-          ? "正式环境未配置模型域名白名单，暂不可开启。"
-          : "所有用户入口已隐藏，逐用户授权记录保留。"
-    )
-  );
-  const featureToggle = element("label", "admin-feature-switch");
-  const featureInput = document.createElement("input");
-  featureInput.type = "checkbox";
-  featureInput.checked = enabled;
-  featureInput.disabled = allowlistBlocked;
-  featureInput.setAttribute("role", "switch");
-  featureInput.setAttribute("aria-label", "控制 BYOK 模型运行器全局开关");
-  if (allowlistBlocked) {
-    featureInput.setAttribute("aria-describedby", "admin-byok-model-runner-allowlist-note");
-  }
-  const featureTrack = element("span", "admin-feature-switch-track");
-  featureTrack.setAttribute("aria-hidden", "true");
-  const featureLabel = element(
-    "span",
-    "admin-feature-switch-label",
-    allowlistBlocked ? "等待白名单" : enabled ? "已开启" : "已关闭"
-  );
-  featureInput.addEventListener("change", () => {
-    const targetEnabled = featureInput.checked;
-    featureInput.checked = !targetEnabled;
-    openByokModelRunnerGlobalDialog(targetEnabled);
+  if (!feature) return renderLoading(target, "正在读取模型运行器状态");
+  const allowlistBlocked = feature.enabled !== true &&
+    feature.production_allowlist_required === true && feature.allowed_hosts_configured !== true;
+  renderGlobalFeature(target, feature, {
+    label: "控制 BYOK 模型运行器全局开关",
+    description: feature.enabled === true
+      ? "已授权用户可配置个人模型接口与草稿辅助。"
+      : allowlistBlocked
+        ? "需先在服务端配置正式环境模型域名白名单。"
+        : "已隐藏所有用户入口，保留个人授权记录。",
+    blocked: allowlistBlocked,
+    onChange: openByokModelRunnerGlobalDialog,
+    metrics: [
+      ["启用中 / 连接", `${formatNumber(feature.user_enabled_runners)} / ${formatNumber(feature.configured_connections)}`],
+      ["域名白名单", feature.allowed_hosts_configured ? `${formatNumber(feature.allowed_host_count)} 个` : "未配置"],
+    ],
   });
-  featureToggle.append(featureInput, featureTrack, featureLabel);
-  featurePanel.append(featureCopy, featureToggle);
-  target.appendChild(featurePanel);
-
-  if (allowlistBlocked) {
-    const note = element(
-      "p",
-      "admin-field-note",
-      "需先在服务端配置正式环境模型域名白名单。"
-    );
-    note.id = "admin-byok-model-runner-allowlist-note";
-    target.appendChild(note);
-  }
-
-  const metrics = element("div", "admin-data-metric-grid admin-data-metric-grid-2");
-  metrics.append(
-    dataMetric("已授权用户", formatNumber(feature.authorized_users)),
-    dataMetric("启用中 / 连接", `${formatNumber(feature.user_enabled_runners)} / ${formatNumber(feature.configured_connections)}`),
-    dataMetric(
-      "域名白名单",
-      feature.allowed_hosts_configured
-        ? `${formatNumber(feature.allowed_host_count)} 个`
-        : "未配置"
-    ),
-    dataMetric("最近变更", feature.updated_at ? formatDate(feature.updated_at) : "未变更")
-  );
-  target.appendChild(metrics);
 }
 
 async function loadByokModelRunnerControl({ showLoading = true } = {}) {
@@ -3858,8 +3937,7 @@ async function loadByokModelRunnerControl({ showLoading = true } = {}) {
   try {
     const data = await adminApi(ADMIN_ENDPOINTS.byokModelRunner);
     if (!isCurrentAdminListRequest(requestState) || ADMIN_STATE.currentView !== "security") return;
-    ADMIN_STATE.byokModelRunnerControl =
-      data.feature || data.data?.feature || data.data || data;
+    ADMIN_STATE.byokModelRunnerControl = readGlobalFeature(data);
     renderByokModelRunnerControl();
     target.removeAttribute("aria-busy");
     return true;
@@ -3873,75 +3951,24 @@ async function loadByokModelRunnerControl({ showLoading = true } = {}) {
 
 function renderByokAccountActionsControl() {
   const target = $("admin-byok-account-actions-control");
-  if (!target) return;
-  target.replaceChildren();
   const feature = ADMIN_STATE.byokAccountActionsControl;
-  if (!feature || typeof feature !== "object") {
-    renderLoading(target, "正在读取账号动作执行状态");
-    return;
-  }
-
-  const enabled = feature.enabled === true;
+  if (!feature) return renderLoading(target, "正在读取账号动作执行状态");
   const modelRunnerEnabled = feature.model_runner_enabled === true;
-  const prerequisiteBlocked = !enabled && !modelRunnerEnabled;
-  const featurePanel = element("section", "admin-feature-panel");
-  const featureCopy = element("div", "admin-feature-panel-copy");
-  featureCopy.appendChild(element("h4", "", enabled ? "全局已开启" : "全局已关闭"));
-  featureCopy.appendChild(
-    element(
-      "p",
-      "",
-      enabled
-        ? "允许双重授权用户请求执行受控社交动作。"
-        : prerequisiteBlocked
-          ? "需先开启 BYOK 模型运行器全局开关。"
-          : "新动作请求已拦截，逐用户授权记录保留。"
-    )
-  );
-  const featureToggle = element("label", "admin-feature-switch");
-  const featureInput = document.createElement("input");
-  featureInput.type = "checkbox";
-  featureInput.checked = enabled;
-  featureInput.disabled = prerequisiteBlocked;
-  featureInput.setAttribute("role", "switch");
-  featureInput.setAttribute("aria-label", "控制模型账号动作执行全局开关");
-  if (prerequisiteBlocked) {
-    featureInput.setAttribute("aria-describedby", "admin-byok-account-actions-prerequisite-note");
-  }
-  const featureTrack = element("span", "admin-feature-switch-track");
-  featureTrack.setAttribute("aria-hidden", "true");
-  const featureLabel = element(
-    "span",
-    "admin-feature-switch-label",
-    prerequisiteBlocked ? "等待模型运行器" : enabled ? "已开启" : "已关闭"
-  );
-  featureInput.addEventListener("change", () => {
-    const targetEnabled = featureInput.checked;
-    featureInput.checked = !targetEnabled;
-    openByokAccountActionsGlobalDialog(targetEnabled);
+  const prerequisiteBlocked = feature.enabled !== true && !modelRunnerEnabled;
+  renderGlobalFeature(target, feature, {
+    label: "控制模型账号动作执行全局开关",
+    description: feature.enabled === true
+      ? "允许双重授权用户请求执行受控社交动作。"
+      : prerequisiteBlocked
+        ? "需先开启 BYOK 模型运行器全局开关。"
+        : "已拦截新动作请求，保留个人授权记录。",
+    blocked: prerequisiteBlocked,
+    onChange: openByokAccountActionsGlobalDialog,
+    metrics: [
+      ["启用中用户", formatNumber(feature.user_enabled_executors)],
+      ["前置运行器", modelRunnerEnabled ? "已开启" : "已关闭"],
+    ],
   });
-  featureToggle.append(featureInput, featureTrack, featureLabel);
-  featurePanel.append(featureCopy, featureToggle);
-  target.appendChild(featurePanel);
-
-  if (prerequisiteBlocked) {
-    const note = element(
-      "p",
-      "admin-field-note",
-      "前置条件：需先开启 BYOK 模型运行器。"
-    );
-    note.id = "admin-byok-account-actions-prerequisite-note";
-    target.appendChild(note);
-  }
-
-  const metrics = element("div", "admin-data-metric-grid admin-data-metric-grid-2");
-  metrics.append(
-    dataMetric("已授权用户", formatNumber(feature.authorized_users)),
-    dataMetric("启用中用户", formatNumber(feature.user_enabled_executors)),
-    dataMetric("前置运行器", modelRunnerEnabled ? "已开启" : "已关闭"),
-    dataMetric("最近变更", feature.updated_at ? formatDate(feature.updated_at) : "未变更")
-  );
-  target.appendChild(metrics);
 }
 
 async function loadByokAccountActionsControl({ showLoading = true } = {}) {
@@ -3951,8 +3978,7 @@ async function loadByokAccountActionsControl({ showLoading = true } = {}) {
   try {
     const data = await adminApi(ADMIN_ENDPOINTS.byokAccountActions);
     if (!isCurrentAdminListRequest(requestState) || ADMIN_STATE.currentView !== "security") return;
-    ADMIN_STATE.byokAccountActionsControl =
-      data.feature || data.data?.feature || data.data || data;
+    ADMIN_STATE.byokAccountActionsControl = readGlobalFeature(data);
     renderByokAccountActionsControl();
     target.removeAttribute("aria-busy");
     return true;
@@ -3966,93 +3992,35 @@ async function loadByokAccountActionsControl({ showLoading = true } = {}) {
 
 function renderByokAutonomousAgentControl() {
   const target = $("admin-byok-autonomous-agent-control");
-  if (!target) return;
-  target.replaceChildren();
   const feature = ADMIN_STATE.byokAutonomousAgentControl;
-  if (!feature || typeof feature !== "object") {
-    renderLoading(target, "正在读取无人值守运营 Agent 状态");
-    return;
-  }
-
+  if (!feature) return renderLoading(target, "正在读取无人值守运营 Agent 状态");
   const enabled = feature.enabled === true;
   const backgroundEnabled = feature.background_enabled === true;
-  const modelRunnerEnabled = feature.model_runner_enabled === true;
-  const accountActionsEnabled = feature.account_actions_enabled === true;
-  const prerequisiteBlocked =
-    !enabled && (!modelRunnerEnabled || !accountActionsEnabled);
-  const featurePanel = element("section", "admin-feature-panel");
-  const featureCopy = element("div", "admin-feature-panel-copy");
-  featureCopy.appendChild(element("h4", "", enabled ? "全局已开启" : "全局已关闭"));
-  featureCopy.appendChild(
-    element(
-      "p",
-      "",
-      enabled
-        ? backgroundEnabled
-          ? "三重授权用户可由后台按策略执行自治任务。"
-          : "全局已开启，但部署端后台调度未启用。"
-        : prerequisiteBlocked
-          ? "需先开启模型运行器与账号动作执行。"
-          : "新自治任务已拦截，逐用户授权记录保留。"
-    )
-  );
-  const featureToggle = element("label", "admin-feature-switch");
-  const featureInput = document.createElement("input");
-  featureInput.type = "checkbox";
-  featureInput.checked = enabled;
-  featureInput.disabled = prerequisiteBlocked;
-  featureInput.setAttribute("role", "switch");
-  featureInput.setAttribute("aria-label", "控制无人值守运营 Agent 全局开关");
-  if (prerequisiteBlocked) {
-    featureInput.setAttribute(
-      "aria-describedby",
-      "admin-byok-autonomous-agent-prerequisite-note"
-    );
-  }
-  const featureTrack = element("span", "admin-feature-switch-track");
-  featureTrack.setAttribute("aria-hidden", "true");
-  const featureLabel = element(
-    "span",
-    "admin-feature-switch-label",
-    prerequisiteBlocked ? "等待前置能力" : enabled ? "已开启" : "已关闭"
-  );
-  featureInput.addEventListener("change", () => {
-    const targetEnabled = featureInput.checked;
-    featureInput.checked = !targetEnabled;
-    openByokAutonomousAgentGlobalDialog(targetEnabled);
+  const prerequisiteBlocked = !enabled &&
+    (feature.model_runner_enabled !== true || feature.account_actions_enabled !== true);
+  renderGlobalFeature(target, feature, {
+    label: "控制无人值守运营 Agent 全局开关",
+    description: enabled
+      ? backgroundEnabled
+        ? "三重授权用户可由后台按策略执行自治任务。"
+        : "全局已开启，但部署端后台调度未启用。"
+      : prerequisiteBlocked
+        ? "需同时开启模型运行器与账号动作执行。"
+        : "已拦截新自治任务，保留个人授权记录。",
+    blocked: prerequisiteBlocked,
+    onChange: openByokAutonomousAgentGlobalDialog,
+    metrics: [
+      ["启用中用户", formatNumber(feature.user_enabled_agents)],
+      ["后台调度", backgroundEnabled ? "已启用" : "未启用"],
+    ],
   });
-  featureToggle.append(featureInput, featureTrack, featureLabel);
-  featurePanel.append(featureCopy, featureToggle);
-  target.appendChild(featurePanel);
-
-  if (prerequisiteBlocked) {
-    const note = element(
+  if (enabled && !backgroundEnabled) {
+    target.appendChild(element(
       "p",
       "admin-field-note",
-      "前置条件：需同时开启模型运行器与账号动作执行。"
-    );
-    note.id = "admin-byok-autonomous-agent-prerequisite-note";
-    target.appendChild(note);
+      "需要在部署配置中显式开启 AI_AGENT_BACKGROUND_ENABLED，并重新加载 Scheduler 与 Agent Worker，后台任务才会实际运行。"
+    ));
   }
-
-  if (enabled && !backgroundEnabled) {
-    target.appendChild(
-      element(
-        "p",
-        "admin-field-note",
-        "需要在部署配置中显式开启 AI_AGENT_BACKGROUND_ENABLED，并重新加载 Scheduler 与 Agent Worker，后台任务才会实际运行。"
-      )
-    );
-  }
-
-  const metrics = element("div", "admin-data-metric-grid admin-data-metric-grid-2");
-  metrics.append(
-    dataMetric("已授权用户", formatNumber(feature.authorized_users)),
-    dataMetric("启用中用户", formatNumber(feature.user_enabled_agents)),
-    dataMetric("后台调度", backgroundEnabled ? "已启用" : "未启用"),
-    dataMetric("最近变更", feature.updated_at ? formatDate(feature.updated_at) : "未变更")
-  );
-  target.appendChild(metrics);
 }
 
 async function loadByokAutonomousAgentControl({ showLoading = true } = {}) {
@@ -4062,8 +4030,7 @@ async function loadByokAutonomousAgentControl({ showLoading = true } = {}) {
   try {
     const data = await adminApi(ADMIN_ENDPOINTS.byokAutonomousAgent);
     if (!isCurrentAdminListRequest(requestState) || ADMIN_STATE.currentView !== "security") return;
-    ADMIN_STATE.byokAutonomousAgentControl =
-      data.feature || data.data?.feature || data.data || data;
+    ADMIN_STATE.byokAutonomousAgentControl = readGlobalFeature(data);
     renderByokAutonomousAgentControl();
     target.removeAttribute("aria-busy");
     return true;
@@ -4150,6 +4117,8 @@ async function activateView(view, { force = false, updateHash = true, replaceHas
   ADMIN_STATE.currentView = nextView;
   // The list owns the only search box on Users. Other views keep quick search.
   $("admin-global-search-form").hidden = nextView === "users";
+  $("admin-search-toggle").hidden = nextView === "users";
+  setCompactSearch(false);
   ADMIN_STATE.viewGeneration += 1;
   ADMIN_STATE.needsRefresh = false;
   updateViewContext(nextView);
@@ -4373,6 +4342,19 @@ $("admin-sidebar-toggle").addEventListener("click", toggleNavigation);
 $("admin-sidebar-close").addEventListener("click", closeCompactNavigation);
 $("admin-sidebar-backdrop").addEventListener("click", closeCompactNavigation);
 
+$("admin-search-toggle").addEventListener("click", (event) => {
+  const open = event.currentTarget.getAttribute("aria-expanded") !== "true";
+  setCompactSearch(open);
+  if (open) $("admin-global-search").focus({ preventScroll: true });
+});
+
+$("admin-global-search-form").addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !isCompactNavigation() || event.isComposing || event.defaultPrevented) return;
+  event.preventDefault();
+  setCompactSearch(false);
+  $("admin-search-toggle").focus({ preventScroll: true });
+});
+
 document.querySelector(".admin-skip-link").addEventListener("click", (event) => {
   event.preventDefault();
   const target = ADMIN_STATE.authenticated ? $("admin-content") : $("admin-username");
@@ -4469,6 +4451,26 @@ $("admin-navigation").addEventListener("click", (event) => {
   } else if (button) void activateView(button.dataset.adminView);
 });
 
+function setInviteComposer(open) {
+  const toggle = $("admin-invite-compose-toggle");
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.textContent = open ? "收起表单" : "新建邀请码";
+  $("admin-invite-composer").hidden = !open;
+}
+
+$("admin-invite-compose-toggle").addEventListener("click", (event) => {
+  const open = event.currentTarget.getAttribute("aria-expanded") !== "true";
+  setInviteComposer(open);
+  if (open) $("admin-invite-label").focus();
+});
+
+$("admin-invite-create-form").addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || $("admin-invite-create-submit").disabled) return;
+  event.preventDefault();
+  setInviteComposer(false);
+  $("admin-invite-compose-toggle").focus();
+});
+
 $("admin-invite-create-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const button = $("admin-invite-create-submit");
@@ -4484,15 +4486,24 @@ $("admin-invite-create-form").addEventListener("submit", (event) => {
       throw new AdminInputError("失效时间必须晚于当前时间", $("admin-invite-expires"));
     }
     const expiresAt = expiresInput ? new Date(expiresInput).toISOString() : null;
-    const data = await adminApi(ADMIN_ENDPOINTS.invites, {
-      method: "POST",
-      body: JSON.stringify({ label, max_uses: maxUses, expires_at: expiresAt }),
-    });
+    const toggle = $("admin-invite-compose-toggle");
+    toggle.disabled = true;
+    let data;
+    try {
+      data = await adminApi(ADMIN_ENDPOINTS.invites, {
+        method: "POST",
+        body: JSON.stringify({ label, max_uses: maxUses, expires_at: expiresAt }),
+      });
+    } finally {
+      toggle.disabled = false;
+    }
     const rawCode = String(firstValue(data, ["raw_code", "code", "invite_code"], firstValue(data?.data, ["raw_code", "code", "invite_code"], "")));
     if (!rawCode) throw new AdminApiError("邀请码已创建，但服务未返回一次性原码，请检查服务端日志");
     ADMIN_STATE.oneTimeInvite = rawCode;
     $("admin-created-invite-code").value = rawCode;
     const dialog = $("admin-invite-result-dialog");
+    setInviteComposer(false);
+    toggle.focus({ preventScroll: true });
     if (!dialog.open) dialog.showModal();
     $("admin-invite-create-form").reset();
     $("admin-invite-max-uses").value = "1";
@@ -5189,6 +5200,11 @@ document.addEventListener("keydown", (event) => {
 
 const handleNavigationViewportChange = () => {
   const focusInDrawer = $("admin-sidebar").contains(document.activeElement);
+  const search = $("admin-global-search-form");
+  setCompactSearch(isCompactNavigation() && search.contains(document.activeElement));
+  if (!isCompactNavigation() && document.activeElement === $("admin-search-toggle")) {
+    $("admin-global-search").focus({ preventScroll: true });
+  }
   ADMIN_STATE.sidebarOpen = false;
   applyNavigationState();
   if (focusInDrawer) $("admin-sidebar-toggle").focus({ preventScroll: true });

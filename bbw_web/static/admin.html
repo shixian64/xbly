@@ -5,15 +5,31 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="referrer" content="no-referrer" />
   <meta name="robots" content="noindex, nofollow, noarchive" />
-  <meta name="theme-color" content="#f9fbfd" />
+  <meta name="theme-color" content="#ffffff" />
   <meta name="color-scheme" content="light" />
   <meta http-equiv="Cache-Control" content="no-store" />
   <title>XBLY 管理工作台</title>
   <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/theme.css?v=be0bce2af26656a4" />
-  <link rel="stylesheet" href="/static/admin.css?v=b03cf9b7e68b63d4" />
+  <link rel="stylesheet" href="/static/admin.css?v=aaccc2a5ecb4b031" />
 </head>
 <body>
+  <svg class="admin-symbols" xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true">
+    <symbol id="icon-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+    <symbol id="icon-overview" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/></symbol>
+    <symbol id="icon-users" viewBox="0 0 24 24"><circle cx="9" cy="7.5" r="3.7"/><path d="M2.5 20v-1.4c0-3 2.7-4.6 6.5-4.6s6.5 1.6 6.5 4.6V20M16 4.2a3.7 3.7 0 0 1 0 7M18.4 14.5c2.2.8 3.1 2.2 3.1 4.1V20"/></symbol>
+    <symbol id="icon-ticket" viewBox="0 0 24 24"><path d="M4 5h16a1 1 0 0 1 1 1v3.4a2.6 2.6 0 0 0 0 5.2V18a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-3.4a2.6 2.6 0 0 0 0-5.2V6a1 1 0 0 1 1-1Z"/><path d="M15 5v2.5m0 3.2v2.6m0 3.2V19"/></symbol>
+    <symbol id="icon-audit" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2.5"/><path d="M8 8h8m-8 4h8m-8 4h4"/></symbol>
+    <symbol id="icon-shield" viewBox="0 0 24 24"><path d="m12 2 8 3.2v6.3c0 4.8-3.2 8-8 10.5-4.8-2.5-8-5.7-8-10.5V5.2Z"/><path d="m8.5 12 2.3 2.3 4.8-5"/></symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 4v6h-6m5.8-.3A8.2 8.2 0 1 0 20 15"/></symbol>
+    <symbol id="icon-signout" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m0-8h11m-4-4 4 4-4 4"/></symbol>
+    <symbol id="icon-sessions" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+    <symbol id="icon-chat" viewBox="0 0 24 24"><path d="M21 11.5c0 4.6-4 8-9 8-1.2 0-2.4-.2-3.5-.6l-5 1.6 1.4-4.3A7.3 7.3 0 0 1 3 11.5c0-4.5 4-8 9-8s9 3.5 9 8Z"/><path d="M8 10h8m-8 4h5"/></symbol>
+    <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2.4"/><path d="M4 16a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 1"/></symbol>
+    <symbol id="icon-notice" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5M12 16v.1"/></symbol>
+    <symbol id="icon-back" viewBox="0 0 24 24"><path d="m14.5 5-7 7 7 7"/></symbol>
+  </svg>
   <a class="admin-skip-link" href="#admin-content" hidden>跳到主要内容</a>
   <noscript><p class="admin-noscript">管理端需要启用 JavaScript，当前页面不会提交或保存登录信息。</p></noscript>
   <div id="admin-toast" class="admin-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
@@ -26,7 +42,7 @@
   <main id="admin-login-screen" class="admin-login-screen" hidden>
     <section class="admin-login-card" aria-labelledby="admin-login-title">
       <header>
-        <p class="admin-eyebrow">XBLY 管理工作台</p>
+        <p class="admin-eyebrow"><img src="/static/favicon.svg?v=be8601900dea3508" width="30" height="30" alt="" /> XBLY 管理工作台</p>
         <h1 id="admin-login-title">管理员登录</h1>
       </header>
       <form id="admin-login-form" class="admin-form" method="post" action="/admin" novalidate>
@@ -47,29 +63,36 @@
   <div id="admin-shell" class="admin-shell" hidden>
     <header class="admin-topbar">
       <div class="admin-topbar-leading">
-        <button id="admin-sidebar-toggle" class="admin-button admin-button-secondary admin-navigation-toggle" type="button" aria-controls="admin-sidebar" aria-expanded="true">收起导航</button>
-        <div class="admin-brand-copy">
-          <h1>XBLY <span>管理工作台</span></h1>
-          <p>系统管理</p>
-        </div>
+        <button id="admin-sidebar-toggle" class="admin-button admin-tool" type="button" aria-controls="admin-sidebar" aria-expanded="true" aria-label="收起导航" title="收起导航">
+          <svg class="admin-icon" aria-hidden="true"><use href="#icon-menu"></use></svg>
+        </button>
+        <h1 class="admin-brand" aria-label="XBLY 管理工作台"><img src="/static/favicon.svg?v=be8601900dea3508" width="28" height="28" alt="" /><b>XBLY</b><span>管理工作台</span></h1>
       </div>
+      <button id="admin-search-toggle" class="admin-button admin-tool" type="button" aria-controls="admin-global-search-form" aria-expanded="false" aria-label="搜索用户" title="搜索用户">
+        <svg class="admin-icon" aria-hidden="true"><use href="#icon-search"></use></svg>
+      </button>
       <form id="admin-global-search-form" class="admin-global-search" role="search" method="get" action="/admin">
         <label class="admin-visually-hidden" for="admin-global-search">全局搜索用户</label>
-        <input id="admin-global-search" name="search" type="search" maxlength="160" enterkeyhint="search" placeholder="昵称、UID 或编号" />
-        <button class="admin-button admin-button-primary" type="submit">搜索</button>
+        <svg class="admin-icon" aria-hidden="true"><use href="#icon-search"></use></svg>
+        <input id="admin-global-search" name="search" type="search" maxlength="160" enterkeyhint="search" placeholder="昵称、UID 或内部编号" />
+        <button class="admin-button admin-button-secondary" type="submit">查用户</button>
       </form>
       <div class="admin-topbar-session">
         <div class="admin-session-copy">
           <strong id="admin-identity">管理员</strong>
-          <span id="admin-session-status">会话已验证</span>
-          <span id="admin-totp-indicator">身份验证器状态待确认</span>
-          <span id="admin-unlock-status" class="admin-unlock-status" hidden>敏感访问已锁定</span>
         </div>
         <div class="admin-topbar-actions">
-          <button id="admin-lock-sensitive" class="admin-button admin-button-secondary" type="button" aria-label="锁定敏感访问" hidden>锁定<span>敏感访问</span></button>
-          <button id="admin-refresh" class="admin-button admin-button-secondary" type="button" aria-label="刷新数据">刷新<span>数据</span></button>
-          <button id="admin-logout" class="admin-button admin-button-danger" type="button" aria-label="退出登录">退出<span>登录</span></button>
+          <button id="admin-refresh" class="admin-button admin-tool" type="button" aria-label="刷新数据" title="刷新数据">
+            <svg class="admin-icon" aria-hidden="true"><use href="#icon-refresh"></use></svg><span>刷新</span>
+          </button>
+          <button id="admin-logout" class="admin-button admin-tool" type="button" aria-label="退出登录" title="退出登录">
+            <svg class="admin-icon" aria-hidden="true"><use href="#icon-signout"></use></svg><span>退出</span>
+          </button>
         </div>
+      </div>
+      <div class="admin-access-notice">
+        <span id="admin-unlock-status" hidden>敏感访问已锁定</span>
+        <button id="admin-lock-sensitive" class="admin-button admin-button-secondary admin-button-small" type="button" aria-label="锁定敏感访问" hidden>立即锁定</button>
       </div>
     </header>
 
@@ -84,24 +107,29 @@
           <div class="admin-navigation-group">
             <p class="admin-navigation-group-title">总览</p>
             <button type="button" data-admin-view="overview" aria-current="page">
+              <svg class="admin-icon" aria-hidden="true"><use href="#icon-overview"></use></svg>
               <span class="admin-navigation-label">运行概览</span>
             </button>
           </div>
           <div class="admin-navigation-group">
             <p class="admin-navigation-group-title">业务与准入</p>
             <button type="button" data-admin-view="users">
+              <svg class="admin-icon" aria-hidden="true"><use href="#icon-users"></use></svg>
               <span class="admin-navigation-label">用户管理</span>
             </button>
             <button type="button" data-admin-view="invites">
+              <svg class="admin-icon" aria-hidden="true"><use href="#icon-ticket"></use></svg>
               <span class="admin-navigation-label">邀请码管理</span>
             </button>
           </div>
           <div class="admin-navigation-group">
             <p class="admin-navigation-group-title">治理与安全</p>
             <button type="button" data-admin-view="audit">
+              <svg class="admin-icon" aria-hidden="true"><use href="#icon-audit"></use></svg>
               <span class="admin-navigation-label">审计日志</span>
             </button>
             <button type="button" data-admin-view="security">
+              <svg class="admin-icon" aria-hidden="true"><use href="#icon-shield"></use></svg>
               <span class="admin-navigation-label">安全与访问</span>
             </button>
           </div>
@@ -109,39 +137,29 @@
       </aside>
 
       <main id="admin-content" class="admin-content" tabindex="-1">
-        <div class="admin-context-bar" aria-label="数据状态">
-          <p id="admin-page-updated" role="status" aria-atomic="true">数据尚未刷新</p>
-        </div>
         <section id="admin-view-overview" class="admin-view" data-view="overview" aria-labelledby="admin-overview-title">
           <header class="admin-section-header">
             <div>
               <h2 id="admin-overview-title">运行概览</h2>
+              <p id="admin-page-updated" role="status" aria-atomic="true">数据尚未刷新</p>
             </div>
           </header>
+          <div id="admin-overview-alerts" class="admin-overview-alerts" aria-live="polite"></div>
           <div id="admin-overview-metrics" class="admin-metric-grid" aria-live="polite"></div>
-          <div id="admin-overview-alerts" class="admin-health-grid" aria-live="polite"></div>
           <div class="admin-panel-grid admin-panel-grid-overview">
-            <section class="admin-panel" aria-labelledby="admin-storage-title">
-              <div class="admin-panel-title">
-                <div>
-                  <h3 id="admin-storage-title">媒体存储容量</h3>
-                </div>
-              </div>
+            <section class="admin-panel" tabindex="-1" aria-labelledby="admin-storage-title">
+              <h3 id="admin-storage-title">媒体存储</h3>
               <div id="admin-overview-storage"></div>
             </section>
-            <section class="admin-panel" aria-labelledby="admin-health-title">
-              <div class="admin-panel-title">
-                <div>
-                  <h3 id="admin-health-title">会话与依赖连通性</h3>
-                </div>
-              </div>
+            <section class="admin-panel" tabindex="-1" aria-labelledby="admin-health-title">
+              <h3 id="admin-health-title">外部依赖</h3>
               <div id="admin-overview-health"></div>
             </section>
           </div>
           <section class="admin-panel admin-overview-data-panel" aria-labelledby="admin-jobs-title">
             <div class="admin-panel-title">
               <div>
-                <h3 id="admin-jobs-title">归档数据规模</h3>
+                <h3 id="admin-jobs-title">归档数据</h3>
               </div>
             </div>
             <div id="admin-overview-jobs"></div>
@@ -153,41 +171,34 @@
             <div>
               <h2 id="admin-invites-title">邀请码管理</h2>
             </div>
+            <button id="admin-invite-compose-toggle" type="button" class="admin-button admin-button-primary" aria-controls="admin-invite-composer" aria-expanded="false">新建邀请码</button>
           </header>
-          <div class="admin-panel-grid admin-panel-grid-invites">
-            <section class="admin-panel" aria-labelledby="admin-invite-policy-title">
-              <div class="admin-panel-title">
-                <div>
-                  <h3 id="admin-invite-policy-title">邀请码登录限制</h3>
-                </div>
+          <section id="admin-invite-composer" class="admin-panel" aria-labelledby="admin-invite-create-title" hidden>
+            <div class="admin-panel-title">
+              <h3 id="admin-invite-create-title">创建邀请码</h3>
+              <p>原码仅在创建时显示一次</p>
+            </div>
+            <form id="admin-invite-create-form" class="admin-inline-form" method="post" action="/admin" novalidate>
+              <div class="admin-field">
+                <label for="admin-invite-label">用途说明</label>
+                <input id="admin-invite-label" name="label" type="text" maxlength="120" placeholder="例如：内部测试" />
               </div>
-              <div id="admin-invite-policy-control" aria-live="polite"></div>
-            </section>
-            <section class="admin-panel" aria-labelledby="admin-invite-create-title">
-              <div class="admin-panel-title">
-                <div>
-                  <h3 id="admin-invite-create-title">创建邀请码</h3>
-                </div>
-                <p>原码仅在创建时显示一次</p>
+              <div class="admin-field">
+                <label for="admin-invite-max-uses">可用次数</label>
+                <input id="admin-invite-max-uses" name="max_uses" type="number" inputmode="numeric" min="1" max="10000" value="1" required />
               </div>
-              <form id="admin-invite-create-form" class="admin-inline-form" method="post" action="/admin" novalidate>
-                <div class="admin-field">
-                  <label for="admin-invite-label">用途说明</label>
-                  <input id="admin-invite-label" name="label" type="text" maxlength="120" placeholder="例如：内部测试" />
-                </div>
-                <div class="admin-field">
-                  <label for="admin-invite-max-uses">可用次数</label>
-                  <input id="admin-invite-max-uses" name="max_uses" type="number" inputmode="numeric" min="1" max="10000" value="1" required />
-                </div>
-                <div class="admin-field">
-                  <label for="admin-invite-expires">失效时间（选填）</label>
-                  <input id="admin-invite-expires" name="expires_at" type="datetime-local" />
-                </div>
-                <button id="admin-invite-create-submit" class="admin-button admin-button-primary" type="submit">创建邀请码</button>
-              </form>
-            </section>
-          </div>
-          <section class="admin-panel" aria-labelledby="admin-invite-list-title">
+              <div class="admin-field">
+                <label for="admin-invite-expires">失效时间（选填）</label>
+                <input id="admin-invite-expires" name="expires_at" type="datetime-local" />
+              </div>
+              <button id="admin-invite-create-submit" class="admin-button admin-button-primary" type="submit">创建邀请码</button>
+            </form>
+          </section>
+          <section class="admin-panel admin-invite-policy" aria-labelledby="admin-invite-policy-title">
+            <h3 class="admin-visually-hidden" id="admin-invite-policy-title">邀请码登录限制</h3>
+            <div id="admin-invite-policy-control" aria-live="polite"></div>
+          </section>
+          <section class="admin-panel admin-list-panel" aria-labelledby="admin-invite-list-title">
             <div class="admin-panel-heading">
               <div class="admin-list-heading-copy">
                 <h3 id="admin-invite-list-title">邀请码列表</h3>
@@ -203,7 +214,7 @@
                   <option value="expired">已过期</option>
                   <option value="disabled">已禁用</option>
                 </select>
-                <button class="admin-button admin-button-secondary" type="submit">筛选</button>
+                <button class="admin-button admin-button-primary" type="submit">筛选</button>
                 <button id="admin-invite-filter-reset" class="admin-button admin-button-quiet" type="button">重置</button>
               </form>
             </div>
@@ -219,7 +230,7 @@
             </div>
             <button id="admin-user-login-open" class="admin-button admin-button-secondary" type="button">手机号登录用户端</button>
           </header>
-          <section id="admin-user-list-panel" class="admin-panel" aria-labelledby="admin-user-list-title">
+          <section id="admin-user-list-panel" class="admin-panel admin-list-panel" aria-labelledby="admin-user-list-title">
             <div class="admin-panel-heading">
               <div class="admin-list-heading-copy">
                 <h3 id="admin-user-list-title">用户列表</h3>
@@ -249,26 +260,28 @@
 
           <section id="admin-user-detail" class="admin-user-detail" aria-labelledby="admin-user-detail-title" hidden>
             <header class="admin-detail-header">
-              <div>
-                <h2 id="admin-user-detail-title">用户数据</h2>
+              <button id="admin-user-detail-close" class="admin-button admin-button-secondary" type="button">
+                <svg class="admin-icon" aria-hidden="true"><use href="#icon-back"></use></svg>返回用户列表
+              </button>
+              <div class="admin-detail-identity">
+                <div class="admin-detail-title">
+                  <h2 id="admin-user-detail-title">用户数据</h2>
+                  <span id="admin-user-detail-status"></span>
+                </div>
                 <p id="admin-user-detail-subtitle"></p>
               </div>
-              <button id="admin-user-detail-close" class="admin-button admin-button-secondary" type="button">返回用户列表</button>
             </header>
             <div class="admin-field admin-user-section">
               <label for="admin-user-section">查看内容</label>
               <select id="admin-user-section" aria-controls="admin-user-detail-content"></select>
             </div>
             <nav id="admin-user-tabs" class="admin-tabs" role="tablist" aria-label="用户数据分类">
-              <span class="admin-tab-group-label" role="presentation">基本信息</span>
               <button id="admin-user-tab-profile" type="button" role="tab" aria-controls="admin-user-detail-content" aria-selected="true" data-user-tab="profile" aria-current="page">用户概况</button>
-              <span class="admin-tab-group-label" role="presentation">互动数据</span>
               <button id="admin-user-tab-messages" type="button" role="tab" aria-controls="admin-user-detail-content" aria-selected="false" data-user-tab="messages">会话与消息</button>
               <button id="admin-user-tab-media" type="button" role="tab" aria-controls="admin-user-detail-content" aria-selected="false" data-user-tab="media">媒体资源</button>
               <button id="admin-user-tab-relationships" type="button" role="tab" aria-controls="admin-user-detail-content" aria-selected="false" data-user-tab="relationships">关系</button>
               <button id="admin-user-tab-activities" type="button" role="tab" aria-controls="admin-user-detail-content" aria-selected="false" data-user-tab="activities">活动</button>
               <button id="admin-user-tab-agent" type="button" role="tab" aria-controls="admin-user-detail-content" aria-selected="false" data-user-tab="agent">AI 助手记录</button>
-              <span class="admin-tab-group-label" role="presentation">敏感数据</span>
               <button id="admin-user-tab-raw" type="button" role="tab" aria-controls="admin-user-detail-content" aria-selected="false" data-user-tab="raw">原始响应</button>
               <button id="admin-user-tab-credentials" type="button" role="tab" aria-controls="admin-user-detail-content" aria-selected="false" data-user-tab="credentials">登录凭据</button>
             </nav>
@@ -284,7 +297,7 @@
               <p>保留 180 天，只读不可删除</p>
             </div>
           </header>
-          <section class="admin-panel">
+          <section class="admin-panel admin-list-panel" aria-labelledby="admin-audit-list-title">
             <div class="admin-panel-heading">
               <div class="admin-list-heading-copy">
                 <h3 id="admin-audit-list-title">操作记录</h3>
@@ -310,7 +323,7 @@
                     <option value="user">用户</option>
                   </select>
                 </div>
-                <button class="admin-button admin-button-secondary" type="submit">筛选</button>
+                <button class="admin-button admin-button-primary" type="submit">筛选</button>
                 <button id="admin-audit-filter-reset" class="admin-button admin-button-quiet" type="button">重置</button>
               </form>
             </div>
@@ -323,38 +336,25 @@
           <header class="admin-section-header">
             <div>
               <h2 id="admin-security-title">安全与访问</h2>
+              <p id="admin-session-status">会话已验证</p>
             </div>
           </header>
           <div id="admin-security-summary" class="admin-security-summary" aria-live="polite"></div>
 
           <div class="admin-security-group">
-            <h3 class="admin-group-heading">AI 与自动化全局门禁</h3>
-            <div class="admin-panel-grid admin-panel-grid-3">
-              <section class="admin-panel" aria-labelledby="admin-byok-model-runner-title">
-                <div class="admin-panel-title">
-                  <div>
-                    <h3 id="admin-byok-model-runner-title">BYOK 模型运行器</h3>
-                  </div>
-                </div>
-                <div id="admin-byok-model-runner-control" aria-live="polite"></div>
+            <h3 class="admin-group-heading">AI 与自动化全局开关</h3>
+            <div class="admin-panel admin-global-features">
+              <section aria-labelledby="admin-byok-model-runner-title" aria-live="polite">
+                <h4 id="admin-byok-model-runner-title">BYOK 模型运行器</h4>
+                <div id="admin-byok-model-runner-control"></div>
               </section>
-
-              <section class="admin-panel" aria-labelledby="admin-byok-account-actions-title">
-                <div class="admin-panel-title">
-                  <div>
-                    <h3 id="admin-byok-account-actions-title">模型账号动作执行</h3>
-                  </div>
-                </div>
-                <div id="admin-byok-account-actions-control" aria-live="polite"></div>
+              <section aria-labelledby="admin-byok-account-actions-title" aria-live="polite">
+                <h4 id="admin-byok-account-actions-title">模型账号动作执行</h4>
+                <div id="admin-byok-account-actions-control"></div>
               </section>
-
-              <section class="admin-panel" aria-labelledby="admin-byok-autonomous-agent-title">
-                <div class="admin-panel-title">
-                  <div>
-                    <h3 id="admin-byok-autonomous-agent-title">无人值守运营 Agent</h3>
-                  </div>
-                </div>
-                <div id="admin-byok-autonomous-agent-control" aria-live="polite"></div>
+              <section aria-labelledby="admin-byok-autonomous-agent-title" aria-live="polite">
+                <h4 id="admin-byok-autonomous-agent-title">无人值守运营 Agent</h4>
+                <div id="admin-byok-autonomous-agent-control"></div>
               </section>
             </div>
           </div>
@@ -664,6 +664,6 @@
     </form>
   </dialog>
 
-  <script src="/static/admin.js?v=773282a7bbe58fe2"></script>
+  <script src="/static/admin.js?v=ea6b759d54a26b55"></script>
 </body>
 </html>
