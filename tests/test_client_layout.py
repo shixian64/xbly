@@ -606,6 +606,102 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator("#im-log").get_by_text("同步消息 88", exact=True).wait_for()
         self.assertEqual(page.evaluate("activeConversation().last_message"), "同步消息 101")
 
+    def test_sync_late_archive_updates_the_card_and_order_not_the_unread_snapshot(self):
+        archive, reads = [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/archive/messages":
+                archive.append(request)
+                return True
+            if url.path == "/api/im/read":
+                reads.append(request.request.post_data_json)
+
+        p, event, summary = self.open_sync_fixture(handle)
+        self.wait_for_held(p, archive)
+        p.evaluate("row => applyConversationSummaries([row])",
+                   {**summary(103), "peer_id": "88099", "from_user_id": "88099"})
+        self.assertEqual(p.locator(".conversation-card").first.get_attribute("data-uid"), "88099")
+        archive[0].fulfill(json={"ok": True, "items": [event(105)]})
+        p.locator("#im-log").get_by_text("同步消息 105", exact=True).wait_for()
+        self.assertEqual(p.evaluate("""() => {
+          const c = activeConversation();
+          return [c.last_message, c.preview_sequence, c.activity_sequence,
+            S.readConversationSequences.get('88002'), S.unreadTotal];
+        }"""), ["同步消息 105", "105", "100", 100, 0])
+        p.evaluate("row => applyConversationSummaries([row])", summary(100))
+        self.assertEqual(p.locator(".conversation-card").first.get_attribute("data-uid"), "88002")
+        self.assertEqual(p.locator(".conversation-preview").first.text_content(), "同步消息 105")
+        self.assertEqual(reads, [])
+
+    def test_sync_archive_corrects_the_card_when_provider_history_is_down(self):
+        reads = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/messages":
+                request.fulfill(status=502, json={"ok": False})
+                return True
+            if url.path == "/api/archive/messages":
+                request.fulfill(json={"ok": True, "items": [event(110)]})
+                return True
+            if url.path == "/api/im/conversations":
+                request.fulfill(json={"ok": True, "items": [summary(100, 2)], "provider": "jd-chat"})
+                return True
+            if url.path == "/api/im/read":
+                reads.append(request.request.post_data_json)
+
+        p, _, _ = self.open_sync_fixture(handle, enter=False)
+        p.locator(".conversation-card").first.tap()
+        p.locator("#im-log").get_by_text("同步消息 110", exact=True).wait_for()
+        p.wait_for_function("() => S.imMessageLoadingPeers.size === 0")
+        self.assertEqual(p.locator(".conversation-preview").first.text_content(), "同步消息 110")
+        self.assertEqual(p.evaluate("[S.imHistoryGapPeers.has('88002'), S.unreadTotal]"), [True, 2])
+        self.assertFalse(reads)
+
+    def test_sync_same_text_history_still_updates_the_rendered_card_clock(self):
+        newer = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/messages" and newer:
+                request.fulfill(json={"ok": True, "items": newer}, headers={"X-XBLY-Archive": "accepted"})
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        newer.append({**event(199), "text": "同步消息 100"})
+        p.evaluate("() => loadConversationMessages('88002', {force:true})")
+        self.assertEqual(p.locator(".conversation-card time").first.evaluate("el => Date.parse(el.dateTime)"),
+                         newer[0]["timestamp"])
+        self.assertEqual(p.evaluate("activeConversation().preview_message_id"), newer[0]["id"])
+
+    def test_sync_summary_recall_removes_a_loaded_body_even_when_history_is_stale(self):
+        p, event, summary = self.open_sync_fixture()
+        row = {**summary(100), "preview_revoked": True, "last_message": "消息已撤回"}
+        p.evaluate("row => applyConversationSummaries([row])", row)
+        self.assertEqual(p.locator("#im-log .chat-line.is-revoked").count(), 1)
+        self.assertNotIn(event(100)["text"], p.locator("#im-log").inner_text())
+        p.evaluate("() => loadConversationMessages('88002', {force:true})")
+        self.assertEqual(p.locator("#im-log .chat-line.is-revoked").count(), 1)
+        self.assertNotIn(event(100)["text"], p.locator(".conversation-preview").first.text_content())
+
+    def test_sync_newer_archive_summary_immediately_repairs_open_zero_unread_chat_once(self):
+        histories = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/messages":
+                histories.append(url.query)
+                if len(histories) > 1:
+                    request.fulfill(json={"ok": True, "items": [event(105)]},
+                                    headers={"X-XBLY-Archive": "accepted"})
+                    return True
+
+        p, event, summary = self.open_sync_fixture(handle)
+        row = {**summary(105), "source": "archive", "preview_source": "archive", "preview_provider": "jd-chat"}
+        p.evaluate("row => applyConversationSummaries([row], {authority: 'archive'})", row)
+        p.wait_for_function("() => !S.imMessageLoadingPeers.size")
+        self.assertEqual(len(histories), 2)
+        self.assertIn(event(105)["text"], p.locator("#im-log").inner_text())
+        p.evaluate("row => applyConversationSummaries([row], {authority: 'archive'})", row)
+        self.assertEqual(len(histories), 2)
+
     def test_missing_live_interval_is_not_acknowledged_by_the_buffered_tail(self):
         live, histories, reads = [], [], []
 

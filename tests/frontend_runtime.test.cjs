@@ -537,7 +537,9 @@ function jdLiveContext(call) {
     refreshMessageConversationRegion: () => { refreshes++; }, updateImConnectionStatus: () => {},
   };
   vm.createContext(context);
-  vm.runInContext(['conversationUnreadAuthoritative', 'resetJdLiveMessages', 'applyJdLiveMessages', 'applyJdLiveControls',
+  vm.runInContext(['conversationDisplaySequence', 'compareConversationListOrder', 'conversationPreviewTimestamp',
+    'conversationSequenceValue', 'conversationActivitySequence', 'isJdConversationRevisionItem', 'conversationPreviewSequence',
+    'conversationUnreadAuthoritative', 'resetJdLiveMessages', 'applyJdLiveMessages', 'applyJdLiveControls',
     'cancelWithdrawnNotice', 'messageTimestampMs', 'chatMessageAwaitingDelivery', 'pollJdLiveMessages'].map(name => fn(app, name)).join('\n'), context);
   return { context, state, allowed, rendered, refreshes: () => refreshes };
 }
@@ -2681,6 +2683,7 @@ function dismissalRuntimeHarness({ storage = new Map(), apiCalls = [], channelHu
     "ensureConversationForPeer",
     "conversationUnreadAuthoritative",
     "isJdConversationRevisionItem",
+    "conversationDisplaySequence", "compareConversationListOrder",
     "applyJdLiveMessages",
     "includesOlderConversations", "ensureMessageSyncChannel",
   ];
@@ -2999,6 +3002,7 @@ test("clicking into conversation after cold live replay: holds partial peer-only
     scheduleChatAssistRefresh: () => {},
     latestLoadedPeerMessageSequence: () => 101,
     latestLoadedPeerMessageTimestamp: () => 1800000900000,
+    syncConversationCardFromHistory: () => {},
     isJdConversationRevisionItem: () => false,
     messageTimestampMs: (entry) => entry.timestamp,
     isVisibleActiveConversation: () => true,

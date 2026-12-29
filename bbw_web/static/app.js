@@ -4705,6 +4705,10 @@ function conversationMessageRevision(item) {
     conversationTimestamp(item),
     item.activity_sequence ?? item.activitySequence ?? item.msg_sequence ?? item.msgSeq ?? item.MsgSeq,
     item.preview_sequence ?? item.previewSequence ?? item.last_message_sequence,
+    conversationPreviewTimestamp(item),
+    item.message_id,
+    item.preview_message_id,
+    Boolean(item.preview_revoked),
   ]
     .map((value) => String(value ?? ""))
     .join("\u001f");
@@ -4745,6 +4749,13 @@ function applyConversationSummaries(
     }
     if (item.preview_revoked) {
       cancelWithdrawnNotice(peer, previewId);
+      // A recall can have exactly the same id, sequence and time as the
+      // previous snapshot. Hide the loaded body even if history is down.
+      if (previewId && isJdConversationRevisionItem(item)) {
+        const loaded = S.imMessages.find(entry => entry.peer === peer && !entry.revoked &&
+          (entry.id === previewId || entry.msgKey === previewId) && isJdSequenceAuthoritativeMessage(entry));
+        if (loaded) markLocalMessageRevoked(loaded);
+      }
     }
   }
   S.conversations = mergeConversationSources(prepared, S.conversations);
@@ -4777,7 +4788,7 @@ function applyConversationSummaries(
   void hydrateConversationProfiles();
   if (authority === "live") void hydrateStaleConversationPreviews();
   if (
-    authority === "live" &&
+    (authority === "live" || (authority === "archive" && isJdConversationRevisionItem(nextActive))) &&
     activePeer &&
     nextRevision &&
     nextRevision !== previousRevision &&
@@ -5459,17 +5470,7 @@ function applyJdLiveMessages(rows) {
     }
   });
   if (changedPeers.size) {
-    S.conversations.sort((a, b) => {
-      if (
-        typeof isJdConversationRevisionItem === "function" &&
-        typeof conversationActivitySequence === "function"
-      ) {
-        const aSeq = isJdConversationRevisionItem(a) ? conversationActivitySequence(a) : 0;
-        const bSeq = isJdConversationRevisionItem(b) ? conversationActivitySequence(b) : 0;
-        if (aSeq > 0 && bSeq > 0 && aSeq !== bSeq) return bSeq - aSeq;
-      }
-      return conversationTimestamp(b) - conversationTimestamp(a);
-    });
+    S.conversations.sort(compareConversationListOrder);
     recalculateUnreadTotal();
     refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     if (latestIncomingNotice && typeof notifyIncomingMessage === "function") {
@@ -8545,6 +8546,25 @@ function conversationPreviewSequence(item) {
   );
 }
 
+// A verified JD preview can arrive via the archive before the corresponding
+// activity counter. Use it for display and gap detection, NOT read receipts.
+function conversationDisplaySequence(item) {
+  if (!isJdConversationRevisionItem(item)) return 0;
+  const sequence = conversationActivitySequence(item);
+  if (item.preview_source === "archive" &&
+      (item.preview_timestamp_inferred || (!["jd-chat", "jd_chat"].includes(item.preview_provider) &&
+        !isJdConversationRevisionItem({ message_id: item.preview_message_id })))) return sequence;
+  return Math.max(sequence, conversationPreviewSequence(item));
+}
+
+function compareConversationListOrder(a, b) {
+  const aSeq = conversationDisplaySequence(a);
+  const bSeq = conversationDisplaySequence(b);
+  if (aSeq && bSeq && aSeq !== bSeq) return bSeq - aSeq;
+  return Math.max(conversationTimestamp(b), conversationPreviewTimestamp(b)) -
+    Math.max(conversationTimestamp(a), conversationPreviewTimestamp(a));
+}
+
 function compareConversationPreviewRevision(left, right) {
   const leftSeq = conversationPreviewSequence(left);
   const rightSeq = conversationPreviewSequence(right);
@@ -8955,12 +8975,7 @@ function mergeConversationSources(history, cached) {
   if (readChanged && typeof persistReadConversationPeers === "function") persistReadConversationPeers();
   return filterDismissedConversations(
     [...byPeer.values()]
-      .sort((a, b) => {
-        const aSeq = isJdConversationRevisionItem(a) ? conversationActivitySequence(a) : 0;
-        const bSeq = isJdConversationRevisionItem(b) ? conversationActivitySequence(b) : 0;
-        if (aSeq > 0 && bSeq > 0 && aSeq !== bSeq) return bSeq - aSeq;
-        return conversationTimestamp(b) - conversationTimestamp(a);
-      })
+      .sort(compareConversationListOrder)
       .map(applyCachedConversationProfile)
   );
 }
@@ -14168,6 +14183,9 @@ function peerMessageRevisionEquals(left, right) {
 
 function mergePeerMessages(peer, incoming, onIncoming = null) {
   const target = String(peer || "");
+  const summary = S.conversations.find(item => conversationPeer(item) === target);
+  const recalledId = summary?.preview_revoked && isJdConversationRevisionItem(summary)
+    ? summary.preview_message_id || summary.message_id : "";
   const targetMessages = [];
   const otherPeers = [];
   const previousBlobUrls = new Set();
@@ -14290,7 +14308,8 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
                 : Number(previous.voiceTextStatus || 0),
           }
         : entry;
-    if (merged.revoked) redactRevokedContent(merged);
+    if (merged.revoked || (recalledId && (merged.id === recalledId || merged.msgKey === recalledId) &&
+        isJdSequenceAuthoritativeMessage(merged))) redactRevokedContent(merged);
     else if (merged.recalledText) merged.recalledText = "";
     if (previousKey) {
       removeIndexedMessage(identityIndex, aliasesByKey, orderByKey, previousKey);
@@ -14363,11 +14382,10 @@ function seedChatHistoryPage(peer, pages, source, entries, data) {
 
 function peerHistoryCoversSummary(peer, item) {
   if (!item || !S.imMessageLoadedPeers.has(peer) || S.imHistoryGapPeers.has(peer)) return false;
-  const seq = conversationActivitySequence(item);
-  const loadedSeq = latestLoadedPeerMessageSequence(peer);
-  if (seq && isJdConversationRevisionItem(item)) return loadedSeq >= seq;
+  const seq = conversationDisplaySequence(item);
+  if (seq) return latestLoadedPeerMessageSequence(peer) >= seq;
   const loadedAt = latestLoadedPeerMessageTimestamp(peer);
-  return loadedAt > 0 && loadedAt >= conversationTimestamp(item);
+  return loadedAt > 0 && loadedAt >= Math.max(conversationTimestamp(item), conversationPreviewTimestamp(item));
 }
 
 async function loadConversationMessages(peer, { force = false, automatic = false } = {}) {
@@ -14380,7 +14398,8 @@ async function loadConversationMessages(peer, { force = false, automatic = false
   if (automatic && Date.now() < Number(S.imHistoryRetryAt.get(target) || 0)) return false;
   const targetConversation = S.conversations.find((item) => conversationPeer(item) === target);
   if (!force && S.imMessageLoadedPeers.has(target) && !S.imHistoryGapPeers.has(target) &&
-      conversationUnreadCount(targetConversation) <= 0) return true;
+      conversationUnreadCount(targetConversation) <= 0 &&
+      (!targetConversation || peerHistoryCoversSummary(target, targetConversation))) return true;
   const sessionGeneration = S.sessionGeneration;
   const wasLoaded = S.imMessageLoadedPeers.has(target);
   const requestedRepair = S.imHistoryRepairs.get(target);
@@ -14430,8 +14449,10 @@ async function loadConversationMessages(peer, { force = false, automatic = false
           S.imArchiveLoadedPeers.add(target);
           archiveLoadedAtMap.set(target, Date.now());
           seedChatHistoryPage(target, pages, "archive", entries, data);
-          if (entries.length && mergePeerMessages(target, mergePendingMessageRevocations(target, entries, { keepMissing: true })) &&
-              S.activePeer === target) refreshChatLog();
+          if (entries.length && mergePeerMessages(target, mergePendingMessageRevocations(target, entries, { keepMissing: true }))) {
+            syncConversationCardFromHistory(target);
+            if (S.activePeer === target) refreshChatLog();
+          }
           return true;
         })
         .catch(() => false)
@@ -14521,19 +14542,12 @@ async function loadConversationMessages(peer, { force = false, automatic = false
         const summary = S.conversations.find((item) => conversationPeer(item) === target);
         if ((S.conversationAuthorityProvider === "jd-chat" || conversationUnreadCount(summary) > 0) &&
             isJdConversationRevisionItem(summary) &&
-            conversationActivitySequence(summary) > latestLoadedPeerMessageSequence(target)) {
+            conversationDisplaySequence(summary) > latestLoadedPeerMessageSequence(target)) {
           S.imHistoryGapPeers.add(target);
           if (!latestLoadedPeerMessageTimestamp(target)) S.imMessageUnavailablePeers.add(target);
         }
-        if (typeof updateConversationPreviewFromMessages === "function") {
-          const prevCard = S.conversations.find((item) => conversationPeer(item) === target);
-          const beforePreview = String(prevCard?.last_message || "");
-          updateConversationPreviewFromMessages(target);
-          if (prevCard && String(prevCard.last_message || "") !== beforePreview) {
-            refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
-          }
-        }
       }
+      if (changed || liveLoaded) syncConversationCardFromHistory(target);
       if (S.activePeer === target) {
         if (changed) refreshChatLog();
         scheduleSdkMessageReadReceipts(target);
@@ -18147,14 +18161,21 @@ function releaseMessageLocalMedia(entry) {
   [media.url, media.thumbnail, media.poster].forEach((url) => revokeChatObjectUrl(url));
 }
 
+function syncConversationCardFromHistory(peer) {
+  if (!updateConversationPreviewFromMessages(peer)) return;
+  S.conversations.sort(compareConversationListOrder);
+  refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+}
+
 function updateConversationPreviewFromMessages(peer) {
   const target = String(peer || "");
   const conversation = S.conversations.find((item) => conversationPeer(item) === target);
   if (!conversation) return;
-  const messages = S.imMessages
-    .filter((entry) => String(entry.peer || "") === target && entry.type !== "system")
-    .sort(compareMessageOrder);
-  const latest = messages[messages.length - 1];
+  let latest = null;
+  for (const entry of S.imMessages) {
+    if (entry.type === "system" || String(entry.peer || "") !== target) continue;
+    if (!latest || compareMessageOrder(latest, entry) <= 0) latest = entry;
+  }
   if (!latest) return;
   const latestSeq =
     typeof conversationSequenceValue === "function"
@@ -18184,6 +18205,8 @@ function updateConversationPreviewFromMessages(peer) {
       last_message: preview,
       source: latest.source,
       provider: latest.provider,
+      preview_source: latest.source,
+      preview_provider: latest.provider,
       preview_timestamp: latestTs,
       preview_sequence: latestSeq,
       preview_message_id: latest.id,
@@ -18196,6 +18219,9 @@ function updateConversationPreviewFromMessages(peer) {
   } else if (existingPreview && (convSeq && latestSeq ? latestSeq < convSeq : latestTs < convTs)) {
     return;
   }
+  const changed = conversation.last_message !== preview || conversation.preview_timestamp !== latestTs ||
+    conversation.preview_message_id !== (latest.id || "") || conversation.preview_sequence !== (latest.sequence || "") ||
+    Boolean(conversation.preview_revoked) !== Boolean(latest.revoked);
   conversation.last_message = preview;
   conversation.content = conversation.last_message;
   conversation.preview_timestamp = latestTs;
@@ -18207,6 +18233,7 @@ function updateConversationPreviewFromMessages(peer) {
   conversation.preview_authoritative = true;
   conversation.preview_timestamp_inferred = false;
   conversation.preview_stale = false;
+  return changed;
 }
 
 function markLocalMessageRevoked(entry, serverEntry = null) {
