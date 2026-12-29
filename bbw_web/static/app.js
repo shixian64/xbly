@@ -122,7 +122,8 @@ const PANEL_DOM_CACHE_LIMIT = 24;
 // time limit while the message is still inside its roaming-storage lifetime.
 const MESSAGE_REVOKE_DEFAULT_WINDOW_MS = 2 * 60 * 1000;
 const MESSAGE_PENDING_REVOKE_LIMIT = 50;
-const MESSAGE_SEARCH_DEBOUNCE_MS = 500;
+const MESSAGE_SEARCH_DEBOUNCE_MS = 300;
+const MESSAGE_SEARCH_LIMIT = 200;
 const CHAT_LOG_AUTO_SCROLL_GENERATIONS = new WeakMap();
 const CHAT_LOG_BOTTOM_FOLLOW = new WeakMap();
 const CHAT_LOG_USER_SCROLL_INTENT_UNTIL = new WeakMap();
@@ -143,10 +144,9 @@ const CHAT_MESSAGE_CACHE_LIMIT = 2000;
 let bootSessionRecoveryToken = 0;
 let bootSessionRecoveryWake = null;
 const MESSAGE_SEARCH_FILTERS = [
-  { id: "all", label: "全部" },
-  { id: "media", label: "图片与视频" },
-  { id: "file", label: "文件" },
-  { id: "link", label: "链接" },
+  { id: "media", label: "图片与视频", icon: "picture" },
+  { id: "file", label: "文件", icon: "folder" },
+  { id: "link", label: "链接", icon: "link" },
 ];
 const MEDIA_RECONCILE_DELAYS_MS = [1200, 3500, 8000];
 const CHAT_MEDIA_RETRY_DELAYS_MS = [700, 1800, 4000];
@@ -391,6 +391,9 @@ const S = {
   imMessageArchiveCursors: new Map(),
   imMessageRenderLimits: new Map(),
   messageSearchOpen: false,
+  messageSearchParent: null,
+  messageSearchHistory: [],
+  messageSearchCalendar: "",
   messageSearchRootScope: "global",
   messageSearchScope: "global",
   messageSearchPeer: "",
@@ -400,7 +403,6 @@ const S = {
   messageSearchKind: "all",
   messageSearchDate: "",
   messageSearchResults: [],
-  messageSearchTotal: 0,
   messageSearchHasMore: false,
   messageSearchLoading: false,
   messageSearchError: "",
@@ -662,7 +664,7 @@ function syncVisualViewport() {
     if (!Number.isFinite(viewportHeight) || viewportHeight <= 0) return;
     const viewportWidth = Math.max(0, Number(viewport?.width || window.innerWidth || 0));
     const composerFocused = document.activeElement?.matches?.("#im-text") === true;
-    const typing = composerFocused || document.activeElement?.matches?.("#message-search-input, #message-search-date");
+    const typing = composerFocused || document.activeElement?.matches?.("#message-search-input");
     const viewportOffsetTop = Math.max(0, Number(viewport?.offsetTop || 0));
     const layoutViewportInset = Math.max(
       0,
@@ -732,7 +734,7 @@ function syncChatKeyboardTransition({ closing = false } = {}) {
   chatKeyboardViewportChecks.forEach(clearTimeout);
   const log = $("im-log");
   if (log) CHAT_LOG_KEYBOARD_SETTLING_UNTIL.set(log, Date.now() + 1150);
-  if (closing && !document.activeElement?.matches?.("#im-text, #message-search-input, #message-search-date")) {
+  if (closing && !document.activeElement?.matches?.("#im-text, #message-search-input")) {
     resetMobileChatDocumentScroll();
   }
   syncVisualViewport();
@@ -741,7 +743,7 @@ function syncChatKeyboardTransition({ closing = false } = {}) {
   chatKeyboardViewportChecks = [70, 170, 320, 500, 760, 1100, 1500].map((delay) =>
     setTimeout(() => {
       if (document.hidden || S.route !== "msg") return;
-      if (closing && !document.activeElement?.matches?.("#im-text, #message-search-input, #message-search-date")) {
+      if (closing && !document.activeElement?.matches?.("#im-text, #message-search-input")) {
         resetMobileChatDocumentScroll();
       }
       if (S.activePeer || S.messageSearchOpen) syncVisualViewport();
@@ -3457,6 +3459,10 @@ const UI_ICONS = {
   lab: '<path d="M8 3h8m-6 0v6l-6 9a2 2 0 0 0 1.7 3h12.6a2 2 0 0 0 1.7-3l-6-9V3M7.5 13h9"/>',
   settings: '<path d="M4 7h7m5 0h4M4 17h4m5 0h7"/><circle cx="13.5" cy="7" r="2.5"/><circle cx="10.5" cy="17" r="2.5"/>',
   search: '<circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7.5 3v4m9-4v4M3 10h18m-13 5h2m4 0h2"/>',
+  link: '<path d="M10 7l2-2a5 5 0 0 1 7 7l-2 2m-3 3-2 2a5 5 0 0 1-7-7l2-2m2 5 6-6"/>',
+  document: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zm0 0v5h5M9 12h6m-6 4h4"/>',
+  play: '<path d="m7 5 11 7-11 7z" fill="currentColor"/>',
   write: '<path d="M11 4H7a4 4 0 0 0-4 4v9a4 4 0 0 0 4 4h9a4 4 0 0 0 4-4v-4M16.7 3.2a2.7 2.7 0 0 1 3.8 3.9l-7.3 7.3L8 16l1.4-5.4Z"/>',
   topic: '<path d="M10 3 6.5 21M17.5 3 14 21M4 8.5h17m-18 7h17" stroke-width="2.4"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/>',
@@ -6171,7 +6177,7 @@ function resetScreenLayers() {
   screenLayers.length = 0;
   pendingLayerReturns.length = 0;
   settleScreenChange();
-  S.messageSearchReturn = null;
+  clearMessageSearchReturn();
 }
 
 function backThroughScreenLayer(event) {
@@ -12806,12 +12812,13 @@ function chatMessageTimeInfo(value) {
   const now = new Date();
   const formats = messageDateFormats();
   const clock = formats.clock.format(date);
-  const label =
-    date.toDateString() === now.toDateString()
-      ? clock
-      : date.getFullYear() === now.getFullYear()
-        ? `${formats.shortDate.format(date)} ${clock}`
-        : `${formats.fullDate.format(date)} ${clock}`;
+  let label = clock;
+  if (date.toDateString() !== now.toDateString()) {
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const day = date.toDateString() === yesterday.toDateString() ? "昨天"
+      : (date.getFullYear() === now.getFullYear() ? formats.shortDate : formats.fullDate).format(date);
+    label = `${day} ${clock}`;
+  }
   return {
     label,
     clock,
@@ -13083,7 +13090,7 @@ function ensureChatMessageRenderWindowIncludes(entry) {
     messagesReferToSameMessage(candidate, entry)
   );
   if (index < 0) return false;
-  const required = entries.length - index;
+  const required = entries.length - Math.max(0, index - 30);
   if (required <= chatMessageRenderLimit(peer)) return false;
   S.imMessageRenderLimits.set(peer, Math.min(CHAT_MESSAGE_CACHE_LIMIT, required));
   return true;
@@ -13093,13 +13100,13 @@ function chatHistoryStatusHtml(hiddenCount = hiddenChatMessageCount()) {
   const peer = String(S.activePeer || "");
   if (!peer) return "";
   if (S.imMessageOlderLoadingPeers.has(peer)) {
-    return '<div class="chat-history-status is-loading" role="status">正在加载更早消息…</div>';
+    return '<div class="chat-history-status is-loading" role="status">正在加载更早的消息…</div>';
   }
   if (hiddenCount > 0) {
-    return `<div class="chat-history-status" data-chat-window-hidden="${hiddenCount}">继续向上滚动查看更早消息</div>`;
+    return `<div class="chat-history-status" data-chat-window-hidden="${hiddenCount}">向上滚动查看更早的消息</div>`;
   }
   if (chatMessageRenderLimit(peer) >= CHAT_MESSAGE_CACHE_LIMIT) {
-    return '<div class="chat-history-status">已到当前窗口上限，<button type="button" class="btn small soft" data-action="open-conversation-message-search">查找更早消息</button></div>';
+    return '<div class="chat-history-status"><button type="button" class="btn small soft" data-action="open-conversation-message-search">查找更早的聊天记录</button></div>';
   }
   if (S.imMessageHistoryExhaustedPeers.has(peer)) {
     return '<div class="chat-history-status">没有更早的消息</div>';
@@ -13602,6 +13609,10 @@ function renderChatLog(log, html = chatLogHtml(), captured = captureReusableChat
   log.innerHTML = html;
   restoreReusableChatMedia(log, captured);
   rebuildChatMessageNodeIndex(log);
+  const origin = S.messageSearchReturn;
+  if (origin?.identity && origin.target === S.activePeer) {
+    highlightSearchTargetMessage(origin.identity, { scroll: origin.followMatch, behavior: "auto" });
+  }
 }
 
 function cancelChatLogScheduledScroll(log) {
@@ -13642,12 +13653,14 @@ function syncChatJumpLatestUi(log = $("im-log")) {
   const unread = Math.max(0, Number(S.pendingChatScrollUnread.get(peer) || 0));
   button.hidden = false;
   button.classList.toggle("has-unread", unread > 0);
-  button.textContent =
-    unread > 0 ? `查看 ${unread > 99 ? "99+" : unread} 条新消息` : "回到底部";
+  const label = unread > 0 ? `查看 ${unread > 99 ? "99+" : unread} 条新消息` : "回到底部";
+  const text = button.querySelector("span");
+  if (text.textContent !== label) text.textContent = label;
 }
 
 function scrollChatLogToBottom(log = $("im-log")) {
   if (!log) return;
+  if (S.messageSearchReturn) S.messageSearchReturn.followMatch = false;
   cancelChatLogScheduledScroll(log);
   const peer = String(S.activePeer || "");
   if (peer) S.pendingChatScrollUnread.delete(peer);
@@ -13695,6 +13708,7 @@ function chatLogShouldFollowBottom(log = $("im-log")) {
 
 function noteChatLogUserScrollIntent(log = $("im-log"), duration = 1200) {
   if (!log) return false;
+  if (S.messageSearchReturn) S.messageSearchReturn.followMatch = false;
   CHAT_LOG_USER_SCROLL_INTENT_UNTIL.set(log, Date.now() + Math.max(0, Number(duration) || 0));
   return true;
 }
@@ -13830,7 +13844,7 @@ function evictChatMessages(removed) {
 // changing the DOM. New arrivals, a keyboard resize or a scroll can all have
 // happened since the request started. A height delta alone also counts rows
 // appended below the viewport, and a delayed second write can undo a gesture.
-function chatViewportAnchor(log) {
+function chatViewportPosition(log, keepRow = false) {
   const top = log.getBoundingClientRect().top;
   const rows = log.getElementsByClassName("chat-message-row");
   let low = 0;
@@ -13845,27 +13859,42 @@ function chatViewportAnchor(log) {
   const offset = row ? row.getBoundingClientRect().top - top : 0;
   const previousTop = log.scrollTop;
   const previousHeight = log.scrollHeight;
-  return () => {
-    if (!log.isConnected) return;
-    const index = CHAT_LOG_MESSAGE_NODES.get(log);
-    const current = row?.isConnected ? row : aliases.map((key) => index?.get(key)).find((node) => node?.isConnected);
-    const nextTop = current
-      ? log.scrollTop + current.getBoundingClientRect().top - log.getBoundingClientRect().top - offset
-      : previousTop + log.scrollHeight - previousHeight;
-    log.scrollTop = Math.max(0, nextTop);
-    CHAT_LOG_LAST_SCROLL_TOP.set(log, log.scrollTop);
-  };
+  return { row: keepRow ? row : null, aliases, offset, previousTop, previousHeight };
+}
+
+function restoreChatViewportPosition(log, position) {
+  if (!log?.isConnected || !position) return;
+  const { row, aliases, offset, previousTop, previousHeight } = position;
+  if (!CHAT_LOG_MESSAGE_NODES.has(log)) rebuildChatMessageNodeIndex(log);
+  const index = CHAT_LOG_MESSAGE_NODES.get(log);
+  const current = row?.isConnected ? row : aliases.map((key) => index.get(key)).find((node) => node?.isConnected);
+  const nextTop = current
+    ? log.scrollTop + current.getBoundingClientRect().top - log.getBoundingClientRect().top - offset
+    : previousTop + log.scrollHeight - previousHeight;
+  log.scrollTop = Math.max(0, nextTop);
+  CHAT_LOG_LAST_SCROLL_TOP.set(log, log.scrollTop);
+}
+
+function chatViewportAnchor(log) {
+  const position = chatViewportPosition(log, true);
+  return () => restoreChatViewportPosition(log, position);
 }
 
 function refreshChatLog({ forceBottom = false, suppressBottom = false } = {}) {
   const log = $("im-log");
   if (!log) return;
-  if (suppressBottom) cancelChatLogAutoScroll(log);
+  // The conversation and "around" requests can finish in either order.
+  // A single seed row sits at the bottom of an empty chat; do not restore
+  // that offset once the real transcript arrives, unless the reader moved.
+  const origin = S.messageSearchReturn;
+  const hit = !forceBottom && origin?.followMatch && origin.target === S.activePeer && S.messageSearchResults[origin.index];
+  if (hit) ensureChatMessageRenderWindowIncludes(hit);
+  if (suppressBottom || hit) cancelChatLogAutoScroll(log);
   const shouldStickToBottom = !suppressBottom && (forceBottom || chatLogShouldFollowBottom(log));
-  const restore = shouldStickToBottom ? null : chatViewportAnchor(log);
+  const restore = shouldStickToBottom || hit ? null : chatViewportAnchor(log);
   renderChatLog(log);
   if (shouldStickToBottom) scrollChatLogToBottom(log);
-  else restore();
+  else restore?.();
 }
 
 function refreshChatMessageEntries(
@@ -15028,10 +15057,24 @@ function setMessageSearchBackgroundInactive(inactive = S.messageSearchOpen) {
   return true;
 }
 
+function clearMessageSearchReturn() {
+  if (!S.messageSearchReturn) return;
+  S.messageSearchReturn.controller?.abort();
+  S.messageSearchReturn = null;
+  window.CSS?.highlights?.delete("chat-match");
+  document.querySelector("#im-log .is-search-target")?.classList.remove("is-search-target");
+  document.querySelector(".chat-search-nav")?.remove();
+  const back = document.querySelector(".chat-results-back");
+  if (back) back.hidden = true;
+}
+
 function resetMessageSearchState() {
+  clearMessageSearchReturn();
   document.body.classList.remove("message-search-open");
   stopMessageSearchRequest();
   S.messageSearchOpen = false;
+  S.messageSearchParent = null;
+  S.messageSearchCalendar = "";
   S.messageSearchRootScope = "global";
   S.messageSearchScope = "global";
   S.messageSearchPeer = "";
@@ -15041,7 +15084,6 @@ function resetMessageSearchState() {
   S.messageSearchKind = "all";
   S.messageSearchDate = "";
   S.messageSearchResults = [];
-  S.messageSearchTotal = 0;
   S.messageSearchHasMore = false;
   S.messageSearchError = "";
 }
@@ -15087,54 +15129,62 @@ function messageSearchConversationAvatarFallback(peer, preferred = "") {
   );
 }
 
+function leaveMessageSearchContext() {
+  if (!S.messageSearchReturn) return;
+  finishScreenLayer("search-result");
+  finishScreenLayer("search-group");
+  finishScreenLayer("message-search");
+  resetMessageSearchState();
+}
+
 function openMessageSearch(scope = "global") {
-  const normalizedScope = scope === "conversation" ? "conversation" : "global";
-  if (normalizedScope === "conversation" && !S.activePeer) {
-    throw new Error("请先打开一个聊天");
-  }
+  leaveMessageSearchContext();
+  const conversation = scope === "conversation";
+  if (conversation && !S.activePeer) throw new Error("请先打开一个聊天");
   cancelOpeningConversation();
-  stopMessageSearchRequest();
+  resetMessageSearchState();
   pushScreenLayer("message-search", messageSearchBack);
   S.messageSearchOpen = true;
-  S.messageSearchRootScope = normalizedScope;
-  S.messageSearchScope = normalizedScope;
-  S.messageSearchPeer = normalizedScope === "conversation" ? String(S.activePeer || "") : "";
-  S.messageSearchPeerName =
-    normalizedScope === "conversation"
-      ? messageSearchConversationName(S.activePeer, S.activePeerName)
-      : "";
-  S.messageSearchPeerAvatar =
-    normalizedScope === "conversation" ? messageSearchConversationAvatar(S.activePeer) : "";
-  S.messageSearchQuery = "";
-  S.messageSearchKind = "all";
-  S.messageSearchDate = "";
-  S.messageSearchResults = [];
-  S.messageSearchTotal = 0;
-  S.messageSearchHasMore = false;
-  S.messageSearchLoading = false;
-  S.messageSearchError = "";
+  if (conversation) {
+    S.messageSearchScope = S.messageSearchRootScope = "conversation";
+    S.messageSearchPeer = String(S.activePeer);
+    S.messageSearchPeerName = messageSearchConversationName(S.activePeer, S.activePeerName);
+    S.messageSearchPeerAvatar = messageSearchConversationAvatar(S.activePeer);
+  }
   mountMessageSearchView({ focus: true });
-  if (S.messageSearchPeer) void loadConversationMessages(S.messageSearchPeer);
+  if (conversation) scheduleMessageSearch(0);
 }
 
 function messageSearchBack() {
-  if (
-    S.messageSearchOpen &&
-    S.messageSearchRootScope === "global" &&
-    S.messageSearchScope === "conversation"
-  ) {
+  if (S.messageSearchCalendar) return closeMessageCalendar();
+  const parent = S.messageSearchParent;
+  if (parent && S.messageSearchOpen) {
     finishScreenLayer("search-group");
     stopMessageSearchRequest();
+    S.messageSearchParent = null;
     S.messageSearchScope = "global";
     S.messageSearchPeer = "";
     S.messageSearchPeerName = "";
     S.messageSearchPeerAvatar = "";
-    S.messageSearchResults = [];
-    S.messageSearchTotal = 0;
-    S.messageSearchHasMore = false;
-    S.messageSearchError = "";
-    mountMessageSearchView({ focus: false });
-    if (messageSearchCriteriaPresent()) scheduleMessageSearch(0);
+    S.messageSearchQuery = parent.query;
+    S.messageSearchKind = parent.kind;
+    S.messageSearchDate = parent.date;
+    S.messageSearchResults = parent.results;
+    S.messageSearchHasMore = parent.hasMore;
+    S.messageSearchError = parent.error;
+    mountMessageSearchView();
+    const results = $("message-search-results");
+    if (results) {
+      results.scrollTop = parent.scroll;
+      const source = [...results.querySelectorAll("[data-uid]")].find((row) =>
+        row.dataset.uid === parent.peer && row.hasAttribute("data-recent") === parent.recent
+      );
+      (source || $("message-search-input"))?.focus({ preventScroll: true });
+    }
+    if (parent.pending) {
+      S.messageSearchLoading = true;
+      void runMessageSearch();
+    }
     return true;
   }
   const opener = S.messageSearchRootScope === "global"
@@ -15154,38 +15204,43 @@ function messageSearchTitle() {
 }
 
 function messageSearchFilterHtml() {
-  const filters = MESSAGE_SEARCH_FILTERS.map((filter) => {
-    const active = filter.id === S.messageSearchKind;
-    return `<button type="button" class="message-search-filter${active ? " on" : ""}" data-action="set-message-search-kind" data-kind="${esc(
-      filter.id
-    )}" aria-pressed="${String(active)}">${esc(filter.label)}</button>`;
+  const filters = MESSAGE_SEARCH_FILTERS.map(({ id, label, icon }) => {
+    const selected = id === S.messageSearchKind;
+    return `<button type="button" class="message-search-filter" data-action="set-message-search-kind"
+      data-kind="${id}" aria-pressed="${selected}">${uiIcon(icon)}<span>${label}</span>${uiIcon("close")}</button>`;
   }).join("");
-  const canClear = messageSearchCriteriaPresent();
-  return `<div class="message-search-filters"><div class="message-search-kind-list" role="group" aria-label="按消息类型筛选">${filters}</div><label class="message-search-date"><span>日期</span><input type="date" id="message-search-date" name="date" value="${esc(
-    S.messageSearchDate
-  )}" aria-label="按日期筛选聊天记录" /></label><button type="button" class="utility-btn message-search-clear" data-action="clear-message-search" ${
-    canClear ? "" : "disabled"
-  }>清空条件</button></div>`;
+  return `<div class="message-search-filters" role="group" aria-label="筛选聊天记录">
+    <button type="button" class="message-search-filter message-search-date" data-action="message-search-calendar"
+      aria-controls="message-search-calendar" aria-expanded="false" aria-pressed="${Boolean(S.messageSearchDate)}"
+      aria-label="按日期筛选聊天记录">${uiIcon("calendar")}<span>日期</span></button>
+    ${filters}
+  </div>`;
 }
 
 function messageSearchViewHtml() {
-  const drilldown =
-    S.messageSearchRootScope === "global" && S.messageSearchScope === "conversation";
-  return `<section class="message-search-view" role="dialog" aria-modal="true" aria-label="${esc(
-    messageSearchTitle()
-  )}"><header class="message-search-head"><button type="button" class="utility-btn" data-action="message-search-back">${
-    drilldown ? "返回全部结果" : "返回"
-  }</button><div class="message-search-heading"><h2>${esc(
-    messageSearchTitle()
-  )}</h2><p>${
-    S.messageSearchScope === "global"
-      ? "结果会先按聊天对象归类"
-      : "点击结果可回到原消息并查看上下文"
-  }</p></div></header><form class="message-search-form" data-form="message-search"><label class="sr-only" for="message-search-input">搜索聊天记录</label><input id="message-search-input" name="query" type="search" maxlength="120" autocomplete="off" enterkeyhint="search" placeholder="输入消息关键词" value="${esc(
-    S.messageSearchQuery
-  )}" /><button type="submit" class="btn primary">搜索</button></form>${messageSearchFilterHtml()}<div class="message-search-results ui-scrollbar" id="message-search-results" aria-live="polite" aria-busy="${String(
-    S.messageSearchLoading
-  )}">${messageSearchResultsHtml()}</div></section>`;
+  const title = messageSearchTitle();
+  const back = S.messageSearchParent ? "返回全部结果" : "取消";
+  return `<section class="message-search-view" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <div class="message-search-pane">
+      <header class="message-search-head">
+        <form class="message-search-form" role="search" data-form="message-search">
+          <button type="submit" aria-label="搜索" title="搜索">${uiIcon("search")}</button>
+          <input id="message-search-input" name="query" type="search" maxlength="120" autocomplete="off" spellcheck="false"
+            enterkeyhint="search" aria-label="搜索聊天记录" aria-controls="message-search-results"
+            placeholder="${esc(S.messageSearchPeer ? `搜索与 ${S.messageSearchPeerName} 的聊天记录` : "搜索聊天记录")}"
+            value="${esc(S.messageSearchQuery)}" />
+          <button type="button" class="message-search-erase" data-action="erase-message-query"
+            aria-label="清空关键词" title="清空关键词" ${S.messageSearchQuery ? "" : "hidden"}>${uiIcon("close")}</button>
+        </form>
+        <button type="button" class="utility-btn" data-action="message-search-back" aria-label="${back}" title="${back}">${S.messageSearchParent ? "返回" : "取消"}</button>
+      </header>
+      ${messageSearchFilterHtml()}
+      <div class="message-search-calendar ui-scrollbar" id="message-search-calendar" hidden></div>
+      <div class="message-search-results ui-scrollbar" id="message-search-results" aria-busy="${S.messageSearchLoading}">
+        ${messageSearchResultsHtml()}
+      </div>
+    </div>
+  </section>`;
 }
 
 function mountMessageSearchView({ focus = false } = {}) {
@@ -15198,6 +15253,7 @@ function mountMessageSearchView({ focus = false } = {}) {
   const current = page.querySelector(":scope > .message-search-view");
   if (current) current.replaceWith(next);
   else page.querySelector(":scope > .conversation-layout")?.insertAdjacentElement("afterend", next);
+  syncMessageSearchControls();
   if (focus) {
     const input = $("message-search-input");
     input?.focus({ preventScroll: true });
@@ -15207,13 +15263,35 @@ function mountMessageSearchView({ focus = false } = {}) {
   return true;
 }
 
-function refreshMessageSearchResults() {
+function syncMessageSearchControls() {
+  const view = document.querySelector(".message-search-view");
+  if (!view) return;
+  view.querySelector(".message-search-erase").hidden = !S.messageSearchQuery;
+  for (const button of view.querySelectorAll(".message-search-filter[data-kind]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.kind === S.messageSearchKind));
+  }
+  const date = view.querySelector(".message-search-date");
+  date.setAttribute("aria-pressed", String(Boolean(S.messageSearchDate)));
+  date.setAttribute("aria-label", S.messageSearchDate ? `更改日期，当前 ${S.messageSearchDate}` : "按日期筛选聊天记录");
+  const withYear = S.messageSearchDate && S.messageSearchDate.slice(0, 4) !== messageSearchDayFormat.format(Date.now()).slice(0, 4);
+  date.toggleAttribute("data-with-year", Boolean(withYear));
+  date.querySelector("span").textContent = S.messageSearchDate.slice(withYear ? 2 : 5).replaceAll("-", "/") || "日期";
+}
+
+function refreshMessageSearchResults({ resetScroll = false } = {}) {
   const panel = $("message-search-results");
   if (!panel || !S.messageSearchOpen) return false;
+  const selected = panel.contains(document.activeElement) ? document.activeElement : null;
+  const key = selected?.dataset.searchKey;
+  const offset = selected && selected.getBoundingClientRect().top;
   panel.setAttribute("aria-busy", String(S.messageSearchLoading));
   panel.innerHTML = messageSearchResultsHtml();
-  const clear = document.querySelector(".message-search-clear");
-  if (clear) clear.disabled = !messageSearchCriteriaPresent();
+  if (resetScroll) panel.scrollTop = 0;
+  if (key && !resetScroll) {
+    const match = [...panel.querySelectorAll("[data-search-key]")].find((row) => row.dataset.searchKey === key);
+    if (match) panel.scrollTop += match.getBoundingClientRect().top - offset;
+    (match || panel.querySelector("button"))?.focus({ preventScroll: true });
+  }
   return true;
 }
 
@@ -15246,6 +15324,7 @@ function messageSearchKindLabel(kind) {
 }
 
 function messageSearchEntryPreview(entry, query = S.messageSearchQuery) {
+  if (entry?.kind === "flash") return "闪图";
   const text = String(entry?.text || "").trim();
   const mediaName = String(entry?.media?.name || "").trim();
   const quoteText = String(normalizeMessageQuote(entry?.quote)?.text || "").trim();
@@ -15270,19 +15349,87 @@ function messageSearchEntryPreview(entry, query = S.messageSearchQuery) {
   return messageSearchKindLabel(entry?.kind);
 }
 
+// Search uses the same civil day as the archive API, even when travelling.
+const messageSearchDayFormat = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+});
+
 function messageSearchDateValue(entry) {
-  const timestamp = messageTimestampMs(entry);
-  if (!timestamp) return "";
-  const parts = new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date(timestamp));
-  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  return values.year && values.month && values.day
-    ? `${values.year}-${values.month}-${values.day}`
-    : "";
+  const stamp = messageTimestampMs(entry);
+  return stamp && Number.isFinite(new Date(stamp).getTime()) ? messageSearchDayFormat.format(stamp) : "";
+}
+
+function shiftSearchDay(value, days) {
+  const date = new Date(value + "T00:00:00Z");
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+function showMessageCalendar(value = S.messageSearchDate, focus = "day") {
+  const calendar = $("message-search-calendar");
+  if (!calendar || !S.messageSearchOpen) return;
+  const today = messageSearchDayFormat.format(Date.now());
+  const cursor = value && value <= today ? value : today;
+  if (cursor < "1970-01-01") return;
+  if (!S.messageSearchCalendar) pushScreenLayer("search-calendar", closeMessageCalendar);
+  S.messageSearchCalendar = cursor;
+  const first = cursor.slice(0, 8) + "01";
+  const [year, month] = first.split("-").map(Number);
+  const offset = (new Date(first).getUTCDay() + 6) % 7;
+  const end = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  // Known days are hints, not an index of the entire archive. All past days
+  // remain selectable; browsing a month never issues a query for every day.
+  const records = S.messageSearchPeer && !S.messageSearchQuery.trim() && S.messageSearchKind === "all"
+    ? peerChatMessageEntries(S.messageSearchPeer).concat(S.messageSearchResults) : S.messageSearchResults;
+  const recorded = new Set(records.filter((entry) => !entry.revoked && entry.type !== "system").map(messageSearchDateValue));
+  const days = Array.from({ length: end }, (_, n) => {
+    const date = shiftSearchDay(first, n);
+    return `<button type="button" data-action="pick-message-date" data-date="${date}" aria-label="${date}"
+      tabindex="${date === cursor ? 0 : -1}" aria-pressed="${date === S.messageSearchDate}"
+      ${recorded.has(date) ? 'data-recorded aria-description="已加载相关记录" title="已加载相关记录"' : ""}
+      ${date === today ? 'aria-current="date"' : ""} ${date > today ? "disabled" : ""}>${n + 1}</button>`;
+  }).join("");
+  calendar.innerHTML = `<div class="search-month">
+    <div class="search-month-head">
+      <button type="button" class="utility-btn" data-action="change-search-month" data-date="${shiftSearchDay(first, -1)}"
+        aria-label="上个月" ${first === "1970-01-01" ? "disabled" : ""}>${uiIcon("back")}</button>
+      <strong aria-live="polite">${year}年${month}月</strong>
+      <button type="button" class="utility-btn" data-action="change-search-month" data-date="${shiftSearchDay(first, end)}"
+        aria-label="下个月" ${shiftSearchDay(first, end) > today ? "disabled" : ""}>${uiIcon("back")}</button>
+    </div>
+    <div class="search-month-days" role="group" aria-label="选择日期（北京时间）" style="--start:${offset + 1}">
+      ${[..."一二三四五六日"].map((name) => `<span aria-hidden="true">${name}</span>`).join("")}${days}
+    </div>
+    <div class="search-month-shortcuts">
+      <button type="button" class="btn quiet small" data-action="pick-message-date" data-date="">不限日期</button>
+      <button type="button" class="btn quiet small" data-action="pick-message-date" data-date="${shiftSearchDay(today, -1)}">昨天</button>
+      <button type="button" class="btn soft small" data-action="pick-message-date" data-date="${today}">今天</button>
+    </div>
+  </div>`;
+  $("message-search-results").hidden = true;
+  document.querySelector(".message-search-date").setAttribute("aria-expanded", "true");
+  calendar.hidden = false;
+  const nav = focus !== "day" && calendar.querySelector(`.search-month-head button:${focus}-child:enabled`);
+  const target = nav || calendar.querySelector('[tabindex="0"]');
+  target.focus({ preventScroll: true });
+  if (focus === "day" && target.matches(":focus-visible")) target.scrollIntoView({ block: "nearest" });
+  else calendar.scrollTop = 0;
+}
+
+function closeMessageCalendar({ focus = true } = {}) {
+  if (!S.messageSearchCalendar) return false;
+  finishScreenLayer("search-calendar");
+  S.messageSearchCalendar = "";
+  const calendar = $("message-search-calendar");
+  if (calendar) {
+    calendar.hidden = true;
+    calendar.replaceChildren();
+    $("message-search-results").hidden = false;
+    const button = document.querySelector(".message-search-date");
+    button.setAttribute("aria-expanded", "false");
+    if (focus) button.focus({ preventScroll: true });
+  }
+  return true;
 }
 
 function messageMatchesSearch(entry, peer = "") {
@@ -15294,13 +15441,12 @@ function messageMatchesSearch(entry, peer = "") {
     return false;
   }
   if (S.messageSearchKind === "file" && kind !== "file") return false;
-  const searchable = messageSearchEntryText(entry);
   if (S.messageSearchKind === "link" && !/https?:\/\//i.test(String(entry?.text || ""))) {
     return false;
   }
   if (S.messageSearchDate && messageSearchDateValue(entry) !== S.messageSearchDate) return false;
   const query = String(S.messageSearchQuery || "").trim().toLocaleLowerCase("zh-CN");
-  return !query || searchable.toLocaleLowerCase("zh-CN").includes(query);
+  return !query || messageSearchEntryText(entry).toLocaleLowerCase("zh-CN").includes(query);
 }
 
 function messageSearchEntryFromPayload(item) {
@@ -15330,10 +15476,18 @@ function messageSearchEntryFromPayload(item) {
   return entry;
 }
 
+// A provider sequence is only meaningful within its own conversation. Sort
+// the search timeline by sent time, including while remote hits are pending.
+function newestSearchHitFirst(a, b) {
+  return messageTimestampMs(b) - messageTimestampMs(a) || compareMessageOrder(b, a);
+}
+
 function localMessageSearchResults(peer = "") {
   const target = String(peer || "").trim();
   return S.imMessages
     .filter((entry) => messageMatchesSearch(entry, target))
+    .sort(newestSearchHitFirst)
+    .slice(0, MESSAGE_SEARCH_LIMIT + 1)
     .map((entry) => {
       const conversation = messageSearchConversation(entry.peer) || {};
       return {
@@ -15350,16 +15504,14 @@ function localMessageSearchResults(peer = "") {
 }
 
 function mergeMessageSearchResults(remote, local) {
-  const merged = [];
-  [...remote, ...local].forEach((candidate) => {
-    if (!candidate) return;
-    const index = merged.findIndex((previous) => messagesReferToSameMessage(previous, candidate));
-    if (index < 0) {
-      merged.push(candidate);
-      return;
-    }
-    const previous = merged[index];
-    merged[index] = {
+  const merged = new Map();
+  const identities = new Map(), aliases = new Map(), order = new Map();
+  for (const candidate of [...remote, ...local]) {
+    // Raw IDs can repeat across chats. Use the transcript's alias matching
+    // without putting lookup results into the live or read-receipt caches.
+    const key = `${candidate.peer}|${timMessageDirection(candidate)}|${messageIdentityKey(candidate)}`;
+    const [id, previous] = findIndexedMessage(identities, merged, order, candidate, key) || [key];
+    const entry = previous ? {
       ...previous,
       ...candidate,
       peerName: candidate.peerName || previous.peerName,
@@ -15367,89 +15519,106 @@ function mergeMessageSearchResults(remote, local) {
       peerAvatarFallback:
         candidate.peerAvatarFallback || previous.peerAvatarFallback,
       matchCount: Math.max(Number(previous.matchCount || 0), Number(candidate.matchCount || 0)),
-    };
-  });
-  return merged.sort((left, right) => compareMessageOrder(right, left));
+    } : candidate;
+    if (previous) removeIndexedMessage(identities, aliases, order, id);
+    merged.set(id, entry);
+    addIndexedMessage(identities, aliases, order, id, entry);
+  }
+  return [...merged.values()].sort(newestSearchHitFirst);
 }
 
 function scheduleMessageSearch(delay = MESSAGE_SEARCH_DEBOUNCE_MS) {
   stopMessageSearchRequest();
+  syncMessageSearchControls();
   S.messageSearchResults = [];
-  S.messageSearchTotal = 0;
   S.messageSearchHasMore = false;
   S.messageSearchError = "";
+  const peer = S.messageSearchPeer;
   if (!messageSearchCriteriaPresent()) {
-    refreshMessageSearchResults();
-    return;
+    if (peer) {
+      S.messageSearchResults = peerChatMessageEntries(peer).filter((entry) => !entry.revoked && entry.type !== "system").slice(-30).reverse();
+    }
+    // Browsing recent conversations must not open them or mark them as read.
+    if (!peer || (S.activePeer === peer && S.imMessageLoadedPeers.has(peer))) {
+      refreshMessageSearchResults({ resetScroll: true });
+      return;
+    }
   }
   S.messageSearchLoading = true;
-  refreshMessageSearchResults();
+  refreshMessageSearchResults({ resetScroll: true });
   S.messageSearchTimer = setTimeout(() => {
     S.messageSearchTimer = null;
     void runMessageSearch();
-  }, Math.max(0, Number(delay) || 0));
+  }, delay);
 }
 
-async function runMessageSearch() {
-  if (!S.messageSearchOpen || !messageSearchCriteriaPresent()) {
-    S.messageSearchLoading = false;
-    refreshMessageSearchResults();
-    return [];
+function updateMessageQuery(input) {
+  if (!S.messageSearchOpen || !input.isConnected || S.messageSearchQuery === input.value) return;
+  S.messageSearchQuery = input.value;
+  scheduleMessageSearch(input.value.trim() ? MESSAGE_SEARCH_DEBOUNCE_MS : 0);
+}
+
+// Only submit the committed text, not the pinyin used to compose it.
+document.addEventListener("compositionend", (event) => {
+  if (event.target?.id === "message-search-input") updateMessageQuery(event.target);
+});
+
+document.addEventListener("keydown", (event) => {
+  if (!S.messageSearchOpen || event.isComposing || event.defaultPrevented) return;
+  const view = event.target.closest?.(".message-search-view");
+  if (!view) return;
+  if (event.key === "Tab") {
+    const stops = [...view.querySelectorAll('input, button:enabled:not([tabindex="-1"])')].filter(
+      (node) => node.getClientRects().length
+    );
+    if (event.target === (event.shiftKey ? stops.at(0) : stops.at(-1))) {
+      event.preventDefault();
+      (event.shiftKey ? stops.at(-1) : stops.at(0))?.focus();
+    }
   }
-  if (S.messageSearchController) S.messageSearchController.abort();
+  if (!event.target.matches?.(".search-month-days button")) return;
+  const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  showMessageCalendar(shiftSearchDay(event.target.dataset.date, step));
+});
+
+async function runMessageSearch() {
+  const recent = !messageSearchCriteriaPresent();
+  const peer = S.messageSearchPeer;
+  if (!S.messageSearchOpen || (recent && !peer)) return;
   const controller = new AbortController();
   const seq = ++S.messageSearchSeq;
   S.messageSearchController = controller;
-  const peer = S.messageSearchScope === "conversation" ? S.messageSearchPeer : "";
-  const local = localMessageSearchResults(peer);
-  S.messageSearchResults = local;
-  S.messageSearchTotal = local.length;
-  S.messageSearchHasMore = false;
-  S.messageSearchLoading = true;
-  S.messageSearchError = "";
-  refreshMessageSearchResults();
-
+  const local = recent ? S.messageSearchResults : localMessageSearchResults(peer);
+  if (!recent && local.length) {
+    S.messageSearchHasMore = local.length > MESSAGE_SEARCH_LIMIT;
+    S.messageSearchResults = local.slice(0, MESSAGE_SEARCH_LIMIT);
+    refreshMessageSearchResults();
+  }
   const params = new URLSearchParams({
-    q: String(S.messageSearchQuery || "").trim(),
-    kind: S.messageSearchKind,
-    date: S.messageSearchDate,
-    limit: "200",
+    q: S.messageSearchQuery.trim(), kind: S.messageSearchKind, date: S.messageSearchDate, limit: String(MESSAGE_SEARCH_LIMIT),
   });
   if (peer) params.set("peer", peer);
+  const path = recent
+    ? `/api/archive/messages?peer=${encodeURIComponent(peer)}&limit=30`
+    : `/api/archive/search?${params.toString()}`;
   try {
-    const { data, ok } = await api(`/api/archive/search?${params.toString()}`, {
-      signal: controller.signal,
-      timeout: 12000,
-    });
+    const { data, ok } = await api(path, { signal: controller.signal, timeout: 12000 });
+    if (controller.signal.aborted || seq !== S.messageSearchSeq || !S.messageSearchOpen) return;
     if (!ok || data?.ok === false) {
-      const info = errorInfo(data, "聊天记录搜索失败");
-      throw new Error(info.title || "聊天记录搜索失败");
-    }
-    if (
-      controller.signal.aborted ||
-      seq !== S.messageSearchSeq ||
-      !S.messageSearchOpen
-    ) {
-      return [];
+      throw new Error(errorInfo(data, "聊天记录搜索失败").title || "聊天记录搜索失败");
     }
     const remote = itemsOf(data)
-      .map(messageSearchEntryFromPayload)
+      .map((item) => messageSearchEntryFromPayload(recent ? { peer_id: peer, ...item } : item))
       .filter((entry) => entry && messageMatchesSearch(entry, peer));
-    S.messageSearchResults = mergeMessageSearchResults(remote, local);
-    S.messageSearchTotal = Math.max(
-      Number(data?.total || 0),
-      S.messageSearchResults.length
-    );
-    S.messageSearchHasMore = data?.has_more === true;
-    S.messageSearchError = "";
-    return S.messageSearchResults;
+    const merged = mergeMessageSearchResults(remote, local);
+    S.messageSearchResults = merged.slice(0, recent ? 30 : MESSAGE_SEARCH_LIMIT);
+    S.messageSearchHasMore = !recent &&
+      (local.length > MESSAGE_SEARCH_LIMIT || merged.length > MESSAGE_SEARCH_LIMIT || data?.has_more === true);
   } catch (error) {
-    if (error?.name === "AbortError" || seq !== S.messageSearchSeq) return [];
-    S.messageSearchResults = local;
-    S.messageSearchTotal = local.length;
-    S.messageSearchHasMore = false;
+    if (error?.name === "AbortError" || seq !== S.messageSearchSeq) return;
     S.messageSearchError = error?.message || "聊天记录搜索失败";
-    return local;
   } finally {
     if (seq === S.messageSearchSeq) {
       S.messageSearchController = null;
@@ -15459,21 +15628,20 @@ async function runMessageSearch() {
   }
 }
 
-function messageSearchSnippet(value, query = S.messageSearchQuery, maxLength = 180) {
+function messageSearchSnippet(value, query = S.messageSearchQuery, maxLength = 120) {
   const text = String(value || "").replace(/\s+/g, " ").trim();
-  if (!text || text.length <= maxLength) return text;
-  const normalizedQuery = String(query || "").trim().toLocaleLowerCase("zh-CN");
-  const matchAt = normalizedQuery
-    ? text.toLocaleLowerCase("zh-CN").indexOf(normalizedQuery)
-    : -1;
-  const start = matchAt >= 0 ? Math.max(0, matchAt - 55) : 0;
-  const end = Math.min(text.length, start + maxLength);
-  return `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
+  const term = String(query || "").replace(/\s+/g, " ").trim().toLocaleLowerCase("zh-CN");
+  const hit = term ? text.toLocaleLowerCase("zh-CN").indexOf(term) : -1;
+  // Keep a late match in the first visible line, even on a narrow phone.
+  let start = hit > 12 && text.length > 18 ? hit - 6 : 0;
+  if (start && /[\uDC00-\uDFFF]/.test(text[start])) start--;
+  const end = Math.min(text.length, start + Math.max(maxLength, term.length + 8));
+  return `${start ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
 }
 
 function messageSearchHighlightedHtml(value) {
   const text = messageSearchSnippet(value);
-  const query = String(S.messageSearchQuery || "").trim();
+  const query = String(S.messageSearchQuery || "").replace(/\s+/g, " ").trim();
   if (!text || !query) return esc(text);
   const loweredText = text.toLocaleLowerCase("zh-CN");
   const loweredQuery = query.toLocaleLowerCase("zh-CN");
@@ -15509,145 +15677,219 @@ function messageSearchGroups() {
         ),
         latest: entry,
         latestIndex: index,
-        items: [],
+        loaded: 0,
         count: 0,
       });
     }
     const group = groups.get(peer);
-    group.items.push(entry);
-    group.count = Math.max(
-      group.items.length,
-      Number(group.count || 0),
-      Number(entry.matchCount || 0)
-    );
-    if (compareMessageOrder(entry, group.latest) > 0) {
-      group.latest = entry;
-      group.latestIndex = index;
-    }
+    group.loaded += 1;
+    group.count = Math.max(group.loaded, group.count, Number(entry.matchCount || 0));
   });
-  return [...groups.values()].sort((left, right) =>
-    compareMessageOrder(right.latest, left.latest)
-  );
+  return [...groups.values()];
+}
+
+function messageSearchTimeHtml(value) {
+  const info = chatMessageTimeInfo(value);
+  return info?.datetime
+    ? `<time datetime="${esc(info.datetime)}" title="${esc(info.title)}">${esc(S.messageSearchDate ? info.clock : info.label)}</time>`
+    : "";
+}
+
+// Only an opened result earns a shortcut. Keep terms in this page's memory,
+// never in persisted drafts, browser history, or another chat's search box.
+function rememberMessageSearchQuery() {
+  const query = S.messageSearchQuery.trim();
+  if (!query || query.length > 32) return;
+  const parent = S.messageSearchParent;
+  const peer = parent && !parent.recent && parent.query.trim() === query ? "" : S.messageSearchPeer;
+  const other = S.messageSearchHistory.filter((item) => item.peer !== peer || item.query !== query);
+  S.messageSearchHistory = [{ peer, query }, ...other].slice(0, 12);
+}
+
+function messageSearchHistoryHtml() {
+  const entries = S.messageSearchHistory.filter((item) => item.peer === S.messageSearchPeer).slice(0, 3);
+  if (!entries.length) return "";
+  return `<section class="message-search-history" aria-label="最近搜索">
+    <h3>最近搜索</h3>
+    <div>${entries.map(({ query }) => `<button type="button" class="utility-btn" data-action="repeat-message-search"
+      data-query="${esc(query)}" title="${esc(query)}">${esc(query)}</button>`).join("")}</div>
+    <button type="button" class="utility-btn" data-action="forget-message-searches" aria-label="清空最近搜索">清空</button>
+  </section>`;
+}
+
+function messageSearchPeopleHtml() {
+  if (S.messageSearchKind !== "all" || S.messageSearchDate) return "";
+  const query = S.messageSearchQuery.trim().toLocaleLowerCase("zh-CN");
+  const matches = S.conversations.filter((item) => {
+    const peer = conversationPeer(item);
+    if (!peer) return false;
+    return !query || conversationDisplayName(item).toLocaleLowerCase("zh-CN").includes(query) || peer === query;
+  }).slice(0, query ? 5 : 8);
+  if (!matches.length) return "";
+  return `<section class="message-search-people"><h3>${query ? "相关会话" : "最近聊天"}</h3>
+    ${matches.map((item) => {
+      const peer = conversationPeer(item);
+      const name = messageSearchConversationName(peer, conversationDisplayName(item));
+      return `<button type="button" class="message-search-person" data-action="open-message-search-group"
+        data-recent data-uid="${esc(peer)}" data-search-key="recent:${esc(peer)}" data-name="${esc(name)}">
+        ${avatarHtml(conversationAvatar(item), conversationAvatarFallback(item), { peer })}
+        <span>${messageSearchHighlightedHtml(name)}</span>
+        <span class="sr-only">查找聊天记录</span>${uiIcon("back")}
+      </button>`;
+    }).join("")}
+  </section>`;
 }
 
 function messageSearchGroupHtml(group) {
   const preview = messageSearchEntryPreview(group.latest);
-  const timeInfo = chatMessageTimeInfo(group.latest?.timestamp);
-  return `<button type="button" class="message-search-group" data-action="open-message-search-group" data-uid="${esc(
-    group.peer
-  )}" data-name="${esc(group.name)}" data-avatar="${esc(
-    group.avatar || ""
-  )}" data-avatar-fallback="${esc(group.avatarFallback || "")}">${conversationAvatarHtml(
-    group.avatar,
-    group.peer,
-    group.avatarFallback
-  )}<span class="message-search-group-copy"><span class="message-search-result-head"><strong>${esc(
-    group.name
-  )}</strong>${timeInfo ? `<time datetime="${esc(timeInfo.datetime || "")}">${esc(timeInfo.label)}</time>` : ""}</span><span class="message-search-result-preview">${messageSearchHighlightedHtml(
-    preview
-  )}</span></span><span class="message-search-group-count">${esc(
-    group.count
-  )} 条相关聊天记录</span></button>`;
+  const direct = group.count === 1 && !S.messageSearchLoading && !S.messageSearchHasMore && !S.messageSearchError;
+  return `<button type="button" class="message-search-group"
+    data-action="${direct ? "jump-to-message-search-result" : "open-message-search-group"}"
+    data-search-key="group:${esc(group.peer)}" data-result-index="${group.latestIndex}"
+    data-uid="${esc(group.peer)}" data-name="${esc(group.name)}" data-avatar="${esc(group.avatar)}">
+    ${avatarHtml(group.avatar, group.avatarFallback, { peer: group.peer })}
+    <span class="message-search-copy">
+      <span class="message-search-result-head"><strong>${esc(group.name)}</strong>${messageSearchTimeHtml(group.latest.timestamp)}</span>
+      <span class="message-search-excerpt">
+        <span class="message-search-result-preview">${messageSearchHighlightedHtml(preview)}</span>
+        ${direct ? "" : `<span class="message-search-group-count">${esc(group.count)} 条${uiIcon("back")}</span>`}
+      </span>
+    </span>
+  </button>`;
+}
+
+function messageSearchAuthor(entry) {
+  return entry.type === "mine" ? "我" : S.messageSearchPeerName || entry.peerName || "对方";
 }
 
 function messageSearchResultHtml(entry, index) {
-  const timeInfo = chatMessageTimeInfo(entry.timestamp);
-  const peerName = messageSearchConversationName(entry.peer, entry.peerName);
-  const author = entry.type === "mine" ? "我" : peerName;
-  return `<button type="button" class="message-search-result" data-action="jump-to-message-search-result" data-result-index="${esc(
-    index
-  )}"><span class="message-search-result-head"><strong>${esc(author)}</strong>${
-    timeInfo
-      ? `<time datetime="${esc(timeInfo.datetime || "")}" title="${esc(
-          timeInfo.title
-        )}">${esc(timeInfo.label)}</time>`
-      : ""
-  }</span><span class="message-search-result-preview">${messageSearchHighlightedHtml(
-    messageSearchEntryPreview(entry)
-  )}</span><span class="message-search-result-kind">${esc(
-    messageSearchKindLabel(entry.kind)
-  )}</span></button>`;
+  const author = messageSearchAuthor(entry);
+  const attachment = ["file", "link"].includes(S.messageSearchKind);
+  const avatar = entry.type === "mine"
+    ? avatarHtml(conversationAvatar(S.user), conversationAvatarFallback(S.user))
+    : avatarHtml(entry.peerAvatar || S.messageSearchPeerAvatar, messageSearchConversationAvatarFallback(entry.peer, entry.peerAvatarFallback), { peer: entry.peer });
+  const summary = attachment && entry.kind === "file" && entry.media?.size
+    ? `${author} · ${formatFileSize(entry.media.size)}` : author;
+  const preview = messageSearchEntryPreview(entry);
+  return `<button type="button" class="message-search-result" data-action="jump-to-message-search-result"
+      data-result-index="${index}" data-search-key="${esc(messageIdentityKey(entry))}">
+    ${attachment ? `<span class="message-search-attachment">${uiIcon(S.messageSearchKind === "link" ? "link" : "document")}</span>` : avatar}
+    <span class="message-search-copy">
+      <span class="message-search-result-head"><strong>${esc(summary)}</strong>${messageSearchTimeHtml(entry.timestamp)}</span>
+      <span class="message-search-result-preview">${messageSearchHighlightedHtml(preview)}</span>
+    </span>
+  </button>`;
+}
+
+function messageSearchMediaHtml(entries) {
+  const today = messageSearchDayFormat.format(Date.now());
+  const yesterday = shiftSearchDay(today, -1);
+  let html = "";
+  let day = null;
+  entries.forEach((entry, index) => {
+    const date = messageSearchDateValue(entry);
+    if (day !== date) {
+      if (day !== null) html += "</div>";
+      day = date;
+      const heading = date === today ? "今天" : date === yesterday ? "昨天" : day.replaceAll("-", "/");
+      if (!S.messageSearchDate) html += `<h3>${esc(heading || "其他日期")}</h3>`;
+      html += '<div class="message-search-gallery">';
+    }
+    // Only thumbnails/posters. Never resolve a private attachment or claim a flash photo here.
+    const { kind, media } = entry;
+    const candidate = kind === "image" ? media?.thumbnail : kind === "video" ? media?.poster : "";
+    const preview = candidate && !nativeMediaAttachmentId(entry) &&
+      (candidate.startsWith(MEDIA_BASE + "/") || candidate.startsWith(location.origin + "/static/") ||
+        isTencentRichMediaUrl(candidate) || /^(blob:|data:image\/)/i.test(candidate));
+    const label = messageSearchKindLabel(kind);
+    const title = `${messageSearchAuthor(entry)} · ${label} · ${chatMessageTimeInfo(entry.timestamp)?.label || ""}`;
+    html += `<button type="button" class="message-search-tile" data-action="jump-to-message-search-result"
+        data-result-index="${index}" data-search-key="${esc(messageIdentityKey(entry))}"
+        aria-label="${esc(title)}，定位原消息" title="${esc(title)}">
+      <span>${uiIcon(kind === "video" ? "film" : kind === "flash" ? "flash" : "picture")}${label}</span>
+      ${preview ? `<img src="${esc(candidate)}" loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="">` : ""}
+      ${preview && kind === "video" ? uiIcon("play") : ""}
+    </button>`;
+  });
+  return html + "</div>";
 }
 
 function messageSearchResultsHtml() {
-  if (!messageSearchCriteriaPresent()) {
-    return `<div class="message-search-intro"><strong>查找聊天记录</strong><span>输入关键词，或选择消息类型和日期进行筛选。</span></div>`;
+  const global = S.messageSearchScope === "global";
+  const recent = !messageSearchCriteriaPresent();
+  const count = S.messageSearchResults.length;
+  const suggestions = (recent ? messageSearchHistoryHtml() : "") + (global ? messageSearchPeopleHtml() : "");
+  if (global && recent) {
+    return suggestions || '<div class="message-search-empty">输入关键词，或选择上方的日期和类型</div>';
   }
   const warning = S.messageSearchError
-    ? `<div class="message-search-warning"><strong>已同步记录暂时无法完整搜索</strong><span>${esc(
-        S.messageSearchError
-      )}${S.messageSearchResults.length ? "，以下显示当前已加载的结果。" : ""}</span></div>`
-    : "";
-  if (S.messageSearchLoading && !S.messageSearchResults.length) {
-    return `${warning}<div class="message-search-loading" role="status">正在搜索聊天记录…</div>`;
+    ? `<div class="message-search-warning" role="status"><span>${count ? "仅显示已加载的记录" : "聊天记录暂时无法加载"}</span>
+        <button type="button" class="btn quiet small" data-action="retry-message-search">重试</button></div>` : "";
+  if (!count) {
+    if (warning) return suggestions + warning;
+    if (S.messageSearchLoading) return suggestions + '<div class="message-search-loading" role="status">正在查找…</div>';
+    if (suggestions) return suggestions;
+    return `<div class="message-search-empty" role="status"><strong>${recent ? "暂无近期消息" : "未找到相关记录"}</strong>
+      <span>${recent ? "可以按日期或类型查找" : "换个关键词，或调整筛选条件"}</span>
+      ${recent ? "" : '<button type="button" class="btn quiet small" data-action="clear-message-search">清空条件</button>'}</div>`;
   }
-  if (!S.messageSearchResults.length) {
-    return `${warning}<div class="message-search-empty"><strong>没有找到相关聊天记录</strong><span>可以更换关键词、日期或消息类型。</span></div>`;
-  }
-  const loading = S.messageSearchLoading
-    ? '<div class="message-search-progress" role="status">正在继续搜索已同步记录…</div>'
-    : "";
+  const groups = global ? messageSearchGroups() : [];
+  const total = recent ? "最近消息" : `${S.messageSearchHasMore ? "最近 " : ""}${count} 条${global ? ` · ${groups.length} 个聊天` : ""}`;
+  const summary = `<div class="message-search-summary">
+    <h3>${esc(global ? "聊天记录" : S.messageSearchPeerName)}</h3>
+    <span role="status">${S.messageSearchLoading ? "正在查找…" : total}</span>
+  </div>`;
+  const results = global
+    ? `<div class="message-search-group-list">${groups.map(messageSearchGroupHtml).join("")}</div>`
+    : S.messageSearchKind === "media" ? messageSearchMediaHtml(S.messageSearchResults)
+    : `<div class="message-search-result-list">${S.messageSearchResults.map(messageSearchResultHtml).join("")}</div>`;
   const more = S.messageSearchHasMore
-    ? '<div class="message-search-limit">结果较多，当前只展示最近的匹配消息。</div>'
-    : "";
-  if (S.messageSearchScope === "global") {
-    const groups = messageSearchGroups();
-    const groupedTotal = groups.reduce((sum, group) => sum + group.count, 0);
-    const total = Math.max(S.messageSearchTotal, groupedTotal);
-    return `${warning}${loading}<div class="message-search-summary">${
-      S.messageSearchHasMore ? "已显示最近" : "找到"
-    } ${esc(
-      total
-    )} 条相关记录，当前按 ${esc(groups.length)} 个聊天展示</div><div class="message-search-group-list">${groups
-      .map(messageSearchGroupHtml)
-      .join("")}</div>${more}`;
-  }
-  const total = Math.max(S.messageSearchTotal, S.messageSearchResults.length);
-  return `${warning}${loading}<div class="message-search-summary">${
-    S.messageSearchHasMore ? "已显示最近" : "找到"
-  } ${esc(
-    total
-  )} 条相关记录</div><div class="message-search-result-list">${S.messageSearchResults
-    .map(messageSearchResultHtml)
-    .join("")}</div>${more}`;
+    ? '<div class="message-search-limit">仅显示最近的结果，可按日期缩小范围</div>' : "";
+  return suggestions + warning + summary + results + more;
 }
 
 function setMessageSearchKind(kind) {
-  const target = MESSAGE_SEARCH_FILTERS.some((filter) => filter.id === kind) ? kind : "all";
-  if (target === S.messageSearchKind) return;
-  S.messageSearchKind = target;
-  mountMessageSearchView({ focus: true });
+  if (!MESSAGE_SEARCH_FILTERS.some((item) => item.id === kind)) return;
+  closeMessageCalendar({ focus: false });
+  S.messageSearchKind = kind === S.messageSearchKind ? "all" : kind;
   scheduleMessageSearch(0);
 }
 
-function clearMessageSearchFilters() {
-  stopMessageSearchRequest();
+function clearMessageSearchFilters({ queryOnly = false } = {}) {
+  closeMessageCalendar({ focus: false });
   S.messageSearchQuery = "";
-  S.messageSearchKind = "all";
-  S.messageSearchDate = "";
-  S.messageSearchResults = [];
-  S.messageSearchTotal = 0;
-  S.messageSearchHasMore = false;
-  S.messageSearchError = "";
-  mountMessageSearchView({ focus: true });
+  if (!queryOnly) {
+    S.messageSearchKind = "all";
+    S.messageSearchDate = "";
+  }
+  const input = $("message-search-input");
+  input.value = "";
+  input.focus({ preventScroll: true });
+  scheduleMessageSearch(0);
 }
 
-function openMessageSearchGroup(peer, name = "", avatar = "", avatarFallback = "") {
-  const target = String(peer || "").trim();
-  if (!target || S.messageSearchRootScope !== "global") return false;
+function openMessageSearchGroup(button) {
+  const target = button.dataset.uid;
+  if (!target || S.messageSearchScope !== "global" || !S.messageSearchOpen) return;
+  const recent = button.hasAttribute("data-recent");
+  S.messageSearchParent = {
+    peer: target, recent, scroll: $("message-search-results").scrollTop,
+    query: S.messageSearchQuery, kind: S.messageSearchKind, date: S.messageSearchDate,
+    results: S.messageSearchResults, hasMore: S.messageSearchHasMore,
+    error: S.messageSearchError, pending: S.messageSearchLoading,
+  };
   pushScreenLayer("search-group", messageSearchBack);
   stopMessageSearchRequest();
   S.messageSearchScope = "conversation";
   S.messageSearchPeer = target;
-  S.messageSearchPeerName = messageSearchConversationName(target, name);
-  S.messageSearchPeerAvatar = messageSearchConversationAvatar(target, avatar);
+  S.messageSearchPeerName = messageSearchConversationName(target, button.dataset.name);
+  S.messageSearchPeerAvatar = messageSearchConversationAvatar(target, button.dataset.avatar);
+  if (recent) S.messageSearchQuery = "";
   S.messageSearchResults = [];
-  S.messageSearchTotal = 0;
-  S.messageSearchHasMore = false;
   S.messageSearchError = "";
-  mountMessageSearchView({ focus: false });
+  mountMessageSearchView();
   scheduleMessageSearch(0);
-  return true;
+  document.querySelector('[data-action="message-search-back"]')?.focus({ preventScroll: true });
 }
 
 function setOpeningConversation(peer = "") {
@@ -15663,6 +15905,17 @@ function cancelOpeningConversation() {
   if (!S.openingConversationPeer) return;
   S.chatOpenSeq += 1;
   setOpeningConversation();
+}
+
+function seedChatSearchMessages(uid, seedMessages) {
+  // Leave room for an older hit and its surrounding rows in a full transcript.
+  const cached = peerChatMessageEntries(uid);
+  if (cached.length > CHAT_MESSAGE_CACHE_LIMIT - 3 * CHAT_MESSAGE_RENDER_PAGE) {
+    const older = cached.slice(0, -CHAT_MESSAGE_RENDER_WINDOW);
+    evictChatMessages(new Set(older.filter((entry) => !chatMessageAwaitingDelivery(entry))));
+    S.imMessageRenderLimits.delete(uid);
+  }
+  mergePeerMessages(uid, seedMessages.map((entry) => ({ ...entry, peer: uid })));
 }
 
 async function openPrivateConversation(
@@ -15699,6 +15952,7 @@ async function openPrivateConversation(
     toast(S.messagePolicyReady ? "当前无法打开与该用户的私聊" : `暂时无法打开会话，${retry}`, "error", 3600);
     return false;
   }
+  if (!seedMessages.length) leaveMessageSearchContext();
   const hadActivePeer = Boolean(S.activePeer);
   if (uid !== S.activePeer) {
     closeChatComposerPanelForKeyboard();
@@ -15719,17 +15973,7 @@ async function openPrivateConversation(
   });
   S.activePeerName = conversationEntryDisplayName(conversation, requestedName, uid);
   void loadChatAssistStatus(uid);
-  if (seedMessages.length) {
-    // Reserve room for the selected search result and its surrounding rows
-    // instead of immediately evicting an old result from a full transcript.
-    const cached = peerChatMessageEntries(uid);
-    if (cached.length > CHAT_MESSAGE_CACHE_LIMIT - 3 * CHAT_MESSAGE_RENDER_PAGE) {
-      const older = cached.slice(0, -CHAT_MESSAGE_RENDER_WINDOW);
-      evictChatMessages(new Set(older.filter((entry) => !chatMessageAwaitingDelivery(entry))));
-      S.imMessageRenderLimits.delete(uid);
-    }
-    mergePeerMessages(uid, seedMessages.map((entry) => ({ ...entry, peer: uid })));
-  }
+  if (seedMessages.length) seedChatSearchMessages(uid, seedMessages);
   if (S.route !== "msg") {
     go("msg", { force: true });
   } else {
@@ -15768,24 +16012,45 @@ function chatMessageRowByIdentity({ id = "", messageRandom = "", sequence = "" }
   );
 }
 
-function highlightSearchTargetMessage(
-  identity,
-  { scroll = true, behavior = "smooth" } = {}
-) {
+function highlightSearchTargetMessage(identity, { scroll = true, behavior = "smooth" } = {}) {
   const target = chatMessageRowByIdentity(identity);
   if (!target) return false;
-  document.querySelectorAll("#im-log .chat-message-row.is-search-target").forEach((row) =>
-    row.classList.remove("is-search-target")
-  );
-  target.classList.remove("is-search-target");
-  void target.offsetWidth;
+  document.querySelector("#im-log .is-search-target")?.classList.remove("is-search-target");
   target.classList.add("is-search-target");
-  if (scroll) target.scrollIntoView({ behavior, block: "center" });
-  setTimeout(() => target.classList.remove("is-search-target"), 2400);
+  // Highlight actual text, without splitting links, inline faces or the copy/quote source.
+  const bubble = target.querySelector(".chat-line");
+  const query = S.messageSearchQuery.trim().toLocaleLowerCase("zh-CN");
+  let firstMatch;
+  if (window.CSS?.highlights && window.Highlight && query) {
+    const matches = new Highlight();
+    const nodes = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+    while (nodes.nextNode()) {
+      const node = nodes.currentNode;
+      const text = node.data.toLocaleLowerCase("zh-CN");
+      if (text.length !== node.length) continue;
+      for (let i = text.indexOf(query); i >= 0; i = text.indexOf(query, i + query.length)) {
+        const range = new Range();
+        range.setStart(node, i);
+        range.setEnd(node, i + query.length);
+        firstMatch ??= range;
+        matches.add(range);
+      }
+    }
+    CSS.highlights.set("chat-match", matches);
+  }
+  if (scroll) {
+    const log = $("im-log");
+    if (firstMatch && bubble.offsetHeight > log.clientHeight) {
+      const line = firstMatch.getBoundingClientRect(), view = log.getBoundingClientRect();
+      log.scrollBy({ behavior, top: (line.top + line.bottom - view.top - view.bottom) / 2 });
+    } else {
+      bubble.scrollIntoView({ behavior, block: "center" });
+    }
+  }
   return true;
 }
 
-async function loadMessageSearchContext(entry, { suppressBottom = false } = {}) {
+async function loadMessageSearchContext(entry, signal) {
   const peer = String(entry?.peer || "").trim();
   const timestamp = messageTimestampMs(entry);
   if (!peer || !timestamp) return false;
@@ -15795,9 +16060,9 @@ async function loadMessageSearchContext(entry, { suppressBottom = false } = {}) 
     limit: "60",
   });
   const { data, ok } = await api(`/api/archive/messages?${params.toString()}`, {
-    timeout: 8000,
+    timeout: 8000, signal,
   });
-  if (!ok || data?.ok === false) return false;
+  if (signal.aborted || S.activePeer !== peer || !ok || data?.ok === false) return false;
   const context = itemsOf(data).map((item) =>
     timMessageEntry(
       { ...item, source: "archive" },
@@ -15805,19 +16070,27 @@ async function loadMessageSearchContext(entry, { suppressBottom = false } = {}) 
       String(S.user?.uid || S.user?.id || "")
     )
   );
-  if (!context.length) return false;
-  const changed = mergePeerMessages(peer, context);
-  if (changed && String(S.activePeer || "") === peer) {
-    refreshChatLog({ suppressBottom });
-  }
-  return changed;
+  return context.length && mergePeerMessages(peer, context);
+}
+
+function chatSearchNavHtml() {
+  const origin = S.messageSearchReturn;
+  const count = S.messageSearchResults.length;
+  if (!origin || S.messageSearchPeer !== S.activePeer || count < 2) return "";
+  return `<nav class="chat-search-nav" aria-label="在当前聊天中定位">
+    <span role="status">${origin.index + 1} / ${count}</span>
+    <button type="button" class="utility-btn" data-action="older-search-result" title="更早的结果" aria-label="更早的结果"
+      ${origin.index >= count - 1 ? "disabled" : ""}>${uiIcon("expand")}</button>
+    <button type="button" class="utility-btn" data-action="newer-search-result" title="更新的结果" aria-label="更新的结果"
+      ${origin.index === 0 ? "disabled" : ""}>${uiIcon("expand")}</button>
+  </nav>`;
 }
 
 function returnToMessageResults() {
   const origin = S.messageSearchReturn;
   if (!origin || S.route !== "msg") return;
   finishScreenLayer("search-result");
-  S.messageSearchReturn = null;
+  clearMessageSearchReturn();
   S.messageSearchOpen = true;
   if (String(S.activePeer || "") !== origin.peer) {
     closeActiveConversationForRemoval();
@@ -15829,34 +16102,41 @@ function returnToMessageResults() {
     }
   }
   refreshMessageConversationRegion({ refreshList: true, refreshPane: true });
-  cancelChatLogAutoScroll();
   const log = $("im-log");
-  if (log) log.scrollTop = origin.logScroll;
-  mountMessageSearchView({ focus: false });
+  if (log && origin.logPosition) {
+    cancelChatLogAutoScroll(log);
+    restoreChatViewportPosition(log, origin.logPosition);
+    syncChatJumpLatestUi(log);
+  }
+  mountMessageSearchView();
   const results = $("message-search-results");
   if (results) {
     results.scrollTop = origin.resultScroll;
-    results.querySelectorAll(".message-search-result")[origin.index]?.focus({ preventScroll: true });
+    const selected = results.querySelector(`[data-result-index="${origin.index}"]`);
+    selected?.focus({ preventScroll: true });
+    selected?.scrollIntoView({ block: "nearest" });
+  }
+  if (origin.pending) {
+    S.messageSearchLoading = true;
+    void runMessageSearch();
   }
 }
 
 async function jumpToMessageSearchResult(index) {
+  if (!S.messageSearchOpen) return false;
   const position = Number(index);
   const entry = Number.isInteger(position) ? S.messageSearchResults[position] : null;
   if (!entry) throw new Error("搜索结果已失效，请重新搜索");
   const peer = String(entry.peer || "").trim();
   if (!peer) throw new Error("搜索结果缺少聊天对象");
-  const identity = {
-    id: String(entry.id || ""),
-    messageRandom: String(entry.messageRandom || timMessageRandom(entry) || ""),
-    sequence: String(entry.sequence || timMessageSequence(entry) || ""),
-  };
+  const log = $("im-log");
   const origin = {
-    peer: String(S.activePeer || ""), name: S.activePeerName, index: position,
-    logScroll: $("im-log")?.scrollTop || 0, resultScroll: $("message-search-results")?.scrollTop || 0,
+    peer: String(S.activePeer || ""), name: S.activePeerName, target: peer,
+    logPosition: log && !chatLogShouldFollowBottom(log) ? chatViewportPosition(log) : null,
+    resultScroll: $("message-search-results")?.scrollTop || 0,
   };
   const opened = await openPrivateConversation(peer, {
-    name: entry.peerName,
+    name: entry.peerName || S.messageSearchPeerName,
     avatar: entry.peerAvatar,
     avatarFallback: entry.peerAvatarFallback,
     chatOrigin: "conversation",
@@ -15866,6 +16146,11 @@ async function jumpToMessageSearchResult(index) {
     seedMessages: [entry],
   });
   if (!opened || !S.messageSearchOpen) return false;
+  rememberMessageSearchQuery();
+  // Local matches can be reordered by the archive while permissions are checked.
+  origin.index = S.messageSearchResults.findIndex((item) => messagesReferToSameMessage(item, entry));
+  if (origin.index < 0) origin.index = position;
+  origin.pending = S.messageSearchLoading;
   S.messageSearchReturn = origin;
   pushScreenLayer("search-result", returnToMessageResults);
   stopMessageSearchRequest();
@@ -15873,26 +16158,62 @@ async function jumpToMessageSearchResult(index) {
   document.querySelector(".message-search-view")?.remove();
   setMessageSearchBackgroundInactive(false);
   const back = document.querySelector('[data-action="return-to-results"]');
-  if (back) back.hidden = false;
-  cancelChatLogAutoScroll();
-  await loadMessageSearchContext(entry, { suppressBottom: true }).catch(() => false);
-  if (S.messageSearchReturn !== origin || String(S.activePeer || "") !== peer) return false;
-  ensureChatMessageRenderWindowIncludes(entry);
-  refreshChatLog({ suppressBottom: true });
-  await new Promise((resolve) => requestAnimationFrame(resolve));
-  cancelChatLogAutoScroll();
-  if (S.messageSearchReturn !== origin) return false;
-  const found = highlightSearchTargetMessage(identity, { behavior: "auto" });
-  if (!found) {
-    toast("已打开对应聊天，但原消息暂时无法定位", "error", 3600);
-    return false;
+  if (back) {
+    back.hidden = false;
+    back.parentElement.insertAdjacentHTML("beforeend", chatSearchNavHtml());
+    back.focus({ preventScroll: true });
   }
-  setTimeout(() => {
-    if (S.messageSearchReturn === origin && String(S.activePeer || "") === peer) {
-      highlightSearchTargetMessage(identity, { scroll: false });
+  return locateMessageSearchHit(entry, origin);
+}
+
+function moveMessageSearchHit(step) {
+  const origin = S.messageSearchReturn;
+  if (!origin || S.activePeer !== origin.target || S.messageSearchPeer !== origin.target) return;
+  const entry = S.messageSearchResults[origin.index + step];
+  if (!entry || entry.peer !== origin.target || !canOpenPrivateChatEntry(origin.target, "conversation")) return;
+  origin.index += step;
+  const nav = document.querySelector(".chat-search-nav");
+  if (nav) {
+    const focused = nav.contains(document.activeElement) && document.activeElement;
+    nav.querySelector('[role="status"]').textContent = `${origin.index + 1} / ${S.messageSearchResults.length}`;
+    nav.querySelector('[data-action="older-search-result"]').disabled = origin.index >= S.messageSearchResults.length - 1;
+    nav.querySelector('[data-action="newer-search-result"]').disabled = origin.index === 0;
+    if (focused?.disabled) nav.querySelector("button:enabled")?.focus({ preventScroll: true });
+  }
+  if (!findRenderedChatMessageNode($("im-log"), entry)) seedChatSearchMessages(entry.peer, [entry]);
+  return locateMessageSearchHit(entry, origin);
+}
+
+async function locateMessageSearchHit(entry, origin) {
+  origin.controller?.abort();
+  origin.controller = new AbortController();
+  const { signal } = origin.controller;
+  const identity = {
+    id: String(entry.id || ""),
+    messageRandom: String(entry.messageRandom || timMessageRandom(entry) || ""),
+    sequence: String(entry.sequence || timMessageSequence(entry) || ""),
+  };
+  origin.identity = identity;
+  origin.followMatch = true;
+  cancelChatLogAutoScroll();
+  if (ensureChatMessageRenderWindowIncludes(entry) || !chatMessageRowByIdentity(identity)) {
+    refreshChatLog({ suppressBottom: true });
+  }
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  if (signal.aborted || S.activePeer !== origin.target) return false;
+  cancelChatLogAutoScroll();
+  let found = highlightSearchTargetMessage(identity, { behavior: "auto" });
+  // Paint the selected message first; a slow context lookup must not stall navigation.
+  if (messageSearchCriteriaPresent() || !found || origin.peer !== origin.target) {
+    const changed = await loadMessageSearchContext(entry, signal).catch(() => false);
+    if (signal.aborted || S.activePeer !== origin.target) return false;
+    if (changed) {
+      refreshChatLog({ suppressBottom: true });
+      found = Boolean(chatMessageRowByIdentity(identity));
     }
-  }, 500);
-  return true;
+  }
+  if (!found) toast("已打开对应聊天，但原消息暂时无法定位", "error", 3600);
+  return found;
 }
 
 function clearConversationBatchDeleteConfirmation() {
@@ -16113,6 +16434,7 @@ function startConversationDeleteConfirmation(button) {
 }
 
 function closeActiveConversationForRemoval() {
+  leaveMessageSearchContext();
   S.chatOpenSeq += 1;
   setOpeningConversation();
   if (!S.activePeer) return;
@@ -16820,14 +17142,15 @@ function chatPaneHtml() {
   const conversation = activeConversation() || {};
   const canSendPrivateMessage = canStartPrivateChat(S.activePeer);
   const displayName = esc(S.activePeerName || `用户 ${S.activePeer}`);
-  return `<div class="chat-head"><button type="button" class="utility-btn" data-action="return-to-results" ${S.messageSearchReturn ? "" : "hidden"}>返回结果</button>
+  return `<div class="chat-head"><button type="button" class="utility-btn chat-results-back" data-action="return-to-results"
+      aria-label="返回结果" title="返回结果" ${S.messageSearchReturn ? "" : "hidden"}>${uiIcon("back")}<span>返回结果</span></button>
     <button type="button" class="utility-btn mobile-only chat-back" data-action="close-conversation" aria-label="返回" title="返回消息列表">${uiIcon("back")}</button>${expandListButton}
     <div class="chat-head-copy">
       ${conversationAvatarHtml(conversationAvatar(conversation), S.activePeer, conversationAvatarFallback(conversation))}
       <h2 title="${displayName}">${displayName}</h2>${presenceBadgeHtml(
     S.activePeer,
     { ...(conversation.user || {}), ...conversation }
-  )}</div><div class="chat-head-actions">
+  )}</div>${chatSearchNavHtml()}<div class="chat-head-actions">
       <button type="button" class="utility-btn" data-action="open-conversation-message-search" aria-label="查找聊天记录" title="查找聊天记录">${uiIcon("search")}<span class="chat-action-detail">查找聊天记录</span></button>
       <details class="action-disclosure chat-details">
         <summary class="utility-btn" title="聊天详情" aria-label="聊天详情">${uiIcon("more")}</summary>
@@ -16840,7 +17163,7 @@ function chatPaneHtml() {
     ${chatStatusBannerHtml()}
     <div class="chat-log ui-scrollbar" id="im-log" aria-live="polite">${chatLogHtml()}</div>
     <div class="chat-jump-anchor">
-      <button type="button" class="chat-jump-latest" data-chat-jump-latest data-action="scroll-chat-bottom" hidden>回到底部</button>
+      <button type="button" class="chat-jump-latest" data-chat-jump-latest data-action="scroll-chat-bottom" hidden>${uiIcon("expand")}<span>回到底部</span></button>
     </div>
     ${
       isSystemCustomerServicePeer(S.activePeer)
@@ -19042,7 +19365,8 @@ function currentVoiceContext(draft) {
 function syncVoiceInputHint(input, editing) {
   const canRecord = !S.imQuote && voiceRecordingAvailability().available;
   input.toggleAttribute("data-hold-to-record", canRecord);
-  const hint = canRecord && !editing ? "输入消息，长按录音" : "输入消息";
+  const fitsHint = canRecord && !editing && input.clientWidth >= 11 * parseFloat(getComputedStyle(input).fontSize);
+  const hint = fitsHint ? "输入消息，长按录音" : "输入消息";
   if (input.placeholder !== hint) input.placeholder = hint;
 }
 
@@ -26652,6 +26976,7 @@ function resetMessageSession() {
   S.imMessageArchiveCursors.clear();
   S.imMessageRenderLimits.clear();
   resetMessageSearchState();
+  S.messageSearchHistory = [];
   S.imComposerPanel = "";
   setChatComposerDraft("");
   S.imComposerDrafts.clear();
@@ -28048,6 +28373,8 @@ async function handleAction(action, button, activation = null) {
     return;
   }
   if (action === "return-to-results") return returnToMessageResults();
+  if (action === "older-search-result") return moveMessageSearchHit(1);
+  if (action === "newer-search-result") return moveMessageSearchHit(-1);
   if (action === "open-global-message-search") {
     openMessageSearch("global");
     return;
@@ -28064,8 +28391,39 @@ async function handleAction(action, button, activation = null) {
     messageSearchBack();
     return;
   }
-  if (action === "clear-message-search") {
-    clearMessageSearchFilters();
+  if (action === "message-search-calendar") {
+    if (!closeMessageCalendar()) showMessageCalendar();
+    return;
+  }
+  if (action === "change-search-month") {
+    showMessageCalendar(button.dataset.date, button.matches(":first-child") ? "first" : "last");
+    return;
+  }
+  if (action === "pick-message-date") {
+    S.messageSearchDate = button.dataset.date;
+    closeMessageCalendar();
+    scheduleMessageSearch(0);
+    return;
+  }
+  if (action === "retry-message-search") {
+    scheduleMessageSearch(0);
+    return;
+  }
+  if (action === "repeat-message-search") {
+    S.messageSearchQuery = button.dataset.query;
+    $("message-search-input").value = S.messageSearchQuery;
+    scheduleMessageSearch(0);
+    document.querySelector(".message-search-erase")?.focus({ preventScroll: true });
+    return;
+  }
+  if (action === "forget-message-searches") {
+    S.messageSearchHistory = S.messageSearchHistory.filter((item) => item.peer !== S.messageSearchPeer);
+    refreshMessageSearchResults({ resetScroll: true });
+    $("message-search-input")?.focus({ preventScroll: true });
+    return;
+  }
+  if (action === "clear-message-search" || action === "erase-message-query") {
+    clearMessageSearchFilters({ queryOnly: action === "erase-message-query" });
     return;
   }
   if (action === "set-message-search-kind") {
@@ -28073,12 +28431,7 @@ async function handleAction(action, button, activation = null) {
     return;
   }
   if (action === "open-message-search-group") {
-    openMessageSearchGroup(
-      button.dataset.uid,
-      button.dataset.name,
-      button.dataset.avatar,
-      button.dataset.avatarFallback
-    );
+    openMessageSearchGroup(button);
     return;
   }
   if (action === "jump-to-message-search-result") {
@@ -28764,10 +29117,14 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     return;
   }
   if (kind === "message-search") {
-    S.messageSearchQuery = String(values.query || "");
-    S.messageSearchDate = String(values.date || S.messageSearchDate || "");
-    stopMessageSearchRequest();
-    return runMessageSearch();
+    closeMessageCalendar({ focus: false });
+    const query = String(values.query || "");
+    if (query !== S.messageSearchQuery || S.messageSearchTimer || S.messageSearchError) {
+      S.messageSearchQuery = query;
+      scheduleMessageSearch(0);
+    }
+    if (usesCoarsePointer()) $("message-search-input")?.blur();
+    return;
   }
   if (kind === "moment-search") {
     const search = String(values.query || "").trim();
@@ -29540,8 +29897,7 @@ document.addEventListener("input", (event) => {
   }
   const messageSearchInput = event.target.closest && event.target.closest("#message-search-input");
   if (messageSearchInput) {
-    S.messageSearchQuery = String(messageSearchInput.value || "");
-    scheduleMessageSearch();
+    if (!event.isComposing) updateMessageQuery(messageSearchInput);
     return;
   }
   const input = event.target.closest && event.target.closest("#friend-filter, [data-social-filter]");
@@ -29602,7 +29958,10 @@ document.addEventListener(
 );
 
 document.addEventListener("focusin", (event) => {
-  if (event.target?.matches?.("#message-search-input, #message-search-date")) syncVisualViewport();
+  if (event.target?.matches?.("#message-search-input")) {
+    closeMessageCalendar({ focus: false });
+    syncVisualViewport();
+  }
   if (event.target?.matches?.("#im-text")) {
     clearVoicePress();
     syncVoiceInputHint(event.target, true);
@@ -29620,12 +29979,12 @@ document.addEventListener("focusout", (event) => {
     if (!usesCoarsePointer()) return;
     syncChatKeyboardTransition({ closing: true });
     setTimeout(() => {
-      if (!document.activeElement?.matches?.("#im-text, #message-search-input, #message-search-date")) {
+      if (!document.activeElement?.matches?.("#im-text, #message-search-input")) {
         resetMobileChatDocumentScroll();
         syncVisualViewport();
       }
     }, 60);
-  } else if (event.target?.matches?.("#message-search-input, #message-search-date")) {
+  } else if (event.target?.matches?.("#message-search-input")) {
     setTimeout(() => {
       resetMobileChatDocumentScroll();
       syncVisualViewport();
@@ -29682,12 +30041,6 @@ document.addEventListener("change", (event) => {
   if (agentExecutionAction) {
     syncAgentExecutionActionForm(agentExecutionAction.form);
     clearAiAgentPendingExecution();
-    return;
-  }
-  const messageSearchDate = event.target.closest && event.target.closest("#message-search-date");
-  if (messageSearchDate) {
-    S.messageSearchDate = String(messageSearchDate.value || "");
-    scheduleMessageSearch(0);
     return;
   }
   const matchInput = event.target.closest && event.target.closest(".match-filter-form input");
@@ -29979,6 +30332,10 @@ document.addEventListener("click", (event) => {
     return;
   }
   if (!actionButton) {
+    if (event.target.matches(".message-search-view")) {
+      messageSearchBack();
+      return;
+    }
     const galleryImg = event.target.closest?.(".moment-image-open")?.querySelector("img[data-moment-gallery-index]");
     if (galleryImg && galleryImg.dataset.mediaFailed !== "1" && !galleryImg.hidden) {
       const grid = galleryImg.closest(".moment-media-grid");
@@ -30005,11 +30362,11 @@ document.addEventListener("click", (event) => {
     return;
   }
   event.preventDefault();
-  if (actionButton.dataset.action === "select-conversation") {
+  if (actionButton.dataset.action === "select-conversation" || actionButton.closest(".message-search-view, .chat-search-nav")) {
     // Navigation is latest-tap-wins, not a form submission. Leave every
     // row available while a shared policy request is in flight.
     if (!actionButton.disabled) {
-      void handleAction("select-conversation", actionButton, event).catch(reportAsyncError);
+      void handleAction(actionButton.dataset.action, actionButton, event).catch(reportAsyncError);
     }
     return;
   }
@@ -30160,6 +30517,11 @@ document.addEventListener("keydown", (event) => {
 document.addEventListener(
   "error",
   (event) => {
+    if (event.target?.matches?.(".message-search-tile img")) {
+      event.target.parentElement?.querySelector(":scope > .ui-icon")?.remove();
+      event.target.remove();
+      return;
+    }
     if (event.target && event.target.matches && event.target.matches("img[data-avatar-image]")) {
       discardFailedAvatar(event.target);
       return;

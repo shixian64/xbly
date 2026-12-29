@@ -2624,6 +2624,408 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertLessEqual(send["y"] + send["height"], 370.5)
         self.assertGreater(log.bounding_box()["height"], 24)
 
+    @staticmethod
+    def archive_hit(index, text, *, peer="88002", kind="text", media=None):
+        return {
+            "id": str(12000 + index), "peer_id": peer, "peer": peer,
+            "conversation_name": NAME if peer == "88002" else "小河",
+            "from_user_id": peer, "to_user_id": "88001", "direction": "in",
+            "timestamp": int(time.time()) - 86400 - 90 * index,
+            "type": kind, "kind": kind, "text": text, "media": media or {},
+        }
+
+    def test_chat_search_ime_group_drilldown_and_read_only_recent_messages(self):
+        searches, reads, recent, held = [], [], [], []
+        first = self.archive_hit(1, "很长的前文" * 10 + "书店 <b>靠窗</b>")
+        items = [first, self.archive_hit(2, "那家书店"), self.archive_hit(3, "书店见", peer="88099")]
+
+        def intercept(request, url):
+            q = parse_qs(url.query)
+            if url.path == "/api/archive/search":
+                searches.append((q["q"][0], q.get("peer", [""])[0]))
+                if q["q"] == ["旧的"]:
+                    held.append(request)
+                    return True
+                rows = items if q["q"] == ["书店"] else []
+                if "peer" in q:
+                    rows = [r for r in rows if r["peer_id"] in q["peer"]]
+                request.fulfill(json={"ok": True, "items": rows})
+                return True
+            if url.path == "/api/archive/messages" and q.get("limit") == ["30"]:
+                recent.append(q["peer"][0])
+                request.fulfill(json={"ok": True, "items": [first]})
+                return True
+            if url.path == "/api/im/read" or (url.path == "/api/im/messages" and "summary" not in q):
+                reads.append(url.path)
+
+        page = self.open_page(390, 844, intercept=intercept)
+        page.locator(".conversation-card").first.wait_for()
+        page.get_by_role("button", name="搜索聊天记录").first.click()
+        field = page.locator("#message-search-input")
+        self.assertLessEqual(page.locator("#message-search-results").bounding_box()["y"], 125)
+        self.assertEqual(searches, [])
+        field.evaluate("""e=>{
+          e.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+          e.value='jiu';
+          e.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:true}));
+        }""")
+        self.assertTrue(page.evaluate("!S.messageSearchTimer && !S.messageSearchQuery"))
+        field.evaluate("""e=>{e.value='旧的';e.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}))}""")
+        self.wait_for_held(page, held)
+        field.fill("书店")
+        field.press("Enter")
+        groups = page.locator(".message-search-group")
+        groups.first.wait_for()
+        held[0].fulfill(json={"ok": True, "items": [self.archive_hit(4, "旧的结果")]})
+        self.assertEqual(groups.count(), 2)
+        self.assertEqual(groups.first.locator("mark").inner_text(), "书店")
+        self.assertIn("<b>靠窗</b>", groups.first.inner_text())
+        self.assertEqual(groups.first.locator("b").count(), 0)
+        groups.first.tap()
+        results = page.locator(".message-search-result")
+        results.first.wait_for()
+        self.assertEqual(results.count(), 2)
+        page.evaluate("history.back()")
+        groups.first.wait_for()
+        self.assertEqual(field.input_value(), "书店")
+        self.assertTrue(groups.first.evaluate("b=>b===document.activeElement"))
+        self.assertEqual(searches, [("旧的", ""), ("书店", ""), ("书店", "88002")])
+        field.fill("海边")
+        field.press("Enter")
+        person = page.locator(".message-search-person")
+        person.wait_for()
+        self.assertEqual(person.locator("mark").inner_text(), "海边")
+        person.tap()
+        results.first.wait_for()
+        self.assertEqual(recent, ["88002"])
+        self.assertEqual(field.input_value(), "")
+        self.assertFalse(page.evaluate("Boolean(S.activePeer)"))
+        self.assertEqual(reads, [])
+        page.keyboard.press("Escape")
+        self.assertEqual(field.input_value(), "海边")
+        page.get_by_role("button", name="清空关键词").click()
+        self.assertEqual(page.locator(".message-search-people h3").inner_text(), "最近聊天")
+
+    def test_chat_search_dates_types_and_large_text_share_one_surface(self):
+        searches = []
+
+        def intercept(request, url):
+            if url.path == "/api/archive/search":
+                searches.append(parse_qs(url.query, keep_blank_values=True))
+                request.fulfill(json={"ok": True, "items": []})
+                return True
+
+        page = self.open_page(320, 568, intercept=intercept)
+        page.locator(".conversation-card").first.click()
+        page.locator(".chat-head [data-action=open-conversation-message-search]").tap()
+        page.locator(".message-search-result").first.wait_for()
+        date = page.locator(".message-search-date")
+        calendar = page.locator("#message-search-calendar")
+        filters = page.locator(".message-search-filter")
+        boxes = filters.evaluate_all("els => els.map(e=>e.getBoundingClientRect())")
+        self.assertEqual(len(boxes), 4)
+        self.assertTrue(all(b["y"] == boxes[0]["y"] and b["height"] >= 44 for b in boxes))
+        date.tap()
+        today = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 8 * 3600))
+        yesterday = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 16 * 3600))
+        self.assertEqual(calendar.locator("[aria-current=date]").get_attribute("data-date"), today)
+        self.assertTrue(page.get_by_role("button", name="下个月").is_disabled())
+        page.keyboard.press("ArrowLeft")
+        self.assertEqual(page.evaluate("document.activeElement.dataset.date"), yesterday)
+        page.keyboard.press("Escape")
+        self.assertTrue(calendar.is_hidden())
+        self.assertTrue(date.evaluate("e=>document.activeElement===e"))
+        self.assertEqual(searches, [])
+        date.tap()
+        page.get_by_role("button", name="上个月").tap()
+        self.assertTrue(page.get_by_role("button", name="下个月").is_enabled())
+        page.get_by_role("button", name="昨天").tap()
+        empty = page.locator(".message-search-empty")
+        empty.wait_for()
+        self.assertEqual(searches[-1]["date"], [yesterday])
+        media = page.locator(".message-search-filter[data-kind=media]")
+        media.tap()
+        empty.wait_for()
+        self.assertEqual(searches[-1]["kind"], ["media"])
+        field = page.locator("#message-search-input")
+        field.fill("照片")
+        field.press("Enter")
+        empty.wait_for()
+        self.assertEqual(searches[-1], {
+            "peer": ["88002"], "date": [yesterday], "kind": ["media"], "limit": ["200"], "q": ["照片"],
+        })
+        page.get_by_role("button", name="清空关键词").tap()
+        empty.wait_for()
+        self.assertEqual(searches[-1]["q"], [""])
+        self.assertEqual(searches[-1]["date"], [yesterday])
+        self.assertEqual(media.get_attribute("aria-pressed"), "true")
+        page.evaluate("document.documentElement.style.fontSize='200%'")
+        date.tap()
+        self.assertTrue(page.locator(".message-search-pane").evaluate("""p=>
+           [p,...p.querySelectorAll('.message-search-filters,button,.message-search-calendar')].every(
+             e=>e.scrollWidth<=e.clientWidth+1)"""))
+        page.get_by_role("button", name="不限日期").tap()
+        empty.wait_for()
+        self.assertEqual(searches[-1]["date"], [""])
+        media.tap()
+        page.locator(".message-search-result").first.wait_for()
+        self.assertEqual(media.get_attribute("aria-pressed"), "false")
+        self.assertEqual(len(searches), 5)
+        page.evaluate("""()=>{
+          S.messageSearchHistory=['很长的一条历史搜索词','咖啡','之前看过的那家书店'].map(
+            query=>({peer:'88002',query}));
+          refreshMessageSearchResults();
+        }""")
+        self.assertTrue(page.locator(".message-search-history").evaluate("""row=>
+          row.scrollWidth<=row.clientWidth+1 && [...row.querySelectorAll('button')].every(
+            b=>b.getBoundingClientRect().width>=44)"""))
+
+    def test_chat_history_media_only_previews_thumbnails_and_keeps_private_items_closed(self):
+        unexpected = []
+        preview = "https://xbly.test/static/favicon.svg"
+        private = "https://xbly.test/api/private/never-fetch"
+        media = [
+            self.archive_hit(1, "", kind="image", media={"thumbnail_url": preview, "url": private}),
+            self.archive_hit(2, "", kind="video", media={"poster": preview, "url": private}),
+            self.archive_hit(3, "", kind="flash", media={"url": private, "thumbnail_url": preview}),
+            self.archive_hit(4, "", kind="image", media={"thumbnail_url": private, "url": private}),
+        ]
+
+        def intercept(request, url):
+            if "private" in url.path or "flash" in url.path:
+                unexpected.append(url.path)
+            if url.path != "/api/archive/search":
+                return
+            kind = parse_qs(url.query)["kind"][0]
+            rows = {
+                "media": media,
+                "file": [self.archive_hit(5, "", kind="file", media={"name": "路线.pdf", "size": 8192})],
+                "link": [self.archive_hit(6, "路线 https://example.org/map")],
+            }[kind]
+            request.fulfill(json={"ok": True, "items": rows})
+            return True
+
+        page = self.open_page(390, 844, intercept=intercept)
+        page.locator(".conversation-card").first.tap()
+        page.locator(".chat-head [data-action=open-conversation-message-search]").tap()
+        page.locator(".message-search-filter[data-kind=media]").tap()
+        gallery = page.locator(".message-search-gallery")
+        gallery.first.wait_for()
+        self.assertEqual(gallery.locator("button").count(), 4)
+        self.assertEqual(gallery.locator("img").count(), 2)
+        self.assertEqual(gallery.locator("video, audio, a").count(), 0)
+        self.assertEqual(gallery.get_by_role("button", name="闪图").locator("img").count(), 0)
+        self.assertTrue(gallery.locator("img").evaluate_all("imgs=>imgs.every(i=>i.src.endsWith('/favicon.svg'))"))
+        page.locator(".message-search-filter[data-kind=file]").tap()
+        page.locator(".message-search-result").get_by_text("路线.pdf").wait_for()
+        page.locator(".message-search-filter[data-kind=link]").tap()
+        page.locator(".message-search-result").get_by_text("路线 https://example.org/map").wait_for()
+        self.assertEqual(unexpected, [])
+
+    def test_chat_hit_navigation_restores_result_scroll_draft_and_original_reading_anchor(self):
+        contexts = []
+        hits = [self.archive_hit(i, f"周六看展 {i}") for i in range(18)]
+
+        def intercept(request, url):
+            if url.path == "/api/archive/search":
+                request.fulfill(json={"ok": True, "items": hits})
+                return True
+            if url.path == "/api/archive/messages" and "around=" in url.query:
+                contexts.append(request)
+                return True
+
+        page = self.open_page(375, 568, intercept=intercept)
+        page.locator(".conversation-card").first.tap()
+        chat = page.locator("#im-log")
+        chat.get_by_text("一条测试消息 14", exact=True).wait_for()
+        draft = page.locator("#im-text")
+        draft.fill("还没发的草稿")
+        draft.blur()
+        page.wait_for_function("!S.imMessageLoadingPeers.size && S.messagePolicyReady")
+        chat.evaluate("""l=>{
+          cancelChatLogAutoScroll(l);
+          l.scrollTop=120;
+          l.dispatchEvent(new Event("scroll"));
+        }""")
+        page.locator("[data-chat-jump-latest]").wait_for()
+        anchor = chat.get_by_text("一条测试消息 4", exact=True)
+        top = anchor.bounding_box()["y"]
+        opener = page.locator(".chat-head [data-action=open-conversation-message-search]")
+        opener.tap()
+        field = page.locator("#message-search-input")
+        field.fill("看展")
+        field.press("Enter")
+        result = page.locator(".message-search-result").nth(11)
+        result.wait_for()
+        result.evaluate("e=>e.scrollIntoView({block:'center'})")
+        results = page.locator("#message-search-results")
+        scroll = results.evaluate("e=>e.scrollTop")
+        self.assertGreater(scroll, 0)
+        result.tap()
+        self.wait_for_held(page, contexts)
+        target = chat.locator(".is-search-target")
+        self.assertIn("看展 11", target.inner_text())
+        self.assertTrue(page.locator(".chat-back").is_hidden())
+        self.assertEqual(page.locator(".chat-search-nav [role=status]").inner_text(), "12 / 18")
+        layer = page.evaluate("history.state.bbwLayer")
+        page.get_by_role("button", name="更早的结果").tap()
+        self.wait_for_held(page, contexts, 2)
+        self.assertIn("看展 12", target.inner_text())
+        contexts[1].fulfill(json={"ok": True, "items": [self.archive_hit(40, "更早的上下文")]})
+        chat.get_by_text("更早的上下文", exact=True).wait_for()
+        contexts[0].fulfill(json={"ok": True, "items": [self.archive_hit(42, "过期的上下文")]})
+        page.get_by_role("button", name="更新的结果").tap()
+        self.wait_for_held(page, contexts, 3)
+        self.assertEqual(page.evaluate("history.state.bbwLayer"), layer)
+        self.assertIn("看展 11", target.inner_text())
+        page.evaluate("history.back()")
+        result.wait_for()
+        contexts[2].fulfill(json={"ok": True, "items": [self.archive_hit(43, "退出后的上下文")]})
+        self.assertTrue(result.evaluate("b=>b===document.activeElement"))
+        self.assertAlmostEqual(scroll, results.evaluate("e=>e.scrollTop"), delta=2)
+        self.assertEqual(field.input_value(), "看展")
+        page.keyboard.press("Escape")
+        self.assertTrue(opener.evaluate("e=>e===document.activeElement"))
+        self.assertEqual(draft.input_value(), "还没发的草稿")
+        self.assertNotIn("过期的上下文", chat.inner_text())
+        self.assertNotIn("退出后的上下文", chat.inner_text())
+        self.assertEqual(target.count(), 0)
+        self.assertAlmostEqual(anchor.bounding_box()["y"], top, delta=2)
+        opener.tap()
+        repeat = page.locator("[data-action=repeat-message-search]")
+        self.assertEqual(repeat.inner_text(), "看展")
+        page.keyboard.press("Escape")
+        page.locator(".chat-back").tap()
+        page.locator("[data-action=open-global-message-search]").tap()
+        self.assertEqual(repeat.count(), 0)
+
+    def test_chat_search_centers_the_first_hit_until_the_reader_takes_over(self):
+        held = {}
+        rows = [self.archive_hit(i, "车站见" if i == 14 else f"路上 {i}") for i in range(30)]
+
+        def intercept(request, url):
+            if url.path == "/api/archive/search":
+                request.fulfill(json={"ok": True, "items": [rows[14]]})
+            elif url.path == "/api/archive/messages" and "around=" in url.query:
+                held["around"] = request
+            elif url.path == "/api/im/messages" and "summary=" not in url.query:
+                held["live"] = request
+            else:
+                return
+            return True
+
+        page = self.open_page(390, 844, intercept=intercept)
+        page.locator("[data-action=open-global-message-search]").tap()
+        page.locator("#message-search-input").fill("车站")
+        page.locator("#message-search-input").press("Enter")
+        page.locator(".message-search-group").tap()
+        self.wait_for_held(page, held, 2)
+        log = page.locator("#im-log")
+        self.assertEqual(log.locator(".chat-message-row").count(), 1)
+        held["live"].fulfill(json={"ok": True, "items": rows})
+        log.get_by_text("路上 0", exact=True).wait_for()
+        self.assertTrue(log.evaluate("""l=>{
+          const view=l.getBoundingClientRect(), hit=l.querySelector(".is-search-target .chat-line").getBoundingClientRect();
+          return Math.abs(hit.top+hit.bottom-view.top-view.bottom)<5;
+        }"""))
+        log.evaluate("""l=>{
+          l.dispatchEvent(new WheelEvent('wheel',{deltaY:-180,bubbles:true}));
+          l.scrollTop-=180;
+        }""")
+        anchor = log.get_by_text("路上 16", exact=True)
+        top = anchor.bounding_box()["y"]
+        held["around"].fulfill(json={"ok": True, "items": [self.archive_hit(40, "更早的记录")]})
+        log.get_by_text("更早的记录", exact=True).wait_for()
+        self.assertAlmostEqual(top, anchor.bounding_box()["y"], delta=2)
+
+    def test_global_single_hit_can_return_and_archive_failure_keeps_local_matches(self):
+        searches = []
+        long_hit = self.archive_hit(3, "很长的消息内容。" * 200 + "测试消息", peer="88099")
+
+        def intercept(request, url):
+            if url.path != "/api/archive/search":
+                return
+            searches.append(url.query)
+            if len(searches) == 1:
+                request.fulfill(status=503, json={"ok": False})
+            else:
+                request.fulfill(json={"ok": True, "items": [long_hit]})
+            return True
+
+        page = self.open_page(1280, 800, mobile=False, intercept=intercept)
+        page.locator(".conversation-card").first.click()
+        page.locator("#im-log").get_by_text("一条测试消息 14", exact=True).wait_for()
+        page.locator("[data-action=open-global-message-search]").click()
+        field = page.locator("#message-search-input")
+        field.fill("测试消息")
+        field.press("Enter")
+        page.locator(".message-search-warning").wait_for()
+        self.assertIn("仅显示已加载", page.locator(".message-search-warning").inner_text())
+        self.assertEqual(page.locator(".message-search-group").count(), 1)
+        page.locator("[data-action=retry-message-search]").click()
+        single = page.locator('.message-search-group[data-uid="88099"]')
+        single.wait_for()
+        single.click()
+        page.locator(".is-search-target").wait_for()
+        self.assertEqual(page.evaluate("S.activePeer"), "88099")
+        self.assertEqual(page.locator(".chat-search-nav").count(), 0)
+        # An oversized bubble must land on the word, not on its midpoint.
+        self.assertTrue(page.evaluate("""()=>{
+          const log=$('im-log').getBoundingClientRect();
+          const text=document.querySelector('.is-search-target .chat-message-text').lastChild;
+          const range=new Range();
+          range.setStart(text,text.length-4); range.setEnd(text,text.length);
+          const word=range.getBoundingClientRect();
+          return word.height>0 && word.top>=log.top && word.bottom<=log.bottom;
+        }"""))
+        page.get_by_role("button", name="返回结果").click()
+        self.assertTrue(single.evaluate("b=>b===document.activeElement"))
+        self.assertEqual(page.evaluate("S.activePeer"), "88002")
+        self.assertEqual(len(searches), 2)
+        self.assertEqual(field.input_value(), "测试消息")
+        self.assertEqual(searches[0], searches[1])
+        page.get_by_role("button", name="清空关键词").click()
+        repeat = page.locator("[data-action=repeat-message-search]")
+        repeat.click()
+        single.wait_for()
+        self.assertEqual(field.input_value(), "测试消息")
+        self.assertEqual(searches[0], searches[2])
+        page.get_by_role("button", name="清空关键词").click()
+        page.get_by_role("button", name="清空最近搜索").click()
+        self.assertEqual(repeat.count(), 0)
+        self.assertFalse(page.evaluate("JSON.stringify([history.state,localStorage,sessionStorage]).includes('测试消息')"))
+
+    def test_chat_search_orders_and_bounds_local_hits_and_merges_same_ids_per_peer(self):
+        rows = [self.archive_hit(i, f"旅途笔记 {i}") for i in range(212)]
+        other = {**self.archive_hit(0, "旅途笔记 另一个人", peer="88099"), "timestamp": int(time.time())}
+        held = []
+
+        def intercept(request, url):
+            if url.path == "/api/im/messages":
+                request.fulfill(json={"ok": True, "items": list(reversed(rows))})
+                return True
+            if url.path == "/api/archive/search":
+                held.append(request)
+                return True
+
+        page = self.open_page(1280, 800, mobile=False, intercept=intercept)
+        page.locator(".conversation-card").first.click()
+        page.locator("#im-log").get_by_text("旅途笔记 0", exact=True).wait_for()
+        page.locator("[data-action=open-global-message-search]").click()
+        field = page.locator("#message-search-input")
+        field.fill("旅途笔记")
+        field.press("Enter")
+        self.wait_for_held(page, held)
+        self.assertEqual(page.evaluate("S.messageSearchResults.length"), 200)
+        self.assertEqual(page.evaluate("S.messageSearchResults[0].text"), "旅途笔记 0")
+        held[0].fulfill(json={"ok": True, "items": [other, rows[0], rows[1]]})
+        page.wait_for_function("!S.messageSearchLoading")
+        groups = page.locator(".message-search-group")
+        self.assertEqual(groups.count(), 2)
+        self.assertEqual(groups.first.get_attribute("data-uid"), "88099")
+        self.assertTrue(page.locator(".message-search-limit").is_visible())
+        self.assertEqual(page.evaluate("new Set(S.messageSearchResults.map(r=>r.peer+':'+r.id)).size"), 200)
+
     def test_global_search_keyboard_and_focus_restoration(self):
         page = self.open_page()
         trigger = page.locator('[data-action="open-global-message-search"]')
