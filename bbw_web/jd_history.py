@@ -19,33 +19,17 @@ from bbw_web.store import close_web_runtime
 
 
 _EARLIEST_MESSAGE = datetime(2000, 1, 1, tzinfo=UTC).timestamp()
-_HISTORY_ROW_KEYS = jd_messages.ROW_KEYS | {"id", "from", "to"}
 
 
 class HistoryUnavailable(RuntimeError):
     """Only fixed, content-free reasons from this module may enter job diagnostics."""
 
-    def __init__(self, reason: str, *, validation: str = ""):
+    def __init__(
+        self, reason: str, *, validation: str = "", participant_classes: tuple[str, ...] = (),
+    ):
         super().__init__(reason)
         self.validation = validation
-
-
-def _empty_page(value: Any) -> bool:
-    # A 200 HTML error or an unrelated JSON object is not an empty history.
-    for _ in range(9):
-        if isinstance(value, (list, tuple)):
-            return not value
-        if not isinstance(value, Mapping):
-            return False
-        if not _HISTORY_ROW_KEYS.isdisjoint(value) and not jd_messages.timestamped_page(value):
-            return False
-        # A row with empty content, or two competing collections, is not
-        # an authoritative empty page. Fall through to the strict parser.
-        keys = [key for key in jd_messages.COLLECTION_KEYS if key in value]
-        if len(keys) != 1:
-            return False
-        value = value[keys[0]]
-    return False
+        self.participant_classes = participant_classes
 
 
 def _unrelated_history_page(payload: Any, account: str, peer: str) -> bool:
@@ -106,6 +90,20 @@ def _participant_issue(sender: str, receiver: str, account: str) -> str:
         if value.startswith("0"):
             return "padded_" + role
     return ""
+
+
+def _participant_classes(payload: Any, account: str, now: datetime) -> tuple[str, ...]:
+    """Fixed labels for a wholly rejected mixed page, never used for admission."""
+    groups = set()
+    for row in jd_messages.collection_rows(payload):
+        if _system_only_page([row], account, now):
+            groups.add("native_notice")
+            continue
+        sender, receiver = jd_messages.participants(row)
+        groups.add(_participant_issue(sender, receiver, account) or (
+            "different_peer" if account in (sender, receiver) else "foreign_pair"
+        ))
+    return tuple(sorted(groups))
 
 
 def _rejected_shape(payload: Any, account: str) -> str:
@@ -282,7 +280,7 @@ class JdHistoryReader:
             # Policy may have changed while the upstream read was in flight.
             raise HistoryUnavailable("jd_permission_changed")
         try:
-            if _empty_page(result.data):
+            if jd_messages.verified_empty_history_page(result.data):
                 return []
             if _system_only_page(result.data, account, self.now):
                 self.system_pages += 1
@@ -293,8 +291,13 @@ class JdHistoryReader:
             if not items:
                 if _unrelated_history_page(result.data, account, peer):
                     raise HistoryUnavailable("jd_pair_mismatch")
+                validation = _rejected_shape(result.data, account)
                 raise HistoryUnavailable(
-                    "jd_invalid_response", validation=_rejected_shape(result.data, account),
+                    "jd_invalid_response", validation=validation,
+                    participant_classes=(
+                        _participant_classes(result.data, account, self.now)
+                        if validation == "mixed_participants" else ()
+                    ),
                 )
         except HistoryUnavailable:
             raise

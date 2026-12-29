@@ -4151,6 +4151,7 @@ return 1
             response_ok
             and path in {"/api/im/messages", "/api/im/conversations"}
             and response_data
+            and response_data.get("history_verified") is not False
         ):
             digest = _history_response_digest(path, query, response_data)
             archive_accepted = self._queue_history_response(

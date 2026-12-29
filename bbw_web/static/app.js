@@ -4264,6 +4264,17 @@ function forgetConversationReadThrough(peer) {
   return true;
 }
 
+function peerMessageReadPosition(entry) {
+  if (!entry || entry.type === "system" || chatMessageAwaitingDelivery(entry)) return null;
+  if (S.conversationAuthorityProvider !== "jd-chat") return entry;
+  if (entry._providerReadPosition !== undefined) return entry._providerReadPosition;
+  // A JD UUID in the archive identifies the message, not the point the
+  // current provider read actually reached. Keep it visible, not reportable.
+  if (entry.source === "archive") return null;
+  if (["tim", "tim_rest"].includes(entry.source) && !isJdSequenceAuthoritativeMessage(entry)) return null;
+  return entry;
+}
+
 function latestLoadedPeerMessageSequence(peer) {
   const target = String(peer || "").trim();
   if (!target || !Array.isArray(S.imMessages)) return 0;
@@ -4271,14 +4282,12 @@ function latestLoadedPeerMessageSequence(peer) {
   for (let i = 0; i < S.imMessages.length; i += 1) {
     const msg = S.imMessages[i];
     if (String(msg?.peer || "") !== target) continue;
-    if (chatMessageAwaitingDelivery(msg)) continue;
-    if (S.conversationAuthorityProvider === "jd-chat" &&
-        ["archive", "tim", "tim_rest"].includes(msg.source) &&
-        !isJdSequenceAuthoritativeMessage(msg)) continue;
+    const position = peerMessageReadPosition(msg);
+    if (!position) continue;
     const seq =
       typeof conversationSequenceValue === "function"
-        ? conversationSequenceValue(msg?.sequence)
-        : Number(msg?.sequence || 0) || 0;
+        ? conversationSequenceValue(position.sequence)
+        : Number(position.sequence || 0) || 0;
     if (Number.isFinite(seq) && seq > latest) latest = seq;
   }
   return latest;
@@ -4291,8 +4300,7 @@ function latestLoadedPeerMessageTimestamp(peer) {
   for (let i = 0; i < S.imMessages.length; i += 1) {
     const msg = S.imMessages[i];
     if (String(msg?.peer || "") !== target) continue;
-    if (chatMessageAwaitingDelivery(msg) || msg.type === "system") continue;
-    const ts = Number(msg?.timestamp || 0);
+    const ts = Number(peerMessageReadPosition(msg)?.timestamp || 0);
     if (Number.isFinite(ts) && ts > latest) latest = ts;
   }
   return latest;
@@ -4827,6 +4835,7 @@ async function loadConversationPreview(peer, activityTimestamp, { refreshList = 
       `/api/im/messages?peer=${encodeURIComponent(target)}&summary=1&at=${encodeURIComponent(around)}`,
       { timeout: 8000 }
     );
+    if (data?.history_verified === false) return false;
     const me = String(S.user?.uid || S.user?.id || "");
     const latest = itemsOf(data)
       .map((item) => timMessageEntry({ ...item, source: item?.source || "http" }, target, me))
@@ -14291,6 +14300,13 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
                 : Number(previous.voiceTextStatus || 0),
           }
         : entry;
+    if (previous && S.conversationAuthorityProvider === "jd-chat" &&
+        (entry.source === "archive" || previous.source === "archive" || previous._providerReadPosition !== undefined)) {
+      // An optional archive response can replace the rendering projection in
+      // either arrival order. Never erase or invent the live read evidence.
+      const observed = peerMessageReadPosition(entry) || peerMessageReadPosition(previous);
+      merged._providerReadPosition = observed && { sequence: observed.sequence, timestamp: observed.timestamp };
+    }
     if (previous?.type === "mine" && previous.delivery === "sent" && chatMessageAwaitingDelivery(merged)) {
       Object.assign(merged, { delivery: "sent", progress: 1, retryError: "", retryFile: null, retryMeta: null });
     }
@@ -14449,6 +14465,9 @@ async function loadConversationMessages(peer, { force = false, automatic = false
         timeout: 8000, headers: pendingSendHeaders(target),
       }).then((result) => {
         const { data } = requireApiSuccess(result, "服务器聊天记录暂时不可用");
+        if (data.history_verified === false) {
+          throw Object.assign(new Error("暂时无法核对这段聊天记录"), { retryAfterMs: 45000 });
+        }
         historyAccepted = result.archiveAccepted === true;
         const entries = itemsOf(data).map((item) =>
           timMessageEntry({ ...item, source: item?.source || "http" }, target, me)
@@ -14742,7 +14761,8 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
       { timeout: 8000 }
     ).then((result) => {
       const { data } = requireApiSuccess(result, "服务器聊天记录暂时不可用");
-      if (S.conversationAuthorityProvider === "jd-chat" && data.source === "tim_rest") {
+      if (data.history_verified === false ||
+          (S.conversationAuthorityProvider === "jd-chat" && data.source === "tim_rest")) {
         throw new Error("服务器聊天记录暂时不可用");
       }
       const entries = itemsOf(data).map((item) => timMessageEntry({ ...item, source: item?.source || "http" }, target, me));

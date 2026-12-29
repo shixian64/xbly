@@ -162,6 +162,31 @@ def timestamped_page(value: Mapping[str, Any]) -> bool:
     return False
 
 
+_HISTORY_ROW_KEYS = ROW_KEYS | {"id", "from", "to"}
+
+
+def verified_empty_history_page(value: Any) -> bool:
+    """An empty collection is evidence; filtering every row or an HTTP 200 alone isn't."""
+    for _ in range(9):
+        if isinstance(value, (list, tuple)):
+            return not value
+        if not isinstance(value, Mapping):
+            return False
+        if str(value.get("code", "")) not in ("", "0", "200"):
+            return False
+        if value.get("ok", True) is not True or value.get("success", True) is not True:
+            return False
+        if not _HISTORY_ROW_KEYS.isdisjoint(value) and not timestamped_page(value):
+            return False
+        # Neither a row with empty content nor competing collections establish
+        # a complete read of this particular conversation.
+        keys = [key for key in COLLECTION_KEYS if key in value]
+        if len(keys) != 1:
+            return False
+        value = value[keys[0]]
+    return False
+
+
 def _is_row(value: Mapping[str, Any]) -> bool:
     if timestamped_page(value):
         return False
@@ -698,6 +723,7 @@ def message_envelope(
         "status": 200,
         "source": "jd_chat",
         "provider": "jd-chat",
+        **({"history_verified": False} if not items and not verified_empty_history_page(payload) else {}),
         "has_more": has_more,
         "next_before": "",
     }

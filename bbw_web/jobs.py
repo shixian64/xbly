@@ -4988,6 +4988,7 @@ def sync_account_history(
         jd_system_pages = 0
         jd_rotation_resumed = False
         jd_validation = ""
+        jd_participant_classes = ()
         history_error = ""
 
         def commit_page(peer: str, items: list[dict[str, Any]]) -> None:
@@ -5083,6 +5084,7 @@ def sync_account_history(
                 except HistoryUnavailable as exc:
                     history_error = str(exc)
                     jd_validation = exc.validation
+                    jd_participant_classes = exc.participant_classes
                 jd_requests = reader.requests
                 jd_system_pages = reader.system_pages
                 roaming_requests += jd_requests
@@ -5156,7 +5158,10 @@ def sync_account_history(
         # No job ID, peer/account identifiers, cursors, tokens, or response bodies.
         logging.getLogger("rq.worker").log(
             logging.WARNING if degraded else logging.INFO,
-            json.dumps({"event": "history_sync_result", **summary}, separators=(",", ":")),
+            json.dumps({
+                "event": "history_sync_result", **summary,
+                **({"jd_participant_classes": jd_participant_classes} if jd_participant_classes else {}),
+            }, separators=(",", ":")),
         )
         return {"ok": not degraded, **summary}
     except Exception as exc:

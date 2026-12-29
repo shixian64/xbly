@@ -63,6 +63,15 @@ class HistoryHandoffTests(unittest.TestCase):
             status=200, client_ip="127.0.0.1",
         )
 
+    def test_unverified_history_cannot_ack_an_empty_archive_or_mask_a_later_valid_page(self):
+        self.responses = {"ok": True, "items": [], "history_verified": False}
+        self.assertFalse(self.capture())
+        self.queue.enqueue.assert_not_called()
+        self.assertFalse(self.redis.records)
+        self.responses = {"ok": True, "items": []}
+        self.assertTrue(self.capture())
+        self.queue.enqueue.assert_called_once()
+
     def test_memory_only_queue_cannot_suppress_fallback_or_block_another_process(self):
         frozen = self.bridge(start=False)
         frozen._history_response_thread = Mock(is_alive=Mock(return_value=True))

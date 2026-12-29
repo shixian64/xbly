@@ -511,6 +511,39 @@ class JdHistorySyncTests(unittest.TestCase):
                 self.assertEqual(saved["summary"]["jd_denied"]["cause"], "jd_invalid_response")
         self.ingest.assert_not_called()
 
+    def test_mixed_participants_report_fixed_categories_without_payload_or_identifiers(self):
+        mixed = [
+            self.row(fromUserId=0, type="SYSTEM", content="private-notice"),
+            self.row(fromUserId="not-a-real-id", messageId="secret-id"),
+            self.row(fromUserId=742910, messageId="another"),
+            self.row(fromUserId=741111, toUserId=742222, messageId="foreign"),
+        ]
+        with self.assertLogs("rq.worker", level="WARNING") as logs:
+            result = self.sync_for_data(mixed)
+        self.assertEqual(result["jd_validation"], "mixed_participants")
+        event = json.loads(logs.records[-1].getMessage())
+        self.assertEqual(event["jd_participant_classes"], [
+            "different_peer", "foreign_pair", "native_notice", "non_numeric_sender",
+        ])
+        self.assertNotIn("jd_participant_classes", self.save.call_args.kwargs["summary"])
+        for secret in ("742910", "741111", "742222", "secret-id", "private-notice", "not-a-real-id"):
+            self.assertNotIn(secret, str(logs.output))
+        self.ingest.assert_not_called()
+
+    def test_web_history_distinguishes_empty_pages_from_completely_filtered_pages(self):
+        for data in ([], {"list": []}, {"code": 200, "data": []}, [self.row()]):
+            with self.subTest(data=data):
+                result = bff._jd_message_envelope(JdChatResult(True, 200, data), "42", "51")
+                self.assertTrue(result.get("history_verified", True))
+        for data in ({"raw": "<html>private</html>"}, [self.row(fromUserId=52)],
+                     {"success": False, "data": []}, {"code": 401, "data": []},
+                     {"list": [], "items": []}, {"data": {"ok": False, "list": []}},
+                     [self.row(messageId="")], [self.row(fromUserId=0), self.row(fromUserId=53)]):
+            with self.subTest(data=data):
+                result = bff._jd_message_envelope(JdChatResult(True, 200, data), "42", "51")
+                self.assertEqual(result["items"], [])
+                self.assertIs(result.get("history_verified"), False)
+
     def test_invalid_page_stops_then_yields_one_turn_after_the_full_hold(self):
         self.peers("51", "52", "53", "54", "55", "56")
         self.cursor.return_value = SimpleNamespace(
