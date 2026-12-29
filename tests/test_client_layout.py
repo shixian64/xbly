@@ -337,6 +337,14 @@ class ClientLayoutTests(unittest.TestCase):
         }""")
         self.assertEqual(outcome, ["Task failed", 1])
 
+    def reload_with_presence(self, page):
+        # WebKit cannot route a pagehide keepalive to the offline test host.
+        page.evaluate("""() => localStorage.setItem(
+          PRESENCE_TAB_STORAGE_PREFIX + tabCoordinationAccount() + ':other-tab',
+          JSON.stringify({expiresAt:Date.now() + 60000})
+        )""")
+        page.reload()
+
     def test_conversation_reload_reconciles_replay_archive_and_summary_in_any_order(self):
         held = {key: [] for key in ("archive", "summary", "live")}
         reads = []
@@ -391,13 +399,7 @@ class ClientLayoutTests(unittest.TestCase):
         for index, order in enumerate(permutations(held)):
             with self.subTest(order=order):
                 if index:
-                    # Keep presence online through navigation. WebKit cannot
-                    # route a pagehide keepalive to the offline test host.
-                    page.evaluate("""() => localStorage.setItem(
-                      PRESENCE_TAB_STORAGE_PREFIX + tabCoordinationAccount() + ':other-tab',
-                      JSON.stringify({expiresAt:Date.now() + 60000})
-                    )""")
-                    page.reload()
+                    self.reload_with_presence(page)
                 for pending in held.values():
                     self.wait_for_held(page, pending)
                 for key in order:
@@ -1587,6 +1589,98 @@ class ClientLayoutTests(unittest.TestCase):
             .map(m => [m.id, m.delivery, m.peerRead])""", client_id)
         self.assertEqual(rows, [["live-101", "sent", True]])
         self.assertEqual(len(sends), 1)
+
+    def test_revoke_text_survives_refresh_and_a_stale_history_response_without_leaking(self):
+        message = {
+            "id": "jd-own-502", "message_id": "jd-own-502", "sequence": "502", "peer": "88002",
+            "from": "88001", "to": "88002", "type": "TEXT", "kind": "text", "text": "只放回自己的编辑框",
+            "timestamp": int(time.time()), "source": "jd_chat", "provider": "jd-chat",
+        }
+        revokes = []
+
+        def intercept(request, url):
+            if url.path == "/api/im/messages":
+                request.fulfill(json={"ok": True, "items": [message]}, headers={"X-Archive-Accepted": "1"})
+                return True
+            if url.path == "/api/im/rest/revoke":
+                revokes.append(request)
+                return True
+
+        p = self.open_page(intercept=intercept, init_script="window.confirm = () => true")
+        p.locator(".conversation-card").first.click()
+        p.locator("#im-log [data-chat-message-bubble]").tap()
+        p.locator('[data-action="revoke-chat-message"]').tap()
+        self.wait_for_held(p, revokes)
+        self.assertEqual(revokes[0].request.post_data_json["msg_key"], message["message_id"])
+        # History may replace the original object while the revoke is in flight.
+        p.evaluate("() => loadConversationMessages('88002', {force: true})")
+        revokes[0].fulfill(json={"ok": True, "revoked": True, "provider": "jd-chat"})
+        edit = p.locator('#im-log [data-action="edit-revoked-message"]')
+        edit.wait_for()
+        original = message["text"]
+        self.assertTrue(p.evaluate("() => S.imMessages.find(m => m.id === 'jd-own-502').revoked"))
+        p.evaluate("() => loadConversationMessages('88002', {force: true})")
+        self.assertEqual(edit.count(), 1)
+        self.assertNotIn(original, p.locator("#im-log").inner_text())
+        self.assertNotIn(original, p.evaluate("() => JSON.stringify(localStorage)"))
+        message.update(text="", status="RECALLED", revoked=True)
+        self.reload_with_presence(p)
+        p.wait_for_function("() => S.authenticated && S.conversations.length > 0")
+        if not p.evaluate("() => S.activePeer"):
+            p.locator(".conversation-card").first.click()
+        p.wait_for_function("() => S.imMessageLoadedPeers.has('88002')")
+        self.assertEqual(edit.count(), 1)
+        self.assertNotIn(original, p.locator("#im-log").inner_text())
+        self.assertNotIn(original, p.evaluate("""() => JSON.stringify([
+          S.conversations, messageArchivePayload(S.imMessages.find(m => m.id === 'jd-own-502'))
+        ])"""))
+        p.locator("#im-text").fill("未发送的草稿")
+        p.evaluate("() => { window.confirm = () => false; }")
+        edit.tap()
+        self.assertEqual(p.locator("#im-text").input_value(), "未发送的草稿")
+        p.evaluate("() => { window.confirm = () => true; }")
+        edit.tap()
+        self.assertEqual(p.locator("#im-text").input_value(), original)
+        self.assertEqual(p.evaluate("""row => {
+          const canEdit = (overrides, peer) => canEditRevokedMessage(timMessageEntry({...row, ...overrides}, peer));
+          const result = [canEdit({}, '88099'), canEdit({from:'88002',to:'88001'}, '88002'),
+            canEdit({kind:'image'}, '88002'), canEdit({id:'other',message_id:'other'}, '88002')];
+          S.user.uid = '88003';
+          result.push(canEdit({from:'88003'}, '88002'));
+          resetMessageSession();
+          return result;
+        }""", message), [False] * 5)
+        self.assertNotIn(original, p.evaluate("() => JSON.stringify(sessionStorage)"))
+        self.assertEqual(len(revokes), 1)
+
+    def test_revoke_text_only_restores_a_sender_draft_never_the_notice_or_an_incoming_body(self):
+        p, _ = self.open_mobile_chat()
+        self.assertEqual(p.evaluate("""() => {
+          const row = {id:'web-1', canonical_message_id:'web-1', provider:'web-local',
+            status:'revoked', kind:'text', from:'88001', to:'88002', text:'[消息已撤回]', recalled_text:'原文'};
+          return [{}, {from:'88002',to:'88001'}, {recalled_text:''}, {kind:'image'}].map(extra => {
+            const item = timMessageEntry({...row, ...extra}, '88002');
+            return [item.revoked, item.text, canEditRevokedMessage(item), recalledMessageText(item)];
+          });
+        }"""), [[True, "", True, "原文"]] + [[True, "", False, ""]] * 3)
+
+    def test_revoke_text_expires_and_storage_denial_does_not_block_current_tab_editing(self):
+        p, _ = self.open_mobile_chat()
+        self.assertEqual(p.evaluate("""() => {
+          const item = {id:'expired-id', peer:'88002', type:'mine', revoked:true, kind:'text'};
+          rememberChatReeditDraft(item, '会过期的文字');
+          const [row] = JSON.parse(sessionStorage.getItem(CHAT_REEDIT_STORAGE_KEY));
+          row.expires = Date.now() - 1;
+          sessionStorage.setItem(CHAT_REEDIT_STORAGE_KEY, JSON.stringify([row]));
+          restoreChatReeditDrafts(S.user);
+          const result = [canEditRevokedMessage(item), sessionStorage.getItem(CHAT_REEDIT_STORAGE_KEY)];
+          Object.defineProperty(window, 'sessionStorage', {get() { throw new Error('denied'); }});
+          rememberChatReeditDraft(item, '本页可用');
+          result.push(recalledMessageText(item));
+          restoreChatReeditDrafts(S.user);
+          result.push(canEditRevokedMessage(item));
+          return result;
+        }"""), [False, None, "本页可用", False])
 
     def test_message_sticker_reaches_fetch_as_json_and_respects_archive_ack(self):
         requests = []

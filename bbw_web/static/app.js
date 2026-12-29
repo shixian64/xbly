@@ -121,6 +121,10 @@ const PANEL_DOM_CACHE_LIMIT = 24;
 // application console may extend it; the admin REST recall route has no fixed
 // time limit while the message is still inside its roaming-storage lifetime.
 const MESSAGE_REVOKE_DEFAULT_WINDOW_MS = 2 * 60 * 1000;
+const CHAT_REEDIT_STORAGE_KEY = "xbly:chat-reedit:v1";
+const CHAT_REEDIT_TTL_MS = 15 * 60_000;
+let chatReeditDrafts = [];
+let chatReeditExpiryTimer = null;
 const MESSAGE_PENDING_REVOKE_LIMIT = 50;
 const MESSAGE_SEARCH_DEBOUNCE_MS = 300;
 const MESSAGE_SEARCH_LIMIT = 200;
@@ -2016,6 +2020,7 @@ function archiveMediaPayload(entry) {
 
 function messageArchivePayload(entry, direction = "") {
   if (!entry || typeof entry !== "object") return null;
+  if (entry.revoked) entry = redactRevokedContent({ ...entry });
   const peer = String(entry.peer || "").trim();
   if (!peer || entry.type === "system") return null;
   const entryDirection = timMessageDirection(entry);
@@ -12671,6 +12676,9 @@ function timMessageReadTimestamp(message) {
 }
 
 function timMessageRevoked(message) {
+  if (["revoked", "withdrawn", "recalled", "user_recalled"].includes(
+    String(message?.status || "").trim().toLowerCase()
+  )) return true;
   const value =
     message?.isRevoked ??
     message?.is_revoked ??
@@ -12768,7 +12776,9 @@ function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.
     provider,
     canonicalAuthority,
     rawMessage: ["http", "archive"].includes(String(message?.source || "")) ? null : message,
-    recalledText: revoked && kind === "text" ? displayText : "",
+    recalledText: revoked && outgoing && kind === "text"
+      ? String(message?.recalled_text || message?.recalledText || "") || originalRecalledText(displayText)
+      : "",
     revoked,
     peerRead: timPeerReadState(message, outgoing),
     readAt: timMessageReadTimestamp(message),
@@ -12777,6 +12787,9 @@ function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.
     compatibility_sync: message?.compatibility_sync ?? message?.compatibilitySync ?? null,
     tim_mirror_status: String(message?.tim_mirror_status || message?.timMirrorStatus || ""),
   };
+  // A provider history page captured just before a successful recall may
+  // still contain the old body. Never let it repopulate previews or search.
+  if (entry.revoked || chatReeditDraft(entry)) return redactRevokedContent(entry);
   hydrateVoiceTranscript(entry, message, payload);
   // Controls and HTTP history are independent streams. A history row may
   // arrive after its receipt even when the conversation was not open yet.
@@ -14190,9 +14203,6 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
     const authoritativeID = isTimAuthoritativeMessage(authority)
       ? String(authority.id || authority.msgKey || "")
       : "";
-    const authorityOwnsRevocationState = Boolean(
-      authority && Boolean(previous?.revoked) !== Boolean(entry?.revoked)
-    );
     const merged = previous
       ? {
             ...previous,
@@ -14251,13 +14261,7 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
             preview: authority
               ? String(authority.preview ?? messagePreview(authority))
               : String(entry.preview ?? previous.preview ?? ""),
-            recalledText: authorityOwnsRevocationState
-              ? String(authority.recalledText || "")
-              : authority?.recalledText ||
-                entry.recalledText ||
-                previous.recalledText ||
-                (previous.revoked && previous.kind === "text" ? String(previous.text || "") : "") ||
-                (entry.revoked && entry.kind === "text" ? String(entry.text || "") : ""),
+            recalledText: entry.recalledText || previous.recalledText || "",
             peerRead: previous.peerRead === true || entry.peerRead === true ? true : entry.peerRead ?? previous.peerRead,
             readAt: Math.max(Number(previous.readAt || 0), Number(entry.readAt || 0)),
             retryFile: entry.delivery === "sent" ? null : entry.retryFile ?? previous.retryFile ?? null,
@@ -14286,6 +14290,8 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
                 : Number(previous.voiceTextStatus || 0),
           }
         : entry;
+    if (merged.revoked) redactRevokedContent(merged);
+    else if (merged.recalledText) merged.recalledText = "";
     if (previousKey) {
       removeIndexedMessage(identityIndex, aliasesByKey, orderByKey, previousKey);
       byKey.delete(previousKey);
@@ -18052,9 +18058,78 @@ function revokeActionInfo(entry) {
   };
 }
 
+function originalRecalledText(value) {
+  const text = String(value || "");
+  return /^(?:\[消息已撤回\]|消息已撤回|你撤回了一条消息|对方撤回了一条消息)$/.test(text.trim()) ? "" : text;
+}
+
+function redactRevokedContent(entry) {
+  if (entry.type !== "mine" || entry.kind !== "text") entry.recalledText = "";
+  return Object.assign(entry, {
+    revoked: true, text: "", payload: {}, quote: null, media: {}, flashId: "",
+    preview: "[消息已撤回]", retryFile: null, retryMeta: null,
+  });
+}
+
+// JD redacts recalled bodies on both history paths. Keep only a short-lived,
+// sender-initiated edit draft in this tab, never in localStorage or the archive.
+function setChatReeditDrafts(rows = []) {
+  clearTimeout(chatReeditExpiryTimer);
+  const now = Date.now();
+  chatReeditDrafts = rows.filter(row =>
+    typeof row?.key === "string" && row.key.length <= 2048 &&
+    typeof row.text === "string" && row.text.length <= 20000 &&
+    Number.isFinite(row.expires) && row.expires > now && row.expires <= now + CHAT_REEDIT_TTL_MS
+  ).slice(-12);
+  if (chatReeditDrafts.length) {
+    const next = Math.min(...chatReeditDrafts.map(row => row.expires));
+    chatReeditExpiryTimer = setTimeout(() => setChatReeditDrafts(chatReeditDrafts), next - now);
+  }
+  try {
+    if (chatReeditDrafts.length) sessionStorage.setItem(CHAT_REEDIT_STORAGE_KEY, JSON.stringify(chatReeditDrafts));
+    else sessionStorage.removeItem(CHAT_REEDIT_STORAGE_KEY);
+  } catch {
+    // Restricted storage must not turn a successful revoke into a retry.
+  }
+}
+
+function restoreChatReeditDrafts(user) {
+  const account = String(user?.uid || user?.id || "").trim();
+  let rows = [];
+  if (account) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(CHAT_REEDIT_STORAGE_KEY) || "[]");
+      if (Array.isArray(saved)) rows = saved.filter(row => row?.account === account);
+    } catch { /* No usable session storage. */ }
+  }
+  setChatReeditDrafts(rows);
+}
+
+function chatReeditKey(entry) {
+  if (entry?.type !== "mine" || entry.kind !== "text" || !entry.peer || !messageSyncAccountId()) return "";
+  const id = String(entry.msgKey || entry.canonicalMessageId || entry.id || "");
+  if (!id || id.startsWith("local-") || (!entry.msgKey && id === String(entry.sequence))) return "";
+  return JSON.stringify([messageSyncAccountId(), entry.peer, id]);
+}
+
+function chatReeditDraft(entry) {
+  if (!chatReeditDrafts.length) return "";
+  const key = chatReeditKey(entry);
+  if (!key) return "";
+  return chatReeditDrafts.find(row => row.key === key && row.expires > Date.now())?.text || "";
+}
+
+function rememberChatReeditDraft(entry, text) {
+  const key = chatReeditKey(entry);
+  if (!key || !text.trim() || !entry.revoked) return;
+  setChatReeditDrafts([...chatReeditDrafts.filter(row => row.key !== key), {
+    account: messageSyncAccountId(), key, text, expires: Date.now() + CHAT_REEDIT_TTL_MS,
+  }]);
+}
+
 function recalledMessageText(entry) {
-  if (!entry || entry.kind !== "text") return "";
-  return String(entry.recalledText || entry.text || "");
+  if (entry?.type !== "mine" || !entry.revoked || entry.kind !== "text") return "";
+  return String(entry.recalledText || chatReeditDraft(entry));
 }
 
 function canEditRevokedMessage(entry) {
@@ -18136,27 +18211,25 @@ function updateConversationPreviewFromMessages(peer) {
 
 function markLocalMessageRevoked(entry, serverEntry = null) {
   if (!entry) return null;
+  // A history merge can replace the object while the revoke request is in flight.
+  const index = S.imMessages.findIndex(item => item === entry || (
+    item.peer === entry.peer && item.type === entry.type &&
+    ((entry.id && item.id === entry.id) || (entry.msgKey && item.msgKey === entry.msgKey))
+  ));
+  const current = S.imMessages[index] || entry;
   cancelWithdrawnNotice(entry.peer, entry.id);
-  releaseMessageLocalMedia(entry);
-  const next = {
-    ...entry,
+  releaseMessageLocalMedia(current);
+  const next = redactRevokedContent({
+    ...current,
     ...(serverEntry || {}),
-    id: serverEntry?.id || entry.id,
-    msgKey: serverEntry?.msgKey || entry.msgKey || "",
-    rawMessage: serverEntry?.rawMessage || entry.rawMessage || null,
     recalledText:
       serverEntry?.recalledText ||
+      current.recalledText ||
       entry.recalledText ||
       (entry.kind === "text" ? String(entry.text || "") : ""),
-    text: "",
-    media: {},
-    flashId: "",
-    revoked: true,
     delivery: "sent",
     progress: 1,
-    preview: "[消息已撤回]",
-  };
-  const index = S.imMessages.indexOf(entry);
+  });
   if (index >= 0) S.imMessages[index] = next;
   updateConversationPreviewFromMessages(next.peer);
   if (next.peer === S.activePeer && !refreshChatMessageEntry(next)) refreshChatLog();
@@ -18299,10 +18372,22 @@ async function revokeChatMessage(id) {
   if (!entry || !actionInfo) throw new Error("这条消息当前无法撤回");
   const prompt = actionInfo.outsideDefaultWindow ? "消息已发出超过 2 分钟，仍要尝试撤回吗？" : "确认撤回这条消息？";
   if (!window.confirm(prompt)) return false;
+  const generation = S.sessionGeneration;
+  const original = String(entry.text || "");
+  const finish = (data = {}) => {
+    if (!isCurrentAuthenticatedSession(generation)) return false;
+    const text = String(data.recalled_text || original);
+    const revoked = markLocalMessageRevoked(entry, { recalledText: text });
+    rememberChatReeditDraft(revoked, text);
+    archiveMessageBestEffort(revoked, "outgoing");
+    toast("消息已撤回");
+    return true;
+  };
 
   const attempts = actionInfo.outsideDefaultWindow && entry.msgKey ? ["rest", "sdk"] : ["sdk", "rest"];
   const errors = [];
   for (const mode of attempts) {
+    if (!isCurrentAuthenticatedSession(generation)) return false;
     if (mode === "sdk") {
       if (
         S.conversationAuthorityProvider === "jd-chat" ||
@@ -18312,16 +18397,14 @@ async function revokeChatMessage(id) {
       }
       try {
         await withTimeout(Promise.resolve(S.chat.revokeMessage(entry.rawMessage)), 12000, "撤回消息");
-        const revoked = markLocalMessageRevoked(entry);
-        archiveMessageBestEffort(revoked, "outgoing");
-        toast("消息已撤回");
-        return true;
       } catch (error) {
         errors.push(error);
+        continue;
       }
-      continue;
+      return finish();
     }
     if (!entry.msgKey) continue;
+    let result;
     try {
       const { data } = await api("/api/im/rest/revoke", {
         method: "POST",
@@ -18337,13 +18420,12 @@ async function revokeChatMessage(id) {
             : info.detail || data?.error_info;
         throw new Error([info.title, detail].filter(Boolean).join(" · "));
       }
-      const revoked = markLocalMessageRevoked(entry);
-      archiveMessageBestEffort(revoked, "outgoing");
-      toast("消息已撤回");
-      return true;
+      result = data;
     } catch (error) {
       errors.push(error);
+      continue;
     }
+    return finish(result);
   }
   const lastError = errors[errors.length - 1];
   throw new Error(lastError?.message || "消息撤回通道不可用，请稍后重试");
@@ -18352,7 +18434,7 @@ async function revokeChatMessage(id) {
 function editRevokedMessage(id) {
   const entry = findRevocableMessage(id);
   const text = recalledMessageText(entry);
-  if (!entry || !entry.revoked || !text.trim()) throw new Error("这条撤回消息没有可重新编辑的文字");
+  if (!canEditRevokedMessage(entry)) throw new Error("这条撤回消息没有可重新编辑的文字");
   const currentInput = $("im-text");
   if (!currentInput) throw new Error("消息输入框当前不可用");
   const draft = String(currentInput.value || "");
@@ -26043,9 +26125,9 @@ function applyPeerReadEvent(event, { conversationLevel = false } = {}) {
 }
 
 function mergeRevokedMessage(previous, revoked) {
-  if (!shouldApplyCompatibilityRevocation(previous, revoked)) return previous;
+  if (!shouldApplyCompatibilityRevocation(previous, revoked) || !mergedMessageRevoked(previous, revoked)) return previous;
   const authority = preferredCanonicalMessageAuthority(previous, revoked);
-  return {
+  return redactRevokedContent({
     ...previous,
     ...revoked,
     id: revoked.id || previous.id || "",
@@ -26070,12 +26152,7 @@ function mergeRevokedMessage(previous, revoked) {
       previous.recalledText ||
       (previous.kind === "text" ? String(previous.text || "") : "") ||
       revoked.recalledText,
-    text: "",
-    media: {},
-    flashId: "",
-    revoked: mergedMessageRevoked(previous, revoked),
-    preview: "[消息已撤回]",
-  };
+  });
 }
 
 function queuePendingMessageRevocation(revoked) {
@@ -26139,12 +26216,8 @@ function applyMessageRevokedEvent(event, me = String(S.user?.uid || S.user?.id |
     const peer = timMessagePeer(message, me);
     const revoked = timMessageEntry(message, peer, me);
     cancelWithdrawnNotice(peer, revoked.id);
-    revoked.recalledText = revoked.kind === "text" ? String(revoked.text || "") : "";
-    revoked.revoked = true;
-    revoked.text = "";
-    revoked.media = {};
-    revoked.flashId = "";
-    revoked.preview = "[消息已撤回]";
+    revoked.recalledText ||= originalRecalledText(revoked.text);
+    redactRevokedContent(revoked);
     let archived = revoked;
     const index = S.imMessages.findIndex(
       (entry) =>
@@ -26935,7 +27008,8 @@ function updatePresence(active) {
   S.presenceTimer = setInterval(once, 45000);
 }
 
-function resetMessageSession() {
+function resetMessageSession(restoredUser = null) {
+  restoreChatReeditDrafts(restoredUser);
   document.body.classList.remove("visit-hint-seen");
   S.previewAllConversations = false;
   S.friendAppliedPeers.clear();
@@ -31131,7 +31205,7 @@ async function completeRestoredSession(data) {
   const sessionGeneration = S.sessionGeneration;
   S.authenticated = true;
   S.messagePolicyRefreshPromise = null;
-  resetMessageSession();
+  resetMessageSession(data.user);
   applyFeatureEnvelope(data);
   applyUser(data.user);
   await loadConversationPreference(data);
@@ -31184,6 +31258,7 @@ async function recoverSessionAfterBoot(token, initialRecovery) {
       if (result?.status === 200 && result.data?.ok && result.data?.user?.logged_in) {
         await completeRestoredSession(result.data);
       } else {
+        setChatReeditDrafts();
         setSessionRecoveryMessage("");
       }
       return;
@@ -31209,6 +31284,7 @@ $("session-recovery-retry")?.addEventListener("click", () => {
   }
   scheduleDeferredFeatureLoad();
   S.authenticated = false;
+  if (!recovery) setChatReeditDrafts();
   applyUser(null);
   showLogin(true, !recovery);
   if (recovery) {
