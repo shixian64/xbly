@@ -710,6 +710,114 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(p.evaluate("S.unreadTotal"), 2)
         self.assertFalse(reads)
 
+    def test_sync_filtered_previews_cannot_starve_other_conversations_or_clear_last_text(self):
+        calls = []
+
+        def handle(request, url, event, summary):
+            query = parse_qs(url.query)
+            if url.path == "/api/im/messages" and "summary" in query:
+                peer = query["peer"][0]
+                calls.append(peer)
+                if peer in ("88002", "88003"):
+                    request.fulfill(json={"ok": True, "items": [], "history_verified": False})
+                else:
+                    request.fulfill(json={"ok": True, "items": [event(101, peer)]})
+                return True
+
+        p, _, _ = self.open_sync_fixture(handle, enter=False)
+        rows = p.evaluate("""async () => {
+          const base = S.conversations[0];
+          S.conversations = ['88002','88003','88004','88005'].map(peer => ({
+            ...base, peer_id: peer, from_user_id: peer, preview_stale: true
+          }));
+          await hydrateStaleConversationPreviews();
+          await hydrateStaleConversationPreviews();
+          return S.conversations.map(c => [c.peer_id, c.last_message, c.preview_stale]);
+        }""")
+        self.assertCountEqual(calls, ["88002", "88003", "88004", "88005"])
+        self.assertCountEqual(rows, [
+            ["88002", "同步消息 100", True], ["88003", "同步消息 100", True],
+            ["88004", "同步消息 101", False], ["88005", "同步消息 101", False],
+        ])
+        self.assertEqual(p.locator("[data-conversation-item]").evaluate_all(
+            "items => items.map(el => el.dataset.uid)"
+        ), ["88004", "88005", "88002", "88003"])
+
+    def test_sync_preview_racing_chat_open_repairs_the_already_loaded_page_once(self):
+        held, reads = [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/messages":
+                if "summary" in parse_qs(url.query):
+                    held.append(request)
+                else:
+                    reads.append(url.path)
+                    rows = [event(100)] if len(reads) == 1 else [event(100), event(101)]
+                    request.fulfill(json={"ok": True, "provider": "jd-chat", "items": rows})
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle, enter=False)
+        p.evaluate("""() => {
+          S.conversations[0].preview_stale = true;
+          window.hydrating = hydrateStaleConversationPreviews();
+        }""")
+        self.wait_for_held(p, held)
+        p.locator(".conversation-card").first.tap()
+        p.wait_for_function("() => S.imMessageLoadedPeers.has('88002') && !S.imMessageLoadingPeers.size")
+        held.pop().fulfill(json={"ok": True, "items": [event(101)]})
+        p.evaluate("() => window.hydrating")
+        p.wait_for_function("() => !S.imMessageLoadingPeers.size")
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(p.locator("#im-log").get_by_text("同步消息 101", exact=True).count(), 1)
+        self.assertEqual(p.evaluate("activeConversation().last_message"), "同步消息 101")
+
+    def test_sync_preview_after_recall_does_not_revive_a_body_or_consume_the_notice(self):
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/messages":
+                request.fulfill(json={"ok": True, "provider": "jd-chat", "items": [event(101)]})
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle, enter=False)
+        p.evaluate("""async id => {
+          S.conversations[0].preview_stale = true;
+          applyJdLiveControls({revoked_messages:[{peer:'88002', from:'88002', message_id:id}]});
+          await hydrateStaleConversationPreviews();
+        }""", event(101)["id"])
+        self.assertNotIn("同步消息 101", p.locator(".conversation-card").first.inner_text())
+        self.assertIn("已撤回", p.locator(".conversation-card").first.inner_text())
+        self.assertTrue(p.evaluate("S.conversations[0].preview_revoked"))
+        p.locator(".conversation-card").first.tap()
+        p.wait_for_function("() => S.imMessageLoadedPeers.has('88002')")
+        self.assertIn("对方撤回了一条消息", p.locator("#im-log").inner_text())
+        self.assertNotIn("同步消息 101", p.locator("#im-log").inner_text())
+
+    def test_sync_preview_budget_visits_untried_peers_before_retrying_unavailable_ones(self):
+        calls = []
+
+        def handle(request, url, event, summary):
+            query = parse_qs(url.query)
+            if url.path == "/api/im/messages" and "summary" in query:
+                calls.append(query["peer"][0])
+                request.fulfill(json={"ok": False}, status=502)
+                return True
+
+        p, _, _ = self.open_sync_fixture(handle, enter=False)
+        p.evaluate("""async () => {
+          const base = S.conversations[0];
+          S.conversations = ['88002','88003','88004','88005','88006','88007'].map(peer => ({
+            ...base, peer_id: peer, from_user_id: peer, preview_stale: true
+          }));
+          await hydrateStaleConversationPreviews();
+          for (const peer of S.conversationPreviewFetchedAt.keys()) {
+            S.conversationPreviewFetchedAt.set(peer, Date.now() - CONVERSATION_PREVIEW_REFRESH_MS - 1);
+          }
+          await hydrateStaleConversationPreviews();
+        }""")
+        self.assertEqual(len(calls), 8)
+        self.assertCountEqual(calls[:4], ["88002", "88003", "88004", "88005"])
+        self.assertCountEqual(calls[4:6], ["88006", "88007"])
+        self.assertEqual(len(set(calls[4:])), 4)
+
     def test_sync_filtered_history_is_not_a_verified_empty_chat(self):
         def handle(request, url, event, summary):
             if url.path == "/api/im/messages":

@@ -4719,6 +4719,36 @@ function conversationMessageRevision(item) {
     .join("\u001f");
 }
 
+function protectConversationPreviewRecall(peer, item) {
+  const previewId = item.preview_message_id || item.message_id;
+  if (previewId && !item.preview_revoked &&
+      S.imPendingRevocations?.get(peer)?.some((row) => row.id === previewId || row.msgKey === previewId)) {
+    // Keep the pending notice for the original history row. A preview is not
+    // the message itself and must not consume the recall.
+    item.last_message = item.content = "消息已撤回";
+    item.preview_revoked = true;
+  }
+  if (!item.preview_revoked) return;
+  cancelWithdrawnNotice(peer, previewId);
+  // A recall can have exactly the same id, sequence and time as the
+  // previous snapshot. Hide the loaded body even if history is down.
+  if (previewId && isJdConversationRevisionItem(item)) {
+    const loaded = S.imMessages.find(entry => entry.peer === peer && !entry.revoked &&
+      (entry.id === previewId || entry.msgKey === previewId) && isJdSequenceAuthoritativeMessage(entry));
+    if (loaded) markLocalMessageRevoked(loaded);
+  }
+}
+
+function reconcileActiveConversationRevision(activePeer, previousRevision, nextActive) {
+  const nextRevision = conversationMessageRevision(nextActive);
+  if (activePeer && nextRevision && nextRevision !== previousRevision &&
+      !peerHistoryCoversSummary(activePeer, nextActive)) {
+    // Coalesce with an in-flight read and check coverage again when it finishes.
+    if (S.imMessageLoadingPeers.has(activePeer)) S.imMessagePendingForcePeers.add(activePeer);
+    else void loadConversationMessages(activePeer, { force: true, automatic: true });
+  }
+}
+
 function applyConversationSummaries(
   items,
   { broadcast = false, authority = "live", observedAt = Date.now() } = {}
@@ -4745,30 +4775,13 @@ function applyConversationSummaries(
         confirmedPending = true;
       }
     }
-    const pending = S.imPendingRevocations?.get(peer);
-    const previewId = item.preview_message_id || item.message_id;
-    if (previewId && !item.preview_revoked &&
-        pending?.some((row) => row.id === previewId || row.msgKey === previewId)) {
-      item.last_message = item.content = "消息已撤回";
-      item.preview_revoked = true;
-    }
-    if (item.preview_revoked) {
-      cancelWithdrawnNotice(peer, previewId);
-      // A recall can have exactly the same id, sequence and time as the
-      // previous snapshot. Hide the loaded body even if history is down.
-      if (previewId && isJdConversationRevisionItem(item)) {
-        const loaded = S.imMessages.find(entry => entry.peer === peer && !entry.revoked &&
-          (entry.id === previewId || entry.msgKey === previewId) && isJdSequenceAuthoritativeMessage(entry));
-        if (loaded) markLocalMessageRevoked(loaded);
-      }
-    }
+    protectConversationPreviewRecall(peer, item);
   }
   S.conversations = mergeConversationSources(prepared, S.conversations);
   if (confirmedPending) persistReadConversationPeers();
   const nextActive = activePeer
     ? S.conversations.find((item) => conversationPeer(item) === activePeer)
     : null;
-  const nextRevision = conversationMessageRevision(nextActive);
   if (authority === "live" && nextActive && conversationUnreadCount(nextActive) > conversationUnreadCount(previousActive) &&
       peerHistoryCoversSummary(activePeer, nextActive)) {
     // A late counter may catch up after the matching row was already
@@ -4792,17 +4805,8 @@ function applyConversationSummaries(
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   void hydrateConversationProfiles();
   if (authority === "live") void hydrateStaleConversationPreviews();
-  if (
-    (authority === "live" || (authority === "archive" && isJdConversationRevisionItem(nextActive))) &&
-    activePeer &&
-    nextRevision &&
-    nextRevision !== previousRevision &&
-    !peerHistoryCoversSummary(activePeer, nextActive)
-  ) {
-    // A newer summary is evidence that the current read might miss a message.
-    // A timer tick, a focus event or a second click alone is not.
-    if (S.imMessageLoadingPeers.has(activePeer)) S.imMessagePendingForcePeers.add(activePeer);
-    else void loadConversationMessages(activePeer, { force: true, automatic: true });
+  if (authority === "live" || (authority === "archive" && isJdConversationRevisionItem(nextActive))) {
+    reconcileActiveConversationRevision(activePeer, previousRevision, nextActive);
   }
   if (broadcast) {
     const channel = ensureMessageSyncChannel();
@@ -4835,64 +4839,67 @@ async function loadConversationPreview(peer, activityTimestamp, { refreshList = 
       `/api/im/messages?peer=${encodeURIComponent(target)}&summary=1&at=${encodeURIComponent(around)}`,
       { timeout: 8000 }
     );
-    if (data?.history_verified === false) return false;
+    if (!S.authenticated || generation !== S.sessionGeneration || data?.ok === false ||
+        data?.history_verified === false) return false;
     const me = String(S.user?.uid || S.user?.id || "");
     const latest = itemsOf(data)
       .map((item) => timMessageEntry({ ...item, source: item?.source || "http" }, target, me))
       .sort(compareMessageOrder)
       .pop();
-    if (!S.authenticated || generation !== S.sessionGeneration) return false;
-    S.conversationPreviewFetchedAt.set(target, Date.now());
     if (!latest) return false;
-    const previewTimestamp = Number(latest.timestamp || 0);
     const index = S.conversations.findIndex((item) => conversationPeer(item) === target);
+    if (index < 0) return false;
     const current = S.conversations[index];
-    const preview = messagePreview(latest);
-    if (
-      index < 0 ||
-      compareConversationPreviewRevision(
-        {
-          preview_timestamp: previewTimestamp,
-          preview_sequence: latest.sequence,
-          source: latest.source,
-          provider: latest.provider,
-          message_id: latest.id,
-          last_message: preview,
-          preview_revoked: latest.revoked === true,
-        },
-        current
-      ) < 0
-    ) {
-      return false;
+    const candidate = {
+      preview_timestamp: Number(latest.timestamp || 0),
+      preview_sequence: latest.sequence,
+      source: latest.source,
+      provider: latest.provider,
+      message_id: latest.id,
+      last_message: messagePreview(latest),
+      preview_revoked: latest.revoked === true,
+    };
+    if (!candidate.preview_revoked && latest.id && isJdSequenceAuthoritativeMessage(latest) &&
+        S.imMessages.some(row => row.peer === target && row.revoked &&
+          (row.id === latest.id || row.msgKey === latest.id) && isJdSequenceAuthoritativeMessage(row))) {
+      candidate.preview_revoked = true;
+      candidate.last_message = "消息已撤回";
     }
+    protectConversationPreviewRecall(target, candidate);
+    if (compareConversationPreviewRevision(candidate, current) < 0) return false;
     const updated = {
       ...current,
-      last_message: preview,
-      content: preview,
+      last_message: candidate.last_message,
+      content: candidate.last_message,
       preview_delivery: "",
       preview_client_id: "",
-      preview_timestamp: previewTimestamp,
+      preview_timestamp: candidate.preview_timestamp,
       preview_sequence: latest.sequence || "",
       preview_source: latest.source || "tim_rest",
       preview_provider: latest.provider || "",
       preview_message_id: latest.id || "",
-      preview_revoked: latest.revoked === true,
+      preview_revoked: candidate.preview_revoked,
       preview_authoritative: true,
       preview_timestamp_inferred: false,
     };
     updated.preview_stale = conversationPreviewNeedsRefresh(updated, updated);
     S.conversations[index] = updated;
+    if (S.route === "msg" && S.activePeer === target) {
+      // The user may have opened this chat while its preview was pending.
+      reconcileActiveConversationRevision(target, conversationMessageRevision(current), updated);
+    }
     if (refreshList) {
+      S.conversations.sort(compareConversationListOrder);
       refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     }
     return true;
   } catch {
-    if (generation === S.sessionGeneration) {
-      S.conversationPreviewFetchedAt.set(target, Date.now());
-    }
     return false;
   } finally {
     if (generation === S.sessionGeneration) {
+      // This clock limits attempts, not freshness. An unverified page must
+      // keep its old preview, but must not consume the next slot immediately.
+      S.conversationPreviewFetchedAt.set(target, Date.now());
       S.conversationPreviewLoadingPeers.delete(target);
     }
   }
@@ -4904,6 +4911,8 @@ async function hydrateStaleConversationPreviews() {
   const generation = S.sessionGeneration;
   const task = (async () => {
     const results = [];
+    const attempted = new Set();
+    const lastAttempt = (item) => S.conversationPreviewFetchedAt.get(conversationPeer(item)) || 0;
     let changed = false;
     while (
       S.authenticated &&
@@ -4920,14 +4929,20 @@ async function hydrateStaleConversationPreviews() {
           return (
             peer &&
             peer !== S.activePeer &&
+            !attempted.has(peer) &&
             !S.imMessageLoadingPeers.has(peer) &&
             item.preview_stale === true &&
             !S.conversationPreviewLoadingPeers.has(peer) &&
-            now - Number(S.conversationPreviewFetchedAt.get(peer) || 0) >= CONVERSATION_PREVIEW_REFRESH_MS
+            conversationTimestamp(item) > 0 &&
+            now - lastAttempt(item) >= CONVERSATION_PREVIEW_REFRESH_MS
           );
         })
+        // Keep list order for ties. Unavailable first rows must not starve
+        // older conversations when a whole refresh budget is spent on them.
+        .sort((a, b) => lastAttempt(a) - lastAttempt(b))
         .slice(0, available);
       if (!candidates.length) break;
+      candidates.forEach((item) => attempted.add(conversationPeer(item)));
       const batch = await Promise.allSettled(
         candidates.map((item) =>
           loadConversationPreview(conversationPeer(item), conversationTimestamp(item), {
@@ -4938,8 +4953,9 @@ async function hydrateStaleConversationPreviews() {
       changed ||= batch.some((result) => result.status === "fulfilled" && result.value === true);
       results.push(...batch);
     }
-    if (changed && S.route === "msg" && generation === S.sessionGeneration) {
-      refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
+    if (changed && generation === S.sessionGeneration) {
+      S.conversations.sort(compareConversationListOrder);
+      if (S.route === "msg") refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     }
     return results;
   })().finally(() => {
