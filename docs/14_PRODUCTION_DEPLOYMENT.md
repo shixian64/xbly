@@ -362,7 +362,9 @@ docker system df
 - `jd_pair_mismatch` 表示未得到有效消息，且能解析出的记录都有明确的收发双方，但都不属于请求的账号与对端组合；仅凭此不能推断原因。缺少必要字段、无有效时间等仍报 `jd_invalid_response`。两者都在首个问题页停止，不写入该页、不推进该对端水位或轮转位置；之前成功提交的对端保留，整轮记为 `partial`。
 - `jd_invalid_response` 的当前失败任务附带 `jd_validation`，仅含固定分类，如 `empty_body`、`non_json`、`ambiguous_collections`、`missing_participants`、`missing_message_id`、`invalid_timestamp`、`future_timestamp`、`projection_error`。带 `timestamp` 的明确成功列表可解析，但外层时间不会填入消息；检查时不要采集原始载荷。退避时不请求，不产生新校验结果。
 - 仅当整页拒绝且 `jd_validation=mixed_participants` 时，工作进程事件另列 `jd_participant_classes`，如 `native_notice`（原生系统通知）、`different_peer`（另一会话）、`foreign_pair`（双方均非本账号）。仅记录去重后的固定分类，不记录行序、身份或内容，不写入游标；这些分类不能用来改变消息归属或放宽准入。
-- `service_sender`（客服来源）、`self_pair`（收发方同为本账号）和 `positive_sender_notice`（普通正编号发送方的通知类型）单独计类。即使与原生系统通知同页也不归为纯通知页，仍拒绝并退避。
+- `service_sender`（客服来源）、`self_pair`（收发方同为本账号）和 `positive_sender_notice`（正编号发送方的通知类型）单独计类。即使与原生系统通知同页也不归为纯通知页，仍拒绝并退避。
+- `jd_notice_quarantined`：仅当原始列表的每一行都是明确发给本账号的 `SYSTEM` / `OFFENSE_REVIEW`，且同时含非正编号系统发送方和非目标、非本人、非客服的正编号发送方，所有行身份、时间和唯一消息标识校验通过时，按请求的会话单独退避一小时。仍在该页停止，不落库、不推进该会话水位、不把该页记为成功。不得仅靠日志分类推断符合条件。
+- 下一轮自然调度跳过隔离中的会话（`jd_notice_skipped`），仍最多请求 3 个授权对端；仅有跳过项时为 `idle / jd_notice_cooldown`，不刷新成功时间、不延长退避。内部游标保存有界的会话摘要键和首次拒绝时间，不进入日志或任务返回值；绑定或登录变化后旧键不匹配。普通消息混入、身份或授权异常、无法验证完整原页、退避表已满时，原有账号级保护不变。已开始的账号级退避不会因升级而提前清除。
 - `jd_system_pages` 仅统计整页都是发给本账号、发送方为非正编号的合法原生系统通知（`SYSTEM` / `OFFENSE_REVIEW`）。此类页占用原有请求预算，不归属私聊、不写入、不改会话水位，继续轮转至下一获准会话。整轮只有此类页时记 `idle / jd_system_only`，不刷新成功时间。普通消息的零编号、无效编号、收件人不符或混杂无效记录不适用此规则。
 - 之后一小时内分别显示 `jd_pair_cooldown` 或 `jd_invalid_cooldown`，与访问被拒时相同，只暂停该账号的后台 JD 请求，不延长原始时间。升级前整批校验失败且没有成功对端的旧结果只按通用校验失败处理。排查只看固定分类和计数，不记录响应、会话标识或凭据；不要通过改写收发双方、补全缺失身份或跨账号重试来处理。
 - 仅当 `jd_invalid_response` 的一小时退避已完整结束、原会话仍有效、两份策略齐备并且还有其他候选时，下一轮 JD 会先检查后续位置，不在本轮折回问题位置。`jd_rotation_resumed=true` 只表示调整了这一次的轮转起点，不代表问题页已修复。该位置的水位保留，后续仍正常轮到。`jd_access_denied`、`jd_pair_mismatch` 不适用，正常 TIM 不受影响。

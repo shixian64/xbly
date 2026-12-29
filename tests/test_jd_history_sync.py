@@ -560,11 +560,154 @@ class JdHistorySyncTests(unittest.TestCase):
                 ])
             event = json.loads(logs.records[-1].getMessage())
             self.assertCountEqual(event["jd_participant_classes"], ["native_notice", label])
-            self.assertEqual(result["history_reason"], "jd_invalid_response")
+            expected = "jd_notice_quarantined" if label == "positive_sender_notice" else "jd_invalid_response"
+            self.assertEqual(result["history_reason"], expected)
             self.assertEqual(self.requested(), ["51"])
             self.assertEqual(result["next_peer_offset"], 0)
             self.assertNotIn("741111", str(logs.output))
             self.assertNotIn("private-id", str(logs.output))
+        self.ingest.assert_not_called()
+
+    def mixed_notices(self):
+        return [
+            self.row(type="SYSTEM", fromUserId=0),
+            self.row(type="OFFENSE_REVIEW", fromUserId=741111, messageId="private-id"),
+        ]
+
+    def use_checkpoint(self):
+        saved = self.save.call_args.kwargs
+        self.cursor.return_value = SimpleNamespace(
+            cursor=json.dumps(saved["summary"]), watermark_at=saved["watermark_at"],
+            last_attempted_at=self.now,
+        )
+        self.jd.history.reset_mock()
+        return saved["summary"]
+
+    def test_mixed_notice_quarantine_skips_only_that_peer_after_reordering_and_expires(self):
+        self.peers("51", "52", "53", "54", "55")
+        old = self.now - timedelta(days=1)
+        self.cursor.return_value = SimpleNamespace(cursor='{"peer_watermarks":{"51":12}}', watermark_at=old)
+        with self.assertLogs("rq.worker", level="WARNING") as logs:
+            first = self.sync_for_data(self.mixed_notices())
+        self.assertEqual(self.requested(), ["51"])
+        self.assertFalse(first["ok"])
+        self.assertEqual((first["history_reason"], first["next_peer_offset"]), ("jd_notice_quarantined", 0))
+        self.assertEqual(first["history_synced_peers"], 0)
+        self.assertEqual(self.save.call_args.kwargs["watermark_at"], old)
+        self.ingest.assert_not_called()
+        snapshot = self.use_checkpoint()
+        self.assertNotIn("jd_denied", snapshot)
+        self.assertEqual(snapshot["peer_watermarks"], {"51": 12})
+        hold = snapshot["jd_notice_holds"]
+        self.assertEqual(len(hold), 1)
+        self.assertNotIn("51", hold)
+        self.assertNotIn("jd_notice_holds", str((first, logs.output)))
+        for secret in ("private-id", "741111", "synthetic private text", "test-session"):
+            self.assertNotIn(secret, str((first, logs.output, snapshot)))
+
+        self.peers("52", "51", "53", "54", "55")
+        self.jd.history.side_effect = lambda **kw: JdChatResult(True, 200, [
+            self.row(fromUserId=kw["peer_id"], messageId="fixture-" + kw["peer_id"]),
+        ])
+        with patch.object(jobs, "utcnow", return_value=self.now + timedelta(minutes=5)):
+            second = self.sync()
+        self.assertEqual(self.requested(), ["52", "53", "54"])
+        self.assertEqual((second["jd_notice_skipped"], second["messages_created"]), (1, 3))
+        self.assertEqual(second["next_peer_offset"], 4)
+        snapshot = self.use_checkpoint()
+        self.assertEqual(snapshot["peer_watermarks"]["51"], 12)
+        self.assertEqual(snapshot["jd_notice_holds"], hold)
+        self.peers("51")
+        self.restore.reset_mock()
+        with patch.object(jobs, "utcnow", return_value=self.now + timedelta(seconds=3599)):
+            skipped = self.sync()
+        self.assertEqual((skipped["history_state"], skipped["history_reason"]), ("idle", "jd_notice_cooldown"))
+        self.assertFalse(self.save.call_args.kwargs["succeeded"])
+        self.jd.history.assert_not_called()
+        self.restore.assert_not_called()
+        self.assertEqual(self.use_checkpoint()["jd_notice_holds"], hold)
+        with patch.object(jobs, "utcnow", return_value=self.now + timedelta(hours=1)):
+            resumed = self.sync()
+        self.assertEqual(self.requested(), ["51"])
+        self.assertEqual(resumed["history_state"], "synced")
+        self.assertNotIn("jd_notice_holds", self.save.call_args.kwargs["summary"])
+
+    def test_mixed_notice_quarantine_never_replaces_account_holds_or_missing_policy(self):
+        self.peers("51", "52")
+        self.sync_for_data(self.mixed_notices())
+        hold = self.use_checkpoint()["jd_notice_holds"]
+        self.blocks.return_value = None
+        self.assertEqual(self.sync()["history_reason"], "jd_policy_not_ready")
+        self.jd.history.assert_not_called()
+        self.assertEqual(self.use_checkpoint()["jd_notice_holds"], hold)
+        self.blocks.return_value = {"blacklist": [], "blacklisted_by": []}
+        refused = self.sync_for_data([self.row(fromUserId=741111)])
+        self.assertEqual((self.requested(), refused["history_reason"]), (["52"], "jd_pair_mismatch"))
+        self.assertEqual(self.use_checkpoint()["jd_denied"]["cause"], "jd_pair_mismatch")
+        self.peers("53", "51")
+        self.assertEqual(self.sync()["history_reason"], "jd_pair_cooldown")
+        self.jd.history.assert_not_called()
+        self.use_checkpoint()
+        self.account.last_authenticated_at = self.now + timedelta(minutes=1)
+        with patch.object(jobs, "utcnow", return_value=self.now + timedelta(minutes=2)):
+            self.sync_for_data([])
+        # The rejected second position was pinned. Login clears the holds,
+        # not the list rotation, so that position is now the first read.
+        self.assertEqual(self.requested(), ["51", "53"])
+
+    def test_mixed_notice_quarantine_falls_back_to_account_hold_at_capacity(self):
+        holds = {f"{i:064x}": self.now.timestamp() for i in range(jobs.MAX_METADATA_ITEMS)}
+        self.cursor.return_value = SimpleNamespace(
+            cursor=json.dumps({"jd_notice_holds": holds}), watermark_at=None,
+        )
+        self.assertEqual(self.sync_for_data(self.mixed_notices())["history_reason"], "jd_invalid_response")
+        saved = self.save.call_args.kwargs["summary"]
+        self.assertEqual(saved["jd_notice_holds"], holds)
+        self.assertEqual(saved["jd_denied"]["cause"], "jd_invalid_response")
+        self.ingest.assert_not_called()
+
+    def test_mixed_notice_quarantine_keeps_earlier_results_and_discards_bad_hold_metadata(self):
+        self.peers("51", "52", "53")
+        holds = {
+            "obsolete": self.now.timestamp(), "0" * 64: self.now.timestamp() + 61,
+            "a" * 64: self.now.timestamp() - 3600, "b" * 64: "not-a-time",
+        }
+        self.cursor.return_value = SimpleNamespace(
+            cursor=json.dumps({"jd_notice_holds": holds}), watermark_at=None,
+        )
+        self.jd.history.side_effect = [
+            JdChatResult(True, 200, [self.row()]), JdChatResult(True, 200, self.mixed_notices()),
+        ]
+        result = self.sync()
+        self.assertEqual((result["history_state"], result["history_reason"]), ("partial", "jd_notice_quarantined"))
+        self.assertEqual(self.requested(), ["51", "52"])
+        self.assertEqual(result["next_peer_offset"], 1)
+        self.assertEqual(self.ingest.call_count, 1)
+        saved = self.save.call_args.kwargs["summary"]
+        self.assertEqual(set(saved["peer_watermarks"]), {"51"})
+        self.assertEqual(len(saved["jd_notice_holds"]), 1)
+        self.assertTrue(set(holds).isdisjoint(saved["jd_notice_holds"]))
+
+    def test_mixed_notice_quarantine_requires_every_original_row_to_be_an_addressed_notice(self):
+        self.peers("51", "52")
+        native, other = self.mixed_notices()
+        for raw in (
+            [native, other, {}], [native, other, None], [native, other, self.row(fromUserId=65)],
+            [native, dict(other, fromUserId=1)], [native, dict(other, fromUserId=42)],
+            [native, dict(other, toUserId=65)], [native, dict(other, senderId="51")],
+            [native, dict(other, partnerId="51")], [native, dict(other, timestamp=0)],
+            [native, dict(other, timestamp=int(self.now.timestamp()) + 3600)],
+            [native, dict(other, messageId=native["messageId"])], [native, dict(other, fromUserId="09")],
+            {"data": [native, other]}, [native, dict(other, type="TEXT")],
+        ):
+            with self.subTest(raw_type=type(raw).__name__):
+                self.jd.history.reset_mock()
+                result = self.sync_for_data(raw)
+                self.assertEqual(result["history_reason"], "jd_invalid_response")
+                self.assertEqual(self.requested(), ["51"])
+                saved = self.save.call_args.kwargs["summary"]
+                self.assertNotIn("jd_notice_holds", saved)
+                self.assertEqual(saved["jd_denied"]["cause"], "jd_invalid_response")
         self.ingest.assert_not_called()
 
     def test_invalid_page_stops_then_yields_one_turn_after_the_full_hold(self):

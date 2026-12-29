@@ -130,6 +130,48 @@ class JdHistoryPostgresTests(unittest.TestCase):
             self.assertIsNone(db.scalar(select(Message).where(Message.owner_user_id == self.owner)))
             self.assertIsNone(db.scalar(select(Conversation).where(Conversation.owner_user_id == self.owner)))
 
+    def test_rejected_mixed_notices_leave_other_authorized_history_available(self):
+        other = str(int(self.peer) + 1)
+        sender = str(int(self.peer) + 2)
+        base = dict(toUserId=self.uid, timestamp=int(self.now.timestamp() * 1000))
+        self.remote.return_value = httpx.Response(200, json=[
+            dict(base, fromUserId=0, type="SYSTEM", messageId="notice-a"),
+            dict(base, fromUserId=sender, type="OFFENSE_REVIEW", messageId="notice-b"),
+        ])
+        first = self.sync()
+        self.assertEqual(first["history_reason"], "jd_notice_quarantined")
+        self.assertNotIn("jd_notice_holds", first)
+        with self.scope() as db:
+            cursor = self.cursor(db)
+            checkpoint = json.loads(cursor.cursor)
+            hold = checkpoint["jd_notice_holds"]
+            self.assertEqual(len(hold), 1)
+            self.assertNotIn("jd_denied", checkpoint)
+            self.assertEqual(checkpoint["peer_watermarks"], {})
+            self.assertIsNone(cursor.watermark_at)
+            self.assertIsNone(cursor.last_succeeded_at)
+            self.assertIsNone(db.scalar(select(Message).where(Message.owner_user_id == self.owner)))
+            self.assertIsNone(db.scalar(select(Conversation).where(Conversation.owner_user_id == self.owner)))
+            db.add(Relationship(
+                owner_user_id=self.owner, subject_upstream_uid=other,
+                provider="web-policy", kind="message_peer", status="active",
+            ))
+        self.now += timedelta(minutes=5)
+        self.remote.reset_mock()
+        self.remote.return_value = httpx.Response(200, json=[
+            dict(base, fromUserId=other, type="TEXT", messageId=self.message_id, content="fixture"),
+        ])
+        result = self.sync()
+        self.assertEqual((result["jd_notice_skipped"], result["messages_created"]), (1, 1))
+        self.remote.assert_called_once()
+        self.assertEqual(self.remote.call_args.kwargs["params"]["partnerId"], int(other))
+        with self.scope() as db:
+            checkpoint = json.loads(self.cursor(db).cursor)
+            self.assertEqual(hold, checkpoint["jd_notice_holds"])
+            self.assertEqual(set(checkpoint["peer_watermarks"]), {other})
+            self.assertEqual(db.scalar(select(func.count()).select_from(Message).where(
+                Message.owner_user_id == self.owner)), 1)
+
     def test_policy_recovery_only_wakes_the_blocked_owner_after_both_snapshots(self):
         later = self.now + timedelta(hours=2)
         identity = persistence.UserIdentity(self.owner, self.account, self.uid)

@@ -47,32 +47,44 @@ def _unrelated_history_page(payload: Any, account: str, peer: str) -> bool:
     return bool(rows)
 
 
-def _system_only_page(payload: Any, account: str, now: datetime) -> bool:
-    """Recognize native notices addressed to the owner, never as peer messages.
+def _notice_page_kind(payload: Any, account: str, now: datetime, *, peer: str = "") -> str:
+    """Recognize the entire original notice page, never a filtered projection.
 
-    JD ChatMessage allows a non-positive system sender for SYSTEM and
-    OFFENSE_REVIEW. Do not inspect content to attribute the notice to a peer.
-    Require the entire native page, not a projection that may drop bad rows.
+    A strictly mixed page is still rejected, never credited as private history
+    or as a pure system page. The distinction only scopes its retry hold.
     """
     if not isinstance(payload, list) or not payload:
-        return False
+        return ""
+    native = other = False
+    ids = set()
     for row in payload:
         if not isinstance(row, Mapping) or row.get("type") not in ("SYSTEM", "OFFENSE_REVIEW"):
-            return False
+            return ""
         if row.keys() & {
             "senderId", "sender_id", "from_user_id", "from", "receiverId", "receiver_id",
             "to_user_id", "to", "partnerId", "partner_id", "peerId", "peer_id",
         }:
-            return False
+            return ""
         if str(row.get("toUserId")) != account:
-            return False
-        if not re.fullmatch(r"0|-[1-9][0-9]{0,18}", str(row.get("fromUserId"))):
-            return False
+            return ""
+        sender = str(row.get("fromUserId"))
+        if re.fullmatch(r"0|-[1-9][0-9]{0,18}", sender):
+            native = True
+        elif (peer and sender not in {account, peer, SYSTEM_CUSTOMER_SERVICE_UID}
+              and re.fullmatch(r"[1-9][0-9]{0,18}", sender)):
+            other = True
+        else:
+            return ""
         if not isinstance(row.get("messageId"), str) or not row["messageId"].strip():
-            return False
+            return ""
+        ids.add(row["messageId"].strip())
         if not _EARLIEST_MESSAGE <= epoch_seconds(row.get("timestamp")) <= now.timestamp() + 60:
-            return False
-    return True
+            return ""
+    if not native:
+        return ""
+    if other:
+        return "mixed" if len(ids) == len(payload) else ""
+    return "native"
 
 
 def _participant_issue(sender: str, receiver: str, account: str) -> str:
@@ -96,7 +108,7 @@ def _participant_classes(payload: Any, account: str, now: datetime) -> tuple[str
     """Fixed labels for a wholly rejected mixed page, never used for admission."""
     groups = set()
     for row in jd_messages.collection_rows(payload):
-        if _system_only_page([row], account, now):
+        if _notice_page_kind([row], account, now) == "native":
             groups.add("native_notice")
             continue
         sender, receiver = jd_messages.participants(row)
@@ -292,9 +304,15 @@ class JdHistoryReader:
         try:
             if jd_messages.verified_empty_history_page(result.data):
                 return []
-            if _system_only_page(result.data, account, self.now):
+            notices = _notice_page_kind(result.data, account, self.now, peer=peer)
+            if notices == "native":
                 self.system_pages += 1
                 return None
+            if notices == "mixed" and len(result.data) <= self.limit:
+                raise HistoryUnavailable(
+                    "jd_notice_quarantined", validation="mixed_participants",
+                    participant_classes=("native_notice", "positive_sender_notice"),
+                )
             items = jd_messages.message_envelope(
                 result, account, peer, require_exact_pair=True,
             )["items"]

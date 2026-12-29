@@ -4292,6 +4292,19 @@ def _jd_session_denial(
     return denied_at, cause
 
 
+def _jd_notice_holds(cursor: Any, now: datetime) -> dict[str, float]:
+    """Per-conversation backoff for rejected notice-only pages; never an access grant."""
+    holds = cursor.get("jd_notice_holds") if isinstance(cursor, Mapping) else None
+    if not isinstance(holds, Mapping) or len(holds) > MAX_METADATA_ITEMS:
+        return {}
+    current = now.timestamp()
+    return {
+        key: stamp for key, stamp in holds.items()
+        if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key)
+        and type(stamp) in (int, float) and current - 3600 < stamp <= current
+    }
+
+
 def _history_due_at(
     account: ExternalAccount, cursor: SyncCursor | None, interval: int,
 ) -> datetime | None:
@@ -4838,6 +4851,7 @@ def sync_account_history(
             previous_cursor, authenticated_at, has_chat_session, now,
             last_attempted_at=getattr(cursor_row, "last_attempted_at", None),
         )
+        notice_holds = _jd_notice_holds(previous_cursor, now)
         peer_offset = _as_int(
             previous_cursor.get("next_peer_offset") if isinstance(previous_cursor, Mapping) else 0,
             0,
@@ -4986,6 +5000,7 @@ def sync_account_history(
         synced_peers: set[str] = set()
         jd_requests = 0
         jd_system_pages = 0
+        jd_notice_skipped = 0
         jd_rotation_resumed = False
         jd_validation = ""
         jd_participant_classes = ()
@@ -5055,6 +5070,12 @@ def sync_account_history(
                     UserIdentity(owner_id, account_id, account_uid), settings,
                     now=now, retention_floor=retention_floor, max_messages=max_messages,
                 )
+                # Key the requested candidate, not an ID from a rejected response
+                # or a mutable position in the conversation list. A new login
+                # or binding starts a different scope. Never log these keys.
+                login = _as_utc(authenticated_at).isoformat() if isinstance(authenticated_at, datetime) else ""
+                scope = f"jd-notice:{account_id}:{account_uid}:{has_chat_session}:{login}:"
+                notice_key = ""
                 try:
                     with reader:
                         # Only after the full hold and policy check. Let one bad
@@ -5072,7 +5093,13 @@ def sync_account_history(
                             peer = _bounded(
                                 conversation.get("peer_id") or conversation.get("conversation_user"), 128
                             )
-                            if peer and peer not in synced_peers:
+                            notice_key = (
+                                hashlib.sha256((scope + peer).encode()).hexdigest()
+                                if peer and peer.isascii() and scope.isascii() else ""
+                            )
+                            if notice_key in notice_holds:
+                                jd_notice_skipped += 1
+                            elif peer and peer not in synced_peers:
                                 # A rejected page must neither advance this peer
                                 # nor cause requests for the next conversation.
                                 items = reader.read(peer)
@@ -5085,10 +5112,15 @@ def sync_account_history(
                     history_error = str(exc)
                     jd_validation = exc.validation
                     jd_participant_classes = exc.participant_classes
+                    if history_error == "jd_notice_quarantined":
+                        if notice_key and len(notice_holds) < MAX_METADATA_ITEMS:
+                            notice_holds[notice_key] = now.timestamp()
+                        else:
+                            history_error = "jd_invalid_response"
                 jd_requests = reader.requests
                 jd_system_pages = reader.system_pages
                 roaming_requests += jd_requests
-                if history_error in {"jd_pair_mismatch", "jd_invalid_response"}:
+                if history_error in {"jd_pair_mismatch", "jd_invalid_response", "jd_notice_quarantined"}:
                     peer_errors.append(history_error)
                 if history_error in _JD_COOLDOWNS:
                     jd_hold = (now, history_error)
@@ -5114,6 +5146,8 @@ def sync_account_history(
             reason = "no_eligible_peers" if conversations else "no_conversations"
             if jd_system_pages:
                 reason = "jd_system_only"
+            elif jd_notice_skipped and not jd_requests:
+                reason = "jd_notice_cooldown"
         else:
             state = "synced"
         degraded = state in {"blocked", "failed", "partial"}
@@ -5136,9 +5170,13 @@ def sync_account_history(
             summary["jd_rotation_resumed"] = True
         if jd_system_pages:
             summary["jd_system_pages"] = jd_system_pages
+        if jd_notice_skipped:
+            summary["jd_notice_skipped"] = jd_notice_skipped
         if jd_validation:
             summary["jd_validation"] = jd_validation
         checkpoint = {**summary, "peer_watermarks": peer_watermarks}
+        if notice_holds:
+            checkpoint["jd_notice_holds"] = notice_holds
         if jd_hold is not None:
             # Internal only: no account identifier, token, or fingerprint.
             denied_at, cause = jd_hold
@@ -5184,6 +5222,7 @@ def sync_account_history(
             summary={
                 **failure, "peer_watermarks": dict(stored_peer_watermarks),
                 "next_peer_offset": peer_offset,
+                **({"jd_notice_holds": notice_holds} if notice_holds else {}),
             },
             watermark_at=previous_watermark,
             error=f"history_sync_failed:{type(exc).__name__}",
