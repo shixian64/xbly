@@ -26,6 +26,7 @@ from ..telemetry import measure_upstream_call
 
 
 JD_CHAT_BASE = "https://test.banghua.xin"
+SEND_ACK_WAIT_SECONDS = 5.0
 
 
 def _safe_jd_attachment_url(value: Any) -> str:
@@ -155,7 +156,9 @@ def _ack_message_id(
     # the ACK frame itself. Preserve that proven match before newer aliases.
     if legacy_content and isinstance(content, str) and content.strip() == expected_id:
         return expected_id
-    for source in (content, ack):
+    # In a wrapped ACK, data identifies the original message while the
+    # outer messageId can belong to the control frame itself.
+    for source in (content, ack.get("data"), ack):
         if not isinstance(source, Mapping):
             continue
         for key in (
@@ -911,7 +914,7 @@ class JdChatClient:
                     try:
                         # Notifications and stale ACKs do not consume a frame
                         # count, nor can a busy socket extend the wait forever.
-                        ack_deadline = time.monotonic() + 3.0
+                        ack_deadline = time.monotonic() + SEND_ACK_WAIT_SECONDS
                         while True:
                             remaining = ack_deadline - time.monotonic()
                             if remaining <= 0:

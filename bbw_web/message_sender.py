@@ -13,8 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from bbw_prod.message_delivery import DeliveryState, jd_send_state, tim_send_state
-from bbw_web.conversation_state import provider_sequence
-from bbw_web.jd_messages import result_dict
+from bbw_web.jd_messages import message_id, message_sequence, result_dict
 from bbw_web.message_quote import encode_message_quote
 
 
@@ -41,6 +40,24 @@ def _pending_reason(payload: Mapping[str, Any]) -> str:
 
 def jd_delivery_rejected(result: Any) -> bool:
     return jd_send_state(result_dict(result)) is DeliveryState.REJECTED
+
+
+def _confirmed_jd_sequence(body: Mapping[str, Any], inner: Mapping[str, Any], key: str) -> str:
+    """An ACK can carry its own unrelated position. Only use a matching message."""
+    for row in (body, inner):
+        if sequence := message_sequence(row):
+            if not key or message_id(row) in ("", key):
+                return sequence
+    ack = body.get("ack")
+    if not key or body.get("ws_sent") is not True or not isinstance(ack, Mapping):
+        return ""
+    if str(ack.get("type") or ack.get("messageType") or ack.get("message_type")).upper() != "ACK":
+        return ""
+    for row in (ack.get("content"), ack.get("data"), ack):
+        if isinstance(row, Mapping) and message_id(row) == key:
+            if sequence := message_sequence(row):
+                return sequence
+    return ""
 
 
 def _jd_rejection(result: Any, client_message_id: str) -> dict[str, Any]:
@@ -244,6 +261,7 @@ class ChatSender:
         inner = body.get("data")
         inner = inner if isinstance(inner, Mapping) else {}
         timestamp = body.get("timestamp") or inner.get("timestamp") or ""
+        sequence = _confirmed_jd_sequence(body, inner, key)
         if fields is not None:
             if fields["kind"] == "face":
                 payload = {}  # Do not expose raw sticker frames.
@@ -253,9 +271,8 @@ class ChatSender:
             # JD is archived from the product response. A legacy TIM history
             # insert here would create a second projection of this message.
             payload["history_mirror"] = None
-            sequence = provider_sequence(body.get("sequence") or inner.get("sequence"))
-            if sequence:
-                payload["sequence"] = str(sequence)
+        if sequence:
+            payload["sequence"] = sequence
         if key or fields is not None:
             payload.update(msg_key=key, message_id=key)
         payload.update({

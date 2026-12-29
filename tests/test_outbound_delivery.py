@@ -18,11 +18,37 @@ from bbw_protocol.adapters.jd_chat import JdChatClient, JdChatResult
 from bbw_protocol.adapters.tim_rest import RestResult, TimRestClient
 from bbw_protocol.client import ApiResult
 from bbw_web import api, bff_server
+from bbw_web.message_sender import ChatSender
 from bbw_web.persistence import RuntimePersistence, UserIdentity
 from bbw_web.store import SessionStore, WebUser
 
 
 class DeliveryContractTests(unittest.TestCase):
+    def test_confirmed_positions_are_consistent_for_text_images_and_other_media(self):
+        for kind in ("text", "image", "audio", "video", "face", "file"):
+            for extra, expected in (
+                ({"msgSeq": "233"}, "233"),
+                ({"data": {"messageId": "sent", "msg_sequence": "234"}}, "234"),
+                ({"ack": {"type": "ACK", "messageId": "sent", "sequence": "235"}}, "235"),
+                ({"ack": {"type": "ACK", "messageId": "control", "sequence": "999",
+                          "content": {"messageId": "sent", "seq": "236"}}}, "236"),
+                ({"ack": {"type": "ACK", "content": "sent", "messageId": "control", "sequence": "999"}}, ""),
+                ({"ack": {"type": "ACK", "messageId": "other", "sequence": "999"}}, ""),
+            ):
+                with self.subTest(kind=kind, fields=list(extra), expected=expected):
+                    adapter = Mock()
+                    result = JdChatResult(True, 200, {"messageId": "sent", "ws_sent": True, **extra})
+                    sender = ChatSender(SimpleNamespace(jd_chat=adapter), "42", "9", "attempt")
+                    if kind == "text":
+                        adapter.send_text.return_value = result
+                        reply, status = sender.send_text("hello", quote={}, local_only=False, local_sender=None,
+                                                          history_mirror=Mock(side_effect=AssertionError))
+                    else:
+                        reply, status = sender.send_rich(Mock(return_value=result), label="附件", fields={"kind": kind})
+                    self.assertEqual(status, 200)
+                    self.assertEqual(reply.get("sequence", ""), expected)
+                    self.assertEqual(reply.get("message_id"), "sent")
+
     def test_only_browser_confirmed_receipts_can_trigger_server_side_effects(self):
         cases = Path(__file__).with_name("fixtures") / "chat_delivery.json"
         for status, body, expected in json.loads(cases.read_text(encoding="utf-8")):

@@ -224,6 +224,26 @@ class JdAckCorrelationRegressionTests(unittest.TestCase):
         self.assertEqual(result.status_code, 504)
         self.assertTrue(result.data["delivery_uncertain"])
 
+    def test_matching_ack_just_after_three_seconds_can_still_confirm_without_resending(self):
+        ticks = iter([0, 0.1, 3.8])
+        clock = SimpleNamespace(time=lambda: 1800000000.0, monotonic=lambda: next(ticks))
+        with patch.object(jd_chat, "time", clock):
+            result = self.send(["PONG", lambda mid: {"type": "ACK", "content": mid}])
+        self.assertTrue(result.ok, result.error_info)
+
+    def test_ack_data_matches_original_message_not_the_control_frame(self):
+        result = self.send([
+            {"type": "ACK", "data": {"messageId": "previous"}},
+            lambda mid: {"type": "ACK", "messageId": "ack-frame", "data": {"messageId": mid}},
+        ])
+        self.assertTrue(result.ok, result.error_info)
+        self.assertEqual(result.data["messageId"], result.data["ack"]["data"]["messageId"])
+        unrelated = self.send([
+            lambda mid: {"type": "ACK", "messageId": mid, "data": {"messageId": "other"}},
+        ])
+        self.assertFalse(unrelated.ok)
+        self.assertTrue(unrelated.data["delivery_uncertain"])
+
     def test_apk_content_identity_is_preserved_when_ack_has_own_id(self):
         result = self.send([
             lambda message_id: {"type": "ACK", "messageId": "ack-frame-id", "content": message_id},

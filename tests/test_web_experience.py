@@ -18,6 +18,42 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ExperienceMetricsTests(unittest.TestCase):
+    def test_queued_text_sends_start_in_order_even_when_readers_keep_arriving(self):
+        from bbw_web.store import RequestGate
+
+        gate = RequestGate()
+        first = gate.acquire_send()
+        order = []
+        count = 6
+        entered = Event()
+        wait = gate._condition.wait
+
+        def observe_wait(*args, **kwargs):
+            entered.set()
+            return wait(*args, **kwargs)
+
+        def send(index):
+            lease = gate.acquire_send()
+            try:
+                order.append(index)
+            finally:
+                lease.release()
+
+        with ThreadPoolExecutor(max_workers=count) as pool, patch.object(gate._condition, "wait", observe_wait):
+            try:
+                pending = []
+                for index in range(count):
+                    entered.clear()
+                    pending.append(pool.submit(send, index))
+                    self.assertTrue(entered.wait(2))
+                gate.acquire_read().release()
+                self.assertEqual(order, [])
+            finally:
+                first.release()
+            for future in pending:
+                future.result(timeout=2)
+        self.assertEqual(order, list(range(count)))
+
     def test_text_send_shares_reads_but_serializes_with_sends_and_account_mutations(self):
         from bbw_web.bff_server import _request_lock_mode
         from bbw_web.store import RequestGate
@@ -123,6 +159,7 @@ class ExperienceMetricsTests(unittest.TestCase):
         self.assertEqual(row["5xx"], 1)
         self.assertEqual(row["429"], 1)
         self.assertEqual(row["499"], 1)
+        self.assertEqual(row["statuses"], {"200": 2, "502": 1, "429": 1, "499": 1})
         self.assertEqual(sum(row["hist"]), 5)
         self.assertEqual(sum(row["hist"][window["bounds_ms"].index(1000) + 1:]), 3)
         now = 601

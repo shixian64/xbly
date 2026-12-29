@@ -11,6 +11,7 @@ import json
 import secrets
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -88,6 +89,7 @@ class RequestGate:
         self._condition = threading.Condition(threading.Lock())
         self._readers = 0
         self._sending = False
+        self._send_queue: deque[object] = deque()
         self._writer = False
         self._waiting_writers = 0
 
@@ -102,9 +104,19 @@ class RequestGate:
         # Keep sends serialized, even to different peers: the JD socket uses
         # a shared device id. Do not let slow GETs hold up the sender or vice
         # versa. A queued account mutation has priority over every new send.
+        # Condition.notify_all() does not preserve the submission order of
+        # several waiting sends. Keep FIFO within this account's sender lane.
+        ticket = object()
         with self._condition:
-            while self._writer or self._waiting_writers or self._sending:
-                self._condition.wait()
+            self._send_queue.append(ticket)
+            try:
+                while self._writer or self._waiting_writers or self._sending or self._send_queue[0] is not ticket:
+                    self._condition.wait()
+            except BaseException:
+                self._send_queue.remove(ticket)
+                self._condition.notify_all()
+                raise
+            self._send_queue.popleft()
             self._sending = True
         return _RequestGateLease(self, write=False, send=True)
 

@@ -12,7 +12,7 @@ EXPERIENCE_ROUTES = frozenset({
     "GET /api/me", "GET /api/im/conversations", "GET /api/im/messages",
     "GET /api/im/message-policy", "GET /api/im/live", "GET /api/im/presence",
     "GET /api/archive/conversations", "GET /api/archive/messages",
-    "POST /api/im/rest/send", "POST /api/im/read", "POST /api/archive/messages/batch",
+    "POST /api/im/rest/send", "POST /api/im/rest/revoke", "POST /api/im/read", "POST /api/archive/messages/batch",
     "POST /api/im/sticker/send", "POST /api/im/image/send", "POST /api/im/media/send",
     "GET /api/match/status", "GET /api/match/history", "GET /api/match/online-users",
     "GET /api/match/nearby-users", "POST /api/match/online", "POST /api/match/local",
@@ -57,11 +57,15 @@ class ExperienceWindow:
             if key not in self._rows:
                 self._rows[key] = {
                     "count": 0, "4xx": 0, "5xx": 0, "429": 0, "499": 0,
-                    "hist": [0] * (len(BOUNDS_MS) + 1),
+                    "hist": [0] * (len(BOUNDS_MS) + 1), "statuses": {},
                     "total_ms": 0, "gate_wait_ms": 0, "upstream_ms": 0, "upstream_calls": 0,
                 }
             row = self._rows[key]
             row["count"] += 1
+            # Distinguish pending (202) from confirmed HTTP responses without
+            # recording recipients, message identifiers or content.
+            code = str(status) if type(status) is int and 100 <= status <= 599 else "other"
+            row["statuses"][code] = row["statuses"].get(code, 0) + 1
             row["4xx"] += int(400 <= status < 500)
             row["5xx"] += int(status >= 500)
             row["429"] += int(status == 429)
