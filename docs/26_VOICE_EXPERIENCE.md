@@ -1,6 +1,6 @@
 # 聊天语音：操作、发布范围与验收
 
-[看手机和桌面截图](../output/ux/apk-account/index.html#chat) · [APK 页面清单](./25_APK_WEB_PARITY.md)
+[APK 页面清单](./25_APK_WEB_PARITY.md)
 
 ## 先区分三个版本
 
