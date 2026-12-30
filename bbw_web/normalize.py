@@ -2611,9 +2611,16 @@ def normalize_task(item: Any) -> Optional[Dict[str, Any]]:
         raw_content = str(item.get("content") or "").strip()
         if raw_content and raw_content != title:
             reward = raw_content
+    activity_version = {
+        key: str(item[key]).strip() for key in ("activity_version", "task_version", "cycle_id", "campaign_id")
+        if type(item.get(key)) in (str, int) and str(item[key]).strip()
+    }
+    if str(item.get("activity_id") or "").strip() not in ("", tid):
+        activity_version["activity_id"] = str(item["activity_id"]).strip()
     return {
         "id": tid,
         "title": title,
+        **({"activity_version": activity_version} if activity_version else {}),
         "progress": progress,
         "total": total,
         "progress_known": progress_known,

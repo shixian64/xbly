@@ -60,7 +60,7 @@ from bbw_web.dependency_health import (  # noqa: E402
 from bbw_web.jd_messages import message_envelope as _jd_message_envelope  # noqa: E402
 from bbw_web.message_quote import normalize_message_quote  # noqa: E402
 from bbw_web.social_notices import visit_time_ms  # noqa: E402
-from bbw_web.moment_rewards import MomentRewards, is_browse_task, read_task_list, view_declined  # noqa: E402
+from bbw_web.moment_rewards import MomentRewards, is_browse_task, read_task_list, task_version, view_declined  # noqa: E402
 from bbw_web.message_sender import (  # noqa: E402
     ChatSender,
     SendReply,
@@ -1411,13 +1411,7 @@ def task_receive_envelope(
     if task and submitted_task:
         # A refreshed list can reuse the same numeric ID for another activity.
         # Do not render its status on the card that originated this request.
-        before = "".join(str(submitted_task.get("title") or "").split())
-        after = "".join(str(task.get("title") or "").split())
-        same_title = before == after or (is_browse_task(task) and is_browse_task(submitted_task))
-        changed_goal = (
-            task.get("total") and submitted_task.get("total") and task["total"] != submitted_task["total"]
-        )
-        if not same_title or changed_goal:
+        if task_version(submitted_task) != task_version(task):
             task = payload["task"] = None
     if (task and task.get("is_claimed")) or receipt:
         payload.update(

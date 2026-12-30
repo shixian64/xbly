@@ -49,7 +49,23 @@ class _Redis:
     def mget(self, keys):
         return [self.get(key) for key in keys]
 
-    def eval(self, _script, _numkeys, key):
+    def eval(self, _script, _numkeys, key, *args):
+        if _numkeys == 3:
+            current, other, token, ttl = args
+            with self.mutex:
+                if key in self.values:
+                    return 2 if self.values[key] == b"claimed" else 0
+                if any(self.get(k) not in (None, b"v2:confirmed") for k in (current, other)):
+                    return 0
+                self.values[key] = self.values[current] = token
+                return 1
+        if _numkeys == 2:
+            current, token = args
+            with self.mutex:
+                if (self.get(key), self.get(current)) != (token, token):
+                    return 0
+                self.values[key], self.values[current] = b"claimed", b"v2:confirmed"
+                return 1
         hint = self.get(key)
         if hint == "idle":
             return 0
@@ -326,6 +342,36 @@ class MomentRewardTests(unittest.TestCase):
         ):
             self.assertTrue(self.request(post_id="303")["ok"])
         self.assertEqual(self.actions, [VIEW, LIST, VIEW, LIST])
+
+    def test_receipts_follow_the_activity_version_not_the_display_label_or_id_alone(self):
+        self.assertEqual(self.request(post_id="302")["moment_reward"]["state"], "claimed")
+        self.tasks = [dict(TASK, name="每日浏览 动态 100 条", content="新展示文案")]
+        self.assertTrue(self.request("/api/tasks", method="GET")["items"][0]["is_claimed"])
+        self.tasks = [dict(TASK, name="观看动态200条", num=200, progress=200)]
+        card, = self.request("/api/tasks", method="GET")["items"]
+        self.assertTrue(card["can_receive"])
+        self.assertFalse(card["is_claimed"])
+        self.refreshed = [dict(self.tasks[0], available="已领取")]
+        self.assertEqual(self.request("/api/tasks/receive", id="6")["outcome"], "claimed")
+        self.tasks = [TASK]
+        self.assertTrue(self.request("/api/tasks", method="GET")["items"][0]["is_claimed"])
+        self.tasks = [dict(TASK, cycle_id="next")]
+        self.assertFalse(self.request("/api/tasks", method="GET")["items"][0]["is_claimed"])
+        self.assertEqual(self.actions.count(CLAIM), 2)
+
+    def test_pending_and_unversioned_slots_prevent_another_claim_without_faking_credit(self):
+        guard = MomentRewards(self.db, self.db.identity, lambda: self.db.identity)
+        self.tasks = [dict(TASK, name="观看动态200条", num=200, progress=200)]
+        for key, state in (("claim", b"claimed"), ("claim", b"pending"), ("manual", b"pending"),
+                           ("claim", b"v2:pending:previous")):
+            with self.subTest(key=key, state=state):
+                self.db.redis.values = {f"{guard.prefix}:{key}:6": state}
+                card, = self.request("/api/tasks", method="GET")["items"]
+                self.assertTrue(card["claim_pending"])
+                self.assertFalse(card["is_claimed"] or card["can_receive"])
+                self.assertEqual(self.request("/api/tasks/receive", id="6")["outcome"], "unknown")
+                self.assertNotIn("moment_reward", self.request(post_id="302"))
+        self.assertNotIn(CLAIM, self.actions)
 
     def test_concurrent_manual_and_automatic_claims_share_one_per_account_and_day(self):
         task = bff_server.N.normalize_task(TASK)
