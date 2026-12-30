@@ -55,6 +55,14 @@ def jd_send_state(payload: Mapping[str, Any]) -> DeliveryState:
         pending |= delivery in ("pending", "unknown", "accepted", "processing") or any(
             str(part.get(key)).strip().lower() == "true" for key in ("delivery_uncertain", "deliveryUncertain")
         )
+        # A legacy adapter may expose the control frame despite reporting
+        # success on the outer envelope. Its own decisions take precedence.
+        ack = part.get("ack")
+        if isinstance(ack, Mapping):
+            for row in (ack, ack.get("data"), ack.get("content")):
+                if isinstance(row, Mapping):
+                    pending |= any(str(row[k]).strip().lower() not in {"true", "1"}
+                                   for k in ("success", "ok") if k in row)
         written |= any(str(part.get(key)).strip().lower() == "true" for key in ("ws_sent", "wsSent"))
         stack.extend((part[key], depth + 1) for key in ("data", "result", "payload", "ack") if key in part)
     try:

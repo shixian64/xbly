@@ -147,16 +147,34 @@ def _ws_json_object(raw: Any) -> Optional[dict[str, Any]]:
     return raw if isinstance(raw, dict) else None
 
 
-def _ack_rejected(ack: Mapping[str, Any]) -> bool:
-    """A wrapped control frame may put the rejection alongside the original ID."""
+def _ack_decision(ack: Mapping[str, Any]) -> str:
+    """Inspect receipt fields only, not the content of the outgoing message."""
+    yes = no = unclear = False
     for part in (ack, ack.get("data"), ack.get("content")):
         if not isinstance(part, Mapping):
             continue
         kind = str(part.get("type") or part.get("messageType") or part.get("message_type") or "").upper()
-        status = str(part.get("status") or "").upper()
-        if kind in {"ERROR", "NACK"} or status in {"ERROR", "FAILED", "FAIL", "REJECTED", "NACK"}:
-            return True
-    return False
+        status = str(part.get("delivery") or part.get("status") or "").strip().upper()
+        no |= kind in {"ERROR", "NACK"} or status in {"ERROR", "FAILED", "FAIL", "REJECTED", "NACK"}
+        no |= part.get("delivery_rejected") is True
+        unclear |= status in {"PENDING", "PROCESSING", "UNKNOWN", "ACCEPTED"} or part.get("delivery_uncertain") is True
+        for key in ("ok", "success"):
+            if key in part:
+                flag = str(part[key]).strip().lower()
+                yes |= flag in {"true", "1"}
+                no |= flag in {"false", "0"}
+                unclear |= flag not in {"true", "1", "false", "0"}
+        code = str(part.get("code", "")).strip()
+        if code.isdecimal() and len(code) <= 3:
+            unclear |= code in {"202", "408"} or int(code) >= 500
+            no |= 400 <= int(code) < 500
+    if unclear or (no and yes):
+        return "pending"
+    return "rejected" if no else "confirmed"
+
+
+def _ack_rejected(ack: Mapping[str, Any]) -> bool:
+    return _ack_decision(ack) == "rejected"
 
 
 def _ack_message_id(
@@ -634,28 +652,13 @@ class JdChatClient:
             if quote is not None:
                 ws_kwargs["quote"] = quote
             try:
-                signature = inspect.signature(ws_sender)
-                try:
-                    signature.bind(sender_id, receiver_id, content, **ws_kwargs)
-                except TypeError:
-                    ws_kwargs.pop("quote", None)
-                    signature.bind(sender_id, receiver_id, content, **ws_kwargs)
-            except TypeError:
+                inspect.signature(ws_sender).bind(sender_id, receiver_id, content, **ws_kwargs)
+            except (TypeError, ValueError, AttributeError):
+                if quote:
+                    return JdChatResult(False, 0, {"ws_sent": False}, "当前通道不支持引用")
                 result = ws_sender(sender_id, receiver_id, content)
-            except (ValueError, AttributeError):
-                result = ws_sender(
-                    sender_id,
-                    receiver_id,
-                    content,
-                    client_message_id=client_message_id,
-                )
             else:
-                result = ws_sender(
-                    sender_id,
-                    receiver_id,
-                    content,
-                    **ws_kwargs,
-                )
+                result = ws_sender(sender_id, receiver_id, content, **ws_kwargs)
         except Exception as exc:
             # An implementation exception after invocation does not prove the
             # frame was rejected.  Report an indeterminate delivery so direct
@@ -674,7 +677,9 @@ class JdChatClient:
             )
         if result is None:
             return JdChatResult(False, 502, {"delivery_uncertain": True}, "消息发送结果待确认")
-        if not self._ws_definitely_unwritten(result):
+        # The legacy HTTP schema has no quote field. Return the proven
+        # pre-write failure to the caller, which may have a capable transport.
+        if quote or not self._ws_definitely_unwritten(result):
             return result
         try:
             sender, receiver = int(str(sender_id)), int(str(receiver_id))
@@ -716,6 +721,8 @@ class JdChatClient:
             "timestamp": int(time.time() * 1000), "status": "SENT",
         }
         normalized_quote = _normalize_jd_quote(quote)
+        if quote and normalized_quote is None:
+            return JdChatResult(False, 0, {"ws_sent": False}, "当前通道无法保留该引用")
         if normalized_quote is not None:
             message["quote"] = normalized_quote
         if client_id:
@@ -945,6 +952,7 @@ class JdChatClient:
                                     or item.get("message_type")
                                     or ""
                                 ).upper()
+                                wrapper = item
                                 if kind not in {"ACK", "ERROR", "NACK"}:
                                     nested = item.get("data")
                                     if not isinstance(nested, dict):
@@ -957,17 +965,18 @@ class JdChatClient:
                                         or ""
                                     ).upper()
                                 if kind in {"ACK", "ERROR", "NACK"}:
-                                    rejected = _ack_rejected(item)
                                     ack_id = _ack_message_id(
-                                        item, message["messageId"], legacy_content=not rejected,
+                                        item, message["messageId"], legacy_content=kind == "ACK",
                                     )
-                                    # Other device/replayed acknowledgements can
-                                    # precede ours. They must neither end this
-                                    # wait nor reject the current send.
-                                    if ack_id and ack_id != message["messageId"]:
+                                    if ack_id != message["messageId"]:
+                                        # Including uncorrelated errors / negative ACKs.
                                         continue
-                                    if not rejected and not ack_id:
-                                        continue
+                                    if wrapper is not item:
+                                        decision = _ack_decision(wrapper)
+                                        if decision != "confirmed":
+                                            item = {**item, "delivery_" + (
+                                                "rejected" if decision == "rejected" else "uncertain"
+                                            ): True}
                                     outcome = {"_ack": item, "_sent": sent}
                                     break
                     except asyncio.TimeoutError:
@@ -1083,7 +1092,9 @@ class JdChatClient:
                     or ack.get("message_type")
                     or ""
                 ).upper()
-                if _ack_rejected(ack):
+                ack_id = _ack_message_id(ack, message["messageId"], legacy_content=ack_type == "ACK")
+                decision = _ack_decision(ack)
+                if ack_id == message["messageId"] and decision == "rejected":
                     return JdChatResult(
                         False,
                         502,
@@ -1100,8 +1111,7 @@ class JdChatClient:
                             or "消息服务器拒绝发送"
                         ),
                     )
-                ack_id = _ack_message_id(ack, message["messageId"])
-                if ack_type != "ACK" or ack_id != message["messageId"]:
+                if decision != "confirmed" or ack_type != "ACK" or ack_id != message["messageId"]:
                     return JdChatResult(
                         False,
                         502,

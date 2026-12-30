@@ -102,7 +102,7 @@ class OutboundDeliveryTests(unittest.TestCase):
         self.store.put(self.user)
         self.addCleanup(self.store.close)
 
-    def send(self, path="/api/im/rest/send", **extra):
+    def send(self, path="/api/im/rest/send", *, expect_ws=True, **extra):
         settings = SimpleNamespace(trust_proxy_headers=False, upstream_auth_mode="provider-only")
         state = SimpleNamespace(persistence=self.persistence, settings=settings)
         request = Request({
@@ -117,7 +117,7 @@ class OutboundDeliveryTests(unittest.TestCase):
         body = json.dumps({"to": "9", "text": "example", "client_message_id": "client-1", **extra})
         with patch.object(bff_server, "STORE", self.store):
             result = api._legacy_dispatch_sync(request, body.encode())
-        if path == "/api/im/rest/send":
+        if path == "/api/im/rest/send" and expect_ws:
             self.jd.send_text_ws.assert_called_once()
         return result.status_code, json.loads(result.body)
 
@@ -151,6 +151,50 @@ class OutboundDeliveryTests(unittest.TestCase):
         self.http.request.assert_called_once()
         self.tim.assert_not_called()
         self.assert_no_confirmation()
+
+    def test_negative_boolean_ack_cannot_confirm_or_trigger_a_fallback(self):
+        self.jd.send_text_ws.side_effect = self.real_ws
+
+        class Socket:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def send(self, data):
+                self.mid = json.loads(data)["messageId"]
+
+            async def recv(self):
+                return json.dumps({"type": "ACK", "messageId": self.mid, "success": False, "ok": False})
+
+        with patch.dict(sys.modules, {"websockets": SimpleNamespace(connect=Mock(return_value=Socket()))}):
+            status, response = self.send()
+        self.assertEqual(status, 409, response)
+        self.http.request.assert_not_called()
+        self.tim.assert_not_called()
+        self.assert_no_confirmation()
+
+    def test_quote_skips_incapable_http_and_old_adapter_without_sending_plain_text(self):
+        for old in ("", "send_text_ws", "send_text"):
+            with self.subTest(old=old):
+                if old:
+                    setattr(self.jd, old, lambda sender, peer, text: self.fail("quote dropped"))
+                status, data = self.send(
+                    expect_ws=not old, quote={"message_id": "original", "text": "reply", "sender_uid": "9"},
+                )
+                self.http.request.assert_not_called()
+                self.assertEqual(status, 200, data)
+                self.assertIn("original", self.tim.call_args.kwargs["cloud_custom_data"])
+                self.tim.reset_mock()
+
+    def test_archive_uses_the_submitted_frame_instead_of_untrusted_request_fields(self):
+        self.jd.send_text_ws.return_value = JdChatResult(True, 200, {
+            "messageId": "new", "ws_sent": True, "data": {"quote": {"messageId": "posted", "content": "trimmed"}},
+        })
+        self.assertEqual(self.send(quote={"message_id": "not-sent", "text": "original"})[0], 200)
+        archived = self.persistence.enqueue_message_archive.call_args.kwargs["payload"]["quote"]
+        self.assertEqual((archived["message_id"], archived["text"]), ("posted", "trimmed"))
 
     def test_full_transport_chain_exception_during_ws_write_stops_immediately(self):
         self.jd.send_text_ws.side_effect = self.real_ws

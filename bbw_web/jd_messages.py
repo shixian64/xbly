@@ -557,7 +557,7 @@ def _message_content(
     return "text", text or spec.preview, None
 
 
-def _message_quote(raw_quote: Any) -> dict[str, str]:
+def jd_message_quote(raw_quote: Any) -> dict[str, str]:
     if not isinstance(raw_quote, Mapping):
         return {}
     return normalize_message_quote(
@@ -650,7 +650,7 @@ def _message_item(
             number(first(raw, ("unreadCount", "unread_count"), 0), 0),
         ),
     }
-    quote = _message_quote(raw.get("quote"))
+    quote = jd_message_quote(raw.get("quote"))
     if quote:
         item["quote"] = quote
     if is_recalled(message_type, raw_status):

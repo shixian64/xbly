@@ -1523,7 +1523,7 @@ class SocialBffRoutingTests(unittest.TestCase):
                         ("recent_contacts", user_id)
                     )
                     or SimpleNamespace(
-                        ok=True,
+                        ok=im_result is None,
                         data={"SessionItem": [], "CompleteFlag": 1},
                     ),
                     roaming_messages=lambda from_id, to_id, **_kwargs: calls.append(
@@ -2124,6 +2124,21 @@ class SocialBffRoutingTests(unittest.TestCase):
         status, page = read()
         self.assertEqual(status, 503)
         self.assertNotIn("jd_history_retry_after", page)
+
+    def test_unexpected_html_counts_once_per_history_or_list_request(self):
+        for path, method in (("/api/im/messages?peer=9", "messages"), ("/api/im/conversations?page=1", "conversations")):
+            for status in (200, 503):
+                with self.subTest(path=path, status=status):
+                    breakers = DependencyCircuitBreakerRegistry(
+                        failure_threshold=3, failure_window_seconds=60, cooldown_seconds=20, clock=lambda: 50.0,
+                    )
+                    result = ApiResult(status == 200, status, "<html>oops</html>", headers={"content-type": "text/html"})
+                    hits = []
+                    for _ in range(4):
+                        calls, response = self._run_get(path, im_result=result, breakers=breakers)
+                        self.assertGreaterEqual(response[0], 500)
+                        hits.append(any(call[0] == method for call in calls))
+                    self.assertEqual(hits, [True, True, True, False])
 
     def test_message_history_rejects_unexpected_html_response(self) -> None:
         html = "<!DOCTYPE html><html><body>not message json</body></html>"

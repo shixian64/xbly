@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from bbw_prod.message_delivery import DeliveryState, jd_send_state, tim_send_state
-from bbw_web.jd_messages import message_id, message_sequence, result_dict
+from bbw_web.jd_messages import jd_message_quote, message_id, message_sequence, result_dict
 from bbw_web.message_quote import encode_message_quote
 
 
@@ -135,13 +135,10 @@ def _jd_send_text_once(
     if quote:
         kwargs["quote"] = quote
     try:
-        signature = inspect.signature(method)
-        try:
-            signature.bind(sender_uid, receiver_uid, text, **kwargs)
-        except TypeError:
-            kwargs.pop("quote", None)
-            signature.bind(sender_uid, receiver_uid, text, **kwargs)
+        inspect.signature(method).bind(sender_uid, receiver_uid, text, **kwargs)
     except (TypeError, ValueError, AttributeError):
+        if quote:
+            return {"ok": False, "status": 0, "data": {"delivery_not_sent": True}}
         return method(sender_uid, receiver_uid, text)
     return method(
         sender_uid,
@@ -275,6 +272,8 @@ class ChatSender:
             # JD is archived from the product response. A legacy TIM history
             # insert here would create a second projection of this message.
             payload["history_mirror"] = None
+            # Only the confirmed WS frame describes what was actually sent.
+            payload["quote"] = jd_message_quote(inner.get("quote")) if body.get("ws_sent") is True else {}
         if sequence:
             payload["sequence"] = sequence
         if key or fields is not None:

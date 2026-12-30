@@ -201,6 +201,7 @@ def _dependency_call(
     timeout: Optional[float] = None,
     deadline: Any = None,
     request_id: str = "",
+    invalid_response: Optional[Callable[[Any], bool]] = None,
     **kwargs: Any,
 ) -> Any:
     started_at = time.monotonic()
@@ -221,7 +222,9 @@ def _dependency_call(
             if isinstance(result, Mapping)
             else getattr(result, "ok", False)
         )
-        retryable = _dependency_retryable(result)
+        malformed = invalid_response is not None and invalid_response(result)
+        ok = ok and not malformed
+        retryable = malformed or _dependency_retryable(result)
         outcome = "ok" if ok else "retryable_failure" if retryable else "rejected"
         if not ok and retryable:
             status = (
@@ -231,7 +234,9 @@ def _dependency_call(
             )
             # An HTTP error and an open circuit can both become a local 502.
             # Never log error strings, business codes, URLs or payloads.
-            if type(status) is int and status == -1:
+            if malformed:
+                failure_class = "invalid_format"
+            elif type(status) is int and status == -1:
                 failure_class = "transport"
             elif type(status) is int and status == 429:
                 failure_class = "rate_limited"
@@ -4995,6 +5000,7 @@ class Handler(BaseHTTPRequestHandler):
                     result = _dependency_call(
                         app.im.history_conversations,
                         q("page", "1"),
+                        invalid_response=_is_html_protocol_result,
                         provider="beibeiwu",
                         domain="im-list",
                         breakers=breakers,
@@ -5031,8 +5037,6 @@ class Handler(BaseHTTPRequestHandler):
                         502,
                     )
                 if _is_html_protocol_result(result) or not getattr(result, "ok", False):
-                    if breakers is not None and _is_html_protocol_result(result):
-                        breakers.record_failure("beibeiwu", "im-list", retryable=True)
                     retry_after = (
                         max(
                             int(breakers.retry_after("beibeiwu", "im-list")),
@@ -5304,6 +5308,7 @@ class Handler(BaseHTTPRequestHandler):
                     result = _dependency_call(
                         app.im.history_messages,
                         peer,
+                        invalid_response=_is_html_protocol_result,
                         provider="beibeiwu",
                         domain="im-read",
                         breakers=breakers,
@@ -5316,8 +5321,6 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     return unavailable_history(502, "请稍后重试")
                 if _is_html_protocol_result(result) or not getattr(result, "ok", False):
-                    if breakers is not None and _is_html_protocol_result(result):
-                        breakers.record_failure("beibeiwu", "im-read", retryable=True)
                     retry_after = int(breakers.retry_after("beibeiwu", "im-read")) if breakers is not None else 0
                     return unavailable_history(502, "已改用服务器归档的聊天记录", retry_after)
                 payload = RE(result, "message")

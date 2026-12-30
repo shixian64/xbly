@@ -4218,7 +4218,7 @@ return 1
                     else ""
                 )
                 raw_media = response_data.get("media")
-                raw_quote = request_data.get("quote")
+                raw_quote = response_data.get("quote")
                 client_msg_key = str(
                     response_data.get("client_message_id")
                     or request_data.get("client_message_id")

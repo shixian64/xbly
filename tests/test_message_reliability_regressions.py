@@ -273,8 +273,21 @@ class JdAckCorrelationRegressionTests(unittest.TestCase):
         self.assertFalse(unrelated.ok)
         self.assertTrue(unrelated.data["delivery_uncertain"])
 
+    def test_negative_ack_requires_correlation_and_no_conflicting_flags(self):
+        confirmed = self.send([
+            {"type": "NACK", "content": "not our ID"},
+            {"type": "ACK", "messageId": "old", "success": False},
+            lambda mid: {"type": "ACK", "messageId": mid, "ok": True},
+        ])
+        self.assertTrue(confirmed.ok)
+        wrapped = self.send([lambda mid: {"success": False, "data": {"type": "ACK", "messageId": mid}}])
+        self.assertFalse(wrapped.ok)
+        conflicting = self.send([lambda mid: {"type": "ACK", "messageId": mid, "success": False, "ok": True}])
+        self.assertFalse(conflicting.ok)
+        self.assertTrue(conflicting.data["delivery_uncertain"])
+
     def test_nested_negative_ack_is_neither_success_nor_a_rejection_of_another_write(self):
-        for negative in ({"type": "NACK"}, {"status": "REJECTED"}):
+        for negative in ({"type": "NACK"}, {"status": "REJECTED"}, {"ok": False}, {"success": False}):
             with self.subTest(negative=negative):
                 result = self.send([
                     {"type": "ACK", "data": {"messageId": "previous", **negative}},
