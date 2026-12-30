@@ -53,7 +53,6 @@ from bbw_prod.models import (
     InviteCode,
     InviteSystemSetting,
     MediaObject,
-    MediaUploadIntent,
     Message,
     RawUpstreamResponse,
     Relationship,
@@ -85,6 +84,7 @@ from bbw_prod.services import (
     ConflictError,
     CredentialAccessService,
     InviteService,
+    MediaQuotaService,
     NotFoundError,
     PermissionDenied,
     RawResponseService,
@@ -1120,8 +1120,7 @@ def _effective_system_media_quota(
     settings: Any,
     quota: SystemStorageQuota | None,
 ) -> int:
-    configured = max(1, int(settings.global_media_quota_bytes))
-    return min(int(quota.quota_bytes), configured) if quota is not None else configured
+    return MediaQuotaService.effective_system_quota(settings.global_media_quota_bytes, quota)
 
 
 def _active_user_media_pending_bytes(
@@ -1130,18 +1129,7 @@ def _active_user_media_pending_bytes(
     *,
     at: datetime,
 ) -> int:
-    return int(
-        db.scalar(
-            select(
-                func.coalesce(func.sum(MediaUploadIntent.expected_size_bytes), 0)
-            ).where(
-                MediaUploadIntent.owner_user_id == user_id,
-                MediaUploadIntent.status == "pending",
-                MediaUploadIntent.expires_at > at,
-            )
-        )
-        or 0
-    )
+    return MediaQuotaService.pending_bytes(db, owner_user_id=user_id, at=at)
 
 
 def _user_public(user: User, account: ExternalAccount | None) -> dict[str, Any]:
@@ -4438,14 +4426,7 @@ def admin_overview(
                 ),
                 "audit_logs_active": count(AuditLog, AuditLog.expires_at > now),
             },
-            "storage": {
-                "used_bytes": int(quota.used_bytes) if quota else 0,
-                "quota_bytes": (
-                    int(quota.quota_bytes)
-                    if quota
-                    else int(_settings(request).system_media_quota_bytes)
-                ),
-            },
+            "storage": MediaQuotaService(db, _settings(request)).storage_snapshot(quota, at=now),
             "dependencies": (
                 request.app.state.persistence.dependency_status.public_snapshot()
             ),

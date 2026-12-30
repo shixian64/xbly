@@ -101,6 +101,27 @@ class AdminMediaQuotaContractTests(unittest.TestCase):
             )
         return result, audit
 
+    def test_storage_snapshot_and_admin_edit_share_the_effective_ledger_limit(self):
+        for configured, ledger, used, pending, effective, left, over in (
+            (4, 8, 5, 0, 4, 0, 1),
+            (16, 8, 5, 1, 8, 2, 0),
+            (8, 8, 5, 3, 8, 0, 0),
+            (16, None, 0, 0, 8, 8, 0),
+            (4, None, 0, 1, 4, 3, 0),
+        ):
+            with self.subTest(configured=configured, ledger=ledger):
+                cfg = SimpleNamespace(global_media_quota_bytes=configured * GIBIBYTE)
+                quota = SimpleNamespace(quota_bytes=ledger * GIBIBYTE, used_bytes=used * GIBIBYTE) if ledger else None
+                service = admin_api.MediaQuotaService(FakeDb([pending * GIBIBYTE]), cfg)
+                result = service.storage_snapshot(quota, at=NOW)
+                self.assertEqual(result["quota_bytes"], admin_api._effective_system_media_quota(cfg, quota))
+                self.assertEqual(result["quota_bytes"], effective * GIBIBYTE)
+                self.assertEqual(result["configured_quota_bytes"], configured * GIBIBYTE)
+                self.assertEqual(result["ledger_quota_bytes"], ledger * GIBIBYTE if ledger else None)
+                self.assertEqual(result["used_bytes"], used * GIBIBYTE)
+                self.assertEqual(result["remaining_bytes"], left * GIBIBYTE)
+                self.assertEqual(result["overage_bytes"], over * GIBIBYTE)
+
     def test_quota_change_uses_database_value_and_records_audit(self) -> None:
         user = user_row()
         system = SimpleNamespace(quota_bytes=8 * GIBIBYTE)

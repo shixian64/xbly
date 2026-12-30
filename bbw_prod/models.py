@@ -1928,6 +1928,7 @@ class OperationOutbox(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Ba
 class SystemStorageQuota(SerializableMixin, Base):
     """单行配额账本；媒体写入事务必须先 ``SELECT ... FOR UPDATE``。"""
 
+    DEFAULT_QUOTA_BYTES: ClassVar[int] = 8 * GIBIBYTE
     __tablename__ = "system_storage_quota"
     __table_args__ = (
         CheckConstraint("id = 1", name="system_storage_singleton"),
@@ -1938,7 +1939,7 @@ class SystemStorageQuota(SerializableMixin, Base):
 
     id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, default=1, server_default="1")
     quota_bytes: Mapped[int] = mapped_column(
-        BigInteger, nullable=False, default=8 * GIBIBYTE, server_default=str(8 * GIBIBYTE)
+        BigInteger, nullable=False, default=DEFAULT_QUOTA_BYTES, server_default=str(DEFAULT_QUOTA_BYTES)
     )
     used_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")

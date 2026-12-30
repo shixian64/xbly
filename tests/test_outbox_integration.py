@@ -16,7 +16,9 @@ from sqlalchemy.orm import Session
 from bbw_prod.compatibility import CompatibilityMode
 from bbw_prod.models import (LegacySocialBinding, MediaObject, Message, OperationOutbox, SocialPost,
                              SystemStorageQuota, User)
+from bbw_prod.models import MediaUploadIntent
 from bbw_prod.repositories import MediaObjectRepository
+from bbw_prod.services import MediaQuotaService, QuotaExceeded
 from bbw_protocol.client import _parse_result
 from bbw_web import compatibility_outbox as worker, jobs
 
@@ -55,6 +57,38 @@ class OutboxPostgresTests(unittest.TestCase):
     def row(self, row_id):
         with self.scope() as db:
             return db.get(OperationOutbox, row_id)
+
+    def test_archive_respects_unexpired_native_upload_reservations(self):
+        settings = SimpleNamespace(
+            global_media_quota_bytes=100, media_max_image_bytes=1024, media_max_audio_bytes=1024,
+            media_max_video_bytes=1024, media_max_attachment_bytes=1024,
+        )
+        intent = MediaUploadIntent(
+            owner_user_id=self.owner, deployment="test", kind="audio", filename="test.mp3",
+            expected_size_bytes=100, expected_sha256="5" * 64, declared_content_type="audio/mpeg",
+            staging_bucket="mock", staging_namespace="test", staging_object_key="sample",
+            created_at=self.now, expires_at=self.now + timedelta(hours=1),
+        )
+        with self.scope() as db:
+            db.add(intent)
+        with self.scope() as db:
+            service = MediaQuotaService(db, settings)
+            ledger = db.get(SystemStorageQuota, 1)
+            self.assertEqual(service.storage_snapshot(ledger, at=self.now)["remaining_bytes"], 0)
+            with self.assertRaises(QuotaExceeded):
+                service.reserve(
+                    owner_user_id=self.owner, kind="image", size_bytes=1,
+                    r2_bucket="mock", r2_object_key="image", content_type="image/jpeg", sha256="7" * 64,
+                )
+            self.assertEqual(ledger.used_bytes, 0)
+            later = self.now + timedelta(hours=1)
+            self.assertEqual(service.storage_snapshot(ledger, at=later)["remaining_bytes"], 100)
+            with patch("bbw_prod.services.utcnow", return_value=later):
+                service.reserve(
+                    owner_user_id=self.owner, kind="image", size_bytes=1,
+                    r2_bucket="mock", r2_object_key="image", content_type="image/jpeg", sha256="7" * 64,
+                )
+            self.assertEqual(ledger.used_bytes, 1)
 
     def archive_fixture(self):
         settings = SimpleNamespace(

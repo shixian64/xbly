@@ -1580,8 +1580,9 @@ function focusOverviewPanel(content) {
 function renderOverviewStorage(container, storage) {
   const used = knownMetric(storage, ["used_bytes", "media_used_bytes"]);
   const quota = knownMetric(storage, ["quota_bytes", "media_quota_bytes"]);
-  const ratio = quota > 0 && used != null ? used / quota : null;
-  const remaining = ratio == null ? null : quota - used;
+  const pending = knownMetric(storage, ["pending_bytes"]) ?? 0;
+  const ratio = quota > 0 && used != null ? (used + pending) / quota : null;
+  const remaining = ratio == null ? null : quota - used - pending;
   const tone = ratio == null ? "neutral" : ratio < 0.8 ? "normal" : ratio < 0.95 ? "warning" : "danger";
   container.replaceChildren();
   container.dataset.tone = tone;
@@ -1594,7 +1595,7 @@ function renderOverviewStorage(container, storage) {
         : percent > 100 && percent < 100.1 ? ">100%"
           : formatNumber(Number(percent.toFixed(1))) + "%";
     ring.style.setProperty("--used", Math.min(100, percent) + "%");
-    ring.append(element("strong", "", label), element("span", "", "已使用"));
+    ring.append(element("strong", "", label), element("span", "", pending ? "已占用" : "已使用"));
     container.appendChild(ring);
     if (ratio >= 0.8) {
       const note = remaining < 0 ? "媒体存储已超出额度 " + formatBytes(-remaining)
@@ -1605,8 +1606,16 @@ function renderOverviewStorage(container, storage) {
   const list = element("dl", "admin-storage-values");
   const add = (name, value) => list.append(element("dt", "", name), element("dd", "", formatBytes(value)));
   add("已使用", used);
+  if (pending) add("上传预留", pending);
   add("总额度", quota);
-  if (remaining != null) add(remaining < 0 ? "超出额度" : "剩余可用", Math.abs(remaining));
+  const configured = knownMetric(storage, ["configured_quota_bytes"]);
+  const ledger = knownMetric(storage, ["ledger_quota_bytes"]);
+  if (configured != null && ledger != null && configured !== ledger) {
+    add("配置上限", configured);
+    add("账本上限", ledger);
+  }
+  if (remaining != null) add("剩余可用", Math.max(0, remaining));
+  if (remaining < 0) add("超出额度", -remaining);
   container.appendChild(list);
   if (ratio == null) {
     container.appendChild(element("p", "admin-field-note", quota === 0

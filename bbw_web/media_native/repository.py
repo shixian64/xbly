@@ -22,6 +22,7 @@ from bbw_prod.compatibility import (
     compatibility_mode as resolve_compatibility_mode,
     normalize_compatibility_mode,
 )
+from bbw_prod.services import MediaQuotaService
 from bbw_prod.models import (
     ChatMember,
     ChatMessage,
@@ -554,33 +555,10 @@ class SqlAlchemyMediaNativeRepository:
         if user is None:
             raise MediaAssetUnavailable("当前账号无法使用媒体存储")
 
-        user_pending = int(
-            self.db.scalar(
-                select(
-                    func.coalesce(func.sum(MediaUploadIntentRow.expected_size_bytes), 0)
-                ).where(
-                    MediaUploadIntentRow.owner_user_id == owner_user_id,
-                    MediaUploadIntentRow.status == UPLOAD_STATUS_PENDING,
-                    MediaUploadIntentRow.expires_at > at,
-                )
-            )
-            or 0
-        )
-        system_pending = int(
-            self.db.scalar(
-                select(
-                    func.coalesce(func.sum(MediaUploadIntentRow.expected_size_bytes), 0)
-                ).where(
-                    MediaUploadIntentRow.status == UPLOAD_STATUS_PENDING,
-                    MediaUploadIntentRow.expires_at > at,
-                )
-            )
-            or 0
-        )
+        user_pending = MediaQuotaService.pending_bytes(self.db, at=at, owner_user_id=owner_user_id)
+        system_pending = MediaQuotaService.pending_bytes(self.db, at=at)
         user_limit = int(user.media_quota_bytes)
-        system_limit = int(system.quota_bytes)
-        if self.system_quota_bytes is not None:
-            system_limit = min(system_limit, self.system_quota_bytes)
+        system_limit = MediaQuotaService.effective_system_quota(self.system_quota_bytes, system)
         return (
             user,
             system,

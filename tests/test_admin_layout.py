@@ -1178,7 +1178,9 @@ class AdminLayoutTests(unittest.TestCase):
             {"status": "unrecognized"}, {"status": "unavailable"},
         ])
         f.responses["GET", "overview"] = {"overview": {
-            "dependencies": dependencies, "storage": {"used_bytes": 125, "quota_bytes": 100},
+            "dependencies": dependencies,
+            "storage": {"used_bytes": 120, "pending_bytes": 5, "quota_bytes": 100,
+                        "configured_quota_bytes": 100, "ledger_quota_bytes": 150},
         }}
         p = f.open("overview")
         rows = p.locator("#admin-overview-health li:visible .admin-status")
@@ -1193,6 +1195,10 @@ class AdminLayoutTests(unittest.TestCase):
         self.assertIn("超出额度 25 字节", alerts.inner_text())
         ring = p.locator(".admin-storage-ring")
         self.assertIn("125%", ring.inner_text())
+        storage = p.locator("#admin-overview-storage").inner_text()
+        for label in ("上传预留", "剩余可用", "配置上限", "账本上限", "超出额度"):
+            self.assertIn(label, storage)
+        self.assertIn("0 字节", storage)
         self.assertEqual(ring.evaluate("e => e.style.getPropertyValue('--used')"), "100%")
         requests = f.requests.copy()
         alerts.get_by_text("查看依赖").click()

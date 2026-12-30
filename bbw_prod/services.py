@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Mapping, Protocol
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from .chat_session import encrypt_chat_session
@@ -28,7 +28,9 @@ from .models import (
     ExternalAccount,
     InviteCode,
     MediaObject,
+    MediaUploadIntent,
     Message,
+    SystemStorageQuota,
     RawUpstreamResponse,
     User,
     UserCredential,
@@ -2174,6 +2176,37 @@ class MediaQuotaService:
         self.users = UserRepository(db)
         self.media = MediaObjectRepository(db)
 
+    @staticmethod
+    def effective_system_quota(configured: int | None, system: SystemStorageQuota | None) -> int:
+        # When missing, the reservation path creates the singleton with its
+        # model default. Reading the overview must not itself create a ledger.
+        ledger = int(system.quota_bytes) if system is not None else SystemStorageQuota.DEFAULT_QUOTA_BYTES
+        return min(ledger, max(1, int(configured))) if configured is not None else ledger
+
+    @staticmethod
+    def pending_bytes(db: Session, *, at: datetime, owner_user_id: uuid.UUID | None = None) -> int:
+        stmt = select(func.coalesce(func.sum(MediaUploadIntent.expected_size_bytes), 0)).where(
+            MediaUploadIntent.status == "pending", MediaUploadIntent.expires_at > at,
+        )
+        if owner_user_id is not None:
+            stmt = stmt.where(MediaUploadIntent.owner_user_id == owner_user_id)
+        return int(db.scalar(stmt) or 0)
+
+    def storage_snapshot(self, system: SystemStorageQuota | None, *, at: datetime) -> dict[str, int | None]:
+        configured = int(self.settings.global_media_quota_bytes)
+        limit = self.effective_system_quota(configured, system)
+        used = int(system.used_bytes) if system else 0
+        pending = self.pending_bytes(self.db, at=at)
+        return {
+            "used_bytes": used,
+            "pending_bytes": pending,
+            "quota_bytes": limit,
+            "configured_quota_bytes": configured,
+            "ledger_quota_bytes": int(system.quota_bytes) if system else None,
+            "remaining_bytes": max(0, limit - used - pending),
+            "overage_bytes": max(0, used + pending - limit),
+        }
+
     def reserve(
         self,
         *,
@@ -2224,13 +2257,17 @@ class MediaQuotaService:
             raise NotFoundError("active user was not found")
         # 用户表额度是受审计的账号级权威值；配置仅作为新账号初始额度。
         effective_user_quota = int(user.media_quota_bytes)
-        effective_system_quota = min(system.quota_bytes, self.settings.global_media_quota_bytes)
-        if user.media_used_bytes + size_bytes > effective_user_quota:
+        effective_system_quota = self.effective_system_quota(self.settings.global_media_quota_bytes, system)
+        now = utcnow()
+        # Native direct uploads and archived media share both ledgers. Protect
+        # reservations that have not yet become finalized, counted objects.
+        user_pending = self.pending_bytes(self.db, at=now, owner_user_id=owner_user_id)
+        if user.media_used_bytes + user_pending + size_bytes > effective_user_quota:
             raise QuotaExceeded("user media quota exceeded")
-        if system.used_bytes + size_bytes > effective_system_quota:
+        system_pending = self.pending_bytes(self.db, at=now)
+        if system.used_bytes + system_pending + size_bytes > effective_system_quota:
             raise QuotaExceeded("system media quota exceeded")
 
-        now = utcnow()
         deadline = now + timedelta(days=max(1, int(user.chat_retention_days)))
         if owned_message is not None:
             deadline = min(deadline, owned_message.retention_expires_at)
