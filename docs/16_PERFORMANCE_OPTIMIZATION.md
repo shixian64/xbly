@@ -59,8 +59,8 @@ Caddy 已启用 zstd/gzip，因此网络传输小于原始大小；但 JavaScrip
 已完成：
 
 - `app.js` 放入 `<head>` 并使用 `defer`，下载与 HTML 解析并行。
-- `app.css`、`app.js` 使用内容哈希查询参数，版本化资源返回一年 `immutable` 缓存。
-- `/` 和 `/static/*` 改为 FastAPI 直接 `FileResponse`。
+- 样式、脚本和延迟模块使用文件 SHA-256 前 16 位作为 `v`。只有校验一致的资源才返回一年 `immutable`，HTML 除外；两个旧版 TIM SDK 的语义版本只认原始摘要。
+- `/` 和无版本号的 `/static/*` 由 FastAPI 直接返回 `FileResponse`；带版本号的资源返回本次校验过的同一份字节，避免替换文件时混用版本。
 - 静态资源不再进入旧 BFF 分发，不再读取请求体、不再触碰 Session、不再执行用户绑定查询。
 - 未版本化 JavaScript 保持 `no-cache`；普通图片短缓存；固定版本 vendor SDK 长缓存。
 - 保留静态路径规范化和目录穿越防护。
@@ -181,7 +181,7 @@ curl.exe -I "https://实际域名/static/app.css?v=当前哈希"
 预期：
 
 - 首页为 `no-cache`。
-- 带版本参数的 CSS、JavaScript 为 `public, max-age=31536000, immutable`。
+- 版本匹配的 CSS、JavaScript 为 `public, max-age=31536000, immutable`。反向代理缓存键须包含完整查询串。用旧版或重复的 `v` 请求已更换文件时应返回 `410`、`Cache-Control: no-store`，不能回退为新版内容。旧页面加载工具失败时不自动刷新；先复制未提交文字，再手动刷新。
 - 刷新页面时静态请求不应新增用户 Session/绑定数据库查询。
 
 ### 8.2 浏览器

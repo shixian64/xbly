@@ -7650,7 +7650,8 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
 
         self.assertTrue(vendor.is_file())
         self.assertIn("convertVoiceToText", vendor.read_text(encoding="utf-8"))
-        self.assertIn('TIM_SDK_SRC = "/static/vendor/tencent-cloud-chat-3.6.6.js"', app_js)
+        version = hashlib.sha256(vendor.read_bytes()).hexdigest()[:16]
+        self.assertIn(f'TIM_SDK_SRC = "/static/vendor/tencent-cloud-chat-3.6.6.js?v={version}"', app_js)
         self.assertIn('data-action="toggle-chat-audio"', app_js)
         self.assertIn('data-action="voice-to-text"', app_js)
         self.assertIn("function convertChatVoiceToText", app_js)

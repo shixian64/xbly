@@ -44,9 +44,9 @@ const MATCH_HUB_TAB_ITEMS = [
   ...(VOICE_MATCH_ENABLED ? [["voice", "语音匹配"]] : []),
 ];
 const MATCH_HUB_TABS = MATCH_HUB_TAB_ITEMS.map(([id]) => id);
-const RONG_IM_SDK_SRC = "/static/vendor/rong/rong-imlib-5.9.5.js";
-const RONG_RTC_SDK_SRC = "/static/vendor/rong/rong-rtc-5.7.2.js";
-const RONG_CALL_SDK_SRC = "/static/vendor/rong/rong-call-5.2.10.js";
+const RONG_IM_SDK_SRC = "/static/vendor/rong/rong-imlib-5.9.5.js?v=f815ef570ccf1d29";
+const RONG_RTC_SDK_SRC = "/static/vendor/rong/rong-rtc-5.7.2.js?v=4f66412265941426";
+const RONG_CALL_SDK_SRC = "/static/vendor/rong/rong-call-5.2.10.js?v=d746542837673c19";
 const RONG_CALL_SUCCESS = 10000;
 const SYSTEM_CUSTOMER_SERVICE_UID = "1";
 const MESSAGE_SYNC_TICK_MS = 3000;
@@ -1027,9 +1027,8 @@ function resolveTimApi() {
   return null;
 }
 
-const TIM_SDK_SRC = "/static/vendor/tencent-cloud-chat-3.6.6.js";
-const TIM_SDK_VERSION = "3.6.6";
-const TIM_UPLOAD_PLUGIN_SRC = "/static/vendor/tim-upload-plugin.js";
+const TIM_SDK_SRC = "/static/vendor/tencent-cloud-chat-3.6.6.js?v=10b8a3f863401f70";
+const TIM_UPLOAD_PLUGIN_SRC = "/static/vendor/tim-upload-plugin.js?v=fcbb109a91240c2f";
 let _timSdkLoading = null;
 let _timUploadPluginLoading = null;
 
@@ -1124,7 +1123,7 @@ function ensureTimSdkLoaded() {
           clearInterval(timer);
           // Force a fresh inject (handles failed first load / wrong path).
           const script = document.createElement("script");
-          script.src = `${TIM_SDK_SRC}?v=${TIM_SDK_VERSION}`;
+          script.src = TIM_SDK_SRC;
           script.dataset.bbwTim = "1";
           script.onload = () => finish();
           script.onerror = () => finish(new Error("实时消息组件加载失败"));
@@ -1134,7 +1133,7 @@ function ensureTimSdkLoaded() {
       return;
     }
     const script = document.createElement("script");
-    script.src = `${TIM_SDK_SRC}?v=${TIM_SDK_VERSION}`;
+    script.src = TIM_SDK_SRC;
     script.async = false;
     script.dataset.bbwTim = "1";
     script.onload = () => finish();
@@ -1167,7 +1166,7 @@ function ensureTimUploadPluginLoaded() {
       return;
     }
     const script = document.createElement("script");
-    script.src = `${TIM_UPLOAD_PLUGIN_SRC}?v=1.4.3`;
+    script.src = TIM_UPLOAD_PLUGIN_SRC;
     script.async = false;
     script.dataset.bbwTimUpload = "1";
     script.onload = () => finish();
@@ -12673,7 +12672,9 @@ async function convertChatVoiceToText(button, install = false) {
     if (!current()) return;
     if (!text) {
       status(install ? "正在准备中文离线包…" : "正在检查本机识别…");
-      const local = await import("/static/voice-local.js?v=0e407a6173b17ead");
+      const local = await import("/static/voice-local.js?v=0e407a6173b17ead").catch(() => {
+        throw Object.assign(new Error("Voice module unavailable"), { voiceNote: "识别工具加载失败，请刷新后重试" });
+      });
       if (!current()) return;
       const playing = voicePlayer?.current?.key === key ? voicePlayer.source : "";
       if (!playing && !info.source && !info.archiveId && !info.attachment && !info.needsRefresh) {

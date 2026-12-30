@@ -73,6 +73,7 @@ from bbw_web.providers import (  # noqa: E402
     ProviderUpstreamInterrupted,
 )
 from bbw_web.write_journal import StandaloneWalletJournal  # noqa: E402
+from bbw_web.static_assets import asset_cache_control  # noqa: E402
 from bbw_web.store import WEB_META_DIR, SessionStore, close_web_runtime  # noqa: E402
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 COOKIE_NAME = "bbw_sid"
@@ -8063,16 +8064,11 @@ class Handler(BaseHTTPRequestHandler):
                 ".webp": "image/webp",
                 ".svg": "image/svg+xml",
             }[path.suffix]
-        # Query-versioned first-party assets and version-pinned vendor SDK files
-        # are immutable.  Keep unversioned entry points revalidated so a direct
-        # /static/app.js request cannot retain stale application code.
-        has_version = bool(parse_qs(urlparse(self.path).query).get("v"))
-        if has_version or "vendor" in rel.parts:
-            cache = "public, max-age=31536000, immutable"
-        elif path.suffix in {".html", ".js"}:
-            cache = "no-cache"
-        else:
-            cache = "public, max-age=300"
+        versions = parse_qs(urlparse(self.path).query, keep_blank_values=True).get("v", [])
+        cache = asset_cache_control(path, versions, data)
+        if cache is None:
+            self._send(410, b"asset version expired", "text/plain", cache_control="no-store")
+            return
         self._send(200, data, ct, cache_control=cache)
 
 

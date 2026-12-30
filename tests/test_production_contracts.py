@@ -185,8 +185,7 @@ class ProductionContractTests(unittest.TestCase):
         self.assertIn('@app.api_route("/", methods=["GET", "HEAD"]', direct_static)
         self.assertIn('"/static/{asset_path:path}"', direct_static)
         self.assertIn("candidate.relative_to(STATIC_DIR.resolve())", direct_static)
-        self.assertIn('"public, max-age=31536000, immutable"', direct_static)
-        self.assertIn('"public, max-age=300"', direct_static)
+        self.assertIn("asset_cache_control(path, versions, body)", direct_static)
         self.assertIn('"no-cache"', direct_static)
         self.assertIn("return FileResponse(", direct_static)
         self.assertNotIn("require_identity", direct_static)
@@ -198,10 +197,13 @@ class ProductionContractTests(unittest.TestCase):
         except ImportError as exc:
             self.skipTest(f"production dependencies are not installed: {exc}")
 
-        versioned_request = types.SimpleNamespace(query_params={"v": "content-hash"})
-        plain_request = types.SimpleNamespace(query_params={})
+        from starlette.datastructures import QueryParams
+
+        plain_request = types.SimpleNamespace(query_params=QueryParams(), method="GET")
         for script in ("message-delivery.js", "app.js"):
             with self.subTest(script=script):
+                version = hashlib.sha256((api.STATIC_DIR / script).read_bytes()).hexdigest()[:16]
+                versioned_request = types.SimpleNamespace(query_params=QueryParams(v=version), method="GET")
                 versioned = api.static_asset(versioned_request, script)
                 unversioned = api.static_asset(plain_request, script)
                 self.assertEqual(versioned.headers["cache-control"], "public, max-age=31536000, immutable")
@@ -213,13 +215,60 @@ class ProductionContractTests(unittest.TestCase):
         )
         image = api.static_asset(plain_request, "tuiemoji/emoji_3.png")
 
-        self.assertEqual(
-            vendor.headers["cache-control"],
-            "public, max-age=31536000, immutable",
-        )
+        self.assertEqual(vendor.headers["cache-control"], "no-cache")
+        for name, version in (("tencent-cloud-chat-3.6.6.js", "3.6.6"), ("tim-upload-plugin.js", "1.4.3")):
+            old_page = types.SimpleNamespace(query_params=QueryParams(v=version), method="GET")
+            self.assertIn("immutable", api.static_asset(old_page, "vendor/" + name).headers["cache-control"])
         self.assertEqual(image.headers["cache-control"], "public, max-age=300")
         with self.assertRaises(HTTPException):
             api.static_asset(plain_request, "../api.py")
+
+    def test_versioned_responses_pin_the_checked_bytes_across_switch_and_rollback(self):
+        from tempfile import TemporaryDirectory
+        from starlette.datastructures import QueryParams
+        from bbw_web import api, bff_server
+
+        def request(version, method="GET"):
+            return types.SimpleNamespace(query_params=QueryParams("v=" + version), method=method)
+
+        old, new = b"export const a=1", b"export const a=2"
+        a, b = [hashlib.sha256(data).hexdigest()[:16] for data in (old, new)]
+        with TemporaryDirectory() as directory, patch.object(api, "STATIC_DIR", Path(directory)), \
+                patch.object(bff_server, "STATIC_DIR", Path(directory)):
+            file = Path(directory) / "account-tools.js"
+            for body, version, stale in ((old, a, b), (new, b, a), (old, a, b)):
+                file.write_bytes(body)
+                saved = api.static_asset(request(version), file.name)
+                head = api.static_asset(request(version, "HEAD"), file.name)
+                self.assertEqual((head.body, head.headers["content-length"]), (b"", str(len(body))))
+                self.assertIn("immutable", saved.headers["cache-control"])
+                for invalid in (stale, "broken", "", version + "&v=" + version):
+                    with self.subTest(version=version, invalid=invalid):
+                        with self.assertRaises(api.HTTPException) as error:
+                            api.static_asset(request(invalid), file.name)
+                        self.assertEqual(error.exception.status_code, 410)
+                        self.assertEqual(error.exception.headers["Cache-Control"], "no-store")
+                        handler = types.SimpleNamespace(path="/static/" + file.name + "?v=" + invalid, _send=Mock())
+                        bff_server.Handler.static(handler, file.name)
+                        self.assertEqual(handler._send.call_args.args[0], 410)
+                        self.assertEqual(handler._send.call_args.kwargs["cache_control"], "no-store")
+                file.write_bytes(b"other contents")
+                self.assertEqual(saved.body, body)
+
+    def test_versioned_static_links_match_their_files_including_lazy_vendor_modules(self):
+        import re
+
+        static = ROOT / "bbw_web" / "static"
+        checked = set()
+        for source in static.iterdir():
+            if source.suffix not in (".js", ".css", ".html"):
+                continue
+            for name, version in re.findall(r"/static/([\w./-]+)\?v=([\w.-]+)", source.read_text(encoding="utf8")):
+                with self.subTest(source=source.name, name=name):
+                    self.assertEqual(hashlib.sha256((static / name).read_bytes()).hexdigest()[:16], version)
+                    checked.add(name)
+        self.assertTrue({"app.js", "logout-guard.js", "voice-local.js", "vendor/tim-upload-plugin.js",
+                         "vendor/tencent-cloud-chat-3.6.6.js", "vendor/rong/rong-imlib-5.9.5.js"} <= checked)
 
     def test_conversation_summary_joins_latest_message_in_one_query(self) -> None:
         repositories = self.read("bbw_prod/repositories.py")

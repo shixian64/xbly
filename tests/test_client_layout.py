@@ -4192,6 +4192,24 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertIsNone(page.evaluate("S.momentAttachments"))
         self.assertFalse(page.evaluate("S.momentNeedsCheck"))
 
+    def test_expired_lazy_attachment_module_preserves_the_draft_and_suggests_refresh(self):
+        page = self.open_page(360, 640, route="moments")
+        requests = []
+
+        def expired(route):
+            requests.append(route.request.url)
+            route.fulfill(status=410, headers={"Cache-Control": "no-store"}, body="asset version expired")
+
+        page.route("**/static/moment-attachments.js?*", expired)
+        page.locator("details.moment-compose > summary").tap()
+        form = page.locator('form[data-form="moment-publish"]')
+        form.locator("textarea").fill("保留这份草稿")
+        form.locator('[data-moment-media="image"]').set_input_files(self.portrait_fixture())
+        page.get_by_text("预览加载失败，请刷新后重试", exact=True).first.wait_for()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(form.locator("textarea").input_value(), "保留这份草稿")
+        self.assertEqual(page.evaluate("Boolean(S.momentAttachments)"), False)
+
     def test_moment_attachment_removal_unblocks_text_and_logout_discards_preview(self):
         page = self.open_page(360, 640, route="moments")
         page.locator("details.moment-compose > summary").tap()

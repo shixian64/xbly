@@ -22,6 +22,7 @@ import hmac
 import io
 import json
 import logging
+import mimetypes
 import threading
 import time
 import uuid
@@ -53,6 +54,7 @@ from bbw_web.conversation_state import (
 )
 from bbw_web.moment_rewards import MomentRewards
 from bbw_web.social_notices import SocialNotices
+from bbw_web.static_assets import asset_cache_control
 from bbw_web.store import SessionStore, close_web_runtime
 
 
@@ -3288,18 +3290,6 @@ def _static_asset_path(relative_path: str) -> Path:
     return candidate
 
 
-def _static_asset_cache_control(request: Request, path: Path) -> str:
-    try:
-        relative = path.relative_to(STATIC_DIR.resolve())
-    except ValueError:
-        return "no-cache"
-    if request.query_params.get("v") or "vendor" in relative.parts:
-        return "public, max-age=31536000, immutable"
-    if path.suffix.lower() in {".html", ".js"}:
-        return "no-cache"
-    return "public, max-age=300"
-
-
 @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def product_page() -> FileResponse:
     return FileResponse(
@@ -3324,11 +3314,26 @@ def favicon_asset() -> FileResponse:
     methods=["GET", "HEAD"],
     include_in_schema=False,
 )
-def static_asset(request: Request, asset_path: str) -> FileResponse:
+def static_asset(request: Request, asset_path: str) -> Response:
     path = _static_asset_path(asset_path)
-    return FileResponse(
-        path,
-        headers={"Cache-Control": _static_asset_cache_control(request, path)},
+    versions = request.query_params.getlist("v")
+    # FileResponse reopens the path later. Pin versioned responses to the
+    # snapshot checked here, even across a concurrent release or rollback.
+    body = path.read_bytes() if versions else None
+    cache = asset_cache_control(path, versions, body)
+    if cache is None:
+        raise HTTPException(
+            status_code=410, detail="静态资源版本已失效，请保留草稿并刷新页面",
+            headers={"Cache-Control": "no-store"},
+        )
+    headers = {"Cache-Control": cache}
+    if body is None:
+        return FileResponse(path, headers=headers)
+    headers["Content-Length"] = str(len(body))
+    return Response(
+        content=b"" if request.method == "HEAD" else body,
+        media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+        headers=headers,
     )
 
 
