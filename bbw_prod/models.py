@@ -690,6 +690,9 @@ class MediaObject(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Base):
         DateTime(timezone=True), nullable=False, default=lambda: expires_in_days(180)
     )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delete_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    delete_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    delete_lease_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     extra_data: Mapped[dict[str, Any]] = mapped_column(
         "metadata", JSONB, nullable=False, default=dict, server_default=JSON_EMPTY_OBJECT
     )

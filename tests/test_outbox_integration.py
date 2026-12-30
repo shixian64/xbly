@@ -13,9 +13,10 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from bbw_prod.compatibility import CompatibilityMode
-from bbw_prod.models import LegacySocialBinding, OperationOutbox, SocialPost, User
+from bbw_prod.models import LegacySocialBinding, MediaObject, OperationOutbox, SocialPost, SystemStorageQuota, User
+from bbw_prod.repositories import MediaObjectRepository
 from bbw_protocol.client import _parse_result
-from bbw_web import compatibility_outbox as worker
+from bbw_web import compatibility_outbox as worker, jobs
 
 
 DATABASE_URL = os.getenv("BBW_TEST_DATABASE_URL", "")
@@ -52,6 +53,64 @@ class OutboxPostgresTests(unittest.TestCase):
     def row(self, row_id):
         with self.scope() as db:
             return db.get(OperationOutbox, row_id)
+
+    def seed_media(self, count=1):
+        with self.scope() as db:
+            db.get(User, self.owner).media_used_bytes = count
+            db.get(SystemStorageQuota, 1).used_bytes = count
+            for index in range(count):
+                db.add(MediaObject(
+                    owner_user_id=self.owner, kind="audio", status="available",
+                    r2_bucket="current" if index == count - 1 else "previous",
+                    r2_object_key=f"test/{index}", content_type="audio/mpeg", size_bytes=1,
+                    sha256="5" * 64, retention_expires_at=self.now - timedelta(days=2) + timedelta(minutes=index),
+                ))
+        self.enterContext(patch.object(jobs, "session_scope", self.scope))
+        self.enterContext(patch.object(jobs, "utcnow", side_effect=lambda: self.now))
+
+    def test_cleanup_quarantines_bad_prefix_and_recovers_when_bucket_returns(self):
+        self.seed_media(201)
+        storage = SimpleNamespace(bucket="current", delete=Mock())
+        self.assertEqual(jobs._cleanup_expired_archives(storage, None), (1, 200))
+        storage.delete.assert_called_once_with("test/200")
+        with self.scope() as db:
+            self.assertEqual(db.get(SystemStorageQuota, 1).used_bytes, 200)
+            self.assertEqual(MediaObjectRepository(db).active_usage_for_user(self.owner), 200)
+        self.assertEqual(jobs._cleanup_expired_archives(storage, None), (0, 0))
+        storage.bucket = "previous"
+        self.assertEqual(jobs._cleanup_expired_archives(storage, None), (200, 0))
+        self.assertEqual(storage.delete.call_count, 201)
+        with self.scope() as db:
+            self.assertEqual(db.get(User, self.owner).media_used_bytes, 0)
+            self.assertEqual(db.get(SystemStorageQuota, 1).used_bytes, 0)
+
+    def test_delete_crash_recovery_and_late_completion_release_quota_once(self):
+        self.seed_media()
+        storage = SimpleNamespace(bucket="current", delete=Mock())
+
+        def acquire():
+            with self.scope() as db:
+                row, = MediaObjectRepository(db).expired_batch(at=self.now)
+                return jobs._claim_media_delete(row, bucket=storage.bucket, now=self.now)
+
+        abandoned = acquire()
+        self.assertEqual(jobs._cleanup_expired_archives(storage, None), (0, 0))
+        self.now += timedelta(minutes=16)
+        active = acquire()
+        self.assertNotEqual(active.token, abandoned.token)
+        self.assertFalse(jobs._delete_claimed_media(abandoned, storage=storage, settings=None))
+        storage.delete.assert_not_called()
+        with self.scope() as db:
+            self.assertEqual(db.get(SystemStorageQuota, 1).used_bytes, 1)
+            self.assertEqual(db.get(MediaObject, active.media_id).delete_lease_id, active.token)
+        missing = RuntimeError()
+        missing.response = {"Error": {"Code": "NoSuchKey"}}
+        storage.delete.side_effect = missing
+        self.assertTrue(jobs._delete_claimed_media(active, storage=storage, settings=None))
+        self.assertFalse(jobs._delete_claimed_media(active, storage=storage, settings=None))
+        with self.scope() as db:
+            self.assertEqual(db.get(SystemStorageQuota, 1).used_bytes, 0)
+            self.assertIsNotNone(db.get(MediaObject, active.media_id).deleted_at)
 
     def post(self, **fields):
         public_id = "pst_" + uuid.uuid4().hex

@@ -4031,7 +4031,8 @@ def list_user_media(
     page: int = Query(1, ge=1, le=_MAX_PAGE),
     limit: int = Query(50, ge=1, le=_MAX_LIMIT),
     state: Literal[
-        "all", "pending", "uploading", "available", "failed", "delete_failed", "deleted"
+        "all", "pending", "uploading", "available", "failed", "deleting", "delete_failed",
+        "delete_blocked", "deleted"
     ] = "all",
     context: AdminContext = Depends(_admin_context),
 ) -> dict[str, Any]:

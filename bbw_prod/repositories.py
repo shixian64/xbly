@@ -1291,18 +1291,37 @@ class MediaObjectRepository(Repository[MediaObject]):
                 MediaObject.owner_user_id == owner_user_id,
                 MediaObject.counts_toward_quota.is_(True),
                 MediaObject.deleted_at.is_(None),
-                MediaObject.status.in_(("pending", "uploading", "available")),
             )
         )
         return int(value or 0)
 
-    def expired_batch(self, *, at: datetime | None = None, limit: int = 100) -> list[MediaObject]:
+    def expired_batch(
+        self, *, at: datetime | None = None, limit: int = 100, active_bucket: str = "",
+    ) -> list[MediaObject]:
+        now = at or utcnow()
+        due = or_(MediaObject.delete_after.is_(None), MediaObject.delete_after <= now)
+        if active_bucket:
+            # A repaired bucket can be drained immediately, not after a full
+            # quarantine interval. Do not bypass any in-flight deletion lease.
+            due = or_(due, and_(
+                MediaObject.status == "delete_blocked", MediaObject.r2_bucket == active_bucket,
+                MediaObject.delete_lease_id.is_(None),
+            ))
         stmt = (
             select(MediaObject)
-            .where(MediaObject.retention_expires_at <= (at or utcnow()), MediaObject.deleted_at.is_(None))
-            .order_by(MediaObject.retention_expires_at)
+            .where(
+                MediaObject.deleted_at.is_(None), due,
+                or_(
+                    MediaObject.retention_expires_at <= now,
+                    # Only archive reservations carrying an explicit upload
+                    # deadline may be reclaimed after a crashed worker.
+                    and_(MediaObject.status == "uploading", MediaObject.delete_after <= now),
+                ),
+            )
+            .order_by(func.coalesce(MediaObject.delete_after, MediaObject.retention_expires_at), MediaObject.id)
             .with_for_update(skip_locked=True)
-            .limit(min(limit, 500))
+            .limit(max(1, min(limit, 500)))
+            .execution_options(populate_existing=True)
         )
         return list(self.db.scalars(stmt))
 

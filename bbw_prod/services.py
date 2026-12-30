@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from .chat_session import encrypt_chat_session
 from .config import Settings
 from .crypto import CredentialCipher, normalize_phone, phone_lookup_hmac, redact_raw_payload
+from .message_visibility import expired, is_revoked
 from .models import (
     AdminSession,
     AdminUser,
@@ -2205,14 +2206,15 @@ class MediaQuotaService:
         if len(sha256) != 64:
             raise ValueError("invalid SHA-256 digest")
 
+        owned_message = None
         if message_id is not None:
             owned_message = self.db.scalar(
                 select(Message).where(
                     Message.id == message_id,
                     Message.owner_user_id == owner_user_id,
-                )
+                ).with_for_update()
             )
-            if owned_message is None:
+            if owned_message is None or is_revoked(owned_message) or expired(owned_message, utcnow()):
                 raise NotFoundError("owned message was not found")
 
         # 固定锁顺序：系统账本 -> 用户，避免并发上传发生死锁。
@@ -2229,6 +2231,9 @@ class MediaQuotaService:
             raise QuotaExceeded("system media quota exceeded")
 
         now = utcnow()
+        deadline = now + timedelta(days=max(1, int(user.chat_retention_days)))
+        if owned_message is not None:
+            deadline = min(deadline, owned_message.retention_expires_at)
         item = MediaObject(
             owner_user_id=owner_user_id,
             message_id=message_id,
@@ -2242,7 +2247,7 @@ class MediaQuotaService:
             sha256=sha256.lower(),
             source_url=source_url,
             counts_toward_quota=True,
-            retention_expires_at=now + timedelta(days=max(1, int(user.chat_retention_days))),
+            retention_expires_at=deadline,
             extra_data=dict(metadata or {}),
         )
         user.media_used_bytes += size_bytes
@@ -2267,6 +2272,7 @@ class MediaQuotaService:
         owner_user_id: uuid.UUID,
         media_id: uuid.UUID,
         final_status: str = "deleted",
+        delete_lease_id: uuid.UUID | None = None,
     ) -> MediaObject:
         system = self.media.get_system_quota_for_update()
         user = self.users.get(owner_user_id, for_update=True)
@@ -2277,12 +2283,16 @@ class MediaQuotaService:
         )
         if user is None or item is None:
             raise NotFoundError("media object was not found")
+        if item.delete_lease_id != delete_lease_id:
+            raise ConflictError("media deletion lease changed")
         if item.counts_toward_quota:
             user.media_used_bytes = max(0, user.media_used_bytes - item.size_bytes)
             system.used_bytes = max(0, system.used_bytes - item.size_bytes)
             system.version += 1
             item.counts_toward_quota = False
         item.status = final_status[:32]
+        item.delete_lease_id = None
+        item.delete_after = None
         item.deleted_at = utcnow()
         item.message_id = None
         self.db.flush()

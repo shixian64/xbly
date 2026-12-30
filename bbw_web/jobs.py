@@ -6013,6 +6013,104 @@ def _cleanup_web_native_media(
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class _MediaDeletion:
+    owner_id: uuid.UUID
+    media_id: uuid.UUID
+    object_key: str
+    token: uuid.UUID
+
+
+def _claim_media_delete(row: MediaObject, *, bucket: str, now: datetime) -> _MediaDeletion | None:
+    """Requires a locked row. Only an exact bucket match may leave this process."""
+    row.delete_attempts = int(row.delete_attempts or 0) + 1
+    row.retention_expires_at = min(row.retention_expires_at, now)
+    if row.r2_bucket != bucket:
+        row.status = "delete_blocked"
+        row.delete_after = now + timedelta(days=1)
+        row.delete_lease_id = None
+        row.extra_data = _merge_dict(row.extra_data, {
+            "delete_error": "bucket_mismatch", "delete_attempted_at": now.isoformat(),
+        })
+        return None
+    row.status = "deleting"
+    row.delete_after = now + timedelta(minutes=15)
+    row.delete_lease_id = uuid.uuid4()
+    return _MediaDeletion(row.owner_user_id, row.id, row.r2_object_key, row.delete_lease_id)
+
+
+def _delete_claimed_media(item: _MediaDeletion, *, storage: R2Storage, settings: Settings) -> bool:
+    """A missing key after a crash is idempotent; a missing bucket is not."""
+    with session_scope() as db:
+        current = db.scalar(select(MediaObject.id).where(
+            MediaObject.owner_user_id == item.owner_id, MediaObject.id == item.media_id,
+            MediaObject.r2_bucket == storage.bucket, MediaObject.r2_object_key == item.object_key,
+            MediaObject.delete_lease_id == item.token, MediaObject.delete_after > utcnow(),
+            MediaObject.deleted_at.is_(None), MediaObject.status == "deleting",
+        ))
+        if current is None:
+            return False
+    try:
+        try:
+            storage.delete(item.object_key)
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            error = response.get("Error") if isinstance(response, Mapping) else None
+            if not isinstance(error, Mapping) or error.get("Code") != "NoSuchKey":
+                raise
+        with session_scope() as db:
+            MediaQuotaService(db, settings).release(
+                owner_user_id=item.owner_id, media_id=item.media_id, final_status="deleted",
+                delete_lease_id=item.token,
+            )
+        return True
+    except Exception as exc:
+        now = utcnow()
+        with session_scope() as db:
+            row = db.scalar(select(MediaObject).where(
+                MediaObject.id == item.media_id, MediaObject.owner_user_id == item.owner_id,
+                MediaObject.deleted_at.is_(None), MediaObject.delete_lease_id == item.token,
+            ).with_for_update())
+            if row is not None:
+                row.status = "delete_failed"
+                row.delete_lease_id = None
+                row.delete_after = now + timedelta(seconds=min(86_400, 60 * 2 ** min(row.delete_attempts, 11)))
+                row.extra_data = _merge_dict(row.extra_data, {
+                    "delete_error": type(exc).__name__, "delete_attempted_at": now.isoformat(),
+                })
+        return False
+
+
+def _cleanup_expired_archives(storage: R2Storage, settings: Settings) -> tuple[int, int]:
+    deleted = errors = blocked = 0
+    deadline = time.monotonic() + 60
+    # Small, short claims leave room for other workers and for a healthy row
+    # beyond a bad prefix. Persist the lease before making any storage call.
+    for _ in range(8):
+        now = utcnow()
+        with session_scope() as db:
+            rows = MediaObjectRepository(db).expired_batch(at=now, limit=50, active_bucket=storage.bucket)
+            pending = []
+            for row in rows:
+                item = _claim_media_delete(row, bucket=storage.bucket, now=now)
+                if item is None:
+                    blocked += 1
+                else:
+                    pending.append(item)
+        for item in pending:
+            if time.monotonic() >= deadline:
+                break  # unprocessed claims recover when their leases expire
+            if _delete_claimed_media(item, storage=storage, settings=settings):
+                deleted += 1
+            else:
+                errors += 1
+        if len(rows) < 50 or time.monotonic() >= deadline:
+            break
+    if errors or blocked:
+        LOGGER.warning("Media cleanup deferred: bucket_mismatch=%d transient=%d", blocked, errors)
+    return deleted, errors + blocked
+
+
 def cleanup_expired_data() -> dict[str, Any]:
     """Delete expired private R2 objects first, then release quota and purge rows."""
 
@@ -6029,34 +6127,7 @@ def cleanup_expired_data() -> dict[str, Any]:
         storage = None
 
     if storage is not None:
-        with session_scope() as db:
-            rows = MediaObjectRepository(db).expired_batch(at=now, limit=200)
-            pending = [
-                (row.owner_user_id, row.id, row.r2_bucket, row.r2_object_key, row.status)
-                for row in rows
-            ]
-            for row in rows:
-                row.status = "deleting"
-        for owner_id, media_id, bucket, object_key, previous_status in pending:
-            try:
-                if bucket != storage.bucket:
-                    raise RuntimeError("media object belongs to a different R2 bucket")
-                storage.delete(object_key)
-                with session_scope() as db:
-                    MediaQuotaService(db, settings).release(
-                        owner_user_id=owner_id, media_id=media_id, final_status="deleted"
-                    )
-                media_deleted += 1
-            except Exception as exc:
-                media_errors += 1
-                with session_scope() as db:
-                    media = MediaObjectRepository(db).get(owner_id, media_id)
-                    if media is not None and media.deleted_at is None:
-                        media.status = previous_status
-                        media.extra_data = _merge_dict(
-                            media.extra_data,
-                            {"delete_error": str(exc)[:1000], "delete_attempted_at": now.isoformat()},
-                        )
+        media_deleted, media_errors = _cleanup_expired_archives(storage, settings)
         try:
             from bbw_web.moment_video import (
                 COMPAT_PROFILE,
