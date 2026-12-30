@@ -20,5 +20,13 @@
   [408, {"ok": false}, "pending"],
   [409, {"ok": false, "code": "JD_MESSAGE_REJECTED"}, "failed"],
   [502, {"ok": false, "code": "JD_MEDIA_SEND_FAILED"}, "failed"],
+  [502, {"ok": false, "code": "IMAGE_UPLOAD_FAILED"}, "failed"],
+  [502, {"ok": false, "delivery_not_sent": true}, "failed"],
+  [503, {"ok": false, "code": "JD_IMAGE_CHANNEL_UNAVAILABLE"}, "failed"],
+  [500, {"ok": false}, "pending"],
+  [502, {"ok": false, "error": "Bad Gateway"}, "pending"],
+  [503, {"ok": false, "retryable": true}, "pending"],
+  [504, {"ok": false, "error": "Gateway Timeout"}, "pending"],
+  [504, {"ok": false, "delivery_rejected": true}, "failed"],
   [502, {}, "pending"]
 ]

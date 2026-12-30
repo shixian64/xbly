@@ -4629,7 +4629,7 @@ function ensureMessageSyncChannel() {
     if (
       payload.type !== "conversations" ||
       Boolean(payload.showAll) !== includesOlderConversations() ||
-      !Array.isArray(payload.items)
+      !Array.isArray(payload.items) || isCompatibilityChatPage(payload)
     ) {
       return;
     }
@@ -4751,7 +4751,7 @@ function reconcileActiveConversationRevision(activePeer, previousRevision, nextA
 
 function applyConversationSummaries(
   items,
-  { broadcast = false, authority = "live", observedAt = Date.now() } = {}
+  { broadcast = false, authority = "live", observedAt = Date.now(), source = "" } = {}
 ) {
   const activePeer = S.route === "msg" ? String(S.activePeer || "").trim() : "";
   const previousActive = activePeer
@@ -4820,6 +4820,7 @@ function applyConversationSummaries(
     try {
       channel?.postMessage({
         type: "conversations",
+        source,
         account: messageSyncAccountId(),
         showAll: includesOlderConversations(),
         updatedAt: Date.now(),
@@ -4842,14 +4843,14 @@ async function loadConversationPreview(peer, activityTimestamp, { refreshList = 
   S.conversationPreviewLoadingPeers.add(target);
   try {
     const around = Math.floor(activity / 1000);
-    const { data } = await api(
+    const { data, rows } = requireChatPage(await api(
       `/api/im/messages?peer=${encodeURIComponent(target)}&summary=1&at=${encodeURIComponent(around)}`,
       { timeout: 8000 }
-    );
-    if (!S.authenticated || generation !== S.sessionGeneration || data?.ok === false ||
-        data?.history_verified === false) return false;
+    ), "会话预览暂时不可用");
+    if (!S.authenticated || generation !== S.sessionGeneration || isCompatibilityChatPage(data) ||
+        data.history_verified === false) return false;
     const me = String(S.user?.uid || S.user?.id || "");
-    const latest = itemsOf(data)
+    const latest = rows
       .map((item) => timMessageEntry({ ...item, source: item?.source || "http" }, target, me))
       .sort(compareMessageOrder)
       .pop();
@@ -5000,10 +5001,9 @@ function loadArchivedConversationSummary({ force = false } = {}) {
     .then(async (result) => {
       if (S.conversationFirstPaint && !S.activePeer) await S.conversationFirstPaint;
       if (S.conversationArchivePromise !== task || showAllAtRequest !== includesOlderConversations()) return S.conversations;
-      const { data } = requireApiSuccess(result, "归档列表暂时不可用");
+      const { rows: archiveItems } = requireChatPage(result, "归档列表暂时不可用");
       S.conversationArchiveLoadedAt = Date.now();
       S.conversationArchiveFailed = false;
-      const archiveItems = itemsOf(data);
       if (S.conversationLastRefreshAt <= 0 && typeof rememberIncomingMessageNotified === "function") {
         archiveItems.forEach((item) => {
           const peer = conversationPeer(item);
@@ -5065,8 +5065,13 @@ function refreshConversationSummary({ force = false, manual = false } = {}) {
   const task = request
     .then((result) => {
       if (S.conversationRefreshPromise !== task || showAllAtRequest !== includesOlderConversations()) return S.conversations;
-      const { data } = requireApiSuccess(result, "聊天列表暂时不可用");
-      const rows = itemsOf(data);
+      const { data, rows } = requireChatPage(result, "聊天列表暂时不可用");
+      if (isCompatibilityChatPage(data)) {
+        // The old provider can fill a missing preview, not confirm a JD
+        // snapshot, clear unread state or advertise a successful refresh.
+        if (rows.length) applyConversationSummaries(rows, { authority: "archive" });
+        throw new Error("最新聊天列表暂时不可用");
+      }
       const providerTag = `${String(data?.provider || "").toLowerCase()}|${String(data?.source || "").toLowerCase()}`;
       if (
         providerTag.includes("jd-chat") ||
@@ -5100,6 +5105,7 @@ function refreshConversationSummary({ force = false, manual = false } = {}) {
         authority: "live",
         observedAt: Date.now(),
         broadcast: true,
+        source: data.source || data.provider || "",
       });
       const meUid = String(S.user?.uid || S.user?.id || "").trim();
       if (!hadPriorRefresh) {
@@ -5865,7 +5871,8 @@ function syncMessagesInBackground({ force = false } = {}) {
       ? MESSAGE_PEER_SYNC_REALTIME_MS
       : MESSAGE_PEER_SYNC_FALLBACK_MS;
     const peerChanged = S.messageLastPeerSyncPeer !== S.activePeer;
-    if (force || peerChanged || now - S.messageLastPeerSyncAt >= peerInterval) {
+    const retryAt = S.imHistoryRetryAt.get(S.activePeer) || 0;
+    if (force || peerChanged || (retryAt ? now >= retryAt : now - S.messageLastPeerSyncAt >= peerInterval)) {
       S.messageLastPeerSyncAt = now;
       S.messageLastPeerSyncPeer = S.activePeer;
       tasks.push(loadConversationMessages(S.activePeer, { force: true, automatic: !force }));
@@ -7084,9 +7091,9 @@ function errorState(message, route = "") {
   }</div></div>`;
 }
 
-function itemsOf(value) {
+function itemsOf(value, missing = []) {
   if (Array.isArray(value)) return value;
-  if (!value || typeof value !== "object") return [];
+  if (!value || typeof value !== "object") return missing;
   if (Array.isArray(value.items)) return value.items;
   if (Array.isArray(value.list)) return value.list;
   // JD Chat deployments have returned both ``conversations`` and a nested
@@ -7094,8 +7101,28 @@ function itemsOf(value) {
   // share the same tolerant parser instead of silently rendering an empty
   // list when the provider changes its envelope.
   if (Array.isArray(value.conversations)) return value.conversations;
-  if (value.data && value.data !== value) return itemsOf(value.data);
-  return [];
+  if (value.data && value.data !== value) return itemsOf(value.data, missing);
+  return missing;
+}
+
+function requireChatPage(result, fallback) {
+  const response = requireApiSuccess(result, fallback);
+  const rows = itemsOf(response.data, null);
+  // A real [] ends a page. Missing or broken collections must not mark
+  // messages read, clear a sync gap or move either pagination cursor.
+  if ((response.status != null && response.status !== 200) || response.data?.success === false || !rows ||
+      rows.some(row => !row || typeof row !== "object" || Array.isArray(row) || !Object.keys(row).length)) {
+    throw new ApiRequestError(fallback, {
+      kind: "invalid-response", status: response.status, retryable: true,
+      retryAfterMs: response.retryAfterMs, requestId: response.requestId,
+    });
+  }
+  return { data: response.data, rows };
+}
+
+function isCompatibilityChatPage(data) {
+  return S.conversationAuthorityProvider === "jd-chat" &&
+    [data?.source, data?.provider].some(value => /^(tim(?:[-_]rest)?|history)$/i.test(String(value || "")));
 }
 
 function envelopeHtml(envelope, renderer, emptyTitle = "暂无内容", emptyDetail = "稍后再来看看") {
@@ -11288,6 +11315,7 @@ const CHAT_MEDIA_LIMITS = {
   audio: 20 * 1024 * 1024,
   video: 100 * 1024 * 1024,
   file: 40 * 1024 * 1024,
+  restAttachment: 30 * 1024 * 1024,
   flash: 20 * 1024 * 1024,
 };
 const TIM_VIDEO_MIME_TYPES = new Set(["video/mp4", "video/quicktime", "video/webm"]);
@@ -13065,6 +13093,11 @@ function chatMessageBodyHtml(entry) {
     return `<span class="chat-message-text">${esc(media.data || "[表情包]")}</span>`;
   }
   if (entry.kind === "flash") {
+    if (entry.type === "mine" && chatMessageState(entry)?.persistent) {
+      // The row already shows sending/failed/unconfirmed. Do not claim
+      // success or offer a viewer before a usable receipt exists.
+      return '<div class="chat-flash"><strong>5 秒闪图</strong></div>';
+    }
     const nativeFlash = Boolean(
       nativeMediaAttachmentId(entry) &&
         [entry.source, entry.provider].some((value) => String(value || "").toLowerCase() === "web-local")
@@ -14455,7 +14488,7 @@ function pendingSendHeaders(peer) {
   const keys = [];
   for (let i = S.imMessages.length - 1; i >= 0 && keys.length < 16; --i) {
     const row = S.imMessages[i];
-    if (row.peer !== peer || row.type !== "mine" || row.source !== "local" || row.revoked ||
+    if (row.peer !== peer || row.type !== "mine" || row.source !== "local" || row.revoked || row.kind === "flash" ||
         !["pending", "unconfirmed"].includes(row.delivery) || row.id !== row.clientMessageId) continue;
     if (/^local-(?:text|image|audio|video|file|face|flash)-[a-zA-Z0-9-]{1,72}$/.test(row.id)) keys.push(row.id);
   }
@@ -14499,15 +14532,15 @@ async function loadConversationMessages(peer, { force = false, automatic = false
       api(`/api/im/messages?peer=${encodeURIComponent(target)}`, {
         timeout: 8000, headers: pendingSendHeaders(target),
       }).then((result) => {
-        const { data } = requireApiSuccess(result, "服务器聊天记录暂时不可用");
+        const { data, rows } = requireChatPage(result, "服务器聊天记录暂时不可用");
         if (data.history_verified === false) {
           throw Object.assign(new Error("暂时无法核对这段聊天记录"), { retryAfterMs: 45000 });
         }
         historyAccepted = result.archiveAccepted === true;
-        const entries = itemsOf(data).map((item) =>
+        const entries = rows.map((item) =>
           timMessageEntry({ ...item, source: item?.source || "http" }, target, me)
         );
-        compatibilityOnly = S.conversationAuthorityProvider === "jd-chat" && data.source === "tim_rest";
+        compatibilityOnly = isCompatibilityChatPage(data);
         if (sessionGeneration === S.sessionGeneration && !compatibilityOnly) {
           seedChatHistoryPage(target, pages, "provider", entries, data);
         }
@@ -14524,8 +14557,8 @@ async function loadConversationMessages(peer, { force = false, automatic = false
         .then((result) => {
           if (sessionGeneration !== S.sessionGeneration ||
               S.imArchiveLoadingPromises.get(target) !== archiveTask) return false;
-          const { data } = requireApiSuccess(result, "归档聊天记录暂时不可用");
-          const entries = itemsOf(data).map((item) =>
+          const { data, rows } = requireChatPage(result, "归档聊天记录暂时不可用");
+          const entries = rows.map((item) =>
             timMessageEntry({ ...item, source: "archive" }, target, me)
           );
           S.imArchiveLoadedPeers.add(target);
@@ -14795,12 +14828,11 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
       `/api/im/messages?peer=${encodeURIComponent(target)}&before=${encodeURIComponent(before)}${beforeSeqQuery}`,
       { timeout: 8000 }
     ).then((result) => {
-      const { data } = requireApiSuccess(result, "服务器聊天记录暂时不可用");
-      if (data.history_verified === false ||
-          (S.conversationAuthorityProvider === "jd-chat" && data.source === "tim_rest")) {
+      const { data, rows } = requireChatPage(result, "服务器聊天记录暂时不可用");
+      if (data.history_verified === false || isCompatibilityChatPage(data)) {
         throw new Error("服务器聊天记录暂时不可用");
       }
-      const entries = itemsOf(data).map((item) => timMessageEntry({ ...item, source: item?.source || "http" }, target, me));
+      const entries = rows.map((item) => timMessageEntry({ ...item, source: item?.source || "http" }, target, me));
       const next = chatPageBounds(entries);
       const progressed = boundary.sequence && next.sequence
         ? next.sequence < boundary.sequence
@@ -14821,11 +14853,11 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
       const beforeIso = new Date(beforeMs).toISOString();
       if (archiveCursor) archiveParams.set("cursor", archiveCursor);
       else if (pages.archive) archiveParams.set("before", beforeIso);
-      const { data } = requireApiSuccess(
+      const { data, rows } = requireChatPage(
         await api(`/api/archive/messages?${archiveParams.toString()}`, { timeout: 8000 }),
         "归档聊天记录暂时不可用"
       );
-      const entries = itemsOf(data).map((item) => timMessageEntry({ ...item, source: "archive" }, target, me));
+      const entries = rows.map((item) => timMessageEntry({ ...item, source: "archive" }, target, me));
       const nextCursor = String(data?.next_cursor || "").trim();
       const next = chatPageBounds(entries);
       const progressed = nextCursor ? nextCursor !== archiveCursor : next.timestamp > 0 && next.timestamp < beforeMs;
@@ -19015,6 +19047,22 @@ function handleChatSendFailure(pending, error, fallback) {
   throw error;
 }
 
+function chatWriteTransportResult(error, upload) {
+  if (!(error instanceof ApiRequestError && ChatDelivery.isUncertainError(error.kind))) throw error;
+  if (upload && error.kind === "invalid-response" && (error.status === 413 || error.status === 415)) {
+    // A gateway can reject the body with an HTML response. Use only its status.
+    return { status: error.status, ok: false, data: { ok: false } };
+  }
+  return null;
+}
+
+function chatWriteRejection(response, status, label) {
+  const fallback = status === 413 ? `${label}过大，请缩小后再发送` :
+    status === 415 ? `${label}格式不受支持` : `${label}发送失败`;
+  const info = errorInfo(response, fallback);
+  return new Error([info.title, info.detail || response.error_info].filter(Boolean).join(" · "));
+}
+
 async function sendRestChatMessage(pending, policyGeneration) {
   if (!S.messagePolicyReady || S.messagePolicyGeneration !== policyGeneration) {
     throw new Error("私聊安全策略已更新，请重试");
@@ -19033,7 +19081,7 @@ async function sendRestChatMessage(pending, policyGeneration) {
   try {
     result = await api(path, { method: "POST", body, timeout });
   } catch (error) {
-    if (!(error instanceof ApiRequestError && ChatDelivery.isUncertainError(error.kind))) throw error;
+    result = chatWriteTransportResult(error, pending.retryFile);
   }
   if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
 
@@ -19044,8 +19092,7 @@ async function sendRestChatMessage(pending, policyGeneration) {
 
   const { receipt, response, accepted, archiveAccepted } = ChatDelivery.receiptFor(pending, result);
   if (receipt.delivery === "failed") {
-    const info = errorInfo(response, `${label}发送失败`);
-    throw new Error([info.title, info.detail || response.error_info].filter(Boolean).join(" · "));
+    throw chatWriteRejection(response, result?.status, label);
   }
   const replacement = {
     ...pending,
@@ -19088,6 +19135,11 @@ async function sendRestChatMessage(pending, policyGeneration) {
     updateImConnectionStatus();
   }
   return merged;
+}
+
+function usesTimMediaSdk() {
+  return S.conversationAuthorityProvider !== "jd-chat" &&
+    Boolean(S.imConnected && S.imMode === "sdk" && S.chat && resolveTimApi());
 }
 
 async function sendTimMediaFile(kind, file, meta = {}) {
@@ -19160,10 +19212,7 @@ async function sendTimMediaFile(kind, file, meta = {}) {
   });
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   try {
-    if (
-      S.conversationAuthorityProvider === "jd-chat" ||
-      !(S.imConnected && S.imMode === "sdk" && S.chat && resolveTimApi())
-    ) {
+    if (!usesTimMediaSdk()) {
       return await sendRestChatMessage(pending, policyGeneration);
     }
     const { chat, TIM } = await ensureTimMediaReady();
@@ -19348,9 +19397,11 @@ async function readVideoMetadata(file) {
 function normalizeChatPickerFile(kind, file) {
   if (!(file instanceof File)) return file;
   const currentType = String(file.type || "").trim().toLowerCase().split(";", 1)[0];
-  if (!GENERIC_PICKER_MIME_TYPES.has(currentType)) return file;
   const extension = String(file.name || "").match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase() || "";
   const inferredType = CHAT_FILE_MIME_BY_EXTENSION[extension] || "";
+  const photoAlias = (inferredType === "image/jpeg" && ["image/jpg", "image/pjpeg"].includes(currentType)) ||
+    (inferredType === "image/png" && currentType === "image/x-png");
+  if (!GENERIC_PICKER_MIME_TYPES.has(currentType) && !photoAlias) return file;
   const allowed =
     kind === "video"
       ? TIM_VIDEO_MIME_TYPES.has(inferredType)
@@ -19402,9 +19453,13 @@ function validateChatFile(kind, file) {
     if (!TIM_VIDEO_MIME_TYPES.has(mime)) {
       throw new Error("视频格式不受支持，请选择 .mp4、.mov 或 .webm 文件");
     }
-    if (file.size > CHAT_MEDIA_LIMITS.video) throw new Error("视频不能超过 100 MB");
-  } else if (kind === "file" && file.size > CHAT_MEDIA_LIMITS.file) {
-    throw new Error("文件不能超过 40 MB");
+  }
+  if (kind === "video" || kind === "file") {
+    // The multipart route has a single 30 MiB ceiling, unlike the SDK.
+    const limit = usesTimMediaSdk() ? CHAT_MEDIA_LIMITS[kind] : CHAT_MEDIA_LIMITS.restAttachment;
+    if (file.size > limit) {
+      throw new Error(`${kind === "video" ? "视频" : "文件"}不能超过 ${limit / 1024 / 1024} MB`);
+    }
   }
 }
 
@@ -19412,12 +19467,18 @@ async function sendFlashPhoto(file, { retryMessageId = "", peer: requestedPeer =
   validateChatFile("flash", file);
   const peer = String(requestedPeer || S.activePeer || "").trim();
   if (!peer) throw new Error("请先选择聊天对象");
-  if (!(await ensurePrivateChatPermission(peer))) throw new Error("该私信入口仅向管理员授权的用户开放");
+  const generation = S.sessionGeneration;
+  const allowed = await ensurePrivateChatPermission(peer);
+  if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
+  if (!allowed) throw new Error("该私信入口仅向管理员授权的用户开放");
+  if (typeof ChatDelivery === "undefined") throw new Error("消息组件未加载，请刷新页面后重试");
   const previous = retryMessageId ? findChatMessage(retryMessageId, peer) : null;
+  if (retryMessageId && !canRetryFailedChatMessage(previous)) return previous;
   const pendingID = previous?.id || localMessageID("flash");
   const pending = {
     ...(previous || {}),
     id: pendingID,
+    clientMessageId: previous?.clientMessageId || pendingID,
     localSequenceFloor: previous?.localSequenceFloor || nextLocalPeerSequenceFloor(peer),
     text: "点击查看5秒闪图",
     kind: "flash",
@@ -19439,7 +19500,9 @@ async function sendFlashPhoto(file, { retryMessageId = "", peer: requestedPeer =
   };
   if (previous) updateLocalMessage(pendingID, pending);
   else appendLocalMessage(pending);
-  updateConversationActivity(peer, { name: S.activePeer === peer ? S.activePeerName : "", lastMessage: "[闪图]" });
+  if (!previous) updateConversationActivity(peer, {
+    name: S.activePeer === peer ? S.activePeerName : "", lastMessage: "[闪图]", optimistic: pending,
+  });
   refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
   const form = new FormData();
   form.append("peer", peer);
@@ -19447,10 +19510,20 @@ async function sendFlashPhoto(file, { retryMessageId = "", peer: requestedPeer =
   form.append("target_id", peer);
   form.append("file", file, file.name || `flash-${Date.now()}.jpg`);
   try {
-    const { data } = await api("/api/im/flash/send", { method: "POST", body: form, timeout: 90000 });
-    if (!data?.ok) {
-      const info = errorInfo(data, "闪图发送失败");
-      throw new Error([info.title, info.detail].filter(Boolean).join(" · "));
+    const result = await api("/api/im/flash/send", { method: "POST", body: form, timeout: 90000 })
+      .catch(error => chatWriteTransportResult(error, true));
+    if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
+    const { receipt, response: data } = ChatDelivery.receiptFor(pending, result);
+    if (receipt.delivery === "failed") throw chatWriteRejection(data, result?.status, "闪图");
+    if (receipt.delivery !== "sent") {
+      // The legacy flash endpoint does not support deterministic JD IDs.
+      // Never match by preview text, resend the file, or archive a guess.
+      const retryError = "闪图发送结果未确认，请先核对聊天记录，避免重复发送";
+      const unresolved = updateLocalMessage(pendingID, {
+        ...pending, delivery: "unconfirmed", retryError, retryFile: null, retryMeta: null,
+      });
+      toast(retryError, "info", 4200);
+      return unresolved;
     }
     const flashId = String(data.uniqueid || data.unique_id || data.flash_id || data.flashId || "");
     const archived = {
@@ -19471,16 +19544,12 @@ async function sendFlashPhoto(file, { retryMessageId = "", peer: requestedPeer =
       retryError: "",
     };
     updateLocalMessage(pendingID, archived);
-    archiveMessageBestEffort(archived, "outgoing");
-    toast("闪图已发送");
+    if (!result.archiveAccepted) archiveMessageBestEffort(archived, "outgoing");
+    if (!previous) toast("闪图已发送");
+    return archived;
   } catch (error) {
-    updateLocalMessage(pendingID, {
-      ...pending,
-      delivery: "failed",
-      progress: 0,
-      retryError: String(error?.message || error || "闪图发送失败"),
-    });
-    throw error;
+    if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
+    return handleChatSendFailure(pending, error, "闪图发送失败");
   }
 }
 

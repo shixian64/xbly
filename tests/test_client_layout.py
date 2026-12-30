@@ -571,6 +571,86 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator("#im-log").get_by_text("同步消息 31", exact=True).wait_for()
         self.assertEqual(cursors, ["", "p1", "p2"])
 
+    def test_sync_missing_or_compatibility_pages_are_not_current_jd_snapshots(self):
+        responses = []
+
+        def handle(r, url, event, summary):
+            if responses and url.path in ("/api/im/conversations", "/api/im/messages"):
+                r.fulfill(**responses[-1])
+                return True
+
+        page, _, _ = self.open_sync_fixture(handle)
+        for response in (
+            {"status": 204, "body": ""},
+            {"json": {"ok": True}},
+            {"json": {"ok": True, "items": [None]}},
+            {"json": {"ok": True, "items": [{}]}},
+            {"json": {"success": False, "items": []}},
+            {"json": {"ok": True, "source": "history", "items": []}},
+            {"json": {"ok": True, "source": "tim_rest", "items": []}},
+        ):
+            with self.subTest(response=response):
+                responses.append(response)
+                snapshot = page.evaluate("""async () => {
+                  const start = S.conversationSummaryRevision;
+                  await refreshConversationSummary({force:true, manual:true});
+                  const loaded = await loadConversationMessages('88002', {force:true});
+                  return [S.conversationSummaryRevision === start, !!S.conversationNextRefreshAt,
+                          loaded, S.imHistoryGapPeers.has('88002')];
+                }""")
+                self.assertEqual(snapshot, [True, True, False, True])
+                self.assertIn("同步消息 100", page.locator("#im-log").inner_text())
+        responses.append({"json": {"ok": True, "data": {"conversations": []}}})
+        page.evaluate("refreshConversationSummary({force:true, manual:true})")
+        self.assertEqual(page.evaluate("S.conversationNextRefreshAt"), 0)
+        responses.clear()
+        self.assertTrue(page.evaluate("loadConversationMessages('88002', {force:true})"))
+        self.assertFalse(page.evaluate("S.imHistoryGapPeers.has('88002')"))
+
+    def test_sync_bad_older_response_retries_exact_page_instead_of_ending_history(self):
+        requests = []
+
+        def handle(r, url, event, summary):
+            if url.path == "/api/im/messages" and "before=" in url.query:
+                requests.append(url.query)
+                r.fulfill(json={"ok": True} if len(requests) == 1 else {"ok": True, "items": [event(79)]})
+                return True
+
+        page, _, _ = self.open_sync_fixture(handle)
+        page.evaluate("loadOlderConversationMessages('88002')")
+        self.assertTrue(page.evaluate("chatHistoryPages('88002').failed"))
+        self.assertFalse(page.evaluate("S.imMessageHistoryExhaustedPeers.has('88002')"))
+        page.evaluate("loadOlderConversationMessages('88002')")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0], requests[1])
+        page.locator("#im-log").get_by_text("同步消息 79", exact=True).wait_for()
+
+    def test_sync_history_uses_first_visible_tick_after_cooldown_even_if_previous_tick_skipped(self):
+        reads = []
+
+        def handle(r, url, event, summary):
+            if url.path == "/api/im/messages":
+                reads.append(r)
+                if len(reads) == 2:
+                    r.fulfill(status=503, headers={"Retry-After": "20"}, json={"ok": False})
+                    return True
+
+        page, _, _ = self.open_sync_fixture(handle)
+        page.evaluate("""async () => {
+          await loadConversationMessages('88002', {force:true});
+          window.retryAt = S.imHistoryRetryAt.get('88002');
+          Date.now = () => retryAt - 1000;
+          await syncMessagesInBackground();
+        }""")
+        self.assertEqual(len(reads), 2)
+        self.assertTrue(page.evaluate("S.imHistoryGapPeers.has('88002')"))
+        page.evaluate("""async () => {
+          Date.now = () => retryAt + 2000;
+          await Promise.all([syncMessagesInBackground(), syncMessagesInBackground()]);
+        }""")
+        self.assertEqual(len(reads), 3)
+        self.assertFalse(page.evaluate("S.imHistoryGapPeers.has('88002')"))
+
     def test_older_history_preserves_the_row_visible_at_delivery_not_at_request(self):
         older = []
 
@@ -2111,6 +2191,29 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(len(writes), 1)
         self.assertEqual(checks[-1], writes[0]["client_message_id"])
 
+    def test_delivery_gateway_timeout_waits_for_echo_instead_of_offering_a_second_write(self):
+        writes, hints = [], []
+
+        def handle(r, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                writes.append(r.request.post_data_json)
+                r.fulfill(status=504, json={"ok": False, "error": "Gateway Timeout"})
+                return True
+            if writes and url.path == "/api/im/messages":
+                hints.append(r.request.headers.get("x-xbly-pending-sends"))
+                echo = {**event(101), "text": writes[0]["text"], "from": "88001", "to": "88002",
+                        "client_message_id": writes[0]["client_message_id"]}
+                r.fulfill(headers={"X-XBLY-Archive": "accepted"}, json={"ok": True, "items": [echo]})
+                return True
+
+        page, _, _ = self.open_sync_fixture(handle)
+        page.evaluate("sendTextMessage('88002', '网关超时').catch(() => null)")
+        self.assertEqual(page.locator("#im-log [data-action=retry-chat-message]").count(), 0)
+        page.wait_for_function("S.imMessages.some(m=>m.text==='网关超时' && m.delivery==='sent')")
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(hints, [writes[0]["client_message_id"]])
+        self.assertEqual(page.locator("#im-log").get_by_text("网关超时", exact=True).count(), 1)
+
     def test_delivery_a_failed_earlier_message_keeps_its_retry_without_rolling_back_the_latest_reply(self):
         writes = []
 
@@ -2134,6 +2237,113 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(p.locator("#im-log .chat-message-row.mine").first.locator("[data-action=retry-chat-message]").count(), 1)
         self.assertEqual(p.evaluate("latestLoadedPeerMessageSequence('88002')"), 102)
         self.assertEqual(len(writes), 2)
+
+    def test_delivery_flash_never_claims_success_while_sending_failed_or_uncertain(self):
+        posts = []
+
+        def handle(r, url, event, summary):
+            if url.path == "/api/im/flash/send":
+                posts.append(r)
+                return True
+
+        page, _, _ = self.open_sync_fixture(handle)
+        page.locator("#im-file-flash").set_input_files({
+            "name": "a.png", "mimeType": "image/png", "buffer": PIXEL_PNG,
+        })
+        page.locator("[data-flash-send]").tap()
+        self.wait_for_held(page, posts)
+        card = page.locator("#im-log .chat-flash")
+        self.assertNotIn("已发送", card.inner_text())
+        posts[0].fulfill(status=413, json={"ok": False, "error": "图片过大"})
+        page.locator("#im-log [data-action=retry-chat-message]").wait_for()
+        self.assertNotIn("已发送", card.inner_text())
+        page.evaluate("""() => {
+          const id = S.imMessages.find(m=>m.kind==='flash').id;
+          window.doubleRetry = Promise.allSettled([retryFailedChatMessage(id),retryFailedChatMessage(id)]);
+        }""")
+        self.wait_for_held(page, posts, 2)
+        posts[1].fulfill(status=504, json={"ok": False, "error": "gateway timeout"})
+        page.wait_for_function("S.imMessages.some(m=>m.kind==='flash' && m.delivery==='unconfirmed')")
+        self.assertEqual(len(posts), 2)
+        self.assertNotIn("已发送", card.inner_text())
+        self.assertEqual(page.locator("#im-log [data-action=retry-chat-message]").count(), 0)
+        self.assertFalse(page.evaluate("S.imMessages.some(m=>m.kind==='flash' && m.retryFile)"))
+
+    def test_delivery_flash_confirmed_receipt_survives_optional_archive_failure(self):
+        posts = []
+
+        def handle(r, url, event, summary):
+            if url.path == "/api/im/flash/send":
+                posts.append(r)
+                r.fulfill(json={"ok": True, "target_id": "88002", "uniqueid": "confirmed-1"})
+                return True
+
+        page, _, _ = self.open_sync_fixture(handle)
+        page.evaluate("""() => {
+          const archive = archiveMessageBestEffort;
+          archiveMessageBestEffort = (row, direction) => {
+            if(row.kind === "flash") throw new Error("optional archive unavailable");
+            return archive(row, direction);
+          };
+        }""")
+        page.locator("#im-file-flash").set_input_files({
+            "name": "b.png", "mimeType": "image/png", "buffer": PIXEL_PNG,
+        })
+        page.locator("[data-flash-send]").tap()
+        page.wait_for_function("S.imMessages.some(m=>m.kind==='flash' && m.delivery!=='sending')")
+        self.assertEqual(page.evaluate("S.imMessages.find(m=>m.kind==='flash').delivery"), "sent")
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(page.locator("#im-log [data-action=retry-chat-message]").count(), 0)
+
+    def test_delivery_rest_picker_matches_server_limits_and_common_photo_mime_aliases(self):
+        page, _, _ = self.open_sync_fixture()
+        result = page.evaluate("""() => {
+          const check = (kind, name, type, size) => {
+            const f = normalizeChatPickerFile(kind, new File(['x'], name, {type}));
+            Object.defineProperty(f, 'size', {value:size});
+            try { validateChatFile(kind, f); return f.type; }
+            catch(error) { return error.message; }
+          };
+          const mb = 1024 * 1024;
+          return [
+            check('image','a.jpg','image/jpg',20*mb),
+            check('image','b.jpeg','image/pjpeg',1),
+            check('image','c.png','image/x-png',1),
+            check('image','d.png','image/svg+xml',1),
+            check('image','e.png','image/png',20*mb+1),
+            check('file','a.bin','application/octet-stream',30*mb),
+            check('file','a.bin','application/octet-stream',30*mb+1),
+            check('video','a.mp4','video/mp4',30*mb),
+            check('video','a.mp4','video/mp4',30*mb+1),
+          ];
+        }""")
+        self.assertEqual(result[:3], ["image/jpeg", "image/jpeg", "image/png"])
+        self.assertIn("不受支持", result[3])
+        self.assertIn("20 MB", result[4])
+        self.assertEqual(result[5], "application/octet-stream")
+        self.assertIn("30 MB", result[6])
+        self.assertEqual(result[7], "video/mp4")
+        self.assertIn("30 MB", result[8])
+
+    def test_delivery_image_size_rejection_in_html_is_not_a_lost_receipt(self):
+        uploads = []
+
+        def handle(r, url, event, summary):
+            if url.path == "/api/im/image/send":
+                uploads.append(r)
+                r.fulfill(status=413, content_type="text/html", body="<html>too large</html>")
+                return True
+
+        page, _, _ = self.open_sync_fixture(handle)
+        page.locator("#im-file-image").set_input_files({
+            "name": "a.png", "mimeType": "image/png", "buffer": PIXEL_PNG,
+        })
+        page.wait_for_function("S.imMessages.some(m=>m.kind==='image' && m.delivery!=='sending')")
+        status = page.evaluate("S.imMessages.find(m=>m.kind==='image')")
+        self.assertEqual(status["delivery"], "failed")
+        self.assertIn("过大", status["retryError"])
+        self.assertNotIn("<html>", status["retryError"])
+        self.assertEqual(len(uploads), 1)
 
     def test_delivery_image_picker_continues_after_rejection_and_preserves_confirmed_media(self):
         uploads, images = [], []

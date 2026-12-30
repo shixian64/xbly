@@ -460,6 +460,37 @@ class FlashBffRoutingTests(unittest.TestCase):
             [{"target_id": "9", "photo_url": "images/202607/a.jpg"}],
         )
 
+    def test_send_distinguishes_upload_failure_from_a_lost_business_receipt(self) -> None:
+        calls = []
+
+        def lost_receipt(**kwargs):
+            calls.append(kwargs)
+            raise TimeoutError
+
+        app = SimpleNamespace(session=SimpleNamespace(uid="42"), im=SimpleNamespace(flash_photo_send=lost_receipt))
+        upload = flash.UploadPart("x.jpg", "image/jpeg", b"\xff\xd8\xff\xe0x")
+
+        def send():
+            return self._run(
+                "/api/im/flash/send", {"peer": "9"}, app, upload, permission=False, match_peers={"9"},
+            )
+
+        with patch.object(flash, "upload_image", side_effect=flash.FlashPhotoError("上传失败", status=502)):
+            status, body = send()
+        self.assertEqual(status, 502)
+        self.assertIs(body["delivery_not_sent"], True)
+        self.assertFalse(calls)
+
+        with (
+            patch.object(flash, "upload_image", return_value={"path": "images/a.jpg"}),
+            patch.object(flash, "delete_image") as cleanup,
+        ):
+            status, body = send()
+        self.assertEqual(status, 502)
+        self.assertIs(body["delivery_not_sent"], False)
+        self.assertEqual(len(calls), 1)
+        cleanup.assert_called_once_with(app.im, "images/a.jpg")
+
     def test_get_returns_only_normalized_url(self) -> None:
         result = ApiResult(
             True,

@@ -1893,6 +1893,7 @@ def conversation_envelope(
 ) -> Dict[str, Any]:
     """Attach cached peer display data without delaying the conversation summary."""
     payload = RE(result, "conversation")
+    payload["source"] = "history"
     observed_at = time.time()
     for item in payload["items"]:
         item.setdefault("source", "history")
@@ -5257,6 +5258,7 @@ class Handler(BaseHTTPRequestHandler):
                         ),
                     )
                 payload = RE(result, "message")
+                payload["source"] = "history"
             if summary_only:
                 latest_items = sorted(
                     [item for item in payload.get("items", []) if isinstance(item, Mapping)],
@@ -6435,7 +6437,9 @@ class Handler(BaseHTTPRequestHandler):
                         payload["message"] = payload.get("message") or "闪图已发送"
                     return self.ok(payload, 200 if payload.get("ok") else 502)
                 except F.FlashPhotoError as exc:
-                    return self.ok({"ok": False, "error": exc.message}, exc.status)
+                    return self.ok({
+                        "ok": False, "error": exc.message, "delivery_not_sent": uploaded is None,
+                    }, exc.status)
 
             if path == "/api/im/image/send":
                 if chat_image_upload is None:
@@ -6756,12 +6760,16 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if not jd_messages.result_ok(up_res):
                     err_info = str(getattr(up_res, "error_info", "") or f"{label_by_kind[req_kind]}上传失败，请稍后重试").strip()
-                    return self.ok({"ok": False, "error": err_info, "retryable": True}, 502)
+                    return self.ok({
+                        "ok": False, "error": err_info, "retryable": True, "delivery_not_sent": True,
+                    }, 502)
                 vo_raw = jd_messages.result_data(up_res)
                 vo = dict(vo_raw.get("data")) if isinstance(vo_raw, Mapping) and isinstance(vo_raw.get("data"), Mapping) else (dict(vo_raw) if isinstance(vo_raw, Mapping) else {})
                 uploaded_url = jd_messages.safe_http_url(vo.get("url"))
                 if not uploaded_url:
-                    return self.ok({"ok": False, "error": f"{label_by_kind[req_kind]}上传地址无效"}, 502)
+                    return self.ok({
+                        "ok": False, "error": f"{label_by_kind[req_kind]}上传地址无效", "delivery_not_sent": True,
+                    }, 502)
                 versions_map = vo.get("versions") if isinstance(vo.get("versions"), Mapping) else {}
                 thumb_url = jd_messages.safe_http_url(
                     vo.get("thumbnail_url")
@@ -6856,7 +6864,10 @@ class Handler(BaseHTTPRequestHandler):
                 jd_chat = getattr(u.native, "jd_chat", None)
                 sticker_sender = getattr(jd_chat, "send_sticker", None)
                 if jd_chat is None or not callable(sticker_sender):
-                    return self.ok({"ok": False, "error": "表情消息通道暂时不可用，请稍后重试", "retryable": True}, 503)
+                    return self.ok({
+                        "ok": False, "error": "表情消息通道暂时不可用，请稍后重试",
+                        "retryable": True, "delivery_not_sent": True,
+                    }, 503)
                 sender = ChatSender(u.native, from_uid, to_uid, client_message_id)
                 reply = sender.send_rich(
                     sticker_sender, label="表情",

@@ -25,7 +25,8 @@ function loadChatDelivery(ctx) {
   vm.runInContext(delivery, ctx);
   vm.runInContext([
     'isCurrentAuthenticatedSession', 'findChatMessageByClientMessageId',
-    'applyChatSendMedia', 'handleChatSendFailure', 'sendRestChatMessage',
+    'applyChatSendMedia', 'handleChatSendFailure', 'sendRestChatMessage', 'usesTimMediaSdk',
+    'chatWriteTransportResult', 'chatWriteRejection',
   ].map((name) => fn(app, name)).join('\n'), ctx);
 }
 function deferred() {
@@ -2686,7 +2687,7 @@ function dismissalRuntimeHarness({ storage = new Map(), apiCalls = [], channelHu
     "isJdConversationRevisionItem",
     "conversationDisplaySequence", "compareConversationListOrder",
     "applyJdLiveMessages",
-    "includesOlderConversations", "ensureMessageSyncChannel",
+    "includesOlderConversations", "isCompatibilityChatPage", "ensureMessageSyncChannel",
   ];
   vm.runInContext(fnNames.map((name) => fn(app, name)).join("\n"), context);
   context.syncDismissedConversationAccount();
@@ -3013,7 +3014,7 @@ test("clicking into conversation after cold live replay: holds partial peer-only
   };
 
   vm.createContext(context);
-  vm.runInContext(["requireApiSuccess", "chatLogHtml", "conversationSequenceValue", "chatHistoryPages",
+  vm.runInContext(["requireApiSuccess", "requireChatPage", "isCompatibilityChatPage", "chatLogHtml", "conversationSequenceValue", "chatHistoryPages",
     "chatPageBounds", "seedChatHistoryPage", "pendingSendHeaders", "loadConversationMessages"].map((name) => fn(app, name)).join("\n"), context);
 
   const loadTask = context.loadConversationMessages("9", { force: true });

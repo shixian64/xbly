@@ -6656,7 +6656,10 @@ function assert(condition, message) {
         self.assertIn("ChatDelivery.requestFor(pending)", rest_send)
         self.assertIn('await api(path, { method: "POST", body, timeout })', rest_send)
         self.assertIn("ChatDelivery.receiptFor(pending, result)", rest_send)
-        self.assertIn("error instanceof ApiRequestError", rest_send)
+        transport = self._app_fragment(app_js, "function chatWriteTransportResult(", "function chatWriteRejection(")
+        self.assertIn("chatWriteTransportResult(error, pending.retryFile)", rest_send)
+        self.assertIn("error instanceof ApiRequestError", transport)
+        self.assertIn("ChatDelivery.isUncertainError(error.kind)", transport)
         self.assertIn("schedulePendingMessageReconciliation(pending.peer, merged.id)", rest_send)
         for source in (send_text, rest_send, delivery_js):
             self.assertNotIn("canonicalMessageID(response)", source)
@@ -6827,11 +6830,11 @@ class RichMessageFrontendContractTests(unittest.TestCase):
         self.assertGreaterEqual(tim_handlers.count("if (deferReplayedMessageRevocation(entry)) return;"), 2)
         self.assertIn("function deferReplayedMessageRevocation", app_js)
         self.assertIn("mergePendingMessageRevocations(", message_loader)
-        self.assertIn('requireApiSuccess(result, "服务器聊天记录暂时不可用")', message_loader)
+        self.assertIn('requireChatPage(result, "服务器聊天记录暂时不可用")', message_loader)
         self.assertIn("results[0]?.reason?.retryAfterMs", message_loader)
-        self.assertIn('requireApiSuccess(result, "归档聊天记录暂时不可用")', message_loader)
+        self.assertIn('requireChatPage(result, "归档聊天记录暂时不可用")', message_loader)
         self.assertLess(
-            message_loader.index('requireApiSuccess(result, "归档聊天记录暂时不可用")'),
+            message_loader.index('requireChatPage(result, "归档聊天记录暂时不可用")'),
             message_loader.index("mergePendingMessageRevocations(target, entries, { keepMissing: true })"),
         )
         self.assertIn("if (!fulfilled.length) return false;", message_loader)

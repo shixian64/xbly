@@ -4,6 +4,10 @@ const ChatDelivery = (() => {
   "use strict";
 
   const uncertainErrors = new Set(["timeout", "network", "offline", "invalid-response"]);
+  const beforeSendErrors = new Set([
+    "IMAGE_UPLOAD_FAILED", "JD_IMAGE_CHANNEL_UNAVAILABLE", "JD_MEDIA_CHANNEL_UNAVAILABLE",
+    "JD_IMAGE_SEND_FAILED", "JD_MEDIA_SEND_FAILED",
+  ]);
   const fileTypes = new Map([
     ["image", ["图片", "jpg"]],
     ["audio", ["语音", "m4a"]],
@@ -63,6 +67,13 @@ const ChatDelivery = (() => {
       status === 202 || status === 408 || data?.delivery_uncertain ||
       ["pending", "accepted", "processing", "unknown"].includes(delivery)
     ) return "pending";
+    // A proxy may serialize a dropped response as {ok:false} even when
+    // the provider already committed the message. Offer a retry only for
+    // an explicit rejection or a known pre-write failure.
+    if (status >= 500 && status < 600) {
+      return data?.ok === false && (data.delivery_not_sent === true || beforeSendErrors.has(data.code))
+        ? "failed" : "pending";
+    }
     if (data?.ok === false || (status >= 400 && status < 500)) return "failed";
     if (
       status === 200 && ok === true && data?.ok === true && !data.delivery_rejected &&
