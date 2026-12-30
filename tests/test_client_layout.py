@@ -4438,7 +4438,8 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator(".conversation-card").first.wait_for()
         rows = page.evaluate("""() => {
           const peer = '88002';
-          const message = {source:'archive', provider:'tim', id:'native', sequence:'99', text:'tim message',
+          const message = {source:'archive', provider:'tim', id:'abcdefab-0000-4000-8000-000000000081',
+            sequence:'99', text:'tim message',
             timestamp:1800000000000, from:peer, to:'88001', message_type:'text', message_provider:'tim'};
           const variants = [
             message, {...message, message_provider:'jd-chat', text:'jd message'},

@@ -13030,7 +13030,14 @@ function messagesReferToSameMessage(left, right) {
   if (leftDirection && rightDirection && leftDirection !== rightDirection) return false;
   const leftTransport = messageTransport(left);
   const rightTransport = messageTransport(right);
-  if (leftTransport && rightTransport && leftTransport !== rightTransport) return false;
+  if (leftTransport && rightTransport && leftTransport !== rightTransport) {
+    // Older archive pages used "tim" as the storage provider for *both*
+    // transports. Only restore a JD row on an exact UUID, never a sequence
+    // or a random. Explicit channel information always wins.
+    const legacy = leftTransport === "tim" ? left : right;
+    if (legacy.source !== "archive" || !legacy.legacySharedProvider ||
+        !JD_UUID_MESSAGE_KEY_RE.test(legacy.id) || left.id !== right.id) return false;
+  }
   const leftCanonicalID = canonicalMessageID(left);
   const rightCanonicalID = canonicalMessageID(right);
   if (leftCanonicalID && rightCanonicalID && leftCanonicalID === rightCanonicalID) return true;
@@ -13363,6 +13370,7 @@ function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.
     timestamp: timMessageTimestamp(message),
     source,
     provider,
+    legacySharedProvider: source === "archive" && provider === "tim" && !message?.message_provider,
     canonicalAuthority,
     rawMessage: ["http", "archive"].includes(String(message?.source || "")) ? null : message,
     recalledText: revoked && outgoing && kind === "text"
