@@ -4215,6 +4215,29 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertIsNone(page.evaluate("S.momentAttachments"))
         self.assertIsNone(page.evaluate("S.momentDraft"))
 
+    def test_ambiguous_text_publication_keeps_draft_and_prevents_resubmission(self):
+        writes = []
+
+        def intercept(route, url):
+            if url.path == "/api/moments/publish":
+                writes.append(route.request.post_data_json)
+                route.fulfill(status=503, json={"ok": False})
+                return True
+
+        page = self.open_page(375, 667, route="moments", intercept=intercept)
+        page.locator("details.moment-compose > summary").click()
+        form = page.locator('form[data-form="moment-publish"]')
+        form.locator("textarea").fill("待核对的文字")
+        form.locator("[name=visibility_scope]").select_option(label="仅自己可见")
+        form.evaluate("form => form.requestSubmit()")
+        page.wait_for_function("() => S.momentNeedsCheck && !S.momentPublishing")
+        self.assertEqual(form.locator("textarea").input_value(), "待核对的文字")
+        self.assertEqual(form.locator("[name=visibility_scope]").input_value(), "仅自己可见")
+        self.assertTrue(form.locator("[type=submit]").is_disabled())
+        self.assertTrue(form.locator("[data-action=check-moment-publish]").is_visible())
+        form.evaluate("form => form.requestSubmit()")
+        self.assertEqual(len(writes), 1)
+
     def test_moment_draft_keeps_visibility_and_late_publish_cannot_take_over_navigation(self):
         held = []
 
@@ -4275,7 +4298,7 @@ class ClientLayoutTests(unittest.TestCase):
             "text": "不应落盘的动态草稿", "topic": "假期", "plate": "动态",
             "visibility_scope": "仅自己可见", "comment_forbid": False, "hide_comment": True,
         })
-        held[0].fulfill(status=503, json={"ok": False})
+        held[0].fulfill(status=409, json={"ok": False, "outcome": "not_submitted"})
         page.wait_for_function("() => !S.momentPublishing")
         self.assertEqual(scope.input_value(), "仅自己可见")
         self.assertEqual(text.input_value(), "不应落盘的动态草稿")
@@ -4285,7 +4308,7 @@ class ClientLayoutTests(unittest.TestCase):
         self.wait_for_held(page, held, 2)
         page.evaluate("go('me')")
         page.locator(".profile-summary-card").wait_for()
-        held[1].fulfill(json={"ok": True})
+        held[1].fulfill(json={"ok": True, "outcome": "review"})
         page.wait_for_function("() => !S.momentPublishing && !S.momentDraft")
         self.assertEqual(page.evaluate("S.route"), "me")
         page.evaluate("go('moments')")

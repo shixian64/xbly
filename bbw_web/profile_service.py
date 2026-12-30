@@ -32,7 +32,9 @@ FAILURES = {
     "不可修改性别": "已实名账号不能修改性别，如需更正请联系客服",
     "改名卡不足": "暂时没有改名次数，请在可修改时再试",
     "属性卡不足": "暂时没有属性修改次数",
-    "昵称已": "这个昵称暂时不可用，请换一个",
+    "昵称已被使用": "这个昵称暂时不可用，请换一个",
+    "昵称已存在": "这个昵称暂时不可用，请换一个",
+    "昵称已被占用": "这个昵称暂时不可用，请换一个",
     "违规": "内容未通过审核，请修改后再试",
     "敏感": "内容未通过审核，请修改后再试",
     "频繁": "修改过于频繁，请稍后再试",
@@ -415,6 +417,9 @@ def mutation_status(result: Any, *, extra_success: tuple[str, ...] = ()) -> tupl
     if (result.status <= 0 or result.status == 408 or result.status >= 500
             or code == "408" or re.fullmatch(r"5[0-9]{2}", code)):
         return "unknown", ""
+    issue = write_issue(result)
+    if any(t in text for t in PENDING) and (issue == "conflict" or provider_declined(result.data)):
+        return "unknown", ""
     for marker, message in FAILURES.items():
         if marker in text:
             return "error", message
@@ -423,7 +428,6 @@ def mutation_status(result: Any, *, extra_success: tuple[str, ...] = ()) -> tupl
         return "error", "账号服务未允许此项修改，请检查实名状态或修改次数"
     if result.status != 200 or not result.ok:
         return "unknown", ""
-    issue = write_issue(result)
     if issue == "conflict":
         return "unknown", ""
     if issue == "review" or any(t in text for t in PENDING):

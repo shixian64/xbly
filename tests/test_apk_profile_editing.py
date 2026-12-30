@@ -213,6 +213,18 @@ class ProfileProviderCase(OwnerProviderCase):
             self.assertFalse(data["ok"])
             self.assertEqual(self.session.nickname, "原名")
 
+    def test_nickname_receipts_distinguish_change_review_and_unavailability(self):
+        path = "/api/profile/reset"
+        for note, status in (("昵称已被使用", 409), ("昵称已提交审核", 202), ("昵称已修改成功", 200)):
+            with self.subTest(note=note):
+                self.replies.append({"code": 200, "message": note, "success": status != 409})
+                if status == 200:
+                    self.replies.append({"uid": "42", "nickname": "新昵称"})
+                data, actual = self.dispatch(path, json_data={"type": "昵称设置", "value": "新昵称"})
+                self.assertEqual(actual, status, data)
+        self.assertEqual(self.session.nickname, "新昵称")
+        self.assertEqual(sum(r.url.params["do"] == "resetNew" for r in self.requests), 3)
+
     def test_read_me_returns_only_current_profile_masks_phone_and_ignores_credentials(self):
         row = {
             "id": 42, "nickname": "夏至", "region": "江苏-苏州", "signature": "好天气",
@@ -571,7 +583,8 @@ class ProfileProviderCase(OwnerProviderCase):
         frame = [("file", ("a.png", image_bytes(), "image/png"))]
         with patch("bbw_web.flash_photo.upload_image", return_value={"path": "images/new.jpg"}), \
                 patch("bbw_web.flash_photo.delete_image") as discard:
-            for reply in ({"code": 500, "message": "网络失败"},
+            for reply in ({"code": 200, "success": True, "message": "已提交审核，如审核失败请修改后重试"},
+                          {"code": 500, "message": "网络失败"},
                           httpx.Response(500, json={"code": 500, "message": "失败"})):
                 self.replies.extend([False, reply])
                 data, status = self.dispatch("/api/profile/album", files=frame)
@@ -738,6 +751,20 @@ class PublicMomentProviderCase(OwnerProviderCase):
             upload.assert_not_called()
         self.assertFalse(self.requests)
 
+    def test_text_publication_requires_positive_non_conflicting_receipt(self):
+        for response, status, outcome in (
+            ({"code": 200, "success": False, "message": "发布失败"}, 409, "not_submitted"),
+            ({"code": 200, "data": {"ok": False}}, 202, "unknown"),
+            ("", 202, "unknown"), (httpx.ReadTimeout("lost"), 202, "unknown"),
+            ({"code": 200, "message": "已提交审核"}, 200, "review"),
+            (True, 200, "review"),
+        ):
+            with self.subTest(response=response):
+                self.replies.append(response)
+                data, actual = self.dispatch("/api/moments/publish", json_data={"text": "动态"})
+                self.assertEqual((actual, data["outcome"], data["ok"]), (status, outcome, status == 200))
+        self.assertEqual(len(self.requests), 6)
+
     def test_public_media_partial_upload_and_ambiguous_decision_have_different_cleanup(self):
         with patch("bbw_web.flash_photo.upload_image", side_effect=[
             {"path": "images/new.jpg"}, OSError("down"),
@@ -751,6 +778,7 @@ class PublicMomentProviderCase(OwnerProviderCase):
                 patch("bbw_web.flash_photo.delete_image") as discard:
             self.client.reauth_callback = Mock(return_value=True)
             replies = [httpx.ReadTimeout("slow"), httpx.Response(307, headers={"Location": "/no"}), "",
+                       {"code": 200, "success": True, "message": "已提交审核，如审核失败请修改后重试"},
                        {"code": 500, "message": "网络失败"}, {"message": "审核结果未知"},
                        {"code": 200, "message": "提交成功", "data": {"ok": False}},
                        {"code": 200, "result": False}, {"code": 200, "json": "false"}]

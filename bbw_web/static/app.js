@@ -1775,9 +1775,7 @@ async function api(path, options = {}) {
 
   const headers = { Accept: "application/json", ...customHeaders };
   // A 307/308 redirect must not replay a credential, upload or one-shot decision.
-  if (fetchOptions.method === "POST" && ["/api/auth/", "/api/profile/", "/api/planner/", "/api/moments/publish-media",
-      "/api/social/blacklist-", "/api/social/report"]
-    .some((prefix) => String(path).startsWith(prefix))) fetchOptions.redirect = "error";
+  if (fetchOptions.method === "POST") fetchOptions.redirect = "error";
   const isFormData = typeof FormData !== "undefined" && fetchOptions.body instanceof FormData;
   if (fetchOptions.body != null && !isFormData && !headers["Content-Type"] && !headers["content-type"]) {
     headers["Content-Type"] = "application/json";
@@ -30701,13 +30699,13 @@ async function handleProductForm(form, submitter, submittedValues = null) {
         timeout: 20000,
       });
       if (!isCurrentAuthenticatedSession(generation)) return;
-      if (media && data?.outcome === "not_submitted") {
+      if (data?.outcome === "not_submitted") {
         toast(data.error || "未发布动态，请检查后再试", "error");
         return;
       }
-      if (status >= 500 || status === 202 || data?.outcome === "unknown" || (ok && typeof data?.ok !== "boolean") ||
-          (media && ok && data?.ok && data.outcome !== "review")) {
-        if (media) S.momentNeedsCheck = true;
+      if (status >= 500 || status === 408 || status === 202 || data?.outcome === "unknown" ||
+          (ok && (typeof data?.ok !== "boolean" || (data.ok && data.outcome !== "review")))) {
+        S.momentNeedsCheck = true;
         toast(unconfirmed, "info", 5000);
         return;
       }
@@ -30715,8 +30713,7 @@ async function handleProductForm(form, submitter, submittedValues = null) {
         toastEnv({ ...data, ok: false }, "动态发布失败");
         return;
       }
-      if (media) toast("动态已提交，等待审核", "info");
-      else toastEnv(data, "动态已发布");
+      toast("动态已提交，等待审核", "info");
       clearMomentAttachments();
       S.momentDraft = null;
       form.reset();
@@ -30725,7 +30722,7 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     } catch (error) {
       if (!isCurrentAuthenticatedSession(generation) || error?.name === "AbortError") return;
       if (!(error instanceof ApiRequestError)) throw error;
-      if (media) S.momentNeedsCheck = true;
+      S.momentNeedsCheck = true;
       toast(unconfirmed, "info", 5000);
       return;
     } finally {

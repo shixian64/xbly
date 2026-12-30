@@ -27,6 +27,32 @@ APPLET = "https://applet.banghua.xin/app/index.php"
 REDIS = os.getenv("BBW_PROTOCOL_REDIS_URL", APPLET).strip() or APPLET
 SMS_URL = "https://applet.banghua.xin/sms_beibeiwu.php"
 
+# Most reads also use POST. Never infer replay safety from a name prefix, a
+# caller-provided flag, or a successful response containing user-written text.
+_REPLAYABLE_READS = frozenset({
+    "getUserAttributesMe1", "getUserAttributes0", "getUserAttributes", "getEtiquetteScoreAndDescription",
+    "getMyGiftLists", "getHistoryConversation", "GetAllStickersWithFavorite", "getStickersByKeyWord",
+    "getAddFriend", "getBlackListMe", "getMyBlackList", "getFansUser", "getFollowList", "getFollowUser",
+    "friendsnewnew", "someonesluntannew", "getMainComment", "getRoomAuth", "getRoomTips", "getRoomTop",
+    "getSongList", "getUserRoomInfo", "getKtvMusicList", "getChatCensorship", "getFilterWords",
+    "getFilterWordsGroup", "getIllegalWord", "getIllegalWordGroup", "getReferral", "getSlide",
+    "getTopic", "getVersion1", "getHotActivityList",
+})
+
+
+def _read_only_request(url: str, fields: dict, method: str) -> bool:
+    if method.upper() not in {"GET", "POST"} or {"do", "action"} & fields.keys():
+        return False
+    query = parse.parse_qs(parse.urlsplit(url).query, keep_blank_values=True)
+    actions = query.get("do", [])
+    if len(actions) != 1:
+        return False
+    action = actions[0]
+    if action in {"Luntan0", "luntannewnewnew"}:
+        return fields.get("type") == "getPostlist"
+    return action in _REPLAYABLE_READS
+
+
 # The Web response hook normally archives raw replies. In particular the
 # self-profile can contain a login token and unpublished media references.
 _ACCOUNT_PRIVATE_ACTIONS = frozenset({
@@ -466,6 +492,9 @@ class ProtocolClient:
             data = parse.urlencode(payload).encode("utf-8")
             hdrs["Content-Type"] = "application/x-www-form-urlencoded"
 
+        replayable = multipart is None and not files and _read_only_request(url, body or {}, method)
+        if not replayable:
+            follow_redirects = False
         effective_timeout = self._effective_timeout(timeout, deadline)
         if effective_timeout <= 0:
             result = ApiResult(
@@ -527,6 +556,7 @@ class ProtocolClient:
 
         if (
             _allow_reauth
+            and replayable
             and not self._reauthing
             and self.reauth_callback is not None
             and self._looks_auth_expired(result)
@@ -572,10 +602,11 @@ class ProtocolClient:
         """Conservatively recognize an expired login without retrying business 403s."""
         if int(result.status or 0) == 401:
             return True
-        text = " ".join(
-            str(value or "")
-            for value in (result.code, result.message, result.extra, result.raw[:300])
-        ).lower()
+        if result.ok:
+            return False
+        if str(result.code) == "401":
+            return True
+        text = str(result.message or "").lower()
         return any(
             marker in text
             for marker in (

@@ -11,6 +11,7 @@ import httpx
 from . import flash_photo as media
 from . import profile_audio, profile_images
 from .account_response import provider_declined
+from .account_response import confirmed_unreferenced
 from .profile_service import Reply, account_row, audio_url, fail, mutation_status, portrait_url, uncertain
 
 MAX_PHOTOS = 9
@@ -277,7 +278,7 @@ def submit(user: Any, path: str, data: Mapping[str, Any], files: list[media.Uplo
     except httpx.HTTPError:
         return uncertain("提交结果待确认，请刷新查看审核进度")
     state, message = mutation_status(result, extra_success=("提交成功", "申请成功"))
-    if state == "error":
+    if state == "error" and confirmed_unreferenced(result):
         discard()
         return fail(message, 409, "PROFILE_REJECTED")
     if state in {"ok", "review"}:

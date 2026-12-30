@@ -111,6 +111,32 @@ class InteractiveProtocolBudgetTests(unittest.TestCase):
                 self.assertEqual(refreshes, [])
                 self.assertFalse(client.session.logged_in)
 
+    def test_only_known_reads_can_replay_after_an_explicit_auth_error(self) -> None:
+        import httpx
+
+        for action in ("sendComment", "addfriend0", "SetPostUTop", "withdraw", "unknownWrite", "getMainComment"):
+            for status in (200, 401, 307, 308, 504, -1):
+                with self.subTest(action=action, status=status):
+                    calls, refreshes = [], []
+
+                    def respond(request):
+                        calls.append(request.method)
+                        if status < 0:
+                            raise httpx.ReadTimeout("lost")
+                        return httpx.Response(status, headers={"Location": "/other"},
+                                              json={"code": 200, "message": "成功", "data": "昨天登录失效"})
+
+                    client = ProtocolClient(Session(uid="42", token="expired"))
+                    client._http.close()
+                    with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True) as transport:
+                        client._http = transport
+                        client.reauth_callback = lambda **kw: refreshes.append(kw) or True
+                        client.request(client.url(action), {"text": "登录失效"}, follow_redirects=False
+                                       if action == "getMainComment" else None)
+                    expected = int(action == "getMainComment" and status == 401)
+                    self.assertEqual(len(refreshes), expected)
+                    self.assertEqual(calls, ["POST"] * (1 + expected))
+
     def test_late_password_success_never_overwrites_an_existing_session(self) -> None:
         import httpx
 
@@ -168,7 +194,7 @@ class InteractiveProtocolBudgetTests(unittest.TestCase):
 
         client.reauth_callback = reauthenticate
         result = client.request(
-            "https://example.invalid/provider",
+            client.url("getUserAttributesMe1"),
             timeout=3,
             deadline=deadline,
         )

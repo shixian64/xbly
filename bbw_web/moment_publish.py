@@ -10,7 +10,7 @@ import httpx
 
 from . import flash_photo as media
 from . import moment_clip, profile_images
-from .account_response import provider_declined, write_issue
+from .account_response import confirmed_unreferenced, gateway_unknown, provider_declined, write_issue
 
 PATH = "/api/moments/publish-media"
 UPLOAD = ("动态附件", moment_clip.MAX_BYTES + 64 * 1024, 9)
@@ -30,14 +30,19 @@ def _uncertain() -> Reply:
 def _verdict(result: Any) -> str:
     # Publishing is moderated. Acceptance never proves that a post is live.
     status, code = result.status, str(result.code or "")
-    if status <= 0 or status >= 500 or status == 408 or code == "408" or re.fullmatch(r"5[0-9]{2}", code):
+    if gateway_unknown(result):
         return "unknown"
     if status in {400, 401, 403, 413, 422, 429} or code in {"400", "401", "403", "429", "700"}:
         return "declined"
     if status != 200:
         return "unknown"
     obj = result.data if isinstance(result.data, dict) else {}
-    message = str(result.message or obj.get("msg") or "").strip().rstrip("!！。")
+    message = str(result.message or obj.get("msg") or (
+        result.data if isinstance(result.data, str) else ""
+    ) or "").strip().rstrip("!！。")
+    if (any(t in message for t in ("审核中", "待审核", "提交审核", "等待审核"))
+            and write_issue(result) == "conflict"):
+        return "unknown"
     if (result.data is False or any(t in message for t in (
             "失败", "不成功", "不允许", "未实名", "违规", "敏感", "禁止发布", "过于频繁",
     )) or (provider_declined(obj) and code in {"", "0", "200"})):
@@ -51,6 +56,27 @@ def _verdict(result: Any) -> str:
     ):
         return "review"
     return "unknown"
+
+
+def _reply(result: Any, *, discard=None) -> Reply:
+    state = _verdict(result)
+    if state == "declined":
+        if discard is not None:
+            if not confirmed_unreferenced(result):
+                return _uncertain()
+            discard()
+        return _refusal("动态未被接受，请检查内容或账号发布权限", 409)
+    if state == "review":
+        return {"ok": True, "outcome": "review", "submitted": True}, 200
+    return _uncertain()
+
+
+def publish_text(user: Any, text: str, **fields: str) -> Reply:
+    try:
+        result = user.app.social.publish_post(text, **fields)
+    except httpx.HTTPError:
+        return _uncertain()
+    return _reply(result)
 
 
 def publish(user: Any, data: Mapping[str, str], files: list[media.UploadPart]) -> Reply:
@@ -128,11 +154,4 @@ def publish(user: Any, data: Mapping[str, str], files: list[media.UploadPart]) -
         )
     except httpx.HTTPError:
         return _uncertain()
-    state = _verdict(result)
-    if state == "declined":
-        discard()
-        return _refusal("动态未被接受，请检查内容或账号发布权限", 409)
-    if state == "review":
-        return {"ok": True, "outcome": "review", "submitted": True}, 200
-    # Never re-post or delete objects that a late response may reference.
-    return _uncertain()
+    return _reply(result, discard=discard)

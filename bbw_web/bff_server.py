@@ -7246,20 +7246,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.ok({"ok": False, "error": "动态分类无效"}, 400)
                 topic = str(data.get("topic") or "").strip()
                 topics = json.dumps([{"topic": topic}], ensure_ascii=False) if topic else ""
-                return self.ok(
-                    R(
-                        app.social.publish_post(
-                            text,
-                            title=str(data.get("title") or "").strip(),
-                            plate=plate,
-                            visibility_scope=scope,
-                            comment_forbid="1" if _as_bool(data.get("comment_forbid")) else "0",
-                            hide_comment="1" if _as_bool(data.get("hide_comment")) else "0",
-                            topics=topics,
-                        ),
-                        empty_ok=True,
-                    )
-                )
+                return self.ok(*moment_publish.publish_text(
+                    u, text, title=str(data.get("title") or "").strip(), plate=plate,
+                    visibility_scope=scope,
+                    comment_forbid="1" if _as_bool(data.get("comment_forbid")) else "0",
+                    hide_comment="1" if _as_bool(data.get("hide_comment")) else "0",
+                    topics=topics,
+                ))
             if path in social_report.PATHS:
                 return self.ok(*social_report.submit(u, data, product_uploads))
 
