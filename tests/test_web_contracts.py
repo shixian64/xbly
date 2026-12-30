@@ -3665,6 +3665,10 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
                 self.assertEqual((calls, receipts), ([], []))
                 self.assertEqual(response[0], 409)
                 self.assertEqual(response[1]["code"], "IM_READ_SNAPSHOT_STALE")
+                if peers:
+                    self.assertNotIn("latest_sequence", response[1])
+                else:
+                    self.assertEqual(response[1]["latest_sequence"], "8")
 
     def test_reload_never_observes_an_unconfirmed_jd_read(self) -> None:
         for success in (True, False):

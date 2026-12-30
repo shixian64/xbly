@@ -1150,6 +1150,115 @@ class ClientLayoutTests(unittest.TestCase):
         page.wait_for_function("() => !S.pendingConversationReads.size")
         self.assertEqual(page.evaluate("[S.unreadTotal, confirmedSeq(), sentReads]"), [3, 101, [101]])
 
+    def test_stale_read_rechecks_a_fresh_list_then_only_acknowledges_displayed_history(self):
+        reads, histories, lists = [], [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/read":
+                reads.append(request.request.post_data_json["read_sequence"])
+                if len(reads) == 1:
+                    request.fulfill(status=409, json={"ok": False, "code": "IM_READ_SNAPSHOT_STALE",
+                                                     "latest_sequence": "104"})
+                else:
+                    request.fulfill(json={"ok": True})
+                return True
+            if url.path == "/api/im/conversations":
+                lists.append(url.path)
+                if reads:
+                    request.fulfill(json={"ok": True, "provider": "jd-chat", "items": [summary(104, 4)]})
+                    return True
+            if url.path == "/api/im/messages" and reads:
+                histories.append(request)
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        p.evaluate("""row => {
+          S.conversationLastRefreshAt = Date.now();
+          applyJdLiveMessages([row]);
+        }""", event(101))
+        self.wait_for_held(p, histories)
+        p.wait_for_function("!S.conversationRefreshPromise && S.imHistoryGapPeers.has('88002')")
+        self.assertEqual((len(lists), reads), (2, [101]))
+        # A higher unread list position invalidates the old local override.
+        self.assertLessEqual(p.evaluate("S.readConversationSequences.get('88002') || 0"), 100)
+        self.assertGreater(p.evaluate("S.unreadTotal"), 0)
+        histories[0].fulfill(json={"ok": True, "provider": "jd-chat", "items": [event(i) for i in range(101, 105)]})
+        p.locator("#im-log").get_by_text("同步消息 104", exact=True).wait_for()
+        p.wait_for_function("!S.pendingConversationReads.size && S.readConversationSequences.get('88002') === 104")
+        self.assertEqual((len(histories), reads), (1, [101, 104]))
+        self.assertEqual(p.evaluate("[S.unreadTotal, S.imHistoryGapPeers.has('88002')]"), [0, False])
+
+    def test_stale_read_fence_survives_older_history_and_a_live_cursor_gap(self):
+        reads, histories, live = [], [], []
+        through = [102]
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/read":
+                reads.append(request.request.post_data_json["read_sequence"])
+                request.fulfill(status=409, json={"ok": False, "code": "IM_READ_SNAPSHOT_STALE",
+                                                 "latest_sequence": "104"})
+                return True
+            if url.path == "/api/im/conversations" and reads:
+                request.fulfill(json={"ok": True, "provider": "jd-chat", "items": [summary(101, 2)]})
+                return True
+            if url.path == "/api/im/messages" and reads:
+                histories.append(url.path)
+                request.fulfill(json={"ok": True, "provider": "jd-chat", "items": [event(through[0])]})
+                return True
+            if url.path == "/api/im/live":
+                live.append(url.path)
+                if len(live) > 1:
+                    request.fulfill(json={"ok": True, "cursor": "abc:9", "cursor_gap": True,
+                                          "connected": True, "items": [event(102)]})
+                    return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        p.evaluate("row => applyJdLiveMessages([row])", event(101))
+        p.wait_for_function("S.imHistoryGapPeers.has('88002') && !S.imMessageLoadingPeers.size")
+        p.evaluate("pollJdLiveMessages({force:true})")
+        p.wait_for_function("!S.imMessageLoadingPeers.size")
+        self.assertGreaterEqual(len(histories), 2)
+        self.assertEqual(p.evaluate("S.imHistoryRepairs.get('88002')?.sequence"), 104)
+        self.assertTrue(p.evaluate("S.imHistoryGapPeers.has('88002')"))
+        through[0] = 104
+        p.evaluate("""() => {
+          Object.defineProperty(document, "hidden", {get: () => true, configurable: true});
+          return loadConversationMessages("88002", {force:true});
+        }""")
+        self.assertFalse(p.evaluate("S.imHistoryGapPeers.has('88002')"))
+        self.assertEqual(reads, [101])
+        self.assertFalse(p.evaluate("S.pendingConversationReads.size"))
+
+    def test_stale_read_does_not_repeat_a_queued_report_below_the_required_sequence(self):
+        reads, history = [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/read":
+                reads.append(request)
+                return True
+            if url.path == "/api/im/messages" and reads:
+                history.append(request)
+                return True
+            if url.path == "/api/im/conversations" and reads:
+                request.fulfill(json={"ok": True, "provider": "jd-chat", "items": [summary(104, 4)]})
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        p.evaluate("row => applyJdLiveMessages([row])", event(101))
+        self.wait_for_held(p, reads)
+        p.evaluate("row => applyJdLiveMessages([row])", event(102))
+        p.wait_for_function("!S.conversationReadReportTimers.has('88002')")
+        reads[0].fulfill(status=409, json={"ok": False, "code": "IM_READ_SNAPSHOT_STALE",
+                                         "latest_sequence": "104"})
+        self.wait_for_held(p, history)
+        p.wait_for_function("!S.conversationRefreshPromise")
+        self.assertEqual(len(reads), 1)
+        history[0].fulfill(json={"ok": True, "provider": "jd-chat", "items": [event(103)]})
+        p.wait_for_function("!S.imMessageLoadingPeers.size")
+        self.assertEqual(len(history), 1)
+        self.assertTrue(p.evaluate("S.imHistoryGapPeers.has('88002')"))
+        self.assertEqual(len(reads), 1)
+
     def test_provider_confirmation_wins_over_a_lost_receipt_response(self):
         reads = []
 

@@ -5608,6 +5608,9 @@ class Handler(BaseHTTPRequestHandler):
                                 "ok": False, "code": "IM_READ_SNAPSHOT_STALE",
                                 "error": "会话已有新消息，请同步记录后再标为已读",
                                 "retryable": True,
+                                # This is a lower bound for reloading history,
+                                # never permission to acknowledge unseen rows.
+                                **({"latest_sequence": str(cached)} if len(peer_uids) == 1 else {}),
                             },
                             409,
                         )

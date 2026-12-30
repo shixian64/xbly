@@ -4744,6 +4744,10 @@ function reconcileActiveConversationRevision(activePeer, previousRevision, nextA
   const nextRevision = conversationMessageRevision(nextActive);
   if (activePeer && nextRevision && nextRevision !== previousRevision &&
       !peerHistoryCoversSummary(activePeer, nextActive)) {
+    // A stale-read repair already asked for this position. A matching
+    // summary should not start a second request against a lagging replica.
+    const repair = S.imHistoryRepairs.get(activePeer);
+    if (repair?.fromRead && conversationDisplaySequence(nextActive) <= repair.sequence) return;
     // Coalesce with an in-flight read and check coverage again when it finishes.
     if (S.imMessageLoadingPeers.has(activePeer)) S.imMessagePendingForcePeers.add(activePeer);
     else void loadConversationMessages(activePeer, { force: true, automatic: true });
@@ -5694,7 +5698,8 @@ function pollJdLiveMessages({ force = false, allowHidden = false, drain = 3 } = 
         if (active) peers.add(active);
         for (const peer of peers) {
           S.imHistoryGapPeers.add(peer);
-          S.imHistoryRepairs.set(peer, { sequence: 0 });
+          // A cursor gap must not lower an outstanding read repair.
+          S.imHistoryRepairs.set(peer, { sequence: S.imHistoryRepairs.get(peer)?.sequence || 0 });
         }
       }
       const cold = !previousCursor || rotated;
@@ -5724,7 +5729,7 @@ function pollJdLiveMessages({ force = false, allowHidden = false, drain = 3 } = 
       S.jdLiveReplayThrough = (data.message_has_more ?? data.has_more) ? replayThrough : 0;
       if (interrupted) {
         for (const [peer, repair] of S.imHistoryRepairs) {
-          repair.sequence = latestLoadedPeerMessageSequence(peer);
+          repair.sequence = Math.max(repair.sequence, latestLoadedPeerMessageSequence(peer));
         }
         S.messageLastPeerSyncAt = 0;
         S.messageLastSummarySyncAt = 0;
@@ -17869,7 +17874,15 @@ function reportConversationRead(snapshot) {
       method: "POST",
       body: JSON.stringify(snapshot),
       timeout: 7000,
-    }).then((result) => requireApiSuccess(result, "消息已读状态暂时无法保存").data?.ok === true),
+    }).then((result) => {
+      if (result.status === 409 && result.data?.code === "IM_READ_SNAPSHOT_STALE") {
+        const required = Number(result.data.latest_sequence);
+        if (Number.isSafeInteger(required) && snapshot.read_sequence > 0 && required > snapshot.read_sequence) {
+          return { required };
+        }
+      }
+      return requireApiSuccess(result, "消息已读状态暂时无法保存").data?.ok === true;
+    }),
     { leaseMs: 3000 }
   );
 }
@@ -17983,12 +17996,17 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
       await pending.inFlight;
       if (!current()) return;
     }
-    const task = reportConversationRead(snapshot).catch((error) => error?.status === 409 ? "stale" : false);
+    // A second debounced snapshot may already be stale by the time the
+    // previous report finishes. Don't submit a known-stale read again.
+    const task = pending?.required > snapshot.read_sequence
+      ? Promise.resolve({ required: pending.required })
+      : reportConversationRead(snapshot).catch((error) => error?.status === 409 ? "stale" : false);
     if (pending) pending.inFlight = task;
     const reported = await task;
     if (!isCurrentAuthenticatedSession(generation) ||
         (pending && S.pendingConversationReads.get(target) !== pending)) return;
     if (pending) pending.inFlight = null;
+    if (pending && reported?.required) pending.required = reported.required;
     const latest = current();
     if (!latest && (!pending || reported !== true)) return;
     if (pending && latest) S.pendingConversationReads.delete(target);
@@ -18006,6 +18024,11 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
     }
     // Do not leave an optimistic zero badge in place after a failed or
     // non-durable report. A later explicit open can retry the read operation.
+    if (reported?.required) {
+      const sequence = Math.max(reported.required, S.imHistoryRepairs.get(target)?.sequence || 0);
+      S.imHistoryRepairs.set(target, { sequence, fromRead: true });
+      S.imHistoryGapPeers.add(target);
+    }
     if (pending?.confirmedAt) S.readConversationPeers.set(target, pending.confirmedAt);
     else S.readConversationPeers.delete(target);
     if (pending?.confirmedSequence) S.readConversationSequences.set(target, pending.confirmedSequence);
@@ -18025,7 +18048,15 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
     if (typeof refreshMessageConversationRegion === "function") {
       refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     }
-    if (reported === "stale" || reported === null) {
+    if (reported?.required) {
+      // Bypass the list's freshness cache, not its outage backoff. Only a
+      // newer, visible history row may cause a new read report.
+      if (!document.hidden && S.route === "msg" && S.activePeer === target) {
+        if (S.imMessageLoadingPeers.has(target)) S.imMessagePendingForcePeers.add(target);
+        else void loadConversationMessages(target, { force: true, automatic: true });
+        void refreshConversationSummary({ force: true });
+      }
+    } else if (reported === "stale" || reported === null) {
       // A newer summary or another tab owns the read; reconcile, don't
       // replay the write or show a spurious transport failure.
       void refreshConversationSummary();
