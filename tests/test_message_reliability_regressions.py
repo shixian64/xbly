@@ -273,6 +273,16 @@ class JdAckCorrelationRegressionTests(unittest.TestCase):
         self.assertFalse(unrelated.ok)
         self.assertTrue(unrelated.data["delivery_uncertain"])
 
+    def test_uncorrelated_nack_alone_does_not_authorize_resend(self):
+        for frame in ({"type": "NACK"}, {"type": "NACK", "content": "rejected"},
+                      {"type": "NACK", "messageId": "unrelated", "content": "rejected"}):
+            with self.subTest(frame=frame):
+                # send() also fails the test on a second write or HTTP fallback.
+                result = self.send([frame])
+                self.assertFalse(result.ok)
+                self.assertTrue(result.data["delivery_uncertain"])
+                self.assertFalse(result.data.get("delivery_rejected"))
+
     def test_negative_ack_requires_correlation_and_no_conflicting_flags(self):
         confirmed = self.send([
             {"type": "NACK", "content": "not our ID"},

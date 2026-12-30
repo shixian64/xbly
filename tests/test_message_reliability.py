@@ -115,7 +115,7 @@ class JdDeliveryReliabilityTests(unittest.TestCase):
                 sent.append(json.loads(value))
 
             async def recv(self):
-                return json.dumps({"type": "NACK", "content": "rejected"})
+                return json.dumps({"type": "NACK", "messageId": sent[0]["messageId"], "content": "rejected"})
 
         fake_websockets = SimpleNamespace(connect=lambda *_args, **_kwargs: Socket())
         client = JdChatClient("token", base_url="https://example.invalid")
