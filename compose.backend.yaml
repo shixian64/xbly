@@ -21,7 +21,7 @@ services:
     volumes:
       - ./docker/Caddyfile.backend:/etc/caddy/Caddyfile:ro
     tmpfs:
-      - /tmp:size=16m,mode=1777
+      - /tmp:size=16m,uid=1000,gid=1000,mode=0700
     ports:
       - "${BBW_TAILSCALE_IP:?set BBW_TAILSCALE_IP}:${BBW_BACKEND_PORT:-18000}:8000"
     networks:

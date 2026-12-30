@@ -23,6 +23,7 @@ import io
 import json
 import logging
 import mimetypes
+import os
 import threading
 import time
 import uuid
@@ -74,6 +75,7 @@ LOGIN_START_PATHS = frozenset(
         "/api/admin/user-login",
     }
 )
+LOGIN_FINISH_PATHS = frozenset({"/api/auth/invite", "/api/auth/invite/cancel"})
 APK_DISCOVERY_ROUTE_PATHS = frozenset(
     {
         "/api/match/status",
@@ -2572,6 +2574,12 @@ def _load_runtime() -> tuple[Any, Any]:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    # Single worker per slot. A restart (including the same image/tag) must
+    # invalidate a probe captured before the worker was replaced.
+    slot = os.getenv("BBW_DEPLOYMENT_SLOT", "app")
+    if slot not in {"app", "app-green"}:
+        raise RuntimeError("invalid deployment slot")
+    application.state.deployment_id = f"{slot}:{uuid.uuid4().hex}"
     application.state.draining = False
     application.state.accepting_logins = True
     application.state.login_starts_in_flight = 0
@@ -2676,13 +2684,16 @@ async def security_headers(request: Request, call_next: Any) -> Response:
     deploy_lock = getattr(request.app.state, "deploy_lock", None)
     login_start_admitted = False
     reject_login_start = False
-    if request.method == "POST" and request.url.path in LOGIN_START_PATHS:
+    starts_login = request.url.path in LOGIN_START_PATHS
+    if request.method == "POST" and (starts_login or request.url.path in LOGIN_FINISH_PATHS):
         if deploy_lock is None:
             reject_login_start = True
         else:
             with deploy_lock:
-                if not bool(
-                    getattr(request.app.state, "accepting_logins", False)
+                # Finishes/cancellations may continue while draining. Track
+                # them even after the one-time pending marker has been consumed.
+                if getattr(request.app.state, "draining", False) or (
+                    starts_login and not getattr(request.app.state, "accepting_logins", False)
                 ):
                     reject_login_start = True
                 else:
@@ -2867,7 +2878,17 @@ def _readiness(request: Request, response: Response) -> dict[str, bool]:
 
 @app.get("/readyz", include_in_schema=False)
 def readyz(request: Request, response: Response) -> dict[str, bool]:
-    return _readiness(request, response)
+    state = _readiness(request, response)
+    # Both gateways remove this header from non-loopback traffic. A previous
+    # release returning an ordinary healthy response cannot pass this probe.
+    supplied = request.headers.get("X-BBW-Deployment")
+    if supplied:
+        response.headers["Cache-Control"] = "no-store"
+        if state["ok"] and supplied == getattr(request.app.state, "deployment_id", None):
+            return {"ok": True, "matched": True}
+        response.status_code = 503
+        return {"ok": False}
+    return state
 
 
 @app.get("/healthz", include_in_schema=False)
@@ -2893,6 +2914,29 @@ def _require_deployment_control(request: Request) -> None:
         or not hmac.compare_digest(supplied, expected)
     ):
         raise HTTPException(status_code=404, detail="not found")
+
+
+@app.get("/internal/deployment", include_in_schema=False)
+def deployment_identity(request: Request) -> JSONResponse:
+    _require_deployment_control(request)
+    return JSONResponse(
+        {"deployment": request.app.state.deployment_id},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/internal/pause", include_in_schema=False)
+def pause_logins(request: Request) -> dict[str, bool]:
+    """Keep a warm candidate ready, but prevent new challenges before commit."""
+    _require_deployment_control(request)
+    with request.app.state.deploy_lock:
+        # The warm candidate must be unused. A previous failed cutover or a
+        # standby hit may already have created state there; do not strand it.
+        counts = legacy.STORE.stats() if legacy.STORE is not None else {}
+        if request.app.state.login_starts_in_flight or counts.get("pending_logins"):
+            raise HTTPException(status_code=409, detail="candidate has active logins")
+        request.app.state.accepting_logins = False
+    return {"ok": True, "accepting_logins": False}
 
 
 @app.post("/internal/drain", include_in_schema=False)

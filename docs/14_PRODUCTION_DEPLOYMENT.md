@@ -378,6 +378,7 @@ docker system df
 #### 访客和任务结果的核对
 
 - 访客快照以原始访问时间（含 `custom_time`，支持秒和毫秒，未标时区按北京时间）归档。新事件的 `visit:v2:` 标识按绑定、方向、双方和时间生成；在线状态和头像变化不代表再次访问。重复拉取会兼容原有 `snapshot:` 记录，不重写历史；无有效时间不新建时间线事件。访问上报返回空正文时结果待确认，不重发。
+- 来访和浏览按原始事件时间保存 180 天，到期立即从读取、计数和历史补拉中排除。旧快照先提取原始时钟，无时间才以入库时间为界；无时间的卡片重复拉取不续期。每轮分别清理最多 5,000 条访客事件和过期的访客资料，不删除好友、黑名单、授权等其他关系。
 - 手动领取和浏览动态达标后的自动领取共用 Redis 防重。只有浏览动态可在已授权且真实浏览的前提下自动领取。日任务以北京时间切日；没有明确日周期的手动任务仅短时保护（15 分钟）。结果不明时通过“更新进度”只读核对，不能将 HTTP 成功或普通 `OK` 当作到账。不要清 Redis 或重放领取来验证。
 - 仅“最新”“附近”的后续分页遇到 HTTP 200、业务码 500、“没有更多内容了”且无条目时判定到底；真正的 HTTP 错误仍需排查。
 
@@ -409,76 +410,78 @@ docker system df
 `docker compose up -d`。后者会先停止唯一 App 再创建新容器，在 Caddy 与新 App
 之间留下数秒没有可用上游的窗口。
 
-每次发布先在 `.env` 中把 `APP_IMAGE` 改为新的不可变版本标签，例如
-`bbw-app:2026.07.24-1`。镜像由服务器管理员构建或拉取后，先运行向前兼容迁移：
+使用 [蓝绿脚本](../docker/blue-green-deploy.sh)，开始时必须是 `app` 单活、`app-green`
+未运行，且网关已占有入口。不要提前修改 `.env` 的镜像或上游，也不要在发布过程中
+重启网关。脚本在 Linux 上使用 `flock`、Python 3.9+ 与 Compose，要求新镜像已经在本地。
+
+#### 首次迁入和升级前检查
+
+- 先保存数据库、Secret 和 `.env` 的配套快照。先在脱敏副本演练迁移、估算锁表时间。
+  本轮 `0033`–`0039` 有消息唯一约束重建和存量时钟回填，见
+  [升级与恢复清单](./27_REVIEW_FIXES.md)。不要直接降级有跨会话重号的库。
+- 单机入口和分离后端都用容器私有的 `unix//tmp/caddy-admin.sock`，
+  不发布管理端口。单机与独立边缘的旧配置若为 `admin off`，
+  **仅替换文件无法热启管理接口**。先用当前镜像校验新配置，再在维护窗口只替换
+  Caddy 容器，保留证书卷和正在服务的 App。示例为单机；独立边缘使用
+  `docker compose -f compose.edge.yaml`，不能执行后端蓝绿脚本。
+- 如果后端仍直接把 App 绑定到宿主机端口，先在维护窗口排空旧登录，再将监听职责
+  一次性交给 `compose.backend.yaml` 的 `backend-gateway`，验证走网关的蓝槽正常。
+  旧版若连排空接口都没有，须先关闭新登录入口，等待在途请求与待验证登录结束。
+  脚本不会为抢占端口自动停掉原服务。
+
+```bash
+# 仅旧单机入口首次迁入。先确认 APP_UPSTREAM=app:8000 与当前服务一致。
+docker compose exec -T caddy caddy validate --config - --adapter caddyfile < Caddyfile
+docker compose up -d --no-deps --no-build --force-recreate caddy
+docker compose exec -T caddy test -S /tmp/caddy-admin.sock
+docker compose exec -T caddy wget -q -O - http://127.0.0.1:8080/readyz
+```
+
+#### 正常发布
 
 ```bash
 git pull --ff-only
-docker compose -f compose.yaml -f compose.blue-green.yaml config --quiet
-docker compose -f compose.yaml -f compose.blue-green.yaml up --no-deps --no-build --force-recreate --abort-on-container-exit --exit-code-from migrate migrate
+# 根据拓扑二选一；第二个参数是普通 worker 的目标副本数，以下以 2 为例。
+bash docker/blue-green-deploy.sh bbw-app:2026.12.30-1 2 --single-host
+# 分离后端（仅在后端机上）
+# bash docker/blue-green-deploy.sh bbw-app:2026.12.30-1 2
 ```
 
-`app` 是蓝色槽位，`app-green` 是绿色槽位。Caddy 同时配置两个地址并使用
-`first` 策略，但发布切换不能等待主动健康检查发现旧槽位未就绪。必须在两个槽位
-都返回 200 时先热加载有序上游，把新槽位放到第一位，再排空旧槽位。这样配置替换
-是原子的，切换请求不会命中旧槽位的 503；主动健康检查只负责运行期故障兜底。
+1. 检查运行槽、socket 和 Compose 配置，执行向前兼容迁移。启动绿槽并预热，
+   获取由槽名与本次进程随机代次组成的身份。候选槽暂停接纳登录，仍可通过就绪检查。
+2. 一般请求优先发往候选槽，旧槽仍是后备；`LOGIN_UPSTREAM` 只在热加载时注入，
+   将登录、发码、邀请码确认和取消全部固定到旧槽，不做失败重放。脚本先校验再
+   加载同一份宿主机配置，避免单文件挂载仍指向旧 inode。实际命令使用
+   `caddy reload --address unix//tmp/caddy-admin.sock --config - --adapter caddyfile`。
+3. 在网关容器本机经真实代理请求 `/readyz`，验证候选槽与进程代次；再比对
+   `app.js`、`message-delivery.js`、`logout-guard.js` 的字节并复核身份。
+   公网请求不转发探针头，健康接口对外只返回布尔状态。仅有静态资源相同不代表切换成功。
+4. 验证通过才排空源槽。新发起的登录短暂收到可重试的 503；已经开始的登录仍可
+   结束，邀请码仍可确认或取消。存在待处理流程时返回 409，最多轮询 210 次、每次
+   间隔 2 秒，覆盖 300 秒有效期和在途时间。计数清零才将源槽标记为不就绪。
+5. 将所有请求切至目标槽，重新验证，通过后原子更新 `.env` 并恢复登录；
+   再次确认才替换旧槽。由绿回蓝重复同一过程，确认后停止绿槽、更新后台服务。
+   **本次首次引入带令牌的队列任务时，先按升级清单隔离旧消费者，不能让旧版本领取新参数。**
 
-当前由蓝色槽位提供服务时，启动绿色槽位并验证：
+#### 故障处理
+
+- 校验、切流探针、排空或持久化失败：脚本在目标槽尚未允许新登录时恢复源槽接纳、
+  重新加载源槽路由并核验，保留两个容器。绿回蓝阶段失败时，已确认的源槽会是绿槽。
+  若控制台显示恢复失败，先查 `docker compose --profile blue-green ps`、网关日志和
+  `.env`，不要停止任一槽。不要直接重新运行脚本覆盖绿槽。
+- 如果目标槽已持久化但 `resume` 回执丢失，路由保持在已验证的目标上，避免已受理的
+  新登录被切回旧进程。确认目标后，在该槽执行
+  `docker compose --profile blue-green exec -T <槽名> python /app/docker/healthcheck.py resume`。
+  对照容器内的 `identity` 与本机网关探针，确认稳定后再停空槽。在两次切换之间
+  如网关意外重启，旧容器的环境不会同步读取新 `.env`；须按最后确认的路由重新校验、
+  热加载并验证。不要改公开健康接口或用反复提交短信、密码的方式确认。
+- 只有确认蓝槽已接管全部流量、绿槽没有待处理登录且退出后，才能从头发布下一版。
+  后台服务单独补齐，避免无服务名的全量操作误启停用槽。
 
 ```bash
-docker compose -f compose.yaml -f compose.blue-green.yaml --profile blue-green up -d --no-deps --no-build app-green
-docker compose -f compose.yaml -f compose.blue-green.yaml --profile blue-green exec app-green python /app/docker/healthcheck.py
+docker compose --profile blue-green ps
+docker compose --profile blue-green logs --tail 100 migrate app app-green worker im-ingest-worker sync-worker agent-worker transcode-worker scheduler
 ```
-
-绿色槽位健康后，先把 `.env` 持久化为
-`APP_UPSTREAM=app-green:8000`、`APP_STANDBY_UPSTREAM=app:8000`，再用相同顺序
-校验并热加载运行中的 Caddy。`docker compose exec -e` 是必要的，因为只修改
-`.env` 不会改变既有 Caddy 容器的进程环境；热加载本身不会关闭监听端口：
-
-```bash
-docker compose exec -e APP_UPSTREAM=app-green:8000 -e APP_STANDBY_UPSTREAM=app:8000 caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-docker compose exec -e APP_UPSTREAM=app-green:8000 -e APP_STANDBY_UPSTREAM=app:8000 caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
-```
-
-确认 Caddy 已把绿色槽位放在第一位后，再排空蓝色槽位。排空的第一次调用会原子
-关闭蓝色槽位的密码登录、短信登录和验证码发送入口，然后等待已进入的登录请求结束；
-存在执行中登录或邀请码待确认登录时返回 409，并给出对应计数。重复调用会保持登录
-入口关闭，同时允许已有邀请码流程完成；全部归零后才把 `/readyz` 改为 503：
-
-```bash
-until docker compose exec app python /app/docker/healthcheck.py drain; do sleep 3; done
-sleep 3
-curl -fsS "https://你的域名/readyz"
-docker compose stop -t 30 app
-```
-
-下一次从绿色切回蓝色时，使用新镜像启动 `app`。蓝色槽位健康后，先把 `.env`
-持久化为 `APP_UPSTREAM=app:8000`、`APP_STANDBY_UPSTREAM=app-green:8000`，热加载
-这个顺序，再排空并停止绿色槽位：
-
-```bash
-docker compose up -d --no-deps --no-build app
-docker compose exec app python /app/docker/healthcheck.py
-docker compose exec -e APP_UPSTREAM=app:8000 -e APP_STANDBY_UPSTREAM=app-green:8000 caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-docker compose exec -e APP_UPSTREAM=app:8000 -e APP_STANDBY_UPSTREAM=app-green:8000 caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
-until docker compose -f compose.yaml -f compose.blue-green.yaml --profile blue-green exec app-green python /app/docker/healthcheck.py drain; do sleep 3; done
-sleep 3
-curl -fsS "https://你的域名/readyz"
-docker compose -f compose.yaml -f compose.blue-green.yaml --profile blue-green stop -t 30 app-green
-```
-
-最后只更新明确列出的 Worker；不要用全量 `up -d` 意外启动已停用的 App 槽位：
-
-```bash
-docker compose up -d --no-deps --no-build worker im-ingest-worker sync-worker agent-worker transcode-worker scheduler
-docker compose ps
-docker compose -f compose.yaml -f compose.blue-green.yaml --profile blue-green logs --tail 100 migrate app app-green worker im-ingest-worker sync-worker agent-worker transcode-worker scheduler
-```
-
-首次引入本蓝绿配置时，旧 App 尚没有 `/internal/drain`，只能先启动新槽位，再停止
-旧槽位；从下一次发布起即可完整排空。已经登录的 Session 保存在 PostgreSQL/Redis
-中，可由新槽位恢复；邀请码确认前的上游运行态仍在单个进程内，因此排空会拒绝
-切换，避免这类登录被跨实例中断。
 
 不要为共用同一标签的每个服务分别构建，也不要使用无服务名的全量构建命令；
 否则可能在镜像导出阶段遇到并发冲突。数据库迁移必须向前兼容正在运行的旧代码。

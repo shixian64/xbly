@@ -21,6 +21,8 @@
 	# edge. Keep session/API responses and media streams off this path.
 	encode /static/* zstd gzip
 
+	@external not remote_ip 127.0.0.1/32 ::1
+	request_header @external -X-BBW-Deployment
 	@internal path /internal/*
 	handle @internal {
 		respond 404
@@ -28,6 +30,20 @@
 
 	request_body {
 		max_size 60MB
+	}
+
+	# Login challenges are process-local. Only the deployment script
+	# enables this pin; never fail over a completion to a different worker.
+	@pinned_login {
+		path /api/auth/login /api/auth/sms-login /api/auth/sms-send /api/admin/user-login /api/auth/invite /api/auth/invite/cancel
+		expression `"{$LOGIN_UPSTREAM:disabled}" != "disabled"`
+	}
+	reverse_proxy @pinned_login {$LOGIN_UPSTREAM:app:8000} {
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 90s
+			keepalive 30s
+		}
 	}
 
 	reverse_proxy {$BACKEND_UPSTREAMS:app:8000} {

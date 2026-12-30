@@ -2553,7 +2553,7 @@ class ProductionContractTests(unittest.TestCase):
         )
         self.assertIn("login_starts_in_flight", drain)
         self.assertIn('"pending_logins": sum(', store)
-        self.assertIn("{$APP_STANDBY_UPSTREAM:app-green:8000}", caddy)
+        self.assertIn("{$APP_STANDBY_UPSTREAM}", caddy)
         self.assertIn("lb_policy first", caddy)
         self.assertIn("health_uri /readyz", caddy)
         self.assertIn("Active health checks are a failure fallback", caddy)
@@ -2564,17 +2564,25 @@ class ProductionContractTests(unittest.TestCase):
         self.assertIn("app-green:", blue_green)
         self.assertIn("service: app", blue_green)
         self.assertIn('request("/readyz")', healthcheck)
-        self.assertIn('{"drain", "resume"}', healthcheck)
+        self.assertIn('{"drain", "resume", "pause", "identity"}', healthcheck)
         self.assertIn('headers={"Authorization": f"Bearer {token}"}', healthcheck)
         self.assertIn("def load_deployment_control_token", config)
         self.assertIn("write_if_missing deployment_control_token", init_secrets)
-        first_reload = deployment.index(
-            "APP_UPSTREAM=app-green:8000 -e APP_STANDBY_UPSTREAM=app:8000 caddy caddy reload"
-        )
-        first_drain = deployment.index(
-            "docker compose exec app python /app/docker/healthcheck.py drain"
-        )
-        self.assertLess(first_reload, first_drain)
+        script = self.read("docker/blue-green-deploy.sh")
+        self.assertIn("admin unix//tmp/caddy-admin.sock", caddy)
+        self.assertIn("/tmp:size=16m,uid=1000,gid=1000,mode=0700", compose)
+        self.assertIn("BBW_DEPLOYMENT_SLOT: app-green", blue_green)
+        self.assertIn("caddy reload --address unix//tmp/caddy-admin.sock", script)
+        self.assertIn("caddy reload --address unix//tmp/caddy-admin.sock", deployment)
+        self.assertIn("--single-host", deployment)
+        self.assertIn("--force-recreate caddy", deployment)
+        switch = script.split("switch_slot() {", 1)[1].split("\n}", 1)[0]
+        self.assertLess(switch.index('reload_gateway "$target" "$source" "$source"'),
+                        switch.index("verify_gateway"))
+        self.assertLess(switch.index("verify_gateway"), switch.index("drain_slot"))
+        self.assertLess(switch.index("drain_slot"), switch.index('reload_gateway "$target" "" "$target"'))
+        self.assertLess(switch.index('reload_gateway "$target" "" "$target"'), switch.index("persist_image"))
+        self.assertLess(switch.index("persist_image"), switch.index('slot_control "$target" resume'))
 
     def test_session_probe_does_not_refresh_profile_upstream(self) -> None:
         source = self.read("bbw_web/bff_server.py")

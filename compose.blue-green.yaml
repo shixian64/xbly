@@ -6,5 +6,7 @@ services:
     extends:
       file: compose.yaml
       service: app
+    environment:
+      BBW_DEPLOYMENT_SLOT: app-green
     profiles:
       - blue-green

@@ -1,5 +1,5 @@
 {
-	admin off
+	admin unix//tmp/caddy-admin.sock
 	http_port 8080
 	https_port 8443
 	email {$ACME_EMAIL}
@@ -19,7 +19,22 @@
 	}
 }
 
-{$APP_DOMAIN} {
+(app_transport) {
+	header_up CF-Connecting-IP {client_ip}
+	header_up X-Real-IP {client_ip}
+	header_up X-Forwarded-For {client_ip}
+	header_up X-Forwarded-Proto https
+
+	transport http {
+		dial_timeout 5s
+		response_header_timeout 90s
+		keepalive 30s
+	}
+}
+
+# The existing plaintext listener also accepts a loopback gateway check.
+# Off-host requests still require a Cloudflare peer and lose the probe header.
+{$APP_DOMAIN}, http://127.0.0.1:8080 {
 	encode zstd gzip
 
 	header {
@@ -35,7 +50,9 @@
 	# Only Cloudflare proxy ranges may reach the application.  Keep the host
 	# firewall allowlist enabled as a second layer and refresh these ranges when
 	# Cloudflare publishes changes.
-	@cloudflare remote_ip 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+	@cloudflare remote_ip 127.0.0.1/32 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+	@external not remote_ip 127.0.0.1/32 ::1
+	request_header @external -X-BBW-Deployment
 	@internal path /internal/*
 
 	handle @internal {
@@ -47,15 +64,22 @@
 			max_size 60MB
 		}
 
+		# Login challenges are process-local. Only the deployment script
+		# enables this pin; never fail over a completion to a different worker.
+		@pinned_login {
+			path /api/auth/login /api/auth/sms-login /api/auth/sms-send /api/admin/user-login /api/auth/invite /api/auth/invite/cancel
+			expression `"{$LOGIN_UPSTREAM:disabled}" != "disabled"`
+		}
+		reverse_proxy @pinned_login {$LOGIN_UPSTREAM:app:8000} {
+			import app_transport
+		}
+
 		# APP_UPSTREAM is the explicitly selected active slot. Operators hot
 		# reload the ordered pair while both slots are ready, then drain the old
 		# slot. Active health checks are a failure fallback, not the cutover
 		# mechanism, so a drained first upstream is never left preferred here.
-		reverse_proxy {$APP_UPSTREAM:app:8000} {$APP_STANDBY_UPSTREAM:app-green:8000} {
-			header_up CF-Connecting-IP {client_ip}
-			header_up X-Real-IP {client_ip}
-			header_up X-Forwarded-For {client_ip}
-			header_up X-Forwarded-Proto https
+		reverse_proxy {$APP_UPSTREAM:app:8000} {$APP_STANDBY_UPSTREAM} {
+			import app_transport
 
 			lb_policy first
 			lb_try_duration 5s
@@ -69,12 +93,6 @@
 			health_interval 1s
 			health_timeout 5s
 			health_status 200
-
-			transport http {
-				dial_timeout 5s
-				response_header_timeout 90s
-				keepalive 30s
-			}
 		}
 	}
 

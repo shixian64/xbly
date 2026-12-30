@@ -41,11 +41,25 @@ def deployment_control_token() -> str:
 
 def main() -> int:
     action = str(sys.argv[1] if len(sys.argv) > 1 else "check").strip().lower()
-    if action in {"drain", "resume"}:
+    if action in {"drain", "resume", "pause", "identity"}:
         token = deployment_control_token()
         if not token:
             print("deployment control token unavailable", file=sys.stderr)
             return 1
+        if action == "identity":
+            status, body = request(
+                "/internal/deployment", headers={"Authorization": f"Bearer {token}"},
+            )
+            if status != 200:
+                return 1
+            try:
+                marker = json.loads(body)["deployment"]
+            except (UnicodeDecodeError, ValueError, TypeError, KeyError):
+                return 1
+            if not isinstance(marker, str) or not marker:
+                return 1
+            print(marker)
+            return 0
         status, body = request(
             f"/internal/{action}",
             method="POST",
