@@ -5404,7 +5404,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.ok({"ok": False, "error": "请输入密码"}, 400)
                 budget = getattr(self, "_request_budget_config", None) or {}
                 user = STORE.login_password(
-                    sid, phone, password, label=str(data.get("label") or ""),
+                    None, phone, password, label=str(data.get("label") or ""),
                     deadline=budget.get("password_login_deadline"),
                 )
             except ProviderUnavailable as e:
@@ -5430,6 +5430,8 @@ class Handler(BaseHTTPRequestHandler):
             # Login response latency must depend only on authentication and
             # durable session persistence.  Home/profile/IM data is loaded by
             # the product routes after the browser enters the application.
+            if sid and sid != user.web_sid and not getattr(self, "_defer_session_rotation", False):
+                STORE.drop(sid)
             return self.ok({"ok": True, **user.public()}, set_cookie=user.web_sid)
 
         if path == "/api/auth/logout":
@@ -5508,6 +5510,8 @@ class Handler(BaseHTTPRequestHandler):
                         user.start_heartbeat(STORE.heartbeat_interval)
                 public = user.public()
                 authenticated = True
+                if sid and sid != user.web_sid and not getattr(self, "_defer_session_rotation", False):
+                    STORE.drop(sid)
                 return self.ok({"ok": True, **public}, set_cookie=user.web_sid)
             except httpx.TransportError:
                 return self.ok(*_login_service_error(-1, interrupted=True))

@@ -489,6 +489,7 @@ class CapturingHandler(legacy.Handler):
         self._request_moment_rewards = moment_rewards
         self._request_plan_clock = plan_clock
         self._request_write_journal = write_journal
+        self._defer_session_rotation = True
         self._request_sent_messages_today = sent_messages_today
         self.request_version = "HTTP/1.1"
         self.close_connection = True
@@ -2493,6 +2494,8 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 {"ok": False, "error": "登录状态保存失败，请稍后重试"},
                 status_code=503,
             )
+        if sid and sid != new_sid and legacy.STORE is not None:
+            legacy.STORE.drop(sid)
     elif path == "/api/auth/logout":
         if sid:
             persistence.revoke_session(sid)
@@ -3208,6 +3211,9 @@ def _finish_pending_invite_sync(
             status_code=503,
             clear_pending=True,
         )
+    old_sid = request.cookies.get(legacy.COOKIE_NAME)
+    if old_sid and old_sid != pending_sid and legacy.STORE is not None:
+        legacy.STORE.drop(old_sid)
     return _pending_login_response(
         request,
         {"ok": True, **web_user.public(), **_session_preferences(identity)},

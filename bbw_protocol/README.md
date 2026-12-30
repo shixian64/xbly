@@ -40,7 +40,7 @@ python -m bbw_protocol.cli actions --cat social
 python -m bbw_protocol.cli repl
 ```
 
-会话默认保存在 `session.json`。
+会话默认保存在 `session.json`。文件仍含登录令牌，请按凭据保护。新版本不再保存密码、原始登录包或聊天令牌。升级后使用 `python -m bbw_protocol.cli save` 将旧文件原子改写为精简格式；如不需要继续使用，运行 `python -m bbw_protocol.cli logout`，即使远端退出失败也会清除本地账号数据，仅保留设备配置。若指定了其他会话路径，需在子命令前传入同一 `--session`。
 
 ## Python API
 

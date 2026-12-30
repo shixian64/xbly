@@ -196,8 +196,14 @@ def main(argv=None) -> int:
         app.save(args.session)
         return _print_result(r, raw)
     if args.cmd == "logout":
-        r = app.auth.logout()
-        app.save(args.session)
+        try:
+            r = app.auth.logout()
+        except Exception:
+            print("未能确认远端退出状态", file=sys.stderr)
+            return 1
+        finally:
+            app.session.clear_account()
+            app.save(args.session)
         return _print_result(r, raw)
 
     if args.cmd == "recommend":

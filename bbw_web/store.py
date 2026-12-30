@@ -34,6 +34,7 @@ from bbw_web.providers import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SESSIONS_DIR = REPO_ROOT / "sessions"
 WEB_META_DIR = Path(__file__).resolve().parent / "data"
+_FILE_LOCK = threading.Lock()
 
 
 def _default_runtime_provider() -> RuntimeProvider:
@@ -274,6 +275,7 @@ class WebUser:
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     live_poll_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     runtime_retired: bool = field(default=False, init=False, repr=False)
+    persisted_generation: str = field(default="", init=False, repr=False)
 
     def touch(self) -> None:
         self.last_seen = time.time()
@@ -317,14 +319,9 @@ class WebUser:
             self.heartbeat = None
 
     def persist(self) -> Optional[Path]:
-        """Persist a reduced protocol session, when explicitly enabled.
-
-        ``Session.save`` can serialize sensitive fields, including ``password`` and
-        ``raw_user``.  Web persistence must not do that, so it owns a small sanitized
-        writer here instead.
-        """
+        """Persist a reduced protocol session only while this runtime is active."""
         s = self.app.session
-        if not self.persist_sessions or not s.logged_in:
+        if self.runtime_retired or not self.persist_sessions or not s.logged_in:
             return None
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
         path = _session_path(s.uid)
@@ -335,23 +332,35 @@ class WebUser:
         data.pop("password", None)
         data.pop("raw_user", None)
         data.pop("jd_chat_token", None)
-        # Write atomically so two request threads cannot leave truncated JSON.
-        tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
-        s.path = str(path)
+        generation = secrets.token_hex(16)
+        data["_generation"] = generation
+        tmp = path.with_name(f".{path.name}.{generation}.tmp")
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            with _FILE_LOCK:
+                if self.runtime_retired:
+                    return None
+                tmp.replace(path)
+                self.persisted_generation = generation
+                s.path = str(path)
+        finally:
+            tmp.unlink(missing_ok=True)
         return path
 
     def delete_persisted(self, uid: Optional[str] = None) -> bool:
-        """Delete this user's optional persisted session file."""
+        """A delayed logout cannot remove another browser's newer session."""
         path = _session_path(uid or self.app.session.uid)
-        if path is None:
+        if not self.persist_sessions or path is None:
             return False
-        try:
-            path.unlink()
-            return True
-        except FileNotFoundError:
-            return False
+        with _FILE_LOCK:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or data.get("_generation", "") != self.persisted_generation:
+                    return False
+                path.unlink()
+                return True
+            except (FileNotFoundError, ValueError):
+                return False
 
     def public(self) -> Dict[str, Any]:
         who = self.app.whoami()
@@ -432,6 +441,7 @@ class SessionStore:
         runtime_provider: Optional[RuntimeProvider] = None,
     ):
         self._lock = threading.RLock()
+        self._closed = False
         self.users: Dict[str, WebUser] = {}
         self._restores: Dict[str, Future[Optional[WebUser]]] = {}
         self.ttl_sec = ttl_sec
@@ -455,43 +465,21 @@ class SessionStore:
     def _new_sid(self) -> str:
         return secrets.token_urlsafe(24)
 
-    def _register_runtime(
-        self,
-        runtime: ProviderRuntime,
-        *,
-        label: str = "",
-    ) -> WebUser:
-        sid = self._new_sid()
-        user = WebUser(
-            web_sid=sid,
-            app=runtime.app,
-            native=runtime.native,
-            label=label or "",
-            persist_sessions=self.persist_sessions,
-        )
-        self.users[sid] = user
-        return user
-
     def create(self, label: str = "") -> WebUser:
-        with self._lock:
-            self.purge_expired()
-            sid = self._new_sid()
-            runtime = self.runtime_provider.create_runtime()
-            # provisional device; re-seeded on login with phone
-            try:
-                runtime.app.set_device(seed=sid[:12])
-            except Exception:
-                close_web_runtime(runtime.app, runtime.native)
-                raise
+        self.purge_expired()
+        sid = self._new_sid()
+        runtime = self.runtime_provider.create_runtime()
+        try:
+            runtime.app.set_device(seed=sid[:12])
             user = WebUser(
-                web_sid=sid,
-                app=runtime.app,
-                native=runtime.native,
-                label=label or "",
-                persist_sessions=self.persist_sessions,
+                web_sid=sid, app=runtime.app, native=runtime.native,
+                label=label or "", persist_sessions=self.persist_sessions,
             )
-            self.users[sid] = user
+            self.put(user)
             return user
+        except Exception:
+            close_web_runtime(runtime.app, runtime.native)
+            raise
 
     def send_sms(self, phone: str) -> Any:
         """Send one SMS through an isolated provider runtime."""
@@ -509,6 +497,8 @@ class SessionStore:
         """
         with self._lock:
             old_sid = user.web_sid
+            if self._closed or user.runtime_retired or self.users.get(old_sid) is not user:
+                raise RuntimeError("session retired during authentication")
             self._finish_restore(old_sid, None)
             if self.users.get(old_sid) is user:
                 self.users.pop(old_sid, None)
@@ -520,22 +510,32 @@ class SessionStore:
             self.users[sid] = user
             return user
 
+    def _take_locked(self, sid: str) -> Optional[WebUser]:
+        """Detach this generation and settle waiters, without doing any I/O."""
+        self._finish_restore(sid, None)
+        user = self.users.pop(sid, None)
+        if user is not None:
+            user.runtime_retired = True
+        return user
+
+    def _lookup_locked(self, sid: str) -> tuple[Optional[WebUser], Optional[WebUser]]:
+        user = self.users.get(sid)
+        if user is not None:
+            now = time.time()
+            if (now - user.last_seen > self.ttl_sec
+                    or (user.pending_until is not None and now >= user.pending_until)):
+                return None, self._take_locked(sid)
+            user.touch()
+        return user, None
+
     def get(self, web_sid: Optional[str]) -> Optional[WebUser]:
         if not web_sid:
             return None
         with self._lock:
-            u = self.users.get(web_sid)
-            if not u:
-                return None
-            now = time.time()
-            if (
-                now - u.last_seen > self.ttl_sec
-                or (u.pending_until is not None and now >= u.pending_until)
-            ):
-                self._drop(web_sid)
-                return None
-            u.touch()
-            return u
+            current, stale = self._lookup_locked(web_sid)
+        if stale is not None:
+            self._dispose(stale)
+        return current
 
     def get_or_restore(
         self, web_sid: str, load: Callable[[str], Optional[WebUser]]
@@ -544,13 +544,17 @@ class SessionStore:
         if not web_sid:
             return None
         with self._lock:
-            current = self.get(web_sid)
+            if self._closed:
+                return None
+            current, stale = self._lookup_locked(web_sid)
             if current is not None:
                 return current
             flight = self._restores.get(web_sid)
             leader = flight is None
             if leader:
                 flight = self._restores[web_sid] = Future()
+        if stale is not None:
+            self._dispose(stale)
         if not leader:
             return flight.result()
 
@@ -571,11 +575,9 @@ class SessionStore:
                     self.users[web_sid] = candidate
                 self._finish_restore(web_sid, self.users.get(web_sid))
             winner = flight.result()
-        if candidate is not None and candidate is not winner:
-            try:
-                candidate.stop_heartbeat()
-            finally:
-                close_web_runtime(candidate.app, candidate.native)
+        if candidate is not None and candidate is not winner and not candidate.runtime_retired:
+            candidate.runtime_retired = True
+            self._dispose(candidate)
         return winner
 
     def _finish_restore(self, web_sid: str, user: Optional[WebUser]) -> None:
@@ -598,66 +600,65 @@ class SessionStore:
         persisted_uid: Optional[str] = None,
     ) -> bool:
         with self._lock:
-            return self._drop(
-                web_sid,
-                delete_persisted=delete_persisted,
-                persisted_uid=persisted_uid,
-            )
-
-    def _drop(
-        self,
-        web_sid: str,
-        *,
-        delete_persisted: bool = False,
-        persisted_uid: Optional[str] = None,
-    ) -> bool:
-        self._finish_restore(web_sid, None)
-        u = self.users.pop(web_sid, None)
-        if not u:
+            user = self._take_locked(web_sid)
+        if user is None:
             return False
-        u.runtime_retired = True
-        was_pending = u.pending_until is not None
-        u.stop_heartbeat()
-        if delete_persisted:
-            try:
-                u.delete_persisted(persisted_uid)
-            except OSError:
-                pass
-        if was_pending and self.pending_expire_callback is not None:
-            threading.Thread(
-                target=self.pending_expire_callback,
-                args=(u,),
-                name="bbw-pending-login-cleanup",
-                daemon=True,
-            ).start()
-        else:
-            close_web_runtime(u.app, u.native)
+        self._dispose(user, delete_persisted=delete_persisted, persisted_uid=persisted_uid)
         return True
+
+    def _dispose(
+        self, user: WebUser, *, delete_persisted: bool = False, persisted_uid: Optional[str] = None,
+    ) -> None:
+        # May wait for an outstanding request, heartbeat thread, or socket.
+        # Never hold the multi-account map lock, including an outer RLock.
+        with user.lock:
+            try:
+                user.stop_heartbeat()
+            except Exception:
+                pass
+            if delete_persisted:
+                try:
+                    user.delete_persisted(persisted_uid)
+                except OSError:
+                    pass
+            if user.pending_until is not None and self.pending_expire_callback is not None:
+                threading.Thread(
+                    target=self.pending_expire_callback, args=(user,),
+                    name="bbw-pending-login-cleanup", daemon=True,
+                ).start()
+                return
+        close_web_runtime(user.app, user.native)
 
     def purge_expired(self) -> int:
         now = time.time()
-        dead = [
-            k
-            for k, v in self.users.items()
-            if now - v.last_seen > self.ttl_sec
-            or (v.pending_until is not None and now >= v.pending_until)
-        ]
-        for k in dead:
-            self._drop(k)
-        return len(dead)
+        with self._lock:
+            expired = [
+                self._take_locked(sid)
+                for sid, user in list(self.users.items())
+                if now - user.last_seen > self.ttl_sec
+                or (user.pending_until is not None and now >= user.pending_until)
+            ]
+        for user in expired:
+            if user is not None:
+                self._dispose(user)
+        return len(expired)
 
     def list_public(self) -> List[Dict[str, Any]]:
+        self.purge_expired()
         with self._lock:
-            self.purge_expired()
-            return [u.public() for u in self.users.values()]
+            users = tuple(self.users.values())
+        return [u.public() for u in users if not u.runtime_retired]
 
     def close(self) -> None:
         """Stop all background work without serializing credentials on shutdown."""
         with self._lock:
+            self._closed = True
             for sid in list(self._restores):
                 self._finish_restore(sid, None)
-            for sid in list(self.users):
-                self._drop(sid)
+            users = [self._take_locked(sid) for sid in list(self.users)]
+        for user in users:
+            if user is not None:
+                self._dispose(user)
 
     def login_password(
         self,
@@ -672,12 +673,9 @@ class SessionStore:
         """Log in, then rotate the browser SID before returning it."""
         if deadline is not None and time.monotonic() >= deadline:
             raise ProviderUnavailable("password login deadline exceeded", upstream_status=-1)
-        user = self.get(web_sid) if web_sid else None
-        created = user is None
-        if not user:
-            user = self.create(label=label or phone)
-        elif label:
-            user.label = label
+        # Authentication always has an isolated runtime. The outer login
+        # transaction owns revocation of the old SID after durable completion.
+        user = self.create(label=label or phone)
         with user.lock:
             try:
                 # stable device profile per phone
@@ -721,8 +719,7 @@ class SessionStore:
                     user.app.session.password = ""
                 except Exception:
                     pass
-                if created:
-                    self.drop(user.web_sid)
+                self.drop(user.web_sid)
                 raise ProviderUpstreamInterrupted(
                     str(e) or "upstream connection interrupted"
                 ) from e
@@ -735,13 +732,11 @@ class SessionStore:
                     user.app.session.password = ""
                 except Exception:
                     pass
-                if created:
-                    self.drop(user.web_sid)
+                self.drop(user.web_sid)
                 raise
             if not authenticated:
                 user.app.session.password = ""
-                if created:
-                    self.drop(user.web_sid)
+                self.drop(user.web_sid)
                 try:
                     upstream_status = int(getattr(r, "status", 0) or 0)
                 except (TypeError, ValueError, OverflowError):
@@ -785,12 +780,9 @@ class SessionStore:
     ) -> WebUser:
         if not (self.allow_weak_onekey or request_authorized):
             raise PermissionError("weak one-key login is disabled")
-        user = self.get(web_sid) if web_sid else None
-        created = user is None
-        if not user:
-            user = self.create(label=label or phone)
-        elif label:
-            user.label = label
+        # Authentication always has an isolated runtime. The outer login
+        # transaction owns revocation of the old SID after durable completion.
+        user = self.create(label=label or phone)
         with user.lock:
             try:
                 user.app.set_device(seed=phone)
@@ -817,8 +809,7 @@ class SessionStore:
                     user.app.session.password = ""
                 except Exception:
                     pass
-                if created:
-                    self.drop(user.web_sid)
+                self.drop(user.web_sid)
                 raise ProviderUpstreamInterrupted(
                     str(e) or "upstream connection interrupted"
                 ) from e
@@ -827,13 +818,11 @@ class SessionStore:
                     user.app.session.password = ""
                 except Exception:
                     pass
-                if created:
-                    self.drop(user.web_sid)
+                self.drop(user.web_sid)
                 raise
             if not authenticated:
                 user.app.session.password = ""
-                if created:
-                    self.drop(user.web_sid)
+                self.drop(user.web_sid)
                 try:
                     upstream_status = int(getattr(r, "status", 0) or 0)
                 except (TypeError, ValueError, OverflowError):
@@ -873,38 +862,40 @@ class SessionStore:
             return None
         if not path.exists():
             return None
-        with self._lock:
+        self.purge_expired()
+        with _FILE_LOCK:
+            data = json.loads(path.read_text(encoding="utf-8"))
             runtime = self.runtime_provider.load_runtime(path)
-            sess = runtime.app.session
-            if not sess.logged_in:
-                close_web_runtime(runtime.app, runtime.native)
-                return None
-            user = self.get(web_sid) if web_sid else None
-            if not user:
-                self.purge_expired()
-                user = self._register_runtime(
-                    runtime,
-                    label=str(getattr(sess, "nickname", "") or uid),
-                )
-            else:
-                user.stop_heartbeat()
-                previous_app = user.app
-                previous_native = user.native
-                user.app = runtime.app
-                user.native = runtime.native
-                if previous_app is not runtime.app:
-                    close_web_runtime(previous_app, previous_native)
-            user.persist_sessions = True
+        sess = runtime.app.session
+        if not sess.logged_in:
+            close_web_runtime(runtime.app, runtime.native)
+            return None
+        user = WebUser(
+            web_sid=web_sid or self._new_sid(), app=runtime.app, native=runtime.native,
+            label=str(getattr(sess, "nickname", "") or uid), persist_sessions=True,
+        )
+        user.persisted_generation = str(data.get("_generation", ""))
+        try:
             if self.auto_heartbeat:
                 user.start_heartbeat(self.heartbeat_interval)
-            user.touch()
-            return user
+            self.put(user)
+        except Exception:
+            self._dispose(user)
+            raise
+        return user
 
     def put(self, user: WebUser) -> None:
-        """Register / replace a WebUser in the store (e.g. after sms login)."""
+        """Publish a fresh generation before releasing the old clients."""
         with self._lock:
+            if self._closed or user.runtime_retired:
+                raise RuntimeError("cannot register a retired session")
+            old = self.users.get(user.web_sid)
+            if old is not None and old is not user:
+                old.runtime_retired = True
             self.users[user.web_sid] = user
             self._finish_restore(user.web_sid, user)
+        if old is not None and old is not user:
+            self._dispose(old)
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:

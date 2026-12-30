@@ -166,11 +166,10 @@ class AuthAPI:
         return self.c.call("signup", fields)
 
     def logout(self) -> ApiResult:
-        r = self.c.call("logout")
-        self.c.session.uid = "0"
-        self.c.session.token = "0"
-        self.c.session.jd_chat_token = ""
-        return r
+        try:
+            return self.c.call("logout")
+        finally:
+            self.c.session.clear_account()
 
     def unique_login_check(self, myid: Optional[str] = None, token: Optional[str] = None) -> ApiResult:
         uid = myid or self.c.session.uid

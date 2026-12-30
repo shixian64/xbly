@@ -55,6 +55,30 @@ class ChatSessionTests(unittest.TestCase):
             self.assertNotIn(self.chat, path.read_text("utf-8"))
             self.assertEqual(Session.load(str(path)).jd_chat_token, "")
 
+    def test_cli_cleans_legacy_session_even_when_logout_is_interrupted(self):
+        from bbw_protocol import cli
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "sample.json"
+            for response in (ApiResult(True, 200, "true"), ApiResult(False, 403, "false"), OSError("offline")):
+                with self.subTest(response=response):
+                    path.write_text(json.dumps({
+                        "uid": "42", "token": "synthetic", "phone": "test", "password": "should-not-persist",
+                        "raw_user": {"token": "synthetic"}, "device_id": "fixture-device",
+                    }), encoding="utf-8")
+                    s = Session.load(str(path))
+                    self.assertTrue(s.logged_in)
+                    self.assertFalse(s.password or s.raw_user)
+                    client = SimpleNamespace(session=s, call=Mock(side_effect=[response]))
+                    app = SimpleNamespace(session=s, auth=AuthAPI(client), save=s.save)
+                    with patch.object(cli.BeibeiwuApp, "load", return_value=app), patch("builtins.print"):
+                        code = cli.main(["--session", str(path), "logout"])
+                    self.assertEqual(code, 0 if getattr(response, "ok", False) else 1)
+                    self.assertFalse(s.logged_in or s.phone)
+                    self.assertEqual(s.device_id, "fixture-device")
+                    self.assertEqual(json.loads(path.read_text("utf-8")), s.device_dict())
+                    self.assertFalse(Session.load(str(path)).logged_in)
+
     def test_optional_web_session_file_and_public_payload_do_not_contain_chat_secrets(self):
         self.login(user_token=self.chat)
         runtime = LegacyBanghuaProvider().create_runtime(self.session)

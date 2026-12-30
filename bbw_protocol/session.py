@@ -6,7 +6,8 @@ Multi-user web session storage lives in ``bbw_web``, not here.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -14,6 +15,9 @@ from . import sign
 
 
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / "session.json"
+_SAVED_ACCOUNT_FIELDS = (
+    "uid", "token", "phone", "nickname", "user_role", "rp_verify_time", "vip", "svip", "money", "portrait",
+)
 _CHAT_LOGIN_FIELDS = ("accessToken", "access_token", "user_token", "userToken")
 
 
@@ -110,15 +114,26 @@ class Session:
         if phone and "*" not in str(phone):
             self.phone = str(phone)
 
+    def clear_account(self) -> None:
+        """Clear all owner state in place: adapters retain this exact object."""
+        fresh = Session(path=self.path, **self.device_dict())
+        self.__dict__.clear()
+        self.__dict__.update(vars(fresh))
+
     def save(self, path: Optional[str] = None) -> Path:
         p = Path(path or self.path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        data = asdict(self)
-        data.pop("path", None)
-        data.pop("jd_chat_token", None)
-        for key in _CHAT_LOGIN_FIELDS:
-            data["raw_user"].pop(key, None)
-        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        data = self.device_dict()
+        if self.logged_in:
+            data.update({key: getattr(self, key) for key in _SAVED_ACCOUNT_FIELDS})
+        tmp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=p.parent, delete=False)
+        temporary = Path(tmp.name)
+        try:
+            with tmp:
+                json.dump(data, tmp, ensure_ascii=False, indent=2)
+            temporary.replace(p)
+        finally:
+            temporary.unlink(missing_ok=True)
         self.path = str(p)
         return p
 
@@ -128,13 +143,12 @@ class Session:
         if not p.exists():
             return cls(path=str(p))
         data = json.loads(p.read_text(encoding="utf-8"))
-        raw_user = data.pop("raw_user", {}) or {}
-        data.pop("jd_chat_token", None)
-        for key in _CHAT_LOGIN_FIELDS:
-            raw_user.pop(key, None)
-        known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
-        sess = cls(path=str(p), **known)
-        sess.raw_user = raw_user
+        # Old files may contain a password, the entire login response, or
+        # even a path. None of those are inputs to a new CLI session.
+        allowed = set(cls().device_dict()) | set(_SAVED_ACCOUNT_FIELDS)
+        sess = cls(path=str(p), **{k: v for k, v in data.items() if k in allowed})
+        if not sess.logged_in:
+            sess.clear_account()
         return sess
 
     def summary(self) -> Dict[str, Any]:
