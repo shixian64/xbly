@@ -99,13 +99,19 @@ class _Storage:
 class MediaNativePostgresIntegrationTests(unittest.TestCase):
     def test_send_writes_canonical_two_projections_and_url_free_tim_outbox(self) -> None:
         engine = create_engine(DATABASE_URL)
+        self.addCleanup(engine.dispose)
+        # The canonical media write charges the shared quota. Run the whole
+        # scenario in a savepoint and roll back the outer transaction even on
+        # assertion failures, so later workers see neither bytes nor jobs.
+        connection = self.enterContext(engine.connect())
+        self.addCleanup(connection.begin().rollback)
         sender_id = uuid.uuid4()
         recipient_id = uuid.uuid4()
         sender_account_id = uuid.uuid4()
         recipient_account_id = uuid.uuid4()
         sender_uid = f"sender-{uuid.uuid4().hex}"
         recipient_uid = f"recipient-{uuid.uuid4().hex}"
-        with Session(engine) as db, db.begin():
+        with Session(connection, join_transaction_mode="create_savepoint") as db, db.begin():
             db.add_all(
                 [
                     User(id=sender_id, status="active", display_name="发送者"),
@@ -403,7 +409,6 @@ class MediaNativePostgresIntegrationTests(unittest.TestCase):
                     principal=recipient_principal,
                     attachment_id=flash.attachment.id,
                 )
-        engine.dispose()
 
 
 if __name__ == "__main__":
