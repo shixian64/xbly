@@ -21,14 +21,14 @@ import unicodedata
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, Mapping, NoReturn
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
-from sqlalchemy import func, or_, select, text as sql_text
+from sqlalchemy import and_, func, or_, select, text as sql_text
 
 from bbw_agent import repositories as agent_repositories
 from bbw_prod.crypto import normalize_phone, phone_lookup_hmac
@@ -92,6 +92,8 @@ from bbw_prod.services import (
     UserSessionService,
 )
 from bbw_web import bff_server as legacy
+from bbw_web.match_history import MATCH_HISTORY_PROVIDER, MATCH_HISTORY_RETENTION_DAYS
+from bbw_web.visitor_archive import expired_visits, expired_visitor_profiles
 from bbw_web.providers import (
     ProviderAuthenticationRejected,
     ProviderUnavailable,
@@ -1442,6 +1444,16 @@ def _relationship_public(
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
     }
+
+
+def _visible_activity(at: datetime):
+    return ~or_(
+        expired_visits(at),
+        and_(
+            ActivityEvent.provider == MATCH_HISTORY_PROVIDER,
+            ActivityEvent.occurred_at <= at - timedelta(days=MATCH_HISTORY_RETENTION_DAYS),
+        ),
+    )
 
 
 def _activity_public(row: ActivityEvent) -> dict[str, Any]:
@@ -2921,11 +2933,15 @@ def user_detail(
                     or 0
                 ),
                 "relationships": int(
-                    db.scalar(select(func.count()).select_from(Relationship).where(Relationship.owner_user_id == user_id))
+                    db.scalar(select(func.count()).select_from(Relationship).where(
+                        Relationship.owner_user_id == user_id, ~expired_visitor_profiles(now),
+                    ))
                     or 0
                 ),
                 "activities": int(
-                    db.scalar(select(func.count()).select_from(ActivityEvent).where(ActivityEvent.owner_user_id == user_id))
+                    db.scalar(select(func.count()).select_from(ActivityEvent).where(
+                        ActivityEvent.owner_user_id == user_id, _visible_activity(now),
+                    ))
                     or 0
                 ),
                 "raw_responses": int(
@@ -4129,7 +4145,7 @@ def list_user_relationships(
     try:
         with session_scope() as db:
             _require_user(db, user_id)
-            conditions: list[Any] = [Relationship.owner_user_id == user_id]
+            conditions: list[Any] = [Relationship.owner_user_id == user_id, ~expired_visitor_profiles(utcnow())]
             if kind.strip():
                 conditions.append(Relationship.kind == kind.strip())
             if state.strip():
@@ -4181,7 +4197,7 @@ def list_user_activities(
     try:
         with session_scope() as db:
             _require_user(db, user_id)
-            conditions: list[Any] = [ActivityEvent.owner_user_id == user_id]
+            conditions: list[Any] = [ActivityEvent.owner_user_id == user_id, _visible_activity(utcnow())]
             if event_type.strip():
                 conditions.append(ActivityEvent.event_type == event_type.strip())
             rows = list(
@@ -4419,8 +4435,8 @@ def admin_overview(
                 "conversations": count(Conversation),
                 "messages": count(Message),
                 "media": count(MediaObject),
-                "relationships": count(Relationship),
-                "activities": count(ActivityEvent),
+                "relationships": count(Relationship, ~expired_visitor_profiles(now)),
+                "activities": count(ActivityEvent, _visible_activity(now)),
                 "raw_responses_active": count(
                     RawUpstreamResponse, RawUpstreamResponse.expires_at > now
                 ),

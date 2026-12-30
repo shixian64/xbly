@@ -21,6 +21,7 @@ from bbw_prod.db import session_scope
 from bbw_prod.models import ActivityEvent, ExternalAccount, Relationship
 from bbw_prod.repositories import OperationOutboxRepository
 from bbw_web.account_display import canonical_self_account_display
+from bbw_web.visitor_archive import VISIT_RETENTION
 from bbw_web.social_native import (
     InvalidSocialInput,
     LocalSocialService,
@@ -608,6 +609,7 @@ def _visitor_items(
                 ActivityEvent.owner_user_id == actor.user_id,
                 ActivityEvent.provider == SOCIAL_NATIVE_PROVIDER,
                 ActivityEvent.event_type == event_type,
+                ActivityEvent.occurred_at > datetime.now(UTC) - VISIT_RETENTION,
             )
             .order_by(ActivityEvent.occurred_at.desc(), ActivityEvent.id)
             .limit(1_000)

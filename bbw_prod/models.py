@@ -705,6 +705,7 @@ class Relationship(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Base)
             "owner_user_id", "provider", "subject_upstream_uid", "kind", name="uq_relationships_owner_subject"
         ),
         Index("ix_relationships_owner_kind_status", "owner_user_id", "kind", "status"),
+        Index("ix_relationships_visit_clock", "provider", "kind", "visit_observed_at"),
     )
 
     owner_user_id: Mapped[uuid.UUID] = mapped_column(
@@ -714,6 +715,7 @@ class Relationship(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Base)
     subject_upstream_uid: Mapped[str] = mapped_column(String(128), nullable=False)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="active", server_default="active")
+    visit_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, server_default=func.now()
     )
@@ -731,6 +733,7 @@ class ActivityEvent(UUIDPrimaryKeyMixin, SerializableMixin, Base):
         ),
         Index("ix_activity_events_owner_occurred", "owner_user_id", "occurred_at"),
         Index("ix_activity_events_owner_type", "owner_user_id", "event_type"),
+        Index("ix_activity_events_visit_clock", "provider", "event_type", "occurred_at"),
     )
 
     owner_user_id: Mapped[uuid.UUID] = mapped_column(
@@ -742,6 +745,7 @@ class ActivityEvent(UUIDPrimaryKeyMixin, SerializableMixin, Base):
     actor_upstream_uid: Mapped[str | None] = mapped_column(String(128))
     subject_upstream_uid: Mapped[str | None] = mapped_column(String(128))
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    visit_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     details: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, default=dict, server_default=JSON_EMPTY_OBJECT
     )

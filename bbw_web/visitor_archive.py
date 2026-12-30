@@ -4,20 +4,83 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import BigInteger, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
 from bbw_prod.models import ActivityEvent, ExternalAccount, Relationship
 from bbw_web.social_notices import VISIT_TIMES, visit_time_ms
 
 PATH = "/api/social/visitors"
+VISIT_RETENTION = timedelta(days=180)
+
+
+def expired_visits(now: datetime):
+    scope = or_(
+        and_(ActivityEvent.provider == "beibeiwu", ActivityEvent.event_type.in_((
+            "social.visit.received", "social.visit.sent", "api.api.social.visit", "api.api.social.visitors",
+        ))),
+        and_(ActivityEvent.provider == "web-local", ActivityEvent.event_type.in_((
+            "social.profile.visit.incoming", "social.profile.visit.outgoing",
+        ))),
+    )
+    # Old snapshot events have an ingestion timestamp in occurred_at.
+    clock = func.coalesce(ActivityEvent.visit_observed_at, ActivityEvent.occurred_at)
+    return and_(scope, clock <= now - VISIT_RETENTION)
+
+
+def expired_visitor_profiles(now: datetime):
+    return and_(
+        Relationship.provider == "beibeiwu",
+        Relationship.kind.in_(("visitor", "profile_view")),
+        func.coalesce(Relationship.visit_observed_at, Relationship.updated_at) <= now - VISIT_RETENTION,
+    )
+
+
+def purge_visits(db, *, now: datetime, limit: int = 5000) -> tuple[int, int]:
+    """Lock only expired visit rows; never touch friend, grant or block records."""
+    def purge(model, predicate, clock):
+        ids = (
+            select(model.id).where(predicate).order_by(clock, model.id)
+            .limit(max(1, min(limit, 5000))).with_for_update(skip_locked=True)
+        )
+        result = db.execute(
+            delete(model).where(model.id.in_(ids)).execution_options(synchronize_session=False)
+        )
+        return int(result.rowcount or 0)
+
+    return (
+        purge(ActivityEvent, expired_visits(now), ActivityEvent.occurred_at),
+        purge(Relationship, expired_visitor_profiles(now), Relationship.visit_observed_at),
+    )
 
 
 def _clock_columns(profile):
     return [profile[name].astext.label(name) for name in VISIT_TIMES]
+
+
+def record_outgoing_visit(db, *, event: ActivityEvent, peer: str, now: datetime):
+    """A confirmed view can advance, but never backdate, the latest projection."""
+    observed = event.occurred_at
+    if observed <= now - VISIT_RETENTION:
+        return None
+    stmt = insert(Relationship).values(
+        owner_user_id=event.owner_user_id, provider=event.provider, kind="profile_view",
+        subject_upstream_uid=peer, status="active", started_at=observed, visit_observed_at=observed,
+        extra_data={
+            "visit_ms": int(observed.timestamp() * 1000), "last_event_type": event.event_type,
+            "last_event_at": observed.isoformat(),
+        },
+    )
+    newer = stmt.excluded
+    return db.scalar(stmt.on_conflict_do_update(
+        constraint="uq_relationships_owner_subject",
+        set_={"started_at": observed, "visit_observed_at": observed, "metadata": newer.metadata,
+              "status": "active", "ended_at": None, "updated_at": func.now()},
+        where=or_(Relationship.visit_observed_at.is_(None), Relationship.visit_observed_at < observed),
+    ).returning(Relationship.id))
 
 
 def archive_visitors(
@@ -33,10 +96,13 @@ def archive_visitors(
     owner, own_uid = account.user_id, str(account.upstream_uid)
     latest: dict[str, tuple[int, dict]] = {}
     timed: dict[tuple[str, int], dict] = {}
+    cutoff_ms = int((now - VISIT_RETENTION).timestamp() * 1000)
     for peer, profile in entries:
         if not peer or peer == own_uid:
             continue
         stamp = visit_time_ms(profile, now=now)
+        if stamp and stamp <= cutoff_ms:
+            continue
         if stamp:
             timed[peer, stamp] = profile
         if peer not in latest or stamp >= latest[peer][0]:
@@ -63,15 +129,17 @@ def archive_visitors(
     # original clock rather than treating that value as a newer visit.
     previous = select(
         Relationship.subject_upstream_uid.label("peer"),
+        Relationship.extra_data["visit_ms"].astext.label("visit_ms"),
         *_clock_columns(Relationship.extra_data["profile"]),
     ).where(
         Relationship.owner_user_id == owner, Relationship.provider == provider,
         Relationship.kind == kind, Relationship.subject_upstream_uid.in_(latest),
-        Relationship.extra_data["visit_ms"].astext.is_(None),
+        Relationship.visit_observed_at.is_(None),
     )
     for row in db.execute(previous).mappings():
         peer = row["peer"]
-        if visit_time_ms(row, now=now) > latest[peer][0]:
+        old_ms = visit_time_ms({"visit_time": row["visit_ms"]}, now=now) or visit_time_ms(row, now=now)
+        if old_ms > latest[peer][0]:
             del latest[peer]
 
     rows = []
@@ -83,22 +151,30 @@ def archive_visitors(
         rows.append(dict(
             owner_user_id=owner, provider=provider, subject_upstream_uid=peer,
             kind=kind, status="active", started_at=observed or now, extra_data=metadata,
+            visit_observed_at=observed or now,
         ))
     changed = 0
     if rows:
         stmt = insert(Relationship).values(rows)
         incoming = stmt.excluded
-        old_stamp = Relationship.extra_data["visit_ms"].astext.cast(BigInteger)
-        new_stamp = incoming.metadata["visit_ms"].astext.cast(BigInteger)
-        # A slower worker may finish an older page after the new one.
+        # Use the typed clock under the conflict lock. An undated card can be
+        # inserted, but re-importing it must not extend its retention forever.
         stmt = stmt.on_conflict_do_update(
             constraint="uq_relationships_owner_subject",
             set_={
                 "status": "active", "ended_at": None, "updated_at": func.now(),
-                "started_at": func.least(Relationship.started_at, incoming.started_at),
-                "metadata": Relationship.extra_data.op("||")(incoming.metadata),
+                "started_at": incoming.started_at,
+                "visit_observed_at": incoming.visit_observed_at,
+                "metadata": incoming.metadata,
             },
-            where=or_(old_stamp.is_(None), new_stamp > old_stamp),
+            where=and_(
+                incoming.metadata["visit_ms"].astext != "0",
+                or_(
+                    Relationship.visit_observed_at.is_(None),
+                    Relationship.extra_data["visit_ms"].astext == "0",
+                    Relationship.visit_observed_at < incoming.visit_observed_at,
+                ),
+            ),
         )
         changed = len(db.scalars(stmt.returning(Relationship.id)).all())
 

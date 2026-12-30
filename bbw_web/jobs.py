@@ -3301,7 +3301,12 @@ def _record_product_event_in_session(
             and response.get("application_status") == "rejected"
         ):
             relation = None
-    if relation and subject_uid and _successful_product_event(event_payload):
+    if path == "/api/social/visit" and subject_uid and _successful_product_event(event_payload):
+        from bbw_web.visitor_archive import record_outgoing_visit
+
+        relationship_id = record_outgoing_visit(db, event=event, peer=subject_uid, now=now)
+        relationship_cache.pop((subject_uid, "profile_view"), None)
+    elif relation and subject_uid and _successful_product_event(event_payload):
         kind, relation_status = relation
         existing = current_relationship(kind)
         change = {"last_event_type": event_type, "last_event_at": now.isoformat()}
@@ -6245,7 +6250,10 @@ def cleanup_expired_data() -> dict[str, Any]:
             at=now,
             limit=5000,
         )
+        from bbw_web.visitor_archive import purge_visits
+
         match_history_deleted = _purge_expired_match_history(db, at=now, limit=5000)
+        visits_deleted, visitor_profiles_deleted = purge_visits(db, now=now)
         media_result = db.execute(
             delete(MediaObject).where(
                 MediaObject.deleted_at.is_not(None),
@@ -6306,6 +6314,8 @@ def cleanup_expired_data() -> dict[str, Any]:
         "jd_recalls_deleted": int(recall_result.rowcount or 0),
         "canonical_messages_deleted": canonical_messages_deleted,
         "match_history_deleted": match_history_deleted,
+        "visits_deleted": visits_deleted,
+        "visitor_profiles_deleted": visitor_profiles_deleted,
         "stale_model_runs_failed": stale_model_runs_failed,
         "stale_action_executions_review": stale_action_executions_review,
         "outboxes_deleted": outboxes_deleted,

@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import uuid
 from contextlib import nullcontext
+from datetime import timedelta
 from typing import Any, Mapping
 
 from sqlalchemy import func, select
@@ -186,6 +187,7 @@ def load_match_history(
         ActivityEvent.owner_user_id == owner_user_id,
         ActivityEvent.provider == MATCH_HISTORY_PROVIDER,
         ActivityEvent.event_type.in_(event_types),
+        ActivityEvent.occurred_at > utcnow() - timedelta(days=MATCH_HISTORY_RETENTION_DAYS),
     )
     with session_scope() as db:
         total = int(

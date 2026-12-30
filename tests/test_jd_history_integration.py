@@ -462,6 +462,94 @@ class JdHistoryPostgresTests(unittest.TestCase):
             ))
             self.assertEqual(datetime.fromisoformat(relation.extra_data["last_seen_at"]), old + timedelta(seconds=10))
 
+    def test_visit_retention_filters_old_imports_and_protects_recent_profiles(self):
+        from bbw_web import admin_api, visitor_archive
+
+        now = self.now
+        boundary = now - timedelta(days=180)
+
+        def ingest(direction, stamp, at):
+            with self.scope() as db:
+                return visitor_archive.archive_visitors(
+                    db, db.get(ExternalAccount, self.account), jobs.SYNC_SOURCE, direction,
+                    [(self.peer, {"visit_time": int(stamp.timestamp()), "nickname": "fixture"})], at,
+                )
+
+        for direction in ("seen_me", "seen_by_me"):
+            self.assertEqual(ingest(direction, boundary, now)["relationships"], 0)
+            self.assertEqual(ingest(direction, boundary, boundary)["events"], 1)
+            self.assertEqual(ingest(direction, boundary - timedelta(days=1), now)["events"], 0)
+        recent = boundary + timedelta(days=1)
+        self.assertEqual(ingest("seen_me", recent, now)["events"], 1)
+        with self.scope() as db:
+            for event_type in ("social.profile.visit.incoming", "social.profile.visit.outgoing"):
+                db.add(ActivityEvent(
+                    owner_user_id=self.owner, provider="web-local", event_type=event_type, occurred_at=boundary,
+                ))
+            db.add(ActivityEvent(
+                owner_user_id=self.owner, provider=jobs.SYNC_SOURCE, event_type="social.visit.sent",
+                upstream_event_id="snapshot:before-upgrade", occurred_at=now, visit_observed_at=boundary,
+            ))
+            db.add(ActivityEvent(
+                owner_user_id=self.owner, provider="different", event_type="social.visit.sent", occurred_at=boundary,
+            ))
+            db.add(Relationship(
+                owner_user_id=self.owner, provider=jobs.SYNC_SOURCE, kind="blacklist",
+                subject_upstream_uid=self.peer, started_at=boundary, updated_at=boundary,
+            ))
+
+        with (
+            patch.object(admin_api, "session_scope", self.scope),
+            patch.object(admin_api, "utcnow", return_value=now),
+            patch.object(admin_api, "_record_read"), patch.object(admin_api, "_audit_service"),
+        ):
+            page = admin_api.list_user_activities(
+                self.owner, Mock(), page=1, limit=50, event_type="", context=Mock(),
+            )
+            self.assertEqual(page["total"], 2)
+            relationships = admin_api.list_user_relationships(
+                self.owner, Mock(), page=1, limit=50, kind="profile_view", state="", context=Mock(),
+            )
+            self.assertEqual(relationships["total"], 0)
+        with self.scope() as db:
+            self.assertEqual(visitor_archive.purge_visits(db, now=now), (5, 1))
+        with self.scope() as db:
+            self.assertEqual(visitor_archive.purge_visits(db, now=now), (0, 0))
+            kinds = db.scalars(select(Relationship.kind).where(Relationship.owner_user_id == self.owner)).all()
+            self.assertCountEqual(kinds, ["visitor", "blacklist", "message_peer"])
+        self.assertEqual(ingest("seen_by_me", boundary, now)["events"], 0)
+
+    def test_visitor_projection_uses_the_newest_clock_even_for_legacy_metadata(self):
+        from bbw_web import visitor_archive
+
+        now = self.now
+        old = now - timedelta(days=1)
+        with self.scope() as db:
+            db.add(Relationship(
+                owner_user_id=self.owner, provider=jobs.SYNC_SOURCE, kind="profile_view",
+                subject_upstream_uid=self.peer, visit_observed_at=now,
+                extra_data={"visit_ms": "broken", "last_event_at": now.isoformat()},
+            ))
+        with self.scope() as db:
+            account = db.get(ExternalAccount, self.account)
+            for stamp in (None, int(old.timestamp())):
+                result = visitor_archive.archive_visitors(
+                    db, account, jobs.SYNC_SOURCE, "seen_by_me", [(self.peer, {"visit_time": stamp})], now,
+                )
+                self.assertEqual(result["relationships"], 0)
+            event = ActivityEvent(owner_user_id=self.owner, provider=jobs.SYNC_SOURCE,
+                                  event_type="api.api.social.visit", occurred_at=old)
+            self.assertIsNone(visitor_archive.record_outgoing_visit(db, event=event, peer=self.peer, now=now))
+            event.occurred_at = now + timedelta(seconds=1)
+            self.assertIsNotNone(visitor_archive.record_outgoing_visit(
+                db, event=event, peer=self.peer, now=event.occurred_at,
+            ))
+        with self.scope() as db:
+            profile = db.scalar(select(Relationship).where(
+                Relationship.owner_user_id == self.owner, Relationship.kind == "profile_view",
+            ))
+            self.assertEqual(profile.visit_observed_at, now + timedelta(seconds=1))
+
     def test_legacy_visitor_is_not_recreated_after_the_key_change(self):
         old = self.now - timedelta(hours=1)
         stamp = str(int(old.timestamp()))
