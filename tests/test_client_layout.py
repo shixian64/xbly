@@ -4433,6 +4433,31 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.evaluate("conversationUnreadCount(activeConversation())"), 0)
         self.assertEqual(page.locator("#im-log .chat-message-row").count(), 6)
 
+    def test_tim_identical_stamp_only_bridges_different_wire_formats(self):
+        page = self.open_page()
+        page.locator(".conversation-card").first.wait_for()
+        result = page.evaluate("""() => {
+          const peer = '88002';
+          const sdk = '144115244515357923-1784548811-44783465';
+          const history = '2000110001_44783465_1784548811';
+          const archived = {source:'archive', provider:'tim', message_provider:'tim', id:'tim-c2c:derived',
+            tim_sdk_id:sdk, tim_history_id:history, msg_key:history, message_random:'44783465'};
+          const rows = [{id:sdk}, {id:history}, {id:'144115244515357924-1784548811-44783465'},
+                        {id:'2000110002_44783465_1784548811'}];
+          const snapshots = [];
+          for (const order of [[archived,...rows], [...rows,archived], [rows[1], rows[0], ...rows.slice(2)]]) {
+            S.imMessages = [];
+            for (const raw of order) {
+              const entry = timMessageEntry({source:'tim', provider:'tim', text:'hello', timestamp:1800000000000,
+                message_type:'text', message_random:'44783465', from:peer, to:'88001', ...raw},peer,'88001');
+              mergePeerMessages(peer,[entry]);
+            }
+            snapshots.push(S.imMessages.filter(row => row.peer === peer).length);
+          }
+          return snapshots;
+        }""")
+        self.assertEqual(result, [3, 3, 3])
+
     def test_duplicate_sequence_and_native_id_are_scoped_by_message_transport(self):
         page = self.open_page()
         page.locator(".conversation-card").first.wait_for()

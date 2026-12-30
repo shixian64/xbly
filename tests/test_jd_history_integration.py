@@ -1049,6 +1049,40 @@ class JdHistoryPostgresTests(unittest.TestCase):
             self.assertTrue(created)
             self.assertEqual(sibling.body, "unrelated")
 
+    def test_tim_alias_cannot_collapse_two_different_native_ids_in_the_same_format(self):
+        from bbw_web import archive_api
+
+        sdk = [f"14411524451535792{n}-1784548811-44783465" for n in range(3)]
+        history = [f"200011000{n}_44783465_1784548811" for n in range(3)]
+
+        def ingest(mid, direction):
+            with self.scope() as db:
+                row, created, _ = jobs._ingest_message(
+                    db, settings=jobs.get_settings(), user=db.get(User, self.owner),
+                    account=db.get(ExternalAccount, self.account),
+                    report={"source": "history" if "_" in mid else "tim_sdk", "message_provider": "tim",
+                            "peer_uid": self.peer, "direction": direction, "upstream_message_id": mid,
+                            "message_key": mid, "text": mid, "message_type": "text", "sent_at": self.now.isoformat()},
+                )
+                return row.id, created
+
+        for first, second, direction in ((sdk, history, "incoming"), (history, sdk, "outgoing")):
+            with self.subTest(direction=direction):
+                original, created = ingest(first[0], direction)
+                self.assertTrue(created)
+                self.assertEqual(ingest(second[0], direction), (original, False))
+                distinct = [first[1], first[2], second[1], second[2]]
+                ids = {key: ingest(key, direction)[0] for key in distinct}
+                self.assertEqual(len({original, *ids.values()}), 5)
+                for key in reversed(distinct):
+                    self.assertEqual(ingest(key, direction), (ids[key], False))
+                self.assertEqual(ingest(first[0], direction), (original, False))
+                with self.scope() as db:
+                    row = db.get(Message, original)
+                    self.assertEqual(set(row.extra_data["raw_upstream_message_ids"]), {first[0], second[0]})
+                    item = archive_api._archived_message_item(row)
+                    self.assertEqual((item["tim_sdk_id"], item["tim_history_id"]), (sdk[0], history[0]))
+
     def test_scoped_collision_and_replay_never_move_a_message_between_channels_or_contacts(self):
         def ingest(peer, channel, mid, direction, *, recalled=False):
             with self.scope() as db:

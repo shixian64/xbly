@@ -21,6 +21,7 @@ from bbw_prod.models import Conversation, ExternalAccount, MediaFlashClaim, Mess
 from bbw_prod.repositories import ConversationRepository, MessageRepository, archive_channel
 from bbw_web import bff_server as legacy
 from bbw_web import jd_messages
+from bbw_web.tim_identity import wire_ids
 from bbw_web.conversation_state import (
     archived_preview,
     is_conversation_dismissed,
@@ -363,6 +364,8 @@ def _archived_message_item(message: Any) -> dict[str, Any]:
         if revoked_at and revoked_at <= datetime.now(UTC) < revoked_at + timedelta(minutes=15):
             recalled_text = str(metadata.get("recalled_text") or "")
     body = "" if revoked else str(message.body or "")
+    channel = archive_channel(metadata)
+    sdk_id, history_id = wire_ids(metadata) if channel == "tim" else ("", "")
     return _redact_archived_item({
         "id": message_id,
         "message_id": message_id,
@@ -390,7 +393,9 @@ def _archived_message_item(message: Any) -> dict[str, Any]:
         "timestamp": message.occurred_at.isoformat(),
         "source": "archive",
         "provider": str(getattr(message, "provider", "") or ""),
-        "message_provider": archive_channel(metadata),
+        "message_provider": channel,
+        "tim_sdk_id": sdk_id,
+        "tim_history_id": history_id,
         "revoked": revoked,
         "is_peer_read": (
             metadata.get("is_peer_read")

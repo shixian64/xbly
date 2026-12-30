@@ -12835,14 +12835,29 @@ function nativeMessageID(entry) {
   return id;
 }
 
-function timAliasStamp(entry) {
-  for (const value of [entry?.id, entry?.msgKey]) {
-    const sdk = /^\d{12,}-(\d{9,13})-(\d{1,20})$/.exec(value);
-    if (sdk) return sdk[1] + ":" + sdk[2];
-    const history = /^\d{1,20}_(\d{1,20})_(\d{9,13})$/.exec(value);
-    if (history) return history[2] + ":" + history[1];
+function timWireIds(entry) {
+  let sdk = "", history = "", stamp = "";
+  for (const value of [entry?.timSdkId, entry?.timHistoryId, entry?.id, entry?.msgKey]) {
+    if (!value) continue;
+    const live = !sdk && /^\d{12,}-(\d{9,13})-(\d{1,20})$/.exec(value);
+    if (live) {
+      sdk = value;
+      stamp = live[1] + ":" + live[2];
+    }
+    const roaming = !history && /^\d{1,20}_(\d{1,20})_(\d{9,13})$/.exec(value);
+    if (roaming) {
+      history = value;
+      stamp = roaming[2] + ":" + roaming[1];
+    }
   }
-  return "";
+  return { sdk, history, stamp };
+}
+
+function sameTimWireId(left, right) {
+  const a = timWireIds(left), b = timWireIds(right);
+  if (a.sdk && b.sdk && a.sdk !== b.sdk) return false;
+  if (a.history && b.history && a.history !== b.history) return false;
+  return Boolean(a.stamp && a.stamp === b.stamp);
 }
 
 function messageIdentityKey(entry) {
@@ -13046,8 +13061,7 @@ function messagesReferToSameMessage(left, right) {
   const b = nativeMessageID(right);
   if (leftTransport && rightTransport && a && b && a !== b) {
     // SDK and roaming IDs are the one explicit two-format TIM mapping.
-    const alias = leftTransport === "tim" && timAliasStamp(left);
-    return Boolean(alias && alias === timAliasStamp(right));
+    return leftTransport === "tim" && rightTransport === "tim" && sameTimWireId(left, right);
   }
   const leftIdentity = messageIdentityKey(left);
   if (leftIdentity === messageIdentityKey(right) && !leftIdentity.startsWith("fallback|")) return true;
@@ -13371,6 +13385,8 @@ function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.
     source,
     provider,
     legacySharedProvider: source === "archive" && provider === "tim" && !message?.message_provider,
+    timSdkId: String(message?.tim_sdk_id || ""),
+    timHistoryId: String(message?.tim_history_id || ""),
     canonicalAuthority,
     rawMessage: ["http", "archive"].includes(String(message?.source || "")) ? null : message,
     recalledText: revoked && outgoing && kind === "text"
@@ -14703,6 +14719,10 @@ function schedulePeerMediaReconcile(peer) {
 
 function messageIdentityLookupKeys(entry) {
   const keys = new Set();
+  if (messageTransport(entry) === "tim") {
+    const { stamp } = timWireIds(entry);
+    if (stamp) keys.add(`tim-wire|${timMessageDirection(entry)}|${stamp}`);
+  }
   const canonicalID = canonicalMessageID(entry);
   const clientMessageID = String(entry?.clientMessageId || entry?.client_message_id || "").trim();
   const messageRandom = String(entry?.messageRandom || timMessageRandom(entry) || "").trim();
@@ -14747,9 +14767,18 @@ function findIndexedMessage(identityIndex, byKey, orderByKey, entry, key) {
     (identityIndex.get(alias) || []).forEach((candidateKey) => candidates.add(candidateKey));
   });
   if (!candidates.size) return undefined;
+  const pair = aliases.find((alias) => alias.startsWith("tim-wire|"));
+  const ambiguous = pair && identityIndex.get(pair)?.size > 1;
   const matches = [...candidates]
     .map((candidateKey) => [candidateKey, byKey.get(candidateKey)])
-    .filter(([, previous]) => previous && messagesReferToSameMessage(previous, entry));
+    .filter(([, previous]) => {
+      if (!previous || !messagesReferToSameMessage(previous, entry)) return false;
+      if (!ambiguous) return true;
+      // Two rows already claim this time/random. Only exact wire evidence
+      // can distinguish a replay from a third message.
+      const a = timWireIds(previous), b = timWireIds(entry);
+      return (a.sdk && a.sdk === b.sdk) || (a.history && a.history === b.history);
+    });
   if (entry.revoked && !nativeMessageID(entry) && matches.length !== 1) return undefined;
   return matches.sort((left, right) => {
     const leftDistance = messageCompatibilityDistance(left[1], entry);
@@ -14950,6 +14979,12 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
                 : Number(previous.voiceTextStatus || 0),
           }
         : entry;
+    if (previous && messageTransport(merged) === "tim") {
+      // Keep both forms even when an echo replaces the displayed ID.
+      const oldWire = timWireIds(previous), newWire = timWireIds(entry);
+      merged.timSdkId = oldWire.sdk || newWire.sdk;
+      merged.timHistoryId = oldWire.history || newWire.history;
+    }
     // A real page or live echo promotes a temporary search hit in either
     // arrival order. Merely locating an old match must not extend history.
     if (previous && (!entry._searchOnly || !previous._searchOnly)) delete merged._searchOnly;

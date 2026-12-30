@@ -106,6 +106,11 @@ from bbw_web.messaging.repository import SqlAlchemyCanonicalMessageStore
 from bbw_web.conversation_state import read_sequences_for_peers, sequence_value
 from bbw_web.normalize import normalize_conversations, normalize_messages
 from bbw_web.r2 import R2Storage
+from bbw_web.tim_identity import (
+    HISTORY_ID as _TIM_HISTORY_MESSAGE_ID,
+    SDK_ID as _TIM_SDK_MESSAGE_ID,
+    wire_conflict,
+)
 from bbw_web.transports import (
     MessageHistoryTransport,
     MessageMirrorTransport,
@@ -180,8 +185,6 @@ CONVERSATION_PREVIEW_METADATA_KEYS = frozenset(
 )
 MAX_METADATA_STRING = 20_000
 MAX_METADATA_ITEMS = 100
-_TIM_SDK_MESSAGE_ID = re.compile(r"^\d{12,}-(\d{9,13})-(\d{1,20})$")
-_TIM_HISTORY_MESSAGE_ID = re.compile(r"^\d{1,20}_(\d{1,20})_(\d{9,13})$")
 
 
 def _default_message_history_transport() -> MessageHistoryTransport:
@@ -1232,7 +1235,7 @@ def _ingest_message(
                 prior = old.extra_data or {}
                 aliases = [prior.get("raw_upstream_message_id"), prior.get("message_key"),
                            *(prior.get("raw_upstream_message_ids") or [])]
-                if any(alias and _message_identifier(
+                if not wire_conflict(prior, raw_upstream_message_id) and any(alias and _message_identifier(
                     {"upstream_message_id": alias}, peer_uid,
                     sender_uid=sender_uid or "", recipient_uid=recipient_uid or "",
                 ) == upstream_message_id for alias in aliases):
@@ -1245,7 +1248,7 @@ def _ingest_message(
         else:
             row.upstream_message_id = upstream_message_id
     if row is None:
-        row, created = repository.insert_idempotent(
+        values = dict(
             owner_user_id=user.id,
             conversation_id=conversation.id,
             provider=CHAT_PROVIDER,
@@ -1261,6 +1264,14 @@ def _ingest_message(
             retention_expires_at=_archive_deadline(occurred_at, retention_days),
             extra_data=metadata,
         )
+        row, created = repository.insert_idempotent(**values)
+        if (not created and metadata["message_provider"] == "tim"
+                and wire_conflict(row.extra_data or {}, raw_upstream_message_id)):
+            # Concurrent SDK/history aliases share a scoped database key.
+            # If the same wire format names a different message, retry
+            # under the exact native ID before merging status or content.
+            values["upstream_message_id"] = _stable_identifier(raw_upstream_message_id, prefix="message:")
+            row, created = repository.insert_idempotent(**values)
     if not created:
         # Idempotency must not discard later delivery/read/revoke information.
         incoming_status = _message_status(report, direction)
