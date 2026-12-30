@@ -558,7 +558,7 @@ export async function viewLikes(trigger, ui, renderCard) {
 export async function openPersonalPlan(trigger, ui) {
   let tools;
   try {
-    tools = await import("/static/personal-plan.js?v=6f3c88d806e1cbc5");
+    tools = await import("/static/personal-plan.js?v=e7c83187a2693001");
   } catch {
     throw new Error("计划工具暂时无法加载，请刷新后再试");
   }

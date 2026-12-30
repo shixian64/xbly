@@ -140,7 +140,10 @@ export async function openPlanner(trigger, ui, accountDialog) {
       return;
     }
     if (!result.ok || result.data?.ok !== true) {
-      if (result.status === 409 && !["create", "category"].includes(action)) {
+      if (action === "focus/finish" && result.data?.focus?.state === "recoverable") {
+        day.focus = result.data.focus;
+        renderDay();
+      } else if (result.status === 409 && !["create", "category"].includes(action)) {
         reset(button("刷新计划", () => load(day.date)));
       }
       return report(result.data?.error || "本次操作未完成", true);
@@ -195,18 +198,28 @@ export async function openPlanner(trigger, ui, accountDialog) {
     const box = el("div", "", "plan-focus");
     const remaining = el("strong");
     remaining.setAttribute("role", "timer");
-    const end = button("结束并保存", () => confirm(
-      "结束本次专注？", "只记录实际专注时间，不会把计划标为完成。", "确认保存",
+    const retry = focus.state === "recoverable";
+    const uncertain = focus.state === "pending" || focus.state === "submitting";
+    const end = button(retry ? "重试保存" : "结束并保存", () => confirm(
+      retry ? "重新保存冻结的计时？" : "结束本次专注？", "只记录实际专注时间，不会把计划标为完成。", "确认保存",
       () => change("focus/finish", { run: focus.run, confirm: true }, "专注记录已保存"),
     ), "primary");
-    const discard = button("放弃计时", () => confirm(
-      "放弃本次专注？", "本次时间不会保存。", "确认放弃",
+    const discard = button(uncertain ? "结束核对" : "放弃计时", () => confirm(
+      uncertain ? "确定结束核对？" : "放弃本次专注？",
+      uncertain ? "只移除本地计时，不会撤销或重新提交可能已保存的记录。" : "本次时间不会保存。", "确认放弃",
       () => change("focus/cancel", { run: focus.run, confirm: true }, "计时已取消"), true,
     ));
     const hint = el("p", "", "field-help");
-    const actions = row(end, discard);
+    const actions = uncertain ? row(button("核对专注记录", () => load(focus.date, true))) : row(end);
+    if (focus.state !== "submitting") actions.append(discard);
     if (day.date !== focus.date) actions.append(button("查看计划", () => load(focus.date), "soft"));
     box.append(el("span", item?.title || "专注计时"), remaining, hint, actions);
+    if (retry || uncertain) {
+      remaining.textContent = "已冻结 " + secondsLabel(focus.elapsed);
+      hint.textContent = retry ? "请在开始后 24 小时内手动重试，不再累计时长。" :
+        "保存结果尚未确认，请查看专注记录，不要重复提交。";
+      return box;
+    }
     function update() {
       const seconds = focus.elapsed + Math.floor((performance.now() - started) / 1000);
       const left = Math.max(0, focus.target - seconds);

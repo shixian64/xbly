@@ -8153,6 +8153,34 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(posts[-1], ("focus/finish", {"run": "abcdef", "confirm": True}))
         self.assertEqual(len(posts), 2)
 
+    def test_personal_plan_requires_another_confirmation_after_a_rejected_save(self):
+        posts = []
+        day = "20261230"
+        focus = {"id": "42", "elapsed": 317, "target": 1500, "date": day, "run": "initial"}
+
+        def intercept(r, url):
+            if url.path == "/api/planner/day":
+                r.fulfill(json={"ok": True, "date": day, "today": day, "items": [], "focus": focus})
+            elif url.path == "/api/planner/focus/finish":
+                posts.append(r.request.post_data_json)
+                focus.update(state="recoverable", run="retry")
+                r.fulfill(status=409, json={"ok": False, "focus": focus, "error": "请稍后手动重试"})
+            else:
+                return False
+            return True
+
+        page = self.open_page(route="me", intercept=intercept)
+        page.locator('[data-action="personal-plan"]').tap()
+        sheet = page.locator("#plan-dialog")
+        sheet.get_by_role("button", name="结束并保存").tap()
+        sheet.get_by_role("button", name="确认保存").tap()
+        sheet.get_by_text("已冻结 5 分 17 秒").wait_for()
+        sheet.get_by_role("button", name="重试保存").tap()
+        self.assertEqual(posts, [{"run": "initial", "confirm": True}])
+        sheet.get_by_role("button", name="确认保存").tap()
+        sheet.get_by_text("已冻结 5 分 17 秒").wait_for()
+        self.assertEqual(posts[-1], {"run": "retry", "confirm": True})
+
     def test_personal_plan_day_navigation_distinguishes_empty_and_failed_at_large_type(self):
         reads = []
 

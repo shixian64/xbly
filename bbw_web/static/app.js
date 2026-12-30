@@ -24702,7 +24702,7 @@ async function pageTasks(signal) {
 // region data, an image editor, or the upstream privacy lists.
 async function accountTools() {
   try {
-    return await import("/static/account-tools.js?v=aa27ab8d5637e5ae");
+    return await import("/static/account-tools.js?v=0ab736f551d2b8a8");
   } catch {
     throw new Error("编辑工具暂时无法加载，请刷新后再试");
   }

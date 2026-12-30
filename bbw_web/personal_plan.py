@@ -174,6 +174,16 @@ def _statistics(app: Any, day: str) -> dict:
     return {"ok": True, "date": day, "totals": stats, "sessions": sessions}
 
 
+# Preserve the original 24-hour deadline across retries. The decision lock
+# normally serializes writes; a late provider reply may outlive its lease.
+_FOCUS_TRANSITION = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if ARGV[2] == '' then return redis.call('DEL', KEYS[1]) end
+redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+return 1
+"""
+
+
 class FocusClock:
     """A cross-tab, account-bound stopwatch. No client-supplied progress."""
 
@@ -183,9 +193,11 @@ class FocusClock:
         self.uid = str(identity.upstream_uid)
 
     def state(self, uid: str) -> dict | None:
+        return self._decode(uid, self.redis.get(self.key))
+
+    def _decode(self, uid: str, raw: Any) -> dict | None:
         if self.uid != uid:
             raise PlanIssue("登录状态已变化，请刷新", 409)
-        raw = self.redis.get(self.key)
         if raw is None:
             return None
         try:
@@ -194,9 +206,21 @@ class FocusClock:
                     or not re.fullmatch(r"[1-9][0-9]{0,19}", info["id"])
                     or not 300 <= info["target"] <= 7200 or not isinstance(info["start"], int)):
                 raise ValueError
-            elapsed = max(0, min(int(time.time()) - info["start"], info["target"]))
+            phase = info.get("state", "running")  # existing clocks predate the state field
+            now = int(time.time())
+            if phase == "running":
+                elapsed = max(0, min(now - info["start"], info["target"]))
+            elif phase in {"submitting", "pending", "recoverable"}:
+                elapsed = info["elapsed"]
+                if type(elapsed) is not int or not 300 <= elapsed <= info["target"]:
+                    raise ValueError
+                # A crashed worker cannot prove whether the request was sent.
+                if phase == "submitting" and now - info["submitted_at"] >= 90:
+                    phase = "pending"
+            else:
+                raise ValueError
             return {"run": info["run"], "id": info["id"], "date": _date(info["date"]),
-                    "elapsed": elapsed, "target": info["target"]}
+                    "elapsed": elapsed, "target": info["target"], "state": phase}
         except (KeyError, TypeError, ValueError, RecursionError) as exc:
             raise PlanIssue("专注计时暂时无法核对") from exc
 
@@ -211,12 +235,25 @@ class FocusClock:
             raise PlanIssue("还有一次专注尚未结束，请先核对计时", 409)
         return {"ok": True, "focus": self.state(uid)}
 
-    def consume(self, uid: str, run: str) -> None:
-        # The caller holds the per-account planner decision lock. Consume
-        # before upstream submission so a late reply cannot double-record.
-        current = self.state(uid)
-        if not current or current["run"] != run or not self.redis.delete(self.key):
+    def transition(self, uid: str, previous: dict, phase: str | None) -> dict | None:
+        raw = self.redis.get(self.key)
+        current = self._decode(uid, raw)
+        # Every actual transition changes the handle. Only a presentation
+        # change (stale 'submitting' shown as 'pending') keeps the same run.
+        if not current or current["run"] != previous["run"]:
             raise PlanIssue("本次计时已变化，请刷新核对", 409)
+        updated = ""
+        if phase:
+            info = json.loads(raw)
+            # Rotate the confirmation handle: a queued second click on the
+            # initial finish button must never count as a manual retry.
+            info.update(state=phase, elapsed=previous["elapsed"], run=uuid.uuid4().hex)
+            if phase == "submitting":
+                info["submitted_at"] = int(time.time())
+            updated = json.dumps(info)
+        if not self.redis.eval(_FOCUS_TRANSITION, 1, self.key, raw, updated):
+            raise PlanIssue("本次计时已变化，请刷新核对", 409)
+        return self._decode(uid, updated) if updated else None
 
 
 def _result(state: str) -> Reply:
@@ -298,14 +335,27 @@ def _mutate(app: Any, action: str, data: dict, clock: FocusClock | None) -> Repl
         _validate(data, {"run", "confirm"})
         if not active or data["run"] != active["run"] or data["confirm"] is not True:
             raise PlanIssue("请先核对当前计时", 409)
+        if active["state"] == "submitting":
+            return _result("unknown")
         if action == "focus/cancel":
-            clock.consume(uid, active["run"])
+            clock.transition(uid, active, None)
             return {"ok": True, "discarded": True}, 200
+        if active["state"] == "pending":
+            return _result("unknown")
         if active["elapsed"] < 300:
             raise PlanIssue("专注不足 5 分钟，暂不能保存", 409)
         item = _item(_plans(app, active["date"]), active["id"])
-        clock.consume(uid, active["run"])
+        submitting = clock.transition(uid, active, "submitting")
         outcome = _write(lambda: provider.save_focus(item["id"], item["title"], active["elapsed"]))
+        phase = {"ok": None, "declined": "recoverable", "unknown": "pending"}[outcome]
+        try:
+            saved = clock.transition(uid, submitting, phase)
+        except PlanIssue:
+            # The clock expired or changed while the write was in flight.
+            return _result(outcome)
+        if phase == "recoverable":
+            return {"ok": False, "retryable": False, "focus": saved,
+                    "error": "原服务未接受本次记录。计时已冻结，请稍后手动重试或放弃。"}, 409
         return _result(outcome)
 
     day = _date(data.get("date"))

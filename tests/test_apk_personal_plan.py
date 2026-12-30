@@ -1,8 +1,10 @@
 """Personal plans and timers, through the normal account and BFF boundaries."""
 from __future__ import annotations
 
-import httpx
+from types import SimpleNamespace
 from unittest.mock import patch
+
+import httpx
 
 from apk_provider_case import OwnerProviderCase, body
 from bbw_protocol.modules.planner import PlannerAPI
@@ -24,7 +26,17 @@ class PersonalPlanTests(OwnerProviderCase):
             self.cache[key] = value
             return True
         self.redis.set.side_effect = start
-        self.redis.delete.side_effect = lambda key: int(self.cache.pop(key, None) is not None)
+        def transition(script, count, key, expected, updated):
+            self.assertIn("KEEPTTL", script)
+            self.assertEqual(count, 1)
+            if self.cache.get(key) != expected:
+                return 0
+            if updated:
+                self.cache[key] = updated
+            else:
+                del self.cache[key]
+            return 1
+        self.redis.eval.side_effect = transition
         self.day = "20261230"
         self.item = {"id": "65", "uid": "42", "type": "阅读", "title": "读散文", "end_time": "0",
                      "date_ymd": self.day, "supervisor_id": "0", "description": "第一章"}
@@ -162,8 +174,54 @@ class PersonalPlanTests(OwnerProviderCase):
         with patch("bbw_web.personal_plan.time.time", return_value=14000):
             data, status = self.post("focus/finish", run=second["focus"]["run"], confirm=True)
             self.assertEqual(status, 202, data)
+            self.assertEqual(body(self.requests[-1])["during"], "300")
+            self.replies.append([self.item])
+            pending = self.dispatch(plans.PREFIX + "day")[0]["focus"]
+            self.assertEqual((pending["state"], pending["elapsed"]), ("pending", 300))
+            self.assertEqual(self.post("focus/finish", run=pending["run"], confirm=True)[1], 202)
+            self.assertEqual(self.post("focus/cancel", run=pending["run"], confirm=True)[1], 200)
             self.assertFalse(self.cache)
-        self.assertEqual(body(self.requests[-1])["during"], "300")
+            self.assertEqual(sum(r.url.params["do"] == "submitConcentration" for r in self.requests), 1)
+
+    def test_focus_rejection_freezes_elapsed_and_requires_a_fresh_confirmation(self):
+        fields = self.identity_fields()
+        self.replies.extend([[self.item], [self.item], httpx.Response(429, json={"code": 429})])
+        with patch("bbw_web.personal_plan.time.time", return_value=10000):
+            first, _ = self.post("focus/start", **fields, minutes=25)
+        run = first["focus"]["run"]
+        with patch("bbw_web.personal_plan.time.time", return_value=10317):
+            failed, status = self.post("focus/finish", run=run, confirm=True)
+            self.assertEqual((status, failed["focus"]["state"]), (409, "recoverable"))
+            self.assertEqual(self.post("focus/finish", run=run, confirm=True)[1], 409)
+        self.replies.extend([[self.item], [self.item], True])
+        with patch("bbw_web.personal_plan.time.time", return_value=11000):
+            retry = self.dispatch(plans.PREFIX + "day")[0]["focus"]
+            self.assertEqual(retry["elapsed"], 317)
+            self.assertNotEqual(run, retry["run"])
+            self.assertEqual(self.post("focus/finish", run=retry["run"], confirm=True)[1], 200)
+        self.assertFalse(self.cache)
+        self.assertEqual([body(r)["during"] for r in self.requests if r.url.params["do"] == "submitConcentration"],
+                         ["317", "317"])
+
+    def test_late_focus_receipt_cannot_clear_a_new_clock(self):
+        persistence = SimpleNamespace(redis=self.redis, settings=SimpleNamespace(redis_prefix="test"))
+        clock = plans.FocusClock(persistence, self.identity)
+        plan = {"id": "65", "done": False, "personal": True}
+        with patch("bbw_web.personal_plan.time.time", return_value=10000):
+            clock.start("42", plan, self.day, 25)
+        with patch("bbw_web.personal_plan.time.time", return_value=10317):
+            active = clock.state("42")
+            writing = clock.transition("42", active, "submitting")
+            with self.assertRaises(plans.PlanIssue):
+                clock.transition("42", active, "submitting")
+        with patch("bbw_web.personal_plan.time.time", return_value=10500):
+            pending = clock.state("42")
+            self.assertEqual((pending["state"], pending["elapsed"]), ("pending", 317))
+            clock.transition("42", pending, None)
+            new = clock.start("42", plan, self.day, 25)
+            with self.assertRaises(plans.PlanIssue):
+                clock.transition("42", writing, None)
+            self.assertEqual(clock.state("42"), new["focus"])
 
     def test_partial_statistics_display_no_made_up_counts(self):
         totals = {"plan_all": "7", "plan_completed": "6", "concentration_all": "2", "concentration_total": "32"}
