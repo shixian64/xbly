@@ -79,7 +79,9 @@ def album(user: Any) -> Reply:
         return fail("相册暂时无法加载，请稍后再试", 503, "ALBUM_UNAVAILABLE")
     raw = data.get("album")
     urls = raw.split(",") if isinstance(raw, str) else raw if isinstance(raw, list) else []
-    photos = [portrait_url(path) for path in urls[:MAX_PHOTOS]]
+    if len(urls) > MAX_PHOTOS:
+        return fail("相册超过 9 张，无法在网页完整核对，请在 App 管理", 409, "ALBUM_TOO_LARGE")
+    photos = [portrait_url(path) for path in urls]
     number = _text(data.get("id"), 24)
     status = _text(data.get("status"), 30)
     if not status or not photos or not all(photos) or not re.fullmatch(r"[1-9][0-9]*", number):

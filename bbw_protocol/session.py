@@ -82,6 +82,7 @@ class Session:
     def update_from_user(self, user: Dict[str, Any], *, authenticated: bool = False) -> None:
         uid = str(user.get("id") or self.uid or "0")
         token = str(user.get("token") or self.token or "0")
+        same_owner = self.logged_in and uid == self.uid
         if authenticated or uid != self.uid or token != self.token:
             self.jd_chat_token = ""
         self.uid, self.token = uid, token
@@ -94,20 +95,17 @@ class Session:
                 and value.strip() not in {"", "0", "[REDACTED]"}
             ):
                 self.jd_chat_token = value.strip()
-        self.nickname = str(user.get("nickname") or "")
-        self.user_role = str(user.get("user_role") or "")
-        self.rp_verify_time = str(user.get("rp_verify_time") or "0")
-        self.vip = str(user.get("vip") or "0")
-        self.svip = str(user.get("svip") or "0")
-        self.money = str(user.get("money") or "0")
-        portrait = (
-            user.get("portrait")
-            or user.get("avatar")
-            or user.get("headimg")
-            or user.get("head_img")
-        )
-        if portrait:
-            self.portrait = str(portrait)
+        # A partial refresh is not a downgrade. A supplied zero/empty value
+        # is authoritative; an absent field can survive only for this owner.
+        for name in ("nickname", "user_role", "rp_verify_time", "vip", "svip", "money"):
+            if not same_owner or name in user:
+                default = "" if name in {"nickname", "user_role"} else "0"
+                value = user.get(name)
+                setattr(self, name, default if value is None or value == "" else str(value))
+        images = ("portrait", "avatar", "headimg", "head_img", "userPortrait")
+        if not same_owner or any(key in user for key in images):
+            image = next((user[key] for key in images if key in user), None)
+            self.portrait = "" if str(image or "") in {"", "0"} else str(image)
         self.user_sign = str(user.get("userSign") or user.get("user_sign") or "")
         self.login_id = str(user.get("login_id") or "")
         phone = user.get("phone")

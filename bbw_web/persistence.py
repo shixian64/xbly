@@ -13,6 +13,7 @@ import time
 import uuid
 from concurrent.futures import Future
 from contextlib import nullcontext
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Iterable, Mapping, Optional
@@ -56,6 +57,7 @@ from bbw_prod.services import (
     RawResponseService,
     UserCredentialService,
     UserSessionService,
+    WEB_LOCAL_PROFILE_FIELDS_KEY,
     sanitize_provider_profile,
 )
 from bbw_web.conversation_state import archived_preview
@@ -70,6 +72,7 @@ from bbw_web.interactive import PresenceCoordinator, ProfileLookupCoordinator
 from bbw_web.providers import (
     ProviderApiResult,
     ProviderApplication,
+    ProviderSession,
     ProviderSessionState,
     RuntimeProvider,
 )
@@ -110,6 +113,7 @@ class UserIdentity:
     # authorization flag and never stored in the provider's session cache.
     show_all_conversations: Optional[bool] = None
     moment_view_task_enabled: bool = False
+    display: tuple[int, dict[str, str]] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1850,9 +1854,13 @@ return 1
 
     @staticmethod
     def _device_data(web_user: WebUser) -> dict[str, Any]:
-        session = web_user.app.session
+        return RuntimePersistence._session_snapshot(web_user.app.session)
+
+    @staticmethod
+    def _session_snapshot(session: ProviderSession) -> dict[str, Any]:
         return {
             **session.device_dict(),
+            "_display_revision": 0,
             "user_role": session.user_role,
             "rp_verify_time": session.rp_verify_time,
             "vip": session.vip,
@@ -1950,6 +1958,7 @@ return 1
                 getattr(completion.user, "moment_view_task_enabled", False)
             ),
             show_all_conversations=getattr(completion.user, "show_all_conversations", None),
+            display=self._display_snapshot(completion.user, completion.external_account),
         )
         web_user.clear_pending()
         setattr(web_user, "authentication_source", "provider")
@@ -2133,6 +2142,7 @@ return 1
             )
             setattr(web_user, "authentication_source", "provider")
             identity = UserIdentity(
+                display=self._display_snapshot(user, account),
                 user_id=user.id,
                 external_account_id=account.id,
                 upstream_uid=str(account.upstream_uid or ""),
@@ -2189,6 +2199,7 @@ return 1
             )
             setattr(web_user, "authentication_source", "provider")
             identity = UserIdentity(
+                display=self._display_snapshot(user, account),
                 user_id=user.id,
                 external_account_id=account.id,
                 upstream_uid=str(account.upstream_uid or ""),
@@ -2203,6 +2214,52 @@ return 1
         web_user.app.client.reauth_callback = None
         return web_user
 
+    @staticmethod
+    def _display_snapshot(user: User, account: ExternalAccount) -> tuple[int, dict[str, str]]:
+        data = dict(getattr(account, "device_data", None) or {})
+        profile = dict(getattr(user, "profile", None) or {})
+        fields = {k: str(data[k]) for k in ("user_role", "rp_verify_time", "vip", "svip", "portrait")
+                  if data.get(k) is not None}
+        fields["nickname"] = str(getattr(user, "display_name", "") or "")
+        if "region" in profile:
+            fields["region"] = str(profile["region"] or "")
+        return int(data.get("_display_revision", 0)), fields
+
+    def _save_display(
+        self, identity: UserIdentity, expected: int, changes: Mapping[str, str],
+    ) -> tuple[int, dict[str, str]] | None:
+        """Compare-and-swap a verified profile read or confirmed edit, never a draft."""
+        with session_scope() as db:
+            binding = ExternalAccountRepository(db).get_user_binding(
+                identity.user_id, external_account_id=identity.external_account_id, for_update=True,
+            )
+            if not binding or binding[0].status != "active" or str(binding[1].upstream_uid) != identity.upstream_uid:
+                return None
+            user, account = binding
+            version, current = self._display_snapshot(user, account)
+            if expected != version:
+                return None
+            profile = dict(user.profile or {})
+            local = set(profile.get(WEB_LOCAL_PROFILE_FIELDS_KEY) or ())
+            device = dict(account.device_data or {})
+            for key, value in changes.items():
+                if key in local or (key == "region" and "city" in local):
+                    continue
+                if key == "nickname":
+                    user.display_name = value[:160]
+                elif key in {"portrait", "rp_verify_time", "vip", "svip"}:
+                    device[key] = value
+                elif key != "region":
+                    continue
+                if key == "region" or key in profile:
+                    profile[key] = value
+            if (profile != user.profile or device != account.device_data
+                    or current["nickname"] != user.display_name):
+                device["_display_revision"] = version + 1
+                account.device_data = device
+                user.profile = profile
+            return self._display_snapshot(user, account)
+
     def _attach_runtime(self, web_user: WebUser, identity: UserIdentity) -> None:
         web_user.internal_user_id = str(identity.user_id)
         web_user.external_account_id = str(identity.external_account_id)
@@ -2216,6 +2273,10 @@ return 1
             client.response_hook = None
             client.reauth_callback = None
             return
+        display = getattr(identity, "display", None)
+        if display:
+            web_user.display_revision = display[0]
+        web_user.save_display = lambda expected, changes: self._save_display(identity, expected, changes)
         client.response_hook = lambda meta, result: self.capture_upstream_response(
             identity=identity, request_meta=meta, result=result
         )
@@ -2241,36 +2302,46 @@ return 1
             if account is None or account.id != identity.external_account_id:
                 return False
             login, password, _token = self._decrypt_account(account)
-        if not login or not password:
+            stamp = getattr(account, "last_authenticated_at", None)
+            revision = (getattr(account, "device_data", None) or {}).get("_display_revision", 0)
+        session = app.session
+        if not login or not password or str(session.uid) != identity.upstream_uid:
             return False
+        # Login must not mutate a live session before account binding and
+        # generation checks have committed. No transaction spans provider I/O.
+        target = copy(session)
+        target.raw_user = dict(session.raw_user or {})
+        target.password = ""
         result = app.auth.login_password(
-            login,
-            password,
-            timeout=timeout,
-            deadline=deadline,
+            login, password, timeout=timeout, deadline=deadline, target_session=target,
         )
-        if not result.ok or not app.session.logged_in:
-            app.session.password = ""
+        if not result.ok or not target.logged_in or str(target.uid) != identity.upstream_uid:
             return False
-        app.session.password = ""
         with session_scope() as db:
-            service = LoginAccountService(
-                db, self.settings, self.cipher, self.phone_hmac_key
-            )
+            current = ExternalAccountRepository(db).get_for_user(identity.user_id, for_update=True)
+            if (current is None or current.id != identity.external_account_id
+                    or getattr(current, "last_authenticated_at", None) != stamp
+                    or (getattr(current, "device_data", None) or {}).get("_display_revision", 0) != revision
+                    or app.session is not session or str(session.uid) != identity.upstream_uid):
+                return False
+            service = LoginAccountService(db, self.settings, self.cipher, self.phone_hmac_key)
             service.complete_login(
-                phone=login,
-                invite_code=None,
-                upstream_uid=str(app.session.uid),
-                login_account=login,
-                password=password,
-                password_verified=True,
-                token=str(app.session.token or "") or None,
-                jd_chat_token=getattr(app.session, "jd_chat_token", None),
-                display_name=str(app.session.nickname or "") or None,
-                profile=_sanitize_profile(dict(app.session.raw_user or {})),
-                device_data={**app.session.device_dict()},
-                require_invite=False,
+                phone=login, invite_code=None, upstream_uid=identity.upstream_uid,
+                login_account=login, password=password, password_verified=True,
+                token=str(target.token or "") or None,
+                jd_chat_token=getattr(target, "jd_chat_token", None),
+                display_name=str(target.nickname or "") or None,
+                profile=_sanitize_profile(dict(target.raw_user or {})),
+                device_data=self._session_snapshot(target),
+                require_invite=False, require_existing_upstream_binding=True,
             )
+        if app.session is not session or str(session.uid) != identity.upstream_uid:
+            return False
+        for name in ("token", "jd_chat_token", "nickname", "portrait", "user_role", "rp_verify_time",
+                     "vip", "svip", "money", "user_sign", "login_id", "raw_user"):
+            if hasattr(target, name):
+                setattr(session, name, getattr(target, name))
+        session.password = ""
         return True
 
     def touch_session(self, sid: str, *, client_ip: str = "") -> Optional[UserIdentity]:
@@ -2402,6 +2473,7 @@ return 1
                 moment_view_task_enabled=bool(getattr(user, "moment_view_task_enabled", False)),
                 auth_source="provider",
                 show_all_conversations=getattr(user, "show_all_conversations", None),
+                display=self._display_snapshot(user, account),
             )
 
     def get_show_all_conversations(self, identity: UserIdentity) -> bool:

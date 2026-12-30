@@ -90,6 +90,17 @@ class ChatSessionTests(unittest.TestCase):
             self.assertNotIn("jd_chat_token", data)
         self.assertNotIn(self.chat, json.dumps(web_user.public()))
 
+    def test_same_owner_partial_refresh_differs_from_downgrade_and_account_switch(self):
+        self.login(portrait="photo.jpg", vip="2100000000", rp_verify_time="1")
+        self.session.update_from_user({"id": "42", "token": "new"}, authenticated=True)
+        self.assertEqual((self.session.portrait, self.session.vip), ("photo.jpg", "2100000000"))
+        self.assertTrue(self.session.is_realname)
+        self.session.update_from_user({"id": "42", "portrait": "", "vip": 0, "rp_verify_time": "0"})
+        self.assertEqual((self.session.portrait, self.session.vip), ("", "0"))
+        self.assertFalse(self.session.is_realname)
+        self.session.update_from_user({"id": "43", "token": "other"}, authenticated=True)
+        self.assertFalse(self.session.nickname)
+
     def test_profile_refresh_does_not_supply_or_overwrite_a_chat_session(self):
         self.login(user_token=self.chat)
         self.session.update_from_user({"id": "42", "nickname": "new", "user_token": "profile"})

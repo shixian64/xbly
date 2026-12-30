@@ -136,7 +136,7 @@ def own_record(result: Any, uid: str) -> dict | None:
         return None
     for row in _records(result.data, expected_uid=uid):
         if _record_ids(row) == {uid} and any(k in row for k in (
-            "nickname", "portrait", "avatar", "userNickName", "signature", "age", "region",
+            "nickname", "portrait", "avatar", "userNickName", "signature", "description", "age", "region",
             "gender", "userPortrait", "city", "property", "headimg", "head_img", "sex",
             "album_anonymity", "noti_content_hide", "audio", "friendsremark",
         )):
@@ -189,6 +189,16 @@ def _display(row: dict, *names: str) -> str:
         if isinstance(value, (str, int)) and str(value).strip().lower() not in ("", "null", "none", "0", "undefined"):
             return str(value).strip()[:500]
     return ""
+
+
+def _profile_value(row: dict, field: str) -> str:
+    names = _FIELD_SOURCES[field]
+    if field in {"nickname", "signature"}:
+        # Unlike media paths, "0" and "null" are valid literal free text.
+        # An explicit clear on the primary field wins over stale aliases.
+        value = next((row[k] for k in names if k in row), None)
+        return str(value).strip()[:500] if type(value) in (str, int) else ""
+    return _display(row, *names)
 
 
 def account_row(app: Any) -> dict:
@@ -322,19 +332,31 @@ def public_profile(result: Any, target: str) -> Reply:
     return {"ok": True, "items": [card], "list": [card], "count": 1}, 200
 
 
-def _persist_current(user: Any) -> None:
-    # The batch profile and presence routes use a per-viewer TTL cache.
-    # Evict just the current account. Never copy credentials or unrelated rows.
-    cache = getattr(user, "profile_cache", None)
-    if isinstance(cache, dict):
-        cache.pop(str(user.app.session.uid), None)
-    user.persist()
+def _persist_current(user: Any, version: int, changes: dict[str, str]) -> bool:
+    # Never write a stale profile over a later edit, including one from a
+    # different worker. Failed snapshot writes must never trigger a new POST.
+    with user.lock:
+        if user.runtime_retired or version != user.display_revision:
+            return False
+        if user.save_display is not None and changes:
+            try:
+                saved = user.save_display(version, changes)
+            except Exception:
+                return False
+            if saved is None:
+                return False
+            user.apply_display(*saved)
+        else:
+            user.apply_display(version + int(bool(changes)), changes)
+        user.persist()
+        return True
 
 
 def read_me(user: Any) -> Reply:
     app = user.app
     session = app.session
     uid = str(session.uid)
+    version = user.display_revision
     try:
         result = app.profile.get_me()
     except httpx.HTTPError:
@@ -343,30 +365,27 @@ def read_me(user: Any) -> Reply:
     if not row or str(session.uid) != uid:
         return fail("未能核对当前账号资料，请稍后刷新", 503, "PROFILE_UNAVAILABLE")
     # Do not return raw login responses, address history, credentials or other users.
-    nickname = _display(row, "nickname", "userNickName", "nick", "name")
-    image_fields = ("portrait", "avatar", "headimg", "head_img", "userPortrait")
-    portrait = _display(row, *image_fields)
+    changes: dict[str, str] = {}
+    nickname = _profile_value(row, "nickname")
     if nickname:
-        session.nickname = nickname
-    if portrait:
-        session.portrait = N.resolve_media_url(portrait)
-    elif any(key in row for key in image_fields):
-        # An explicitly cleared avatar should not resurrect the login-time one.
-        session.portrait = ""
+        changes["nickname"] = nickname
+    image_fields = ("portrait", "avatar", "headimg", "head_img", "userPortrait")
+    if any(key in row for key in image_fields):
+        value = next(row[key] for key in image_fields if key in row)
+        changes["portrait"] = N.resolve_media_url(_display({"portrait": value}, "portrait"))
     for key in ("rp_verify_time", "vip", "svip"):
         value = str(row.get(key, ""))
         if re.fullmatch(r"[0-9]{1,13}", value):
-            setattr(session, key, value)
-            if key in session.raw_user:
-                session.raw_user[key] = value
-    city = _display(row, "region", "city", "area")
-    if city or "region" in row or "city" in row:
-        session.raw_user["region"] = city
-    _persist_current(user)
+            changes[key] = value
+    city = _profile_value(row, "city")
+    if any(key in row for key in _FIELD_SOURCES["city"]):
+        changes["region"] = city
+    if not _persist_current(user, version, changes):
+        return fail("资料已变化或暂时无法保存，请重新加载", 503, "PROFILE_UNAVAILABLE")
     who = N.session_user_dto(app.whoami(), row)
     who.update(
         age=_display(row, "age"), gender=_display(row, "gender", "sex"),
-        property=_display(row, "property"), signature=_display(row, "signature", "description"),
+        property=_display(row, "property"), signature=_profile_value(row, "signature"),
         city=city,
     )
     return {"ok": True, "user": who, "items": [who], "list": [who]}, 200
@@ -494,14 +513,13 @@ def _form_value(field: str, text: str) -> str:
     return text
 
 
-def _remember_value(user: Any, field: str, value: str) -> None:
-    # Keep the next bootstrap consistent even when another device completed
-    # the edit. Never persist the draft or the rest of the provider payload.
+def _remember_value(user: Any, field: str, value: str, version: int) -> bool:
+    changes = {}
     if field == "nickname" and value:
-        user.app.session.nickname = value
+        changes["nickname"] = value
     if field == "city":
-        user.app.session.raw_user["region"] = value
-    _persist_current(user)
+        changes["region"] = value
+    return _persist_current(user, version, changes)
 
 
 def _check_edit(user: Any, data: Mapping[str, Any], field: str, value: str) -> Reply | None:
@@ -510,6 +528,7 @@ def _check_edit(user: Any, data: Mapping[str, Any], field: str, value: str) -> R
         return fail("请重新打开资料后再试")
     if field in {"nickname", "property"} and data.get("card_confirmed") is not True:
         return fail("请先确认可能消耗的卡片")
+    version = user.display_revision
     live = account_row(user.app)
     names = _FIELD_SOURCES[field]
     if not live or (previous and not any(key in live for key in names)):
@@ -517,14 +536,16 @@ def _check_edit(user: Any, data: Mapping[str, Any], field: str, value: str) -> R
             "ok": False, "code": "PROFILE_CHECK_FAILED", "outcome": "not_submitted",
             "error": "暂时无法核对原资料，本项没有提交",
         }, 503
-    current = _form_value(field, _display(live, *names))
+    current = _form_value(field, _profile_value(live, field))
     if current == value:
-        _remember_value(user, field, current)
+        if not _remember_value(user, field, current, version):
+            return uncertain("资料已变化，请刷新核对")
         return {"ok": True, "user": {field: value}, "confirmed_by": "profile", "changed": False}, 200
     if field == "gender" and str(live.get("rp_verify_time") or "0") != "0":
         return fail("已实名账号不能修改性别，请刷新资料", 409, "PROFILE_REJECTED")
     if current != _form_value(field, previous.strip()):
-        _remember_value(user, field, current)
+        if not _remember_value(user, field, current, version):
+            return uncertain("资料已变化，请刷新核对")
         return {
             "ok": False, "code": "PROFILE_EDIT_CONFLICT", "outcome": "not_submitted",
             "error": "资料已有更新，请核对后再保存", "user": {field: current},
@@ -545,6 +566,7 @@ def edit(user: Any, data: Mapping[str, Any]) -> Reply:
         checked = _check_edit(user, data, field, value)
         if checked is not None:
             return checked
+    version = user.display_revision
     try:
         result = user.app.profile.reset_personal(value, type_=title)
     except httpx.HTTPError:
@@ -556,7 +578,8 @@ def edit(user: Any, data: Mapping[str, Any]) -> Reply:
         return uncertain("资料已提交审核，通过后会更新")
     if state != "ok":
         return _read_back(user, field, value)
-    _remember_value(user, field, value)
+    if not _remember_value(user, field, value, version):
+        return uncertain("修改已提交，请刷新核对最新资料")
     return {"ok": True, "user": {field: value}}, 200
 
 
@@ -565,6 +588,7 @@ def change_portrait(user: Any, part: UploadPart) -> Reply:
         jpeg = prepare_jpeg(part, portrait=True)
     except ImageInputError as exc:
         return fail(str(exc), exc.status, "PORTRAIT_INVALID")
+    version = user.display_revision
     try:
         result = user.app.profile.reset_portrait(jpeg)
     except httpx.HTTPError:
@@ -584,6 +608,6 @@ def change_portrait(user: Any, part: UploadPart) -> Reply:
                 return {"ok": True, "confirmed_by": "profile", "user": data["user"]}, 200
             return uncertain("头像已提交，请稍后刷新查看新头像")
         return uncertain()
-    user.app.session.portrait = url
-    _persist_current(user)
+    if not _persist_current(user, version, {"portrait": url}):
+        return uncertain("头像已提交，请刷新核对最新资料")
     return {"ok": True, "user": {"avatar": url, "portrait": url, "avatar_fallback": ""}}, 200

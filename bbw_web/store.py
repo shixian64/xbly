@@ -276,6 +276,24 @@ class WebUser:
     live_poll_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     runtime_retired: bool = field(default=False, init=False, repr=False)
     persisted_generation: str = field(default="", init=False, repr=False)
+    display_revision: int = field(default=0, init=False, repr=False)
+    save_display: Optional[Callable] = field(default=None, init=False, repr=False)
+
+    def apply_display(self, revision: int, values: dict[str, str]) -> None:
+        """Apply only public self-display fields, never tokens or another user's record."""
+        with self.lock:
+            if self.runtime_retired or revision < self.display_revision:
+                return
+            session = self.app.session
+            for name, value in values.items():
+                if name in {"nickname", "portrait", "user_role", "rp_verify_time", "vip", "svip"}:
+                    setattr(session, name, value)
+                    if name in session.raw_user:
+                        session.raw_user[name] = value
+                elif name == "region":
+                    session.raw_user["region"] = value
+            self.display_revision = revision
+            self.profile_cache.pop(str(session.uid), None)
 
     def touch(self) -> None:
         self.last_seen = time.time()

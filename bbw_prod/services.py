@@ -1119,7 +1119,10 @@ class LoginAccountService:
                 raise PermissionDenied("user account is not active")
             by_phone.upstream_uid = upstream_uid
             by_phone.phone_hmac = digest
-            by_phone.device_data = dict(device_data or by_phone.device_data or {})
+            snapshot = dict(device_data or by_phone.device_data or {})
+            if device_data and "_display_revision" in device_data:
+                snapshot["_display_revision"] = int((by_phone.device_data or {}).get("_display_revision", 0)) + 1
+            by_phone.device_data = snapshot
             authenticated_at = self._set_credentials(
                 by_phone,
                 normalized_phone=normalized,

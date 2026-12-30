@@ -111,6 +111,24 @@ class JdHistoryPostgresTests(unittest.TestCase):
             SyncCursor.owner_user_id == self.owner, SyncCursor.stream == "chat-history",
         ))
 
+    def test_display_snapshot_cas_preserves_clears_and_rejects_a_late_reader(self):
+        service = persistence.RuntimePersistence.__new__(persistence.RuntimePersistence)
+        identity = persistence.UserIdentity(self.owner, self.account, self.uid)
+        rev, display = service._save_display(identity, 0, {
+            "nickname": "已更新", "region": "浙江-杭州", "portrait": "/images/1.jpg", "svip": "2100000000",
+            "token": "excluded", "raw_user": "excluded",
+        })
+        self.assertEqual((display["nickname"], display["region"]), ("已更新", "浙江-杭州"))
+        self.assertGreater(rev, 0)
+        next_rev, latest = service._save_display(identity, rev, {"portrait": "", "svip": "0"})
+        self.assertGreater(next_rev, rev)
+        self.assertEqual((latest["portrait"], latest["svip"]), ("", "0"))
+        self.assertIsNone(service._save_display(identity, rev, {"nickname": "过期", "portrait": "/old.jpg"}))
+        with self.scope() as db:
+            account, user = db.get(ExternalAccount, self.account), db.get(User, self.owner)
+            self.assertNotIn("excluded", str((account.device_data, user.profile)))
+            self.assertEqual(service._display_snapshot(user, account), (next_rev, latest))
+
     def test_pending_provider_writes_survive_session_and_worker_changes(self):
         from bbw_prod.models import ProviderWriteReceipt
         from bbw_web.write_journal import ProviderJournal

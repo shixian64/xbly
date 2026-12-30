@@ -542,6 +542,30 @@ class ProfileProviderCase(OwnerProviderCase):
         self.assertEqual(body(self.requests[1]), {"album": "images/a.jpg,images/b.jpg"})
         self.assertNotIn("images/", str(data))
 
+    def test_hidden_tenth_photo_cannot_be_deleted_by_a_nine_photo_revision(self):
+        photos = [f"images/{n}.jpg" for n in range(10)]
+        record = {"id": 9, "uid": "42", "status": "已通过"}
+        self.replies.extend([{**record, "album": photos[:9]}, {**record, "album": photos}])
+        initial, status = self.dispatch("/api/profile/album")
+        self.assertEqual(status, 200)
+        data, status = self.dispatch("/api/profile/album/remove", json_data={
+            "confirm": True, "revision": initial["revision"],
+        })
+        self.assertEqual((status, data["code"]), (409, "ALBUM_TOO_LARGE"))
+        self.assertEqual([req.url.params["do"] for req in self.requests], ["getUserAlbum"] * 2)
+
+    def test_literals_and_explicit_clear_are_distinct_from_missing_profile_fields(self):
+        for value in ("0", "null", "none", "undefined", "普通文字", ""):
+            self.replies.append({"uid": "42", "signature": value, "description": "stale"})
+            data, status = self.dispatch("/api/profile/me")
+            self.assertEqual((status, data["user"]["signature"]), (200, value))
+        self.replies.append({"uid": "42", "description": "0"})
+        data, status = self.dispatch("/api/profile/reset", json_data={
+            "type": "签名设置", "previous": "0", "value": "0",
+        })
+        self.assertEqual((status, data["changed"]), (200, False))
+        self.assertFalse(any(r.url.params["do"] == "resetNew" for r in self.requests))
+
     def test_album_rechecks_identity_and_revision_before_removal(self):
         original = {"id": 9, "uid": "42", "album": "images/a.jpg,images/b.jpg", "status": "已通过"}
         self.replies.extend([{**original, "uid": "11"}, original])

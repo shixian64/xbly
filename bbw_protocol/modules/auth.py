@@ -47,6 +47,7 @@ class AuthAPI:
         version_code: Optional[str] = None,
         timeout: Optional[float] = None,
         deadline: Any = None,
+        target_session: Any = None,
     ) -> ApiResult:
         dev = self._device_fields(phonebrand, pushregid, version_code)
         body = {
@@ -76,7 +77,9 @@ class AuthAPI:
             # httpx read timeouts are per read; a late response must not
             # replace the caller's current authenticated identity.
             return ApiResult(False, -1, "", kind="error", message="password login deadline exceeded")
-        self._apply_login_result(r, phone=phone, password=password)
+        applied = self._apply_login_result(r, phone=phone, password=password, target_session=target_session)
+        if target_session is not None and r.ok and not applied:
+            return ApiResult(False, r.status, "", kind="error", message="unconfirmed login response")
         return r
 
     def login_onekey(
@@ -188,10 +191,10 @@ class AuthAPI:
         )
 
     def _apply_login_result(
-        self, r: ApiResult, phone: str = "", password: str = ""
-    ) -> None:
+        self, r: ApiResult, phone: str = "", password: str = "", *, target_session: Any = None,
+    ) -> bool:
         if not r.ok or not r.data or not isinstance(r.data, dict):
-            return
+            return False
         user = r.data.get("json_obj")
         if user is None and isinstance(r.data.get("json"), str):
             try:
@@ -203,15 +206,17 @@ class AuthAPI:
             if "id" in r.data and "token" in r.data:
                 user = r.data
             else:
-                return
-        self.c.session.update_from_user(user, authenticated=True)
+                return False
+        if target_session is not None and (
+            str(user.get("id") or "") != str(target_session.uid) or not str(user.get("token") or "").strip()
+        ):
+            return False
+        session = self.c.session if target_session is None else target_session
+        session.update_from_user(user, authenticated=True)
         if phone:
-            self.c.session.phone = phone
-        if password:
-            self.c.session.password = password
-        # uniquelogintoken for later
-        if self.c.session.uid and self.c.session.uid != "0":
-            # store computed unique token into session raw
-            self.c.session.raw_user["uniquelogintoken_local"] = sign.unique_login_token(
-                self.c.session.uid
-            )
+            session.phone = phone
+        if password and target_session is None:
+            session.password = password
+        if session.uid and session.uid != "0":
+            session.raw_user["uniquelogintoken_local"] = sign.unique_login_token(session.uid)
+        return True

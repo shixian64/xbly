@@ -1334,6 +1334,16 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
     if sid and identity is not None and legacy.STORE is not None and legacy.STORE.get(sid) is None:
         legacy.STORE.get_or_restore(sid, persistence.restore_web_user)
 
+    # require_identity already read the account row. Reuse that snapshot to
+    # invalidate stale displays on other processes without another DB/HTTP read.
+    display = getattr(identity, "display", None)
+    if (sid and legacy.STORE is not None and isinstance(display, tuple)
+            and (path in {"/api/me", "/api/bootstrap", "/api/wallet"} or path.startswith("/api/profile/"))):
+        active = legacy.STORE.get(sid)
+        if (active and str(active.app.session.uid) == identity.upstream_uid
+                and display[0] > active.display_revision):
+            active.apply_display(*display)
+
     if request.method == "GET" and path == "/api/im/live":
         from bbw_web.jd_live import live_messages
 
