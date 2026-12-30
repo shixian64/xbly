@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -232,6 +232,56 @@ class MomentVideoCompatibilityContracts(unittest.TestCase):
         for value in rejected:
             with self.subTest(value=value), self.assertRaises(MomentVideoError):
                 canonical_source_identity(value)
+
+    def test_write_trim_stops_at_both_actual_limits_and_preserves_a_concurrent_touch(self):
+        from bbw_web import moment_video as mv
+
+        def trim(sizes, *, failed=None, touched=None, forget_error=False, count_limit=10):
+            ids = [f"{i:064x}" for i in range(len(sizes))]
+            index = dict(zip(ids, sizes))
+            deleted = []
+
+            class Index:
+                def zrange(self, key, start, end):
+                    return list(index)[start:end + 1]
+
+                def hget(self, key, asset_id):
+                    return index.get(asset_id)
+
+                def zscore(self, key, asset_id):
+                    return 200 if touched is not None and ids[touched] == asset_id else 1
+
+                def eval(self, script, count, *args):
+                    if script == mv._CACHE_USAGE_LUA:
+                        return sum(index.values()), len(index)
+                    if script == mv._FORGET_CACHE_LUA and not forget_error:
+                        del index[args[-1]]
+                        return sum(index.values())
+                    raise RuntimeError("index unavailable")
+
+            def remove(key):
+                if failed is not None and key == mv.object_key_for_asset(ids[failed]):
+                    raise OSError("storage unavailable")
+                deleted.append(key)
+
+            with (
+                patch.object(mv, "_cache_limits", return_value=(30, count_limit, 100)),
+                patch.object(mv.time, "time", return_value=100.0),
+            ):
+                result = mv.trim_cached_assets_after_write(
+                    Index(), SimpleNamespace(redis_prefix="local"), SimpleNamespace(delete=Mock(side_effect=remove)),
+                    protected_asset_id=ids[-1],
+                )
+            self.assertNotIn(mv.object_key_for_asset(ids[-1]), deleted)
+            return result, [i for i, asset_id in enumerate(ids) if mv.object_key_for_asset(asset_id) in deleted]
+
+        self.assertEqual(trim([1] * 11), ((1, 0), [0]))
+        self.assertEqual(trim([0] * 2001, count_limit=2000), ((1, 0), [0]))
+        self.assertEqual(trim([3, 5, 98]), ((2, 0), [0, 1]))
+        self.assertEqual(trim([10] * 12), ((2, 0), [0, 1]))
+        self.assertEqual(trim([1] * 11, failed=0, touched=1), ((1, 1), [2]))
+        self.assertEqual(trim([1] * 12, forget_error=True), ((1, 1), [0]))
+        self.assertEqual(trim([1, 2, 101]), ((0, 0), []))
 
     def test_cache_accounting_is_atomic_and_quota_is_trimmed_on_writes(self) -> None:
         source = (ROOT / "bbw_web" / "moment_video.py").read_text(encoding="utf-8")

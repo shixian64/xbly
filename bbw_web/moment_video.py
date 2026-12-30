@@ -366,6 +366,10 @@ def _decoded_asset_ids(values: Any) -> list[str]:
     return result
 
 
+def _within_cache_budget(total_bytes: int, object_count: int, max_bytes: int, max_objects: int) -> bool:
+    return total_bytes <= max_bytes and object_count <= max_objects
+
+
 def cached_assets_for_cleanup(
     connection: Any,
     settings: Any,
@@ -390,8 +394,8 @@ def cached_assets_for_cleanup(
     for asset_id in selected:
         total_bytes -= max(0, int(connection.hget(size_key, asset_id) or 0))
         object_count -= 1
-    if len(selected) < batch_limit and (
-        total_bytes > max_bytes or object_count > max_objects
+    if len(selected) < batch_limit and not _within_cache_budget(
+        total_bytes, object_count, max_bytes, max_objects,
     ):
         oldest = _decoded_asset_ids(
             connection.zrange(age_key, 0, batch_limit * 4 - 1)
@@ -403,8 +407,8 @@ def cached_assets_for_cleanup(
             selected_set.add(asset_id)
             total_bytes -= max(0, int(connection.hget(size_key, asset_id) or 0))
             object_count -= 1
-            if len(selected) >= batch_limit or (
-                total_bytes <= max_bytes and object_count <= max_objects
+            if len(selected) >= batch_limit or _within_cache_budget(
+                total_bytes, object_count, max_bytes, max_objects,
             ):
                 break
     return selected
@@ -476,7 +480,12 @@ def trim_cached_assets_after_write(
     limit = max(1, min(100, int(batch_limit)))
     rounds = max(1, min(10, int(max_batches)))
     _retention_days, max_objects, max_bytes = _cache_limits(settings)
-    age_key, _size_key, _total_key = _cache_index_keys(settings, profile=profile)
+    age_key, size_key, _total_key = _cache_index_keys(settings, profile=profile)
+    protected_size = max(0, int(connection.hget(size_key, protected) or 0))
+    if protected_size > max_bytes:
+        # No amount of evicting unrelated objects can make this asset fit.
+        # Let the normal retention pass remove it after the playback grace.
+        max_bytes += protected_size
     deleted = 0
     errors = 0
     skipped = {protected}
@@ -487,7 +496,7 @@ def trim_cached_assets_after_write(
             settings,
             profile=profile,
         )
-        if total_bytes <= max_bytes and object_count <= max_objects:
+        if _within_cache_budget(total_bytes, object_count, max_bytes, max_objects):
             break
         selected_at = time.time()
         oldest = _decoded_asset_ids(
@@ -523,11 +532,16 @@ def trim_cached_assets_after_write(
                     asset_id,
                     profile=profile,
                 )
+                # A batch is a scan limit, not an eviction target. Re-read the
+                # atomic counters to include concurrent writers and evictions.
+                total_bytes, object_count = _cache_usage(connection, settings, profile=profile)
             except Exception:
-                # Physical quota was released, but retain an accounting
-                # over-count until a later idempotent delete/forget retry.
-                errors += 1
-                skipped.add(asset_id)
+                # A later idempotent retention pass can reconcile this key.
+                # Do not evict another object based on stale counters.
+                LOGGER.warning("Cache accounting needs reconciliation: profile=%s", profile)
+                return deleted, errors + 1
+            if _within_cache_budget(total_bytes, object_count, max_bytes, max_objects):
+                return deleted, errors
         if not made_progress:
             break
     return deleted, errors

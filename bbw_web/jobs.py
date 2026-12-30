@@ -6164,6 +6164,9 @@ def cleanup_expired_data() -> dict[str, Any]:
             from bbw_web.moment_video import (
                 COMPAT_PROFILE,
                 _cache_index_keys,
+                _cache_limits,
+                _cache_usage,
+                _within_cache_budget,
                 cached_assets_for_cleanup,
                 clear_empty_cache_index,
                 compatibility_profiles_for_cleanup,
@@ -6184,10 +6187,18 @@ def cleanup_expired_data() -> dict[str, Any]:
                         settings,
                         profile=compat_profile,
                     )
+                    retention_days, max_objects, max_bytes = _cache_limits(settings)
                     for asset_id in compat_assets:
                         try:
                             last_access = connection.zscore(age_key, asset_id)
-                            if last_access is not None and time.time() - float(last_access) < 60:
+                            if last_access is None:
+                                continue
+                            age = time.time() - float(last_access)
+                            if age < 60:
+                                continue
+                            if age < retention_days * 86400 and _within_cache_budget(
+                                *_cache_usage(connection, settings, profile=compat_profile), max_bytes, max_objects,
+                            ):
                                 continue
                             storage.delete(
                                 object_key_for_asset(
