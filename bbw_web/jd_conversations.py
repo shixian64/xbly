@@ -135,7 +135,13 @@ def conversation_envelope(
     account = jd_messages.uid(account_uid)
     if not account:
         raise RuntimeError("authenticated JD account is missing")
-    rows = jd_messages.collection_rows(jd_messages.result_data(result))
+    payload = jd_messages.result_data(result)
+    rows = jd_messages.collection_rows(payload)
+    size = jd_messages.verified_collection_size(payload, require_complete=True)
+    if not rows and size != 0:
+        # A proxy's HTML page, damaged JSON or an unknown schema is not
+        # evidence that the account has no conversations.
+        raise RuntimeError("JD conversation collection unavailable")
     normalized_since: float | None = None
     if activity_since is not None:
         try:
@@ -145,14 +151,24 @@ def conversation_envelope(
         if not math.isfinite(normalized_since) or normalized_since <= 0:
             raise ValueError("invalid conversation activity boundary")
 
+    complete = normalized_since is None and size == len(rows)
     by_peer: dict[str, _Summary] = {}
     for raw in rows:
         summary = _summary(raw, account, observed_at, normalized_since)
         if summary is None:
+            complete = False
             continue
         peer = summary[1]["peer_id"]
         previous = by_peer.get(peer)
         by_peer[peer] = summary if previous is None else _latest(previous, summary)
+
+    # Filtering out old conversations is legitimate. Dropping every row
+    # because it belongs to another account is not a successful refresh.
+    if rows and not by_peer and (
+        normalized_since is None
+        or not any(jd_messages.conversation_pair(row, account, summary=True) for row in rows)
+    ):
+        raise RuntimeError("JD conversation participants unavailable")
 
     ordered = sorted(by_peer.values(), key=lambda summary: summary[0], reverse=True)
     items = [item for _, item in ordered]
@@ -165,5 +181,5 @@ def conversation_envelope(
         "status": 200,
         "source": "jd_chat",
         "provider": "jd-chat",
-        "snapshot_complete": normalized_since is None,
+        "snapshot_complete": complete,
     }

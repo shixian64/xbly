@@ -144,6 +144,36 @@ class JdMessageProjectionTests(unittest.TestCase):
         )
         item, = result["items"]
         self.assertEqual((item["peer_id"], item["content"]), ("9", "original"))
+        self.assertFalse(result["snapshot_complete"])
+
+    def test_invalid_conversation_page_is_not_an_authoritative_empty_snapshot(self):
+        def project(payload, since=None):
+            return jd_conversations.conversation_envelope(
+                SimpleNamespace(ok=True, data=payload), "42", observed_at=123, activity_since=since,
+            )
+
+        for invalid in (
+            None, {}, {"raw": "<html>upstream error</html>"}, [{"unknown": "row"}],
+            {"ok": False, "list": []}, {"data": {"items": None}}, {"items": [], "list": [self.pair]},
+            [dict(self.pair, fromUserId=8, toUserId=7)],
+        ):
+            with self.subTest(payload=invalid), self.assertRaises(RuntimeError):
+                project(invalid)
+        for empty in ([], {"items": []}, {"data": {"conversations": []}}, {"list": [], "has_more": "0"}):
+            with self.subTest(payload=empty):
+                page = project(empty)
+                self.assertTrue(page["snapshot_complete"])
+                self.assertEqual(page["items"], [])
+        old = dict(self.pair, timestamp=1_790_000_000_000)
+        recent = project([old], since=1_800_000_000)
+        self.assertEqual(recent["items"], [])
+        self.assertFalse(recent["snapshot_complete"])
+        self.assertTrue(project([old])["snapshot_complete"])
+        for rows in ([old, {"invalid": "row"}], {"data": {"items": [old, None]}},
+                     {"conversations": [old], "hasMore": True}, {"items": [old], "next_cursor": "next"}):
+            partial = project(rows)
+            self.assertFalse(partial["snapshot_complete"])
+            self.assertEqual(partial["count"], 1)
 
     def test_legacy_entry_points_and_direct_projection_agree(self):
         from bbw_web import bff_server

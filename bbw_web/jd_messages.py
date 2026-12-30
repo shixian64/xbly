@@ -165,26 +165,36 @@ def timestamped_page(value: Mapping[str, Any]) -> bool:
 _HISTORY_ROW_KEYS = ROW_KEYS | {"id", "from", "to"}
 
 
-def verified_empty_history_page(value: Any) -> bool:
-    """An empty collection is evidence; filtering every row or an HTTP 200 alone isn't."""
+def verified_collection_size(value: Any, *, require_complete: bool = False) -> int | None:
+    """Count original entries in one unambiguous page, before row filtering."""
     for _ in range(9):
         if isinstance(value, (list, tuple)):
-            return not value
+            return len(value)
         if not isinstance(value, Mapping):
-            return False
+            return None
         if str(value.get("code", "")) not in ("", "0", "200"):
-            return False
+            return None
         if value.get("ok", True) is not True or value.get("success", True) is not True:
-            return False
+            return None
         if not _HISTORY_ROW_KEYS.isdisjoint(value) and not timestamped_page(value):
-            return False
+            return None
+        if require_complete and any(
+            str(value.get(key) or "").strip().lower() not in {"", "0", "false"}
+            for key in ("hasMore", "has_more", "nextCursor", "next_cursor")
+        ):
+            return None
         # Neither a row with empty content nor competing collections establish
         # a complete read of this particular conversation.
         keys = [key for key in COLLECTION_KEYS if key in value]
         if len(keys) != 1:
-            return False
+            return None
         value = value[keys[0]]
-    return False
+    return None
+
+
+def verified_empty_history_page(value: Any) -> bool:
+    """Filtering every row or receiving HTTP 200 alone is not evidence of an empty history."""
+    return verified_collection_size(value) == 0
 
 
 def _is_row(value: Mapping[str, Any]) -> bool:
