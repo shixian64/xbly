@@ -425,6 +425,22 @@ class CompatibilityRuntimeTests(unittest.TestCase):
             worker._ensure_success(result, call)
         self.assertEqual(raised.exception.code, "provider_result_outcome_ambiguous")
 
+    def test_gateway_retries_only_replay_safe_setters(self) -> None:
+        create = worker.CompatibilityCall("social", "publish_post", replay_safe=False)
+        setter = worker.CompatibilityCall("social", "follow")
+        for status in (408, 425, 502, 504):
+            with self.subTest(status=status):
+                response = types.SimpleNamespace(status=status, ok=False, code="", kind="json_info")
+                with self.assertRaises(worker.PermanentCompatibilityError):
+                    worker._ensure_success(response, create)
+                with self.assertRaises(worker.RetryableCompatibilityError):
+                    worker._ensure_success(response, setter)
+        for call in (create, setter):
+            with self.assertRaises(worker.NotSubmittedCompatibilityError):
+                worker._ensure_success(types.SimpleNamespace(status=429, ok=False, code="429"), call)
+        with self.assertRaises(worker.PermanentCompatibilityError):
+            worker._ensure_success(types.SimpleNamespace(status=200, ok=False, kind="empty"), create)
+
     def test_empty_success_is_accepted_only_for_declared_mutation(self) -> None:
         result = types.SimpleNamespace(
             ok=False,

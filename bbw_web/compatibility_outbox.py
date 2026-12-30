@@ -23,7 +23,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, ContextManager
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, update
+
+from bbw_web.account_response import gateway_unknown, provider_declined, publish_verdict, write_issue
 
 from bbw_prod.compatibility import (
     CompatibilityMode,
@@ -53,6 +55,14 @@ EXCLUDED_OPERATION_TYPES = frozenset(
     }
 )
 CLAIMABLE_STATUSES = frozenset({"pending", "retry"})
+# Old releases did not mark the dispatch boundary. An abandoned processing
+# lease or a retry after a gateway error cannot prove that these writes failed.
+_LEGACY_UNSAFE = frozenset({
+    "compatibility.social." + name for name in (
+        "add-friend", "agree-friend", "blacklist-add", "blacklist-del", "visit",
+        "topic.create", "post.publish", "post.view", "comment.publish", "report.create",
+    )
+})
 DEFAULT_LEASE_SECONDS = 120
 DEFAULT_BATCH_SIZE = 20
 MAX_BATCH_SIZE = 100
@@ -164,6 +174,10 @@ class RetryableCompatibilityError(CompatibilityDispatchError):
     retryable = True
 
 
+class NotSubmittedCompatibilityError(RetryableCompatibilityError):
+    """Only positive evidence of non-submission permits retry after dispatch."""
+
+
 class PermanentCompatibilityError(CompatibilityDispatchError):
     retryable = False
 
@@ -245,7 +259,10 @@ def _claim_statement(*, now: datetime, limit: int):
         unlocked,
     )
     abandoned = and_(
-        OperationOutbox.status == "processing",
+        or_(
+            OperationOutbox.status == "processing",
+            OperationOutbox.status.in_(("preparing", "dispatching")),
+        ),
         unlocked,
     )
     return (
@@ -275,6 +292,21 @@ def _claim_due(
         rows = list(db.scalars(_claim_statement(now=now, limit=limit)))
         claimed: list[ClaimedOperation] = []
         for row in rows:
+            legacy_unsafe = row.operation_type in _LEGACY_UNSAFE
+            if row.status == "dispatching" or (legacy_unsafe and (
+                row.status == "processing" or (
+                    row.status == "retry" and str(row.last_error or "").startswith((
+                        "provider_rejected.408.", "provider_rejected.5", "provider_rejected.425.",
+                        "compatibility_worker_exception.",
+                    ))
+                )
+            )):
+                row.status = "failed"
+                row.completed_at = now
+                row.locked_by = None
+                row.locked_until = None
+                row.last_error = "provider_result_outcome_ambiguous"
+                continue
             if int(row.attempt_count or 0) >= int(row.max_attempts or 1):
                 row.status = "failed"
                 row.completed_at = now
@@ -282,7 +314,7 @@ def _claim_due(
                 row.locked_until = None
                 row.last_error = row.last_error or "compatibility_retry_budget_exhausted"
                 continue
-            row.status = "processing"
+            row.status = "preparing" if legacy_unsafe else "processing"
             row.attempt_count = int(row.attempt_count or 0) + 1
             row.locked_by = worker_id
             row.locked_until = lease_until
@@ -322,8 +354,9 @@ def _finalize_claim(
             select(OperationOutbox)
             .where(
                 OperationOutbox.id == claim.id,
-                OperationOutbox.status == "processing",
+                OperationOutbox.status.in_(("processing", "preparing", "dispatching")),
                 OperationOutbox.locked_by == claim.locked_by,
+                OperationOutbox.attempt_count == claim.attempt_count,
             )
             .with_for_update()
         )
@@ -337,6 +370,9 @@ def _finalize_claim(
             row.last_error = None
             return "completed"
 
+        if (row.status == "dispatching" and error.retryable
+                and not isinstance(error, NotSubmittedCompatibilityError)):
+            error = PermanentCompatibilityError("provider_result_outcome_ambiguous")
         exhausted = int(row.attempt_count or 0) >= int(row.max_attempts or 1)
         if not error.retryable or exhausted:
             row.status = "failed"
@@ -610,7 +646,6 @@ def _prepare_social_call(
             "social",
             "add_friend",
             (target_uid, message),
-            accept_empty=True,
             replay_safe=False,
         )
     if operation == "compatibility.social.agree-friend":
@@ -618,7 +653,6 @@ def _prepare_social_call(
             "social",
             "agree_friend",
             (target_uid,),
-            accept_empty=True,
             replay_safe=False,
         )
     if operation == "compatibility.social.delete-friend":
@@ -704,7 +738,6 @@ def _prepare_moments_call(
                 "hide_comment": "1" if bool(payload.get("hide_comments")) else "0",
                 "topics": topic_json,
             },
-            accept_empty=True,
             replay_safe=False,
             binding=BindingTarget("post", public_id),
         )
@@ -741,7 +774,6 @@ def _prepare_moments_call(
             "social",
             "record_post_view",
             (upstream_id,),
-            accept_empty=True,
             replay_safe=False,
         )
 
@@ -764,7 +796,6 @@ def _prepare_moments_call(
             "send_comment",
             (text, upstream_post_id, str(post.author_upstream_uid or "0")),
             kwargs,
-            accept_empty=True,
             replay_safe=False,
             binding=BindingTarget("comment", comment_public_id),
         )
@@ -938,39 +969,46 @@ def _invoke(runtime: Any, call: CompatibilityCall) -> Any:
         raise
     except Exception as exc:
         name = type(exc).__name__
-        definitely_not_sent = name in {
-            "ConnectError",
-            "ConnectTimeout",
-            "ConnectionError",
-            "NameResolutionError",
-        }
-        if call.replay_safe or definitely_not_sent:
-            raise RetryableCompatibilityError(
-                f"provider_call_exception.{name}"
-            ) from exc
+        if call.replay_safe:
+            raise RetryableCompatibilityError(f"provider_call_exception.{name}") from exc
+        # A generic connection failure can occur after the body was written.
+        if name in {"ConnectError", "ConnectTimeout", "NameResolutionError", "PoolTimeout"}:
+            raise NotSubmittedCompatibilityError(f"provider_call_exception.{name}") from exc
         raise PermanentCompatibilityError("provider_call_outcome_ambiguous") from exc
 
 
 def _ensure_success(result: Any, call: CompatibilityCall) -> None:
-    if bool(getattr(result, "ok", False)):
-        return
-    status = int(getattr(result, "status", 0) or 0)
+    try:
+        status = int(getattr(result, "status", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        status = 0
     kind = str(getattr(result, "kind", "") or "")
-    if call.accept_empty and kind == "empty" and 200 <= status < 300:
-        return
     result_code = _stable_code(getattr(result, "code", "") or "unknown")
     code = f"provider_rejected.{status}.{result_code}"
-    if status in {408, 425, 429} or status >= 500:
-        raise RetryableCompatibilityError(code)
-    if status <= 0 or 200 <= status < 300:
+    if gateway_unknown(result) or status in {202, 425}:
         if call.replay_safe:
             raise RetryableCompatibilityError(code)
         raise PermanentCompatibilityError("provider_result_outcome_ambiguous")
-    if status in {401, 403}:
-        # A later provider login can refresh the encrypted token.  Retry only
-        # replay-safe setters; unsafe creates remain terminal to avoid doubles.
-        if call.replay_safe:
-            raise RetryableCompatibilityError(code)
+    if status == 429 and not getattr(result, "ok", False) and result_code not in {"200", "0"}:
+        raise NotSubmittedCompatibilityError(code)
+    if call.method == "publish_post":
+        decision = publish_verdict(result)
+        if decision == "review":
+            return
+        if decision == "declined":
+            raise PermanentCompatibilityError(code)
+        raise PermanentCompatibilityError("provider_result_outcome_ambiguous")
+    if 200 <= status < 300:
+        if call.accept_empty and kind == "empty" and call.replay_safe:
+            return
+        if (getattr(result, "ok", False) and not provider_declined(getattr(result, "data", None))
+                and write_issue(result) != "conflict"):
+            return
+        if not call.replay_safe:
+            raise PermanentCompatibilityError("provider_result_outcome_ambiguous")
+        raise RetryableCompatibilityError(code)
+    if status in {401, 403, 429} and call.replay_safe:
+        raise RetryableCompatibilityError(code)
     raise PermanentCompatibilityError(code)
 
 
@@ -1040,6 +1078,7 @@ def _execute_claim(
     cipher: CredentialCipher,
     runtime_provider: RuntimeProvider,
     now: datetime,
+    clock: Clock = utcnow,
 ) -> ExecutionResult:
     with db_scope() as db:
         call = _prepare_call(db, claim)
@@ -1063,6 +1102,8 @@ def _execute_claim(
         # the only provider call so an archived row cannot escape upstream.
         if not _claim_still_processing(claim, db_scope=db_scope):
             raise PermanentCompatibilityError("compatibility_claim_cancelled")
+        if not call.replay_safe:
+            _begin_dispatch(claim, db_scope=db_scope, now=_as_utc(clock()))
         result = _invoke(runtime, call)
         _ensure_success(result, call)
     finally:
@@ -1084,8 +1125,6 @@ def _execute_claim(
                 owner_user_id=claim.owner_user_id,
                 now=now,
             )
-    except CompatibilityDispatchError:
-        raise
     except Exception as exc:
         # Upstream has already accepted a non-idempotent create.  Do not retry
         # the network call when only the local compatibility binding failed.
@@ -1093,6 +1132,24 @@ def _execute_claim(
             "binding_persistence_failed_after_upstream_success"
         ) from exc
     return ExecutionResult()
+
+
+def _begin_dispatch(claim: ClaimedOperation, *, db_scope: DbScope, now: datetime) -> None:
+    """Commit a one-way fence before the first non-idempotent network write."""
+    with db_scope() as db:
+        changed = db.execute(
+            update(OperationOutbox)
+            .where(
+                OperationOutbox.id == claim.id,
+                OperationOutbox.status.in_(("processing", "preparing")),
+                OperationOutbox.locked_by == claim.locked_by,
+                OperationOutbox.attempt_count == claim.attempt_count,
+                OperationOutbox.locked_until > now,
+            )
+            .values(status="dispatching")
+        )
+        if changed.rowcount != 1:
+            raise PermanentCompatibilityError("compatibility_claim_cancelled")
 
 
 def _claim_still_processing(
@@ -1104,8 +1161,9 @@ def _claim_still_processing(
         row_id = db.scalar(
             select(OperationOutbox.id).where(
                 OperationOutbox.id == claim.id,
-                OperationOutbox.status == "processing",
+                OperationOutbox.status.in_(("processing", "preparing")),
                 OperationOutbox.locked_by == claim.locked_by,
+                OperationOutbox.attempt_count == claim.attempt_count,
             )
         )
     return row_id is not None
@@ -1196,6 +1254,7 @@ def dispatch_due(
                 cipher=resolved_cipher,
                 runtime_provider=provider,
                 now=_as_utc(clock()),
+                clock=clock,
             )
         except CompatibilityDispatchError as exc:
             error = exc

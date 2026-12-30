@@ -889,6 +889,8 @@ def _unfinished_status_summary(
         except (TypeError, ValueError, OverflowError):
             count = 0
         count = max(0, count)
+        if status in {"preparing", "dispatching"}:
+            status = "processing"
         counts[status] += count
         total += count
         if status not in terminal_statuses and count:
