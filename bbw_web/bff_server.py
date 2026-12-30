@@ -37,7 +37,7 @@ if str(ROOT) not in sys.path:
 
 from bbw_prod.message_delivery import confirmed_send  # noqa: E402
 from bbw_prod.telemetry import measure_upstream_call, measured_pool_map, record_gate_wait  # noqa: E402
-from bbw_web import jd_conversations, jd_messages  # noqa: E402
+from bbw_web import jd_conversations, jd_messages, withdrawal  # noqa: E402
 from bbw_web import normalize as N  # noqa: E402
 from bbw_web import flash_photo as F  # noqa: E402
 from bbw_web import contact_remarks, moment_publish, personal_plan, profile_privacy, profile_service, profile_showcase, sms_auth, social_report  # noqa: E402
@@ -72,7 +72,8 @@ from bbw_web.providers import (  # noqa: E402
     ProviderUnavailable,
     ProviderUpstreamInterrupted,
 )
-from bbw_web.store import SessionStore, close_web_runtime  # noqa: E402
+from bbw_web.write_journal import StandaloneWalletJournal  # noqa: E402
+from bbw_web.store import WEB_META_DIR, SessionStore, close_web_runtime  # noqa: E402
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 COOKIE_NAME = "bbw_sid"
 STORE: Optional[SessionStore] = None
@@ -386,6 +387,13 @@ def _rate_allowed(key: str, limit: int, window_sec: float) -> Tuple[bool, int]:
         recent.append(now)
         RATE_LIMIT_BUCKETS[key] = recent
         return True, 0
+
+
+def _wallet_journal(handler: Any, app: Any):
+    journal = getattr(handler, "_request_write_journal", None)
+    if journal is not None:
+        return journal
+    return StandaloneWalletJournal(WEB_META_DIR, str(app.session.uid))
 
 
 def _mutation_allowed(sid: str, path: str, data: Dict[str, Any], window_sec: float = 8.0) -> bool:
@@ -4349,6 +4357,7 @@ class Handler(BaseHTTPRequestHandler):
                     "user": user,
                     "me": R(me),
                     "my_gifts": RG(myg),
+                    "withdrawal_pending": withdrawal.blocked(_wallet_journal(self, app)),
                     "membership": {
                         "vip": str(user.get("vip") or "0"),
                         "svip": str(user.get("svip") or "0"),
@@ -5510,20 +5519,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         app = u.app
 
-        # Financial mutations are protected only after the cookie has resolved to an
-        # authenticated WebUser.  The key includes the exact SID, route and complete
-        # parsed JSON object, so another account, route or payload remains independent.
-        if path in FINANCIAL_PATHS and not _mutation_allowed(str(sid), path, data):
-            duplicate_message = "检测到短时间内的重复提交，请先确认上一次结果"
-            return self.ok(
-                {
-                    "ok": False,
-                    "code": "DUPLICATE_REQUEST",
-                    "message": duplicate_message,
-                    "error": duplicate_message,
-                },
-                409,
-            )
+        # Compare only normalized business values, never arbitrary extra fields.
+        # The short guard is supplemental to the durable account reservation.
+        if path in FINANCIAL_PATHS:
+            try:
+                values = withdrawal.normalize(data)
+            except ValueError as exc:
+                return self.ok({"ok": False, "outcome": "not_submitted", "error": str(exc)}, 400)
+            journal = _wallet_journal(self, app)
+            if withdrawal.blocked(journal):
+                return self.ok(*withdrawal.unknown())
+            if not _mutation_allowed(str(app.session.uid), path, values):
+                message = "检测到短时间内的重复提交，请先确认上一次结果"
+                return self.ok({"ok": False, "code": "DUPLICATE_REQUEST", "outcome": "duplicate",
+                                "retryable": False, "message": message, "error": message}, 409)
+            request_id = getattr(self, "headers", {}).get("X-XBLY-Withdrawal-Id", "")
+            return self.ok(*withdrawal.submit(app, journal, values, request_id))
 
         try:
             # heartbeat
@@ -7231,7 +7242,9 @@ class Handler(BaseHTTPRequestHandler):
                     u, path, data=data, clock=getattr(self, "_request_plan_clock", None),
                 ))
             if path == moment_publish.PATH:
-                return self.ok(*moment_publish.publish(u, data, product_uploads))
+                return self.ok(*moment_publish.publish(
+                    u, data, product_uploads, journal=getattr(self, "_request_write_journal", None),
+                ))
             if path == "/api/moments/publish":
                 text = str(data.get("text") or data.get("posttext") or "").strip()
                 if not text:
@@ -7348,7 +7361,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/profile/avatar":
                 return self.ok(*profile_service.change_portrait(u, product_uploads[0]))
             if path in profile_showcase.UPLOADS:
-                return self.ok(*profile_showcase.submit(u, path, data, product_uploads))
+                return self.ok(*profile_showcase.submit(
+                    u, path, data, product_uploads, journal=getattr(self, "_request_write_journal", None),
+                ))
             if path in {"/api/profile/album/remove", "/api/profile/intro/remove"}:
                 return self.ok(*profile_showcase.remove(u, data, audio=path == "/api/profile/intro/remove"))
             if path == "/api/profile/remarks":
@@ -7842,30 +7857,6 @@ class Handler(BaseHTTPRequestHandler):
                             uid=app.session.uid,
                         ),
                         include_value=True,
-                    )
-                )
-
-            # wallet / economy
-            if path == "/api/wallet/withdraw":
-                alipay = str(data.get("alipay") or data.get("alilogonid") or "").strip()
-                name = str(data.get("name") or data.get("aliname") or "").strip()
-                amount = str(data.get("amount") or data.get("transamount") or "").strip()
-                try:
-                    amount_number = float(amount)
-                except (TypeError, ValueError):
-                    amount_number = 0.0
-                if not alipay or not name:
-                    return self.ok({"ok": False, "error": "支付宝账号和真实姓名不能为空"}, 400)
-                if not math.isfinite(amount_number) or amount_number <= 0:
-                    return self.ok({"ok": False, "error": "请输入有效的提现金额"}, 400)
-                return self.ok(
-                    R(
-                        app.economy.withdraw(
-                            alipay,
-                            name,
-                            amount,
-                            authid=app.session.uid,
-                        )
                     )
                 )
 

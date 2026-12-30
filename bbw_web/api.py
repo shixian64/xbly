@@ -446,6 +446,7 @@ class CapturingHandler(legacy.Handler):
         moment_view_task_enabled: Optional[bool] = None,
         moment_rewards: Optional[MomentRewards] = None,
         plan_clock: Optional[personal_plan.FocusClock] = None,
+        write_journal: Any = None,
         sent_messages_today: Optional[Callable[[], int]] = None,
     ) -> None:
         # BaseHTTPRequestHandler.__init__ immediately starts reading a socket;
@@ -487,6 +488,7 @@ class CapturingHandler(legacy.Handler):
         self._request_moment_view_task_enabled = moment_view_task_enabled
         self._request_moment_rewards = moment_rewards
         self._request_plan_clock = plan_clock
+        self._request_write_journal = write_journal
         self._request_sent_messages_today = sent_messages_today
         self.request_version = "HTTP/1.1"
         self.close_connection = True
@@ -2023,6 +2025,12 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 bool(getattr(identity, "moment_view_task_enabled", False))
                 if identity is not None
                 else None
+            ),
+            write_journal=(
+                persistence.provider_journal(identity)
+                if identity is not None and path in {
+                    "/api/wallet", "/api/wallet/withdraw", moment_publish.PATH, *profile_showcase.UPLOADS,
+                } and callable(getattr(persistence, "provider_journal", None)) else None
             ),
             plan_clock=(
                 personal_plan.FocusClock(persistence, identity)

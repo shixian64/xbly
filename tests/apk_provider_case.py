@@ -4,6 +4,8 @@ from __future__ import annotations
 from email import policy
 from email.parser import BytesParser
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -31,6 +33,9 @@ def parts(request):
 
 class OwnerProviderCase(unittest.TestCase):
     def setUp(self):
+        # The standalone BFF's account journal must never touch a real local wallet.
+        directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(bff_server, "WEB_META_DIR", Path(directory)))
         self.session = Session(uid="42", token="session-token", phone="13800138000", nickname="原名",
                                portrait="/images/original.jpg", jd_chat_token="chat-token")
         self.client = ProtocolClient(self.session)

@@ -111,6 +111,35 @@ class JdHistoryPostgresTests(unittest.TestCase):
             SyncCursor.owner_user_id == self.owner, SyncCursor.stream == "chat-history",
         ))
 
+    def test_pending_provider_writes_survive_session_and_worker_changes(self):
+        from bbw_prod.models import ProviderWriteReceipt
+        from bbw_web.write_journal import ProviderJournal
+
+        first = ProviderJournal(self.account, self.cipher)
+        other = ProviderJournal(self.account, self.cipher)
+        request = uuid.uuid4()
+        with patch.object(database, "session_scope", self.scope):
+            self.assertTrue(first.reserve(request, "withdrawal"))
+            self.assertTrue(other.pending_withdrawal())
+            self.assertFalse(other.reserve(uuid.uuid4(), "withdrawal"))
+            self.assertFalse(other.reserve(request, "withdrawal"))
+            self.assertTrue(first.complete(request, "withdrawal", "accepted"))
+            self.assertFalse(first.complete(request, "withdrawal", "rejected"))
+            self.assertFalse(other.pending_withdrawal())
+            self.assertFalse(other.reserve(request, "withdrawal"))
+            media = uuid.uuid4()
+            self.assertTrue(other.reserve(media, "moment", ("photos/private.jpg",)))
+            with self.scope() as db:
+                rows = db.scalars(select(ProviderWriteReceipt).filter_by(external_account_id=self.account)).all()
+                self.assertEqual(len(rows), 2)
+                blob = next(r for r in rows if r.kind == "moment").objects_encrypted
+                self.assertNotIn("private.jpg", str(blob))
+                decrypted = self.cipher.decrypt_json(blob, purpose="provider-write.objects",
+                                                     context=f"{self.account}:{media}")
+                self.assertEqual(decrypted, {"keys": ["photos/private.jpg"]})
+            self.assertTrue(other.complete(media, "moment", "accepted"))
+            self.assertFalse(other.complete(media, "moment", "accepted"))
+
     def test_system_page_alone_cannot_create_chats_or_write_a_success_checkpoint(self):
         self.remote.return_value = httpx.Response(200, json=[{
             "messageId": self.message_id, "fromUserId": 0, "toUserId": self.uid,

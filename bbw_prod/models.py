@@ -201,6 +201,27 @@ class ExternalAccount(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Ba
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ProviderWriteReceipt(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Base):
+    """Commit the dispatch reservation independently of an upstream HTTP call."""
+
+    __tablename__ = "provider_write_receipts"
+    __table_args__ = (
+        UniqueConstraint("external_account_id", "request_id", name="uq_provider_write_request"),
+        CheckConstraint("state IN ('pending','accepted','rejected')", name="provider_write_state"),
+        Index("uq_provider_pending_withdrawal", "external_account_id", unique=True,
+              postgresql_where=text("kind = 'withdrawal' AND state = 'pending'")),
+    )
+    __sensitive_fields__ = frozenset({"objects_encrypted"})
+
+    external_account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("external_accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, server_default="pending")
+    objects_encrypted: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+
 class UserCredential(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Base):
     """Web 本地认证材料，与上游账号绑定和可逆凭据严格分离。"""
 

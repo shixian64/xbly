@@ -10,8 +10,8 @@ import httpx
 
 from . import flash_photo as media
 from . import profile_audio, profile_images
-from .account_response import provider_declined
-from .account_response import confirmed_unreferenced
+from .account_response import confirmed_unreferenced, provider_declined
+from .write_journal import UploadedObjects
 from .profile_service import Reply, account_row, audio_url, fail, mutation_status, portrait_url, uncertain
 
 MAX_PHOTOS = 9
@@ -225,7 +225,7 @@ def _can_apply(user: Any, path: str, data: Mapping[str, Any]) -> Reply:
     return {"ok": True}, 200
 
 
-def submit(user: Any, path: str, data: Mapping[str, Any], files: list[media.UploadPart]) -> Reply:
+def submit(user: Any, path: str, data: Mapping[str, Any], files: list[media.UploadPart], *, journal=None) -> Reply:
     if path not in {"/api/profile/intro", "/api/profile/album", "/api/profile/tags"}:
         return fail("不支持这项操作")
     allowed = {"tag"} if path == "/api/profile/tags" else {"revision"}
@@ -246,12 +246,8 @@ def submit(user: Any, path: str, data: Mapping[str, Any], files: list[media.Uplo
     except (profile_images.ImageInputError, profile_audio.AudioInputError) as exc:
         return fail(str(exc), exc.status, "PROFILE_MEDIA_INVALID")
 
-    keys: list[str] = []
-
-    def discard() -> None:
-        # Only objects minted in this request, never an ID or URL from the client.
-        for key in keys:
-            media.delete_image(user.app.im, key)
+    uploaded = UploadedObjects(journal, path, user.app.im)
+    keys, discard = uploaded.keys, uploaded.discard
 
     try:
         if audio:
@@ -267,6 +263,9 @@ def submit(user: Any, path: str, data: Mapping[str, Any], files: list[media.Uplo
         discard()
         return fail("上传未完成，未提交审核，请稍后重试", 503, "PROFILE_UPLOAD_FAILED")
 
+    if not uploaded.reserve():
+        discard()
+        return fail("未能记录附件状态，未提交审核，请稍后再试", 503, "PROFILE_UPLOAD_FAILED")
     try:
         provider = user.app.profile
         if audio:
@@ -282,6 +281,7 @@ def submit(user: Any, path: str, data: Mapping[str, Any], files: list[media.Uplo
         discard()
         return fail(message, 409, "PROFILE_REJECTED")
     if state in {"ok", "review"}:
+        uploaded.accepted()
         return {"ok": True, "submitted": True}, 200
     # No implicit re-post or deletion after an ambiguous acknowledgement:
     # the provider may already be reviewing these exact objects.

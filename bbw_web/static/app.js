@@ -24560,6 +24560,7 @@ async function pageWallet(signal) {
   const revision = S.profileRevision;
   const { data } = requireApiSuccess(await api("/api/wallet", { signal }), "资产信息暂时无法加载");
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+  if (data.withdrawal_pending === true && !S.withdrawalState) S.withdrawalState = "unknown";
   const user = data.user || {};
   if (data.user && revision === S.profileRevision) applyUser({ ...S.user, ...user });
   const membership = data.membership || user;
@@ -24629,7 +24630,9 @@ function reviewWithdrawal(form, values) {
   const amount = `${whole}.${fraction}`;
   $("wallet-result").textContent = "";
   const review = form.querySelector(".withdraw-review");
-  withdrawalReviews.set(form, { alipay: account, name, amount });
+  const requestId = window.crypto.randomUUID?.() ||
+    Array.from(window.crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+  withdrawalReviews.set(form, { requestId, body: { alipay: account, name, amount } });
   const masked = account.length > 6 ? `${account.slice(0, 2)}****${account.slice(-3)}` : "****";
   form.querySelector(".withdraw-fields").hidden = true;
   review.hidden = false;
@@ -24650,14 +24653,20 @@ async function confirmWithdrawal(form) {
   $("wallet-result").textContent = withdrawalStatusText();
   let result;
   try {
-    result = await api("/api/wallet/withdraw", { method: "POST", body: JSON.stringify(request) });
+    result = await api("/api/wallet/withdraw", {
+      method: "POST", headers: { "X-XBLY-Withdrawal-Id": request.requestId }, body: JSON.stringify(request.body),
+    });
   } catch (error) {
     if (error instanceof AuthExpiredError || !isCurrentAuthenticatedSession(generation)) return;
     // A lost response doesn't imply that the withdrawal failed. Never replay.
   }
   if (!isCurrentAuthenticatedSession(generation)) return;
+  const nested = Number(result?.data?.status);
+  const outcome = result?.data?.outcome;
   const unknown = !result || result.status === 202 || result.status === 408 || result.status >= 500 ||
-    result.data?.outcome === "unknown" || typeof result.data?.ok !== "boolean";
+    nested <= 0 || nested === 408 || nested >= 500 || typeof result.data?.ok !== "boolean" ||
+    !["accepted", "rejected", "not_submitted"].includes(outcome) || (outcome === "accepted") !== result.data.ok ||
+    (outcome === "accepted" && !result.ok);
   const success = !unknown && result.ok && result.data.ok;
   S.withdrawalState = unknown ? "unknown" : "";
   const feedback = unknown ? withdrawalStatusText() : success ? "提现申请已提交，请以账户记录为准。" : "未能提交，请核对实名状态、账号和金额。";

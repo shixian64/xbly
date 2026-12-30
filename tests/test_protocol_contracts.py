@@ -963,6 +963,11 @@ class CatalogMetadataContractTests(unittest.TestCase):
 
 class MutationGuardContractTests(unittest.TestCase):
     def setUp(self) -> None:
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(BFF, "WEB_META_DIR", Path(directory)))
         with BFF.MUTATION_LOCK:
             BFF.RECENT_MUTATIONS.clear()
 
@@ -1027,15 +1032,15 @@ class MutationGuardContractTests(unittest.TestCase):
             BFF.Handler.do_POST(first)
             self.assertTrue(first.authenticated)
             self.assertEqual(first.response[0], 200)
-            self.assertEqual(calls, [("a@b.com", "测试", "1", "42")])
+            self.assertEqual(calls, [("a@b.com", "测试", "1.00", "42")])
 
-            duplicate = Harness("sid-a", {"alipay": "a@b.com", "name": "测试", "amount": "1"})
+            duplicate = Harness("sid-a", {"alipay": "a@b.com", "name": "测试", "amount": "01.00"})
             BFF.Handler.do_POST(duplicate)
             self.assertTrue(duplicate.authenticated)
             self.assertEqual(duplicate.response[0], 409)
             self.assertEqual(duplicate.response[1]["code"], "DUPLICATE_REQUEST")
             self.assertIn("重复提交", duplicate.response[1]["error"])
-            self.assertEqual(calls, [("a@b.com", "测试", "1", "42")])
+            self.assertEqual(calls, [("a@b.com", "测试", "1.00", "42")])
 
             changed_payload = Harness("sid-a", {"alipay": "a@b.com", "name": "测试", "amount": "2"})
             BFF.Handler.do_POST(changed_payload)
@@ -1043,15 +1048,8 @@ class MutationGuardContractTests(unittest.TestCase):
 
             other_sid = Harness("sid-b", {"alipay": "a@b.com", "name": "测试", "amount": "1"})
             BFF.Handler.do_POST(other_sid)
-            self.assertEqual(other_sid.response[0], 200)
-            self.assertEqual(
-                calls,
-                [
-                    ("a@b.com", "测试", "1", "42"),
-                    ("a@b.com", "测试", "2", "42"),
-                    ("a@b.com", "测试", "1", "42"),
-                ],
-            )
+            self.assertEqual(other_sid.response[0], 409)  # same upstream account, another tab
+            self.assertEqual(calls, [("a@b.com", "测试", "1.00", "42"), ("a@b.com", "测试", "2.00", "42")])
         finally:
             BFF.STORE = old_store
 

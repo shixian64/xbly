@@ -10,6 +10,7 @@ import httpx
 
 from . import flash_photo as media
 from . import moment_clip, profile_images
+from .write_journal import UploadedObjects
 from .account_response import confirmed_unreferenced, gateway_unknown, provider_declined, write_issue
 
 PATH = "/api/moments/publish-media"
@@ -79,7 +80,7 @@ def publish_text(user: Any, text: str, **fields: str) -> Reply:
     return _reply(result)
 
 
-def publish(user: Any, data: Mapping[str, str], files: list[media.UploadPart]) -> Reply:
+def publish(user: Any, data: Mapping[str, str], files: list[media.UploadPart], *, journal=None) -> Reply:
     app = user.app
     session = app.session
     uid = str(session.uid)
@@ -119,11 +120,8 @@ def publish(user: Any, data: Mapping[str, str], files: list[media.UploadPart]) -
     except (profile_images.ImageInputError, moment_clip.ClipError) as exc:
         return _refusal(str(exc), exc.status)
 
-    keys: list[str] = []
-
-    def discard() -> None:
-        for key in keys:
-            media.delete_image(app.im, key)
+    uploaded = UploadedObjects(journal, "moment", app.im)
+    keys, discard = uploaded.keys, uploaded.discard
 
     def valid_owner() -> bool:
         return session is app.session and str(session.uid) == uid and session.logged_in
@@ -144,6 +142,9 @@ def publish(user: Any, data: Mapping[str, str], files: list[media.UploadPart]) -
         discard()
         return _refusal("登录状态已变化，没有发布动态", 401)
 
+    if not uploaded.reserve():
+        discard()
+        return _refusal("未能记录附件状态，未发布动态，请稍后再试", 503)
     topics = json.dumps([{"topic": topic}], ensure_ascii=False) if topic else ""
     try:
         result = app.social.publish_post(
@@ -154,4 +155,7 @@ def publish(user: Any, data: Mapping[str, str], files: list[media.UploadPart]) -
         )
     except httpx.HTTPError:
         return _uncertain()
-    return _reply(result, discard=discard)
+    reply = _reply(result, discard=discard)
+    if reply[0].get("submitted"):
+        uploaded.accepted()
+    return reply

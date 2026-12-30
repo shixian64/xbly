@@ -7377,6 +7377,7 @@ class ClientLayoutTests(unittest.TestCase):
         form.locator('[type="submit"]').click()
         form.locator("[data-action=withdraw-confirm]").click()
         self.wait_for_held(page, requests)
+        self.assertRegex(requests[0].request.headers["x-xbly-withdrawal-id"], r"^[0-9a-f-]{32,36}$")
         self.assertEqual(requests[0].request.post_data_json, {
             "alipay": "sample-only@example.invalid", "name": "示例账户", "amount": "0.07"
         })
@@ -7384,7 +7385,7 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertTrue(form.locator("[data-action=withdraw-confirm]").is_disabled())
         page.locator("#bottom-nav [data-route=msg]").click()
         page.locator(".conversation-card").first.wait_for()
-        requests[0].fulfill(status=502, json={"ok": False})
+        requests[0].fulfill(status=200, json={"ok": False, "status": 504})
         page.wait_for_function("() => S.withdrawalState === 'unknown'")
         self.assertTrue(page.evaluate("""() => [S.pageCache,S.panelCache,S.routeDomCache,S.panelDomCache]
           .every(cache => !cache.has("wallet") && !cache.has("mine:wallet"))"""))

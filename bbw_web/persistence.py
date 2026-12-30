@@ -1668,6 +1668,11 @@ return 1
         except InviteInvalid as exc:
             raise PermissionError("邀请码无效或已不可用") from exc
 
+    def provider_journal(self, identity: UserIdentity):
+        from .write_journal import ProviderJournal
+
+        return ProviderJournal(identity.external_account_id, self.cipher)
+
     def _pending_login_key(self, raw_sid: str) -> str:
         return SessionTokenManager.redis_key(
             self.settings.redis_prefix, "pending-login", raw_sid

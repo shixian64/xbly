@@ -136,6 +136,9 @@
 - `bbw_web/profile_images.py`、`profile_audio.py`、`flash_photo.py`：验证实际文件，不信扩展名。头像、相册和证明选取 JPG、PNG、WebP，单张原图不超过 8 MiB，最多 1600 万像素；相册和标签处理后合计不超过 18 MiB。语音依赖 HTTPS 或本机、浏览器录音能力与服务器 FFmpeg。媒体只接受文件内容，由服务端生成路径，不接受浏览器传入的任意 URL。对明确未提交的部分上传做尽力清理；结果不明时不擅自删除可能已被审核引用的对象。
 - `bbw_web/static/account-tools.js`、`profile-showcase.js`、`personal-plan.js` 按需加载，打开消息页不触发相册、录音、个人标签、隐私或地区查询。此次新增的资料草稿、选图和录音不写入浏览器本地存储。只在使用者点击提交后发送。刷新页面或退出会丢弃本地未提交内容。
 - `bbw_web/contact_remarks.py`、`tests/test_apk_contact_remarks.py`：只信任本人资料和已成立的双边关系，备注修改不接受任意所有者。消息首屏只使用已有会话中的备注，不因备注额外查询通讯录；点开通讯录再单独核实，网络失败不阻碍好友列表。`bbw_prod/services.py` 在登录、刷新及还原用户资料时过滤通讯录映射，不主动清理历史存储。
+- `bbw_web/withdrawal.py`、`bbw_web/write_journal.py`：提现按正十进制金额确认，前后端统一两位小数。浏览器每次核对生成独立的 `X-XBLY-Withdrawal-Id`；写入前先提交账号预约，同一账号跨标签页、跨实例最多一个未决请求。超时、空响应和冲突回执保持待核对，不自动重发。迁移 `20261230_0033` 必须先于新服务上线；独立 BFF 使用 `bbw_web/data/withdrawals.sqlite3`，不与生产库混用。
+- 核对流程：仅由有权限的运维人员按外部账号、请求 ID 和创建时间定位 `provider_write_receipts` 中的 `pending`。确认没有仍在派发的进程，再以服务方受理记录为准；核实受理或明确未受理后，按账号、请求 ID、类型和 `state='pending'` 条件调用 `ProviderJournal.complete` 标记 `accepted` 或 `rejected`，检查只更新一行，保留提现请求 ID 防重。独立 BFF 使用同名方法。无确证时保留原状态，不能按超时释放、删除表或回滚丢失未决记录。账本不含金额、收款人和帐号明文。
+- 生产环境的多媒体审核在派发前保存本次生成的对象键密文。明确受理后移除跟踪行；结果不明、清理不完整时保留。人工只读核对已发布和待审引用；确证仍被引用只结束跟踪，确证全无引用才可回收本次新对象并结束跟踪。未找到公开内容不等于没有待审引用。
 - `bbw_web/moment_publish.py`、`moment_clip.py`、`static/moment-attachments.js`：明确公开才接受 multipart，新媒体单独提交，不接受本地资产编号、路径、作者或外链。每张不超过 8 MiB、合计 20 MiB。MP4/MOV 需服务器具备 FFmpeg、ffprobe 和 H.264 编码器。原文件不直接入对象存储；服务器去元数据、重新编码及生成封面。浏览器无法解码时必须先在本机相册核对；服务器仍独立检查。审核中和结果不明时不删除可能已被引用的附件。
 - `bbw_web/personal_plan.py`、`static/personal-plan.js`、`tests/test_apk_personal_plan.py`：以 UTC+8 选择今天；修改前读回当前账号、计划版本和监督关系，操作后核对。专注计时由网页后端 Redis 保存最多 24 小时，跨网页标签恢复；仅在用户确认时按实际经过秒数记录，满 5 分钟可保存、最多计入设定时长。未完成的计时器不宣称能与 App 共享；只读统计缺失不填零。
 - `bbw_web/social_report.py`、`static/report-editor.js`、`tests/test_apk_social_safety.py`：举报场景、可用原因、证据排序、提交与失败恢复。黑名单用当前账号的关系数据核对，避免把名单记录号当成用户编号。
