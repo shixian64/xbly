@@ -239,6 +239,27 @@ class LiveApiTests(unittest.TestCase):
         self.assertEqual(len(envelopes), 1)
         self.assertEqual(envelopes[0]['path'], '/api/im/messages')
 
+    def test_control_only_recall_commits_before_advancing_and_can_be_replayed(self):
+        self.poll.return_value['items'] = []
+        control = event(type='RECALL_MESSAGE', targetMessageId='event-1')
+        self.user.native.jd_chat.poll_live_controls = Mock(return_value={
+            'items': [control], 'cursor': 'a' * 32 + ':2',
+        })
+        archive = self.persistence.archive_jd_live_messages
+        archive.return_value = {'ok': False}
+        status, failed = self.call()
+        self.assertEqual(status, 503)
+        self.assertNotIn('control_cursor', failed)
+        self.assertNotIn('cursor', failed)
+        archive.return_value = {'ok': True}
+        status, response = self.call()
+        self.assertEqual((status, response['control_cursor']), (200, 'a' * 32 + ':2'))
+        self.assertEqual(archive.call_count, 2)
+        self.assertEqual(archive.call_args.args[1][0]['jd_recalls'], response['revoked_messages'])
+        self.assertEqual(response['items'], [])
+        self.poll.return_value['items'] = [event()]
+        self.assertNotIn('test-only text', json.dumps(self.call()[1]))
+
     def test_archive_failure_returns_neither_messages_nor_cursor_and_batch_is_retried(self):
         self.persistence.archive_jd_live_messages.side_effect = RuntimeError('secret URL must not escape')
         status, body = self.call()

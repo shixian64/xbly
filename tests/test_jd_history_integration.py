@@ -826,6 +826,34 @@ class JdHistoryPostgresTests(unittest.TestCase):
                 )
         self.remote.assert_not_called()
 
+    def test_control_only_recall_precedes_history_and_replay_is_pair_scoped(self):
+        from bbw_prod.models import JdMessageRecall
+
+        event = {"from": self.peer, "peer": self.peer, "message_id": self.message_id}
+        empty = [{"path": "/api/im/messages", "response_data": {"ok": True, "items": []}}]
+        for _ in range(2):
+            jobs.ingest_history_responses_batch(
+                str(self.owner), str(self.account), empty, jd_recalls=[event], expected_uid=self.uid,
+            )
+        with self.scope() as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(JdMessageRecall)), 1)
+            self.assertIsNone(db.scalar(select(Message).where(Message.owner_user_id == self.owner)))
+        self.sync()
+        with self.scope() as db:
+            row = db.scalar(select(Message).where(Message.owner_user_id == self.owner))
+            self.assertEqual((row.status, row.body), ("revoked", None))
+            self.assertFalse(row.extra_data.get("quote"))
+            other = str(int(self.peer) + 1)
+            sibling, created, _ = jobs._ingest_message(
+                db, settings=jobs.get_settings(), user=db.get(User, self.owner),
+                account=db.get(ExternalAccount, self.account),
+                report={"message_provider": "jd-chat", "peer_uid": other, "direction": "incoming",
+                        "upstream_message_id": self.message_id, "text": "unrelated", "message_type": "text",
+                        "sent_at": self.now.isoformat()},
+            )
+            self.assertTrue(created)
+            self.assertEqual(sibling.body, "unrelated")
+
     def test_scoped_collision_and_replay_never_move_a_message_between_channels_or_contacts(self):
         def ingest(peer, channel, mid, direction, *, recalled=False):
             with self.scope() as db:

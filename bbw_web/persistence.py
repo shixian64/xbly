@@ -3991,6 +3991,8 @@ return 1
 
         return ingest_history_responses_batch(
             str(identity.user_id), str(identity.external_account_id), envelopes,
+            jd_recalls=[event for envelope in envelopes for event in envelope.get("jd_recalls", ())],
+            expected_uid=str(identity.upstream_uid),
         )
 
     def enqueue_message_archive(

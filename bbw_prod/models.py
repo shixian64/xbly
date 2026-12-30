@@ -402,6 +402,24 @@ class Conversation(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Base)
     )
 
 
+class JdMessageRecall(Base):
+    """A short-lived, content-free control record, never a message projection."""
+    __tablename__ = "jd_message_recalls"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("external_account_id", "owner_user_id"), ("external_accounts.id", "external_accounts.user_id"),
+            ondelete="CASCADE", name="fk_jd_message_recalls_account_owner",
+        ),
+        Index("ix_jd_message_recalls_expiry", "expires_at"),
+    )
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    external_account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    upstream_message_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    sender_uid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    recipient_uid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class Message(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Base):
     __tablename__ = "messages"
     __table_args__ = (

@@ -706,7 +706,7 @@ def _merge_duplicate(previous: dict[str, Any], item: dict[str, Any]) -> dict[str
     return merged
 
 
-def _redact_recall(item: dict[str, Any]) -> None:
+def redact_recall(item: dict[str, Any]) -> None:
     # Apply after the last merge so stale bodies, quotes and attachment
     # aliases cannot reappear on either the live or history path.
     item["isRevoked"] = item["is_revoked"] = True
@@ -742,7 +742,7 @@ def message_envelope(
         items_by_id[mid] = item if previous is None else _merge_duplicate(previous, item)
     for item in items_by_id.values():
         if item.get("revoked"):
-            _redact_recall(item)
+            redact_recall(item)
     items = sorted(items_by_id.values(), key=lambda item: (*message_order(item), item["id"]))
     # Pagination belongs to the provider page, not the deduplicated view.
     # A full page may shrink after duplicate IDs or non-pair rows are removed.

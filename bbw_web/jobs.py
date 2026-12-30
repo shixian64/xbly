@@ -31,6 +31,7 @@ from sqlalchemy import and_, delete, exists, func, or_, select
 from sqlalchemy.orm import aliased
 
 from bbw_prod.message_visibility import expired, is_revoked, redact_provider_message
+from bbw_web import archive_recalls
 
 from bbw_agent.repositories import (
     AgentActionExecutionRepository,
@@ -63,6 +64,7 @@ from bbw_prod.models import (
     AiAgentAutonomyTask,
     Conversation,
     ExternalAccount,
+    JdMessageRecall,
     MediaObject,
     Message,
     MessageDelivery,
@@ -1083,6 +1085,15 @@ def _report_conversation_preview_metadata(
     }
 
 
+def _recalls_for_reports(db: Any, user: Any, account: Any, reports: Iterable[Mapping[str, Any]]):
+    return archive_recalls.lookup(
+        db, user.id, account,
+        (_stable_identifier(report["upstream_message_id"], prefix="message:") for report in reports
+         if archive_channel(report) == "jd-chat" and report.get("upstream_message_id")),
+        utcnow(),
+    )
+
+
 def _ingest_message(
     db: Any,
     *,
@@ -1093,6 +1104,7 @@ def _ingest_message(
     conversation: Conversation | None = None,
     occurred_at: datetime | None = None,
     enqueue_media_archive: bool = True,
+    recall_keys: set[archive_recalls.RecallKey] | None = None,
 ) -> tuple[Message, bool, uuid.UUID | None]:
     peer_uid = _bounded(report.get("peer_uid"), 128)
     if not peer_uid:
@@ -1100,6 +1112,14 @@ def _ingest_message(
     direction = _bounded(report.get("direction"), 16).lower()
     if direction not in {"incoming", "outgoing", "unknown"}:
         direction = "unknown"
+    if archive_channel(report) == "jd-chat":
+        if recall_keys is None:
+            recall_keys = _recalls_for_reports(db, user, account, [report])
+        me = str(account.upstream_uid)
+        sender, recipient = (me, peer_uid) if direction == "outgoing" else (peer_uid, me)
+        mid = _stable_identifier(report.get("upstream_message_id"), prefix="message:")
+        if (sender, recipient, mid) in recall_keys:
+            report = {**report, "revoked": True, "text": "", "quote": {}, "media": None}
     if occurred_at is None:
         occurred_at = _parse_time(report.get("sent_at") or report.get("observed_at"))
     message_type = _normal_message_type(report.get("message_type") or report.get("type"))
@@ -2403,6 +2423,7 @@ def archive_message_batch_job(
     outbox_ids: list[uuid.UUID] = []
     with session_scope() as db:
         user, account = _load_owner_binding(db, owner_id, account_id)
+        recall_keys = _recalls_for_reports(db, user, account, reports)
         prepared: list[tuple[dict[str, Any], datetime, str]] = []
         conversation_candidates: list[dict[str, Any]] = []
         for report in reports:
@@ -2445,6 +2466,7 @@ def archive_message_batch_job(
                 report=report,
                 conversation=conversations[conversation_id],
                 occurred_at=occurred_at,
+                recall_keys=recall_keys,
             )
             message_ids.append(message.id)
             created_count += int(created)
@@ -2651,8 +2673,16 @@ def _ingest_history_response_in_session(
     created = 0
     existing = 0
     conversations = 0
+    recalled_items = []
     if route == "/api/im/conversations":
         items = _envelope_items(response_data, normalize_conversations)
+        recall_keys = archive_recalls.lookup(
+            db, owner_id, account,
+            (_stable_identifier(item.get("preview_message_id") or item.get("message_id"), prefix="message:")
+             for item in items[:500] if (item.get("preview_message_id") or item.get("message_id"))
+             and (item.get("preview_provider") or item.get("provider")) in ("jd-chat", "jd_chat")),
+            utcnow(),
+        )
         conversation_candidates: list[dict[str, Any]] = []
         for item in items[:500]:
             peer = _bounded(item.get("peer_id") or item.get("conversation_user"), 128)
@@ -2687,6 +2717,11 @@ def _ingest_history_response_in_session(
                     preview_authoritative=item.get("preview_authoritative") is True,
                     preview_timestamp_inferred=item.get("preview_timestamp_inferred") is True,
                 )
+                mid = _stable_identifier(conversation_metadata["preview_message_id"], prefix="message:")
+                me = str(account.upstream_uid)
+                if (conversation_metadata.get("preview_provider") in ("jd-chat", "jd_chat")
+                        and ((me, peer, mid) in recall_keys or (peer, me, mid) in recall_keys)):
+                    conversation_metadata.update(last_message="消息已撤回", preview_revoked=True)
             conversation_candidates.append(
                 _conversation_candidate(
                     owner_user_id=owner_id,
@@ -2755,6 +2790,7 @@ def _ingest_history_response_in_session(
                     },
                 )
             )
+        recall_keys = _recalls_for_reports(db, user, account, (report for report, _ in reports))
         conversation_rows = _upsert_conversations(
             db,
             owner_user_id=owner_id,
@@ -2774,7 +2810,11 @@ def _ingest_history_response_in_session(
                 report=report,
                 conversation=conversation,
                 occurred_at=occurred_at,
+                recall_keys=recall_keys,
             )
+            if archive_channel(report) == "jd-chat" and is_revoked(_message):
+                recalled_items.append([report["sender_upstream_uid"], report["recipient_upstream_uid"],
+                                       report["upstream_message_id"]])
             if was_created:
                 created += 1
             else:
@@ -2788,6 +2828,7 @@ def _ingest_history_response_in_session(
         "conversations": conversations,
         "messages_created": created,
         "messages_existing": existing,
+        **({"recalled_items": recalled_items} if recalled_items else {}),
     }
 
 
@@ -2836,6 +2877,9 @@ def ingest_history_responses_batch(
     owner_user_id: str,
     external_account_id: str,
     responses: Sequence[Mapping[str, Any]],
+    *,
+    jd_recalls: Sequence[Mapping[str, Any]] = (),
+    expected_uid: str = "",
 ) -> dict[str, Any]:
     """Ingest a bounded history-response batch in one transaction."""
 
@@ -2868,6 +2912,13 @@ def ingest_history_responses_batch(
     results: list[dict[str, Any]] = []
     with session_scope() as db:
         user, account = _load_owner_binding(db, owner_id, account_id)
+        if expected_uid and expected_uid != str(account.upstream_uid):
+            raise ValueError("live archive binding changed")
+        if jd_recalls:
+            archive_recalls.record(db, owner_id, account, [
+                {**event, "message_id": _stable_identifier(event["message_id"], prefix="message:")}
+                for event in jd_recalls
+            ], utcnow(), max(1, int(user.chat_retention_days or settings.message_retention_days)))
         for envelope in envelopes:
             results.append(
                 _ingest_history_response_in_session(
@@ -2890,6 +2941,7 @@ def ingest_history_responses_batch(
     return {
         "ok": True,
         "count": len(results),
+        "recalled_items": [key for result in results for key in result.get("recalled_items", [])],
         "ignored": sum(1 for result in results if result.get("ignored") is True),
         "conversations": sum(int(result.get("conversations") or 0) for result in results),
         "messages_created": sum(int(result.get("messages_created") or 0) for result in results),
@@ -5923,6 +5975,7 @@ def cleanup_expired_data() -> dict[str, Any]:
         audit_deleted = retention.purge_expired_audit_logs(at=now)
         web_sessions_deleted, admin_sessions_deleted = retention.purge_stale_sessions(at=now)
         messages_deleted = retention.purge_expired_messages(at=now, limit=5000)
+        recall_result = db.execute(delete(JdMessageRecall).where(JdMessageRecall.expires_at <= now))
         canonical_messages_deleted = retention.purge_expired_canonical_messages(
             at=now,
             limit=5000,
@@ -5985,6 +6038,7 @@ def cleanup_expired_data() -> dict[str, Any]:
         "web_sessions_deleted": web_sessions_deleted,
         "admin_sessions_deleted": admin_sessions_deleted,
         "messages_deleted": messages_deleted,
+        "jd_recalls_deleted": int(recall_result.rowcount or 0),
         "canonical_messages_deleted": canonical_messages_deleted,
         "match_history_deleted": match_history_deleted,
         "stale_model_runs_failed": stale_model_runs_failed,

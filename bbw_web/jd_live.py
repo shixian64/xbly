@@ -175,13 +175,6 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
                     # Normalizing by peer must not turn A1, B2, A3 into
                     # A1, A3, B2 and pick B2 as the newest notification.
                     items.sort(key=lambda item: (*jd_messages.message_order(item), position_of(item)))
-                envelopes = [{'path': '/api/im/messages', 'query': {}, 'response_data': {'ok': True, 'items': items}}]
-                # Synchronous DB commit, not an in-memory/best-effort queue.
-                # Replay is safe because archive ingestion is idempotent.
-                result = persistence.archive_jd_live_messages(identity, envelopes)
-                if result.get('ok') is not True:
-                    raise RuntimeError('JD live archive did not commit')
-                items = _visible_committed_items(user, identity, persistence, items, list(groups))
             read_receipt_peers = []
             read_receipt_times = {}
             revoked_messages = []
@@ -203,12 +196,30 @@ def live_messages(*, user, identity, persistence, cursor: str = '', control_curs
                             read_receipt_times[c_peer] = max(stamp_ms, read_receipt_times.get(c_peer, 0))
                     elif c_type == 'RECALL_MESSAGE':
                         target_mid = str(ctrl.get('targetMessageId') or '').strip()
-                        if target_mid:
+                        if target_mid and len(target_mid) <= 512 and not any(ord(ch) < 32 for ch in target_mid):
                             revoked_messages.append({
                                 'peer': c_peer,
                                 'message_id': target_mid,
                                 'from': c_sender,
                             })
+            if items or revoked_messages:
+                # Only authorized controls from the live adapter reach this
+                # side channel, never a browser-supplied history envelope.
+                envelope = {'path': '/api/im/messages', 'query': {}, 'response_data': {'ok': True, 'items': items}}
+                if revoked_messages:
+                    envelope['jd_recalls'] = revoked_messages
+                result = persistence.archive_jd_live_messages(identity, [envelope])
+                if result.get('ok') is not True:
+                    raise RuntimeError('JD live archive did not commit')
+                recalled = {tuple(key) for key in result.get('recalled_items', [])}
+                for event in revoked_messages:
+                    recipient = event['peer'] if event['from'] == account else account
+                    recalled.add((event['from'], recipient, event['message_id']))
+                for item in items:
+                    if (item.get('from'), item.get('to'), item.get('id')) in recalled:
+                        jd_messages.redact_recall(item)
+                if items:
+                    items = _visible_committed_items(user, identity, persistence, items, list(groups))
             response_payload = {
                 'ok': True, 'items': items, 'count': len(items), 'provider': 'jd-chat',
                 'cursor': str(batch.get('cursor') or ''),
