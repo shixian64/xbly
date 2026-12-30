@@ -106,7 +106,8 @@ class _AuditedModelCompletion:
 
 def _optional_count_sum(*values: object) -> int | None:
     counts = [int(value) for value in values if value is not None]
-    return sum(counts) if counts else None
+    total = sum(counts)
+    return total if counts and 0 <= total <= 2_147_483_647 else None
 
 
 def _combined_model_completion(first: Any, second: Any) -> _AuditedModelCompletion:
@@ -123,6 +124,29 @@ def _combined_model_completion(first: Any, second: Any) -> _AuditedModelCompleti
         latency_ms=max(0, int(getattr(first, "latency_ms", 0) or 0))
         + max(0, int(getattr(second, "latency_ms", 0) or 0)),
     )
+
+
+@contextmanager
+def _complete_auto_output(completion: Any, *, audit: Any = None):
+    """Unlike a manual draft, an unattended write requires an explicit stop."""
+    try:
+        reason = getattr(completion, "finish_reason", "")
+        if getattr(completion, "refused", False) or reason == "content_filter":
+            raise AgentAutonomyModelError("model_output_refused", "模型拒绝生成或结果被过滤")
+        if getattr(completion, "tool_request", False) or reason in ("tool_calls", "function_call"):
+            raise AgentAutonomyModelError("model_tool_request", "模型返回了工具调用请求")
+        if reason == "length":
+            raise AgentAutonomyModelError("model_output_truncated", "模型输出因长度限制被截断")
+        if reason != "stop":
+            raise AgentAutonomyModelError("model_output_unconfirmed", "模型没有明确确认生成完成")
+        yield completion.text
+    except AgentAutonomyModelError as exc:
+        # Retain usage, not the rejected text, refusal detail or tool arguments.
+        usage = audit if audit is not None else completion
+        exc.input_tokens = getattr(usage, "input_tokens", None)
+        exc.output_tokens = getattr(usage, "output_tokens", None)
+        exc.latency_ms = getattr(usage, "latency_ms", None)
+        raise
 
 
 def _filler_rewrite_messages(
@@ -903,34 +927,43 @@ class ByokAgentAutonomyModelRunner(AgentAutonomyModelRunner):
             temperature=temperature,
             max_output_tokens=max_output_tokens,
         )
-        try:
-            text = self._validated_reply_text(
-                completion.text,
+
+        def validate(value: str) -> str:
+            return self._validated_reply_text(
+                value,
                 allowed_address_terms=allowed_address_terms,
                 allow_laughter=allow_laughter,
                 forbid_unverified_outreach_context=forbid_unverified_outreach_context,
             )
+
+        try:
+            with _complete_auto_output(completion) as value:
+                text = validate(value)
         except AgentAutonomyModelError as exc:
             if exc.code != "generated_text_filler_overuse":
                 raise
-            retry = gateway.complete(
-                base_url=runtime.base_url,
-                api_key=runtime.api_key,
-                model=runtime.model,
-                messages=_filler_rewrite_messages(
-                    messages,
-                    allow_laughter=allow_laughter,
-                ),
-                temperature=min(float(temperature), 0.1),
-                max_output_tokens=max_output_tokens,
-            )
-            text = self._validated_reply_text(
-                retry.text,
-                allowed_address_terms=allowed_address_terms,
-                allow_laughter=allow_laughter,
-                forbid_unverified_outreach_context=forbid_unverified_outreach_context,
-            )
+            try:
+                retry = gateway.complete(
+                    base_url=runtime.base_url,
+                    api_key=runtime.api_key,
+                    model=runtime.model,
+                    messages=_filler_rewrite_messages(
+                        messages,
+                        allow_laughter=allow_laughter,
+                    ),
+                    temperature=min(float(temperature), 0.1),
+                    max_output_tokens=max_output_tokens,
+                )
+            except Exception as retry_error:
+                error = self._model_error(retry_error)
+                usage = _combined_model_completion(completion, retry_error)
+                error.input_tokens = usage.input_tokens
+                error.output_tokens = usage.output_tokens
+                error.latency_ms = usage.latency_ms
+                raise error from retry_error
             completion = _combined_model_completion(completion, retry)
+            with _complete_auto_output(retry, audit=completion) as value:
+                text = validate(value)
         return text, completion
 
     def _begin_model_run(
@@ -958,8 +991,10 @@ class ByokAgentAutonomyModelRunner(AgentAutonomyModelRunner):
                 "runner_state_changed",
                 "模型运行设置已变化，本次未执行账号操作",
             )
+        # Old successful runs did not record whether generation was complete.
+        # Invalidate the cached text, never the action/run idempotency key.
         model_snapshot = (
-            f"{str(runtime.model or '')[:80]}|"
+            f"stop-v1|{str(runtime.model or '')[:80]}|"
             f"cfg:{runtime.configuration_fingerprint}"
         )
         with self.session_factory() as db:
@@ -1042,6 +1077,7 @@ class ByokAgentAutonomyModelRunner(AgentAutonomyModelRunner):
         owner_user_id: uuid.UUID,
         run_id: uuid.UUID,
         failure_code: str,
+        usage: Exception,
     ) -> None:
         from .repositories import AgentRunRepository
 
@@ -1051,6 +1087,9 @@ class ByokAgentAutonomyModelRunner(AgentAutonomyModelRunner):
                     owner_user_id,
                     run_id,
                     failure_code=failure_code,
+                    input_tokens=getattr(usage, "input_tokens", None),
+                    output_tokens=getattr(usage, "output_tokens", None),
+                    latency_ms=getattr(usage, "latency_ms", None),
                 )
         except Exception:
             # The task itself still records the secret-free stable failure.
@@ -1136,6 +1175,7 @@ class ByokAgentAutonomyModelRunner(AgentAutonomyModelRunner):
                     owner_user_id=task.owner_user_id,
                     run_id=run_id,
                     failure_code=exc.code,
+                    usage=exc,
                 )
             raise
         except Exception as exc:
@@ -1145,6 +1185,7 @@ class ByokAgentAutonomyModelRunner(AgentAutonomyModelRunner):
                     owner_user_id=task.owner_user_id,
                     run_id=run_id,
                     failure_code=error.code,
+                    usage=exc,
                 )
             raise error from exc
         finally:
@@ -1200,7 +1241,8 @@ class ByokAgentAutonomyModelRunner(AgentAutonomyModelRunner):
                 temperature=runtime.temperature,
                 max_output_tokens=min(runtime.max_output_tokens, 800),
             )
-            text = self._validated_completion_text(completion.text)
+            with _complete_auto_output(completion) as value:
+                text = self._validated_completion_text(value)
             self._ensure_runtime_current(runtime)
             self._succeed_model_run(
                 task=task,
@@ -1220,6 +1262,7 @@ class ByokAgentAutonomyModelRunner(AgentAutonomyModelRunner):
                     owner_user_id=task.owner_user_id,
                     run_id=run_id,
                     failure_code=exc.code,
+                    usage=exc,
                 )
             raise
         except Exception as exc:
@@ -1229,6 +1272,7 @@ class ByokAgentAutonomyModelRunner(AgentAutonomyModelRunner):
                     owner_user_id=task.owner_user_id,
                     run_id=run_id,
                     failure_code=error.code,
+                    usage=exc,
                 )
             raise error from exc
         finally:
@@ -1341,6 +1385,7 @@ class ByokAgentAutonomyModelRunner(AgentAutonomyModelRunner):
                     owner_user_id=task.owner_user_id,
                     run_id=run_id,
                     failure_code=exc.code,
+                    usage=exc,
                 )
             raise
         except Exception as exc:
@@ -1350,6 +1395,7 @@ class ByokAgentAutonomyModelRunner(AgentAutonomyModelRunner):
                     owner_user_id=task.owner_user_id,
                     run_id=run_id,
                     failure_code=error.code,
+                    usage=exc,
                 )
             raise error from exc
         finally:

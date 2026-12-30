@@ -24,6 +24,9 @@ class ModelGatewayError(RuntimeError):
         super().__init__(public_message)
         self.code = str(code)[:64]
         self.public_message = str(public_message)[:240]
+        self.input_tokens: int | None = None
+        self.output_tokens: int | None = None
+        self.latency_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +36,9 @@ class ModelCompletion:
     output_tokens: int | None
     total_tokens: int | None
     latency_ms: int
+    finish_reason: str = ""
+    refused: bool = False
+    tool_request: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,10 +293,10 @@ def _usage_value(usage: Mapping[str, Any], key: str) -> int | None:
         value = int(usage.get(key))
     except (TypeError, ValueError, OverflowError):
         return None
-    return value if value >= 0 else None
+    return value if 0 <= value <= 2_147_483_647 else None
 
 
-def _message_text(payload: Mapping[str, Any]) -> str:
+def _message_fields(payload: Mapping[str, Any]) -> tuple[str, str, bool, bool]:
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
         raise ModelGatewayError("invalid_model_response", "模型服务返回格式无效")
@@ -300,6 +306,15 @@ def _message_text(payload: Mapping[str, Any]) -> str:
     message = choice.get("message")
     if not isinstance(message, Mapping):
         raise ModelGatewayError("invalid_model_response", "模型服务没有返回消息内容")
+    reason = choice.get("finish_reason")
+    reason = reason.strip() if isinstance(reason, str) else ""
+    refused = bool(message.get("refusal")) or reason == "content_filter"
+    tool_request = bool(
+        message.get("tool_calls") or message.get("function_call")
+        or reason in ("tool_calls", "function_call")
+    )
+    if message.get("role", "assistant") != "assistant":
+        raise ModelGatewayError("invalid_model_response", "模型未返回助手消息")
     content = message.get("content")
     if isinstance(content, str):
         result = content.strip()
@@ -307,18 +322,27 @@ def _message_text(payload: Mapping[str, Any]) -> str:
         parts: list[str] = []
         for item in content:
             if not isinstance(item, Mapping):
+                raise ModelGatewayError("invalid_model_response", "模型消息分段格式无效")
+            if item.get("type") == "refusal" or item.get("refusal"):
+                refused = True
                 continue
-            text_value = item.get("text")
-            if isinstance(text_value, str):
-                parts.append(text_value)
+            if item.get("type") not in ("text", "output_text") or not isinstance(item.get("text"), str):
+                raise ModelGatewayError("invalid_model_response", "模型返回非文本消息分段")
+            parts.append(item["text"])
         result = "".join(parts).strip()
     else:
         result = ""
     if not result:
+        if refused:
+            raise ModelGatewayError("model_output_refused", "模型拒绝生成或结果被过滤")
+        if tool_request:
+            raise ModelGatewayError("model_tool_request", "模型返回了工具调用请求")
+        if reason == "length":
+            raise ModelGatewayError("model_output_truncated", "模型输出因长度限制被截断")
         raise ModelGatewayError("empty_model_response", "模型没有返回可用文本")
     if len(result) > 32_000:
         raise ModelGatewayError("model_output_too_large", "模型返回内容超过允许长度")
-    return result
+    return result, reason, refused, tool_request
 
 
 class OpenAICompatibleGateway:
@@ -460,15 +484,27 @@ class OpenAICompatibleGateway:
             ) from exc
         if not isinstance(decoded, Mapping):
             raise ModelGatewayError("invalid_model_response", "模型服务返回格式无效")
-        text = _message_text(decoded)
         usage = decoded.get("usage")
         usage_map = usage if isinstance(usage, Mapping) else {}
+        input_tokens = _usage_value(usage_map, "prompt_tokens")
+        output_tokens = _usage_value(usage_map, "completion_tokens")
+        latency_ms = max(0, int((time.monotonic() - started) * 1000))
+        try:
+            text, reason, refused, tool_request = _message_fields(decoded)
+        except ModelGatewayError as exc:
+            exc.input_tokens = input_tokens
+            exc.output_tokens = output_tokens
+            exc.latency_ms = latency_ms
+            raise
         return ModelCompletion(
             text=text,
-            input_tokens=_usage_value(usage_map, "prompt_tokens"),
-            output_tokens=_usage_value(usage_map, "completion_tokens"),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
             total_tokens=_usage_value(usage_map, "total_tokens"),
-            latency_ms=max(0, int((time.monotonic() - started) * 1000)),
+            latency_ms=latency_ms,
+            finish_reason=reason,
+            refused=refused,
+            tool_request=tool_request,
         )
 
     def test_connection(

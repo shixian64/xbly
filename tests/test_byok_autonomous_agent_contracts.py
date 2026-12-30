@@ -644,12 +644,14 @@ class AgentAutonomyPolicyContractTests(unittest.TestCase):
     def test_filler_overuse_is_rewritten_once_at_low_temperature(self) -> None:
         completions = [
             SimpleNamespace(
+                finish_reason="stop",
                 text="哈哈哈，认识一下",
                 input_tokens=10,
                 output_tokens=5,
                 latency_ms=100,
             ),
             SimpleNamespace(
+                finish_reason="stop",
                 text="最近在忙什么？",
                 input_tokens=12,
                 output_tokens=4,

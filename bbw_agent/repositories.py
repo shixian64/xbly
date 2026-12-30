@@ -716,12 +716,16 @@ class AgentRunRepository:
         *,
         failure_code: str,
         latency_ms: int | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
     ) -> AiAgentRun | None:
         row = self.get(owner_user_id, run_id, for_update=True)
         if row is None or row.status != "running":
             return None
         row.status = "failed"
         row.failure_code = str(failure_code or "model_failed")[:64]
+        row.input_tokens = input_tokens
+        row.output_tokens = output_tokens
         row.latency_ms = max(0, int(latency_ms)) if latency_ms is not None else None
         row.output_text = None
         row.output_char_count = 0

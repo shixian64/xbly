@@ -7,6 +7,8 @@ import unittest
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +28,8 @@ try:
         validate_model_base_url,
     )
     from bbw_agent.api import _runtime_still_enabled
+    from bbw_agent.autonomous import AgentAutonomyModelError
+    from bbw_agent.runtime import ByokAgentAutonomyModelRunner
     from bbw_agent.services import (
         AgentServiceError,
         RuntimeConfiguration,
@@ -266,6 +270,101 @@ class ByokUrlSecurityTests(unittest.TestCase):
                 model="safe-model",
             )
         self.assertEqual(raised.exception.code, "provider_response_too_large")
+
+    def _agent_gateway(self, *choices):
+        responses = iter(choices)
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            return httpx.Response(200, json={
+                "choices": [next(responses)],
+                "usage": {"prompt_tokens": 6, "completion_tokens": 2},
+            })
+
+        gateway = OpenAICompatibleGateway(
+            _settings(), transport=httpx.MockTransport(handler), resolver=_resolver("93.184.216.34"),
+        )
+        runner = ByokAgentAutonomyModelRunner(
+            settings=_settings(), cipher=None, gateway_factory=lambda _: gateway,
+            session_factory=lambda: nullcontext(Mock()),
+        )
+        runtime = SimpleNamespace(
+            base_url="https://api.example.com/v1", api_key="synthetic-test-key",
+            model="offline", temperature=0.1, max_output_tokens=128,
+            custom_instructions="", clear_secret=Mock(),
+        )
+        return runner, runtime, calls
+
+    def test_autonomous_completion_requires_explicit_stop_and_only_text(self):
+        for reason, extra, expected in (
+            ("length", {}, "model_output_truncated"),
+            ("content_filter", {}, "model_output_refused"),
+            ("tool_calls", {}, "model_tool_request"),
+            ("stop", {"refusal": "refused"}, "model_output_refused"),
+            ("stop", {"tool_calls": [{"name": "tool"}]}, "model_tool_request"),
+            ("stop", {"function_call": {"name": "tool"}}, "model_tool_request"),
+            ("stop", {"content": [{"type": "tool", "text": "fragment"}]}, "invalid_model_response"),
+            ("stop", {"content": [{"type": "refusal"}]}, "model_output_refused"),
+            (None, {}, "model_output_unconfirmed"),
+            ("other", {}, "model_output_unconfirmed"),
+        ):
+            with self.subTest(reason=reason, extra=extra):
+                choice = {"message": {"content": "我今天准备去", **extra}}
+                if reason is not None:
+                    choice["finish_reason"] = reason
+                runner, runtime, calls = self._agent_gateway(choice)
+                with self.assertRaises((AgentAutonomyModelError, ModelGatewayError)) as error:
+                    runner._complete_social_text(
+                        runtime=runtime, messages=[], temperature=0, max_output_tokens=8,
+                    )
+                self.assertEqual(error.exception.code, expected)
+                self.assertEqual((error.exception.input_tokens, error.exception.output_tokens), (6, 2))
+                self.assertEqual(len(calls), 1)
+
+        runner, runtime, calls = self._agent_gateway({
+            "finish_reason": "stop",
+            "message": {"content": [{"type": "text", "text": "今天"},
+                                    {"type": "output_text", "text": "过得怎么样？"}]},
+        })
+        text, _ = runner._complete_social_text(
+            runtime=runtime, messages=[], temperature=0, max_output_tokens=8,
+        )
+        self.assertEqual((text, len(calls)), ("今天过得怎么样？", 1))
+
+    def test_truncated_rewrite_retains_both_calls_usage_and_no_text(self):
+        runner, runtime, calls = self._agent_gateway(
+            {"finish_reason": "stop", "message": {"content": "哈哈哈，认识一下"}},
+            {"finish_reason": "length", "message": {"content": "最近在"}},
+        )
+        with self.assertRaises(AgentAutonomyModelError) as error:
+            runner._complete_social_text(runtime=runtime, messages=[], temperature=0, max_output_tokens=8)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(error.exception.code, "model_output_truncated")
+        self.assertEqual((error.exception.input_tokens, error.exception.output_tokens), (12, 4))
+        self.assertNotIn("最近在", str(error.exception))
+
+    def test_truncated_scheduled_post_audits_failure_not_text(self):
+        runner, runtime, calls = self._agent_gateway(
+            {"finish_reason": "length", "message": {"content": "我今天准备去"}},
+        )
+        task = SimpleNamespace(owner_user_id=uuid.uuid4(), generation_instruction="生成一句话")
+        row = SimpleNamespace(status="running")
+        with (
+            patch("bbw_agent.services.load_runtime_configuration", return_value=runtime),
+            patch("bbw_agent.repositories.StyleProfileRepository.get_current", return_value=None),
+            patch("bbw_agent.repositories.AgentRunRepository.get", return_value=row),
+            patch.object(runner, "_begin_model_run", return_value=(uuid.uuid4(), None)),
+            patch.object(runner, "_succeed_model_run") as success,
+            self.assertRaises(AgentAutonomyModelError),
+        ):
+            runner.generate_scheduled_post(task=task, policy=None)
+        self.assertEqual((row.status, row.failure_code), ("failed", "model_output_truncated"))
+        self.assertEqual((row.input_tokens, row.output_tokens), (6, 2))
+        self.assertIsNone(row.output_text)
+        self.assertEqual(len(calls), 1)
+        success.assert_not_called()
+        runtime.clear_secret.assert_called_once()
 
     def test_success_response_parses_text_usage_without_returning_authorization(self) -> None:
         secret = "sk-success-provider-key"

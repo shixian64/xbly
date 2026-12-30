@@ -735,6 +735,10 @@ class AgentAutonomyError(RuntimeError):
 class AgentAutonomyModelError(AgentAutonomyError):
     """A generation failure known to have happened before any side effect."""
 
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    latency_ms: int | None = None
+
 
 class AutonomyTaskType(str, Enum):
     REPLY_TO_MESSAGE = "reply_to_message"
