@@ -248,6 +248,21 @@ class MessageQuoteTransportTests(unittest.TestCase):
         self.assertEqual(report["quote"]["message_random"], "778899")
         self.assertEqual(report["quote"]["message_sequence"], "12345")
 
+    def test_jd_history_retains_top_level_quote_but_not_an_untrusted_canonical_id(self):
+        from bbw_web.jd_messages import message_envelope
+
+        item, = message_envelope([{
+            "messageId": "jd1", "clientMessageId": "c1", "fromUserId": "9", "toUserId": "42",
+            "type": "TEXT", "content": "回复", "timestamp": 1780000000000,
+            "quote": {"messageId": "q1", "fromUserId": "42", "content": "原文", "type": "TEXT"},
+        }], "42", "9")["items"]
+        report = _history_message_report(item, account_uid="42", requested_peer="9")
+        self.assertEqual(report["quote"]["message_id"], "q1")
+        self.assertEqual(report["client_message_id"], "c1")
+        self.assertEqual((report["canonical_message_id"], report["client_message_key"]), ("", ""))
+        recalled = _history_message_report(dict(item, revoked=True), account_uid="42", requested_peer="9")
+        self.assertFalse(recalled["quote"])
+
     def test_archive_report_accepts_quote_snapshot(self) -> None:
         report = MessageReport.model_validate(
             {

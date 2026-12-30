@@ -2499,7 +2499,18 @@ def _history_message_report(
         or item.get("cloudCustomData")
         or item.get("CloudCustomData")
     )
-    local_identity = extract_local_message_identity(cloud_custom_data)
+    provider = _bounded(item.get("provider") or item.get("source"), 40).lower().replace("_", "-")
+    revoked = _as_bool(item.get("is_revoked") or item.get("isRevoked") or item.get("revoked"))
+    # JD's normalizer has already extracted both fields. A peer-supplied
+    # correlation ID is not a Web-local canonical ID or idempotency key.
+    if provider == "jd-chat":
+        local_identity = {}
+        client_id = _bounded(item.get("client_message_id"), 160)
+        quote = normalize_message_quote(item.get("quote"))
+    else:
+        local_identity = extract_local_message_identity(cloud_custom_data)
+        client_id = local_identity.get("client_message_id", "")
+        quote = extract_message_quote(cloud_custom_data)
     identity = (
         item.get("id")
         or item.get("msg_key")
@@ -2511,11 +2522,11 @@ def _history_message_report(
         "idempotency_key": f"history:{_stable_json_digest({'peer': peer, 'id': identity})}",
         "source": "history",
         "direction": direction,
-        "message_provider": _bounded(item.get("provider") or item.get("source"), 40),
+        "message_provider": provider,
         "upstream_message_id": str(item.get("id") or ""),
         "message_key": str(item.get("msg_key") or item.get("MsgKey") or ""),
         "canonical_message_id": local_identity.get("canonical_message_id", ""),
-        "client_message_id": local_identity.get("client_message_id", ""),
+        "client_message_id": client_id,
         "client_message_key": local_identity.get("client_message_id", ""),
         "message_sequence": str(
             item.get("sequence") or item.get("msg_sequence") or item.get("MsgSeq") or ""
@@ -2535,7 +2546,7 @@ def _history_message_report(
             or item.get("isPeerRead") is True
             else str(item.get("send_status") or item.get("status") or "")
         ),
-        "revoked": _as_bool(item.get("is_revoked") or item.get("isRevoked")),
+        "revoked": revoked,
         "is_peer_read": (
             item.get("is_peer_read")
             if isinstance(item.get("is_peer_read"), bool)
@@ -2553,7 +2564,7 @@ def _history_message_report(
         "read_at": str(item.get("read_time") or item.get("readTime") or ""),
         "flash_id": str(item.get("flash_unique_id") or ""),
         "media": media,
-        "quote": extract_message_quote(cloud_custom_data),
+        "quote": {} if revoked else quote,
         "sender_upstream_uid": from_uid,
         "recipient_upstream_uid": to_uid,
     }
