@@ -380,6 +380,7 @@ const S = {
   imSubmittingDrafts: new Set(),
   imMessagePendingForcePeers: new Set(),
   imHistoryRetryAt: new Map(),
+  imHistoryProviderRetryAt: 0,
   imMessageLoadedPeers: new Set(),
   imMessageUnavailablePeers: new Set(),
   imHistoryGapPeers: new Set(),
@@ -4839,11 +4840,12 @@ async function loadConversationPreview(peer, activityTimestamp, { refreshList = 
   const target = String(peer || "").trim();
   const activity = Math.max(0, Number(activityTimestamp || 0));
   const generation = S.sessionGeneration;
-  if (!target || !activity || S.conversationPreviewLoadingPeers.has(target)) return false;
+  if (!target || !activity || S.conversationPreviewLoadingPeers.has(target) ||
+      Date.now() < S.imHistoryProviderRetryAt) return false;
   S.conversationPreviewLoadingPeers.add(target);
   try {
     const around = Math.floor(activity / 1000);
-    const { data, rows } = requireChatPage(await api(
+    const { data, rows } = requireChatPage(await requestChatHistory(
       `/api/im/messages?peer=${encodeURIComponent(target)}&summary=1&at=${encodeURIComponent(around)}`,
       { timeout: 8000 }
     ), "会话预览暂时不可用");
@@ -4925,7 +4927,8 @@ async function hydrateStaleConversationPreviews() {
     while (
       S.authenticated &&
       generation === S.sessionGeneration &&
-      !document.hidden && S.route === "msg" && results.length < MESSAGE_PREVIEW_BUDGET
+      !document.hidden && S.route === "msg" && results.length < MESSAGE_PREVIEW_BUDGET &&
+      Date.now() >= S.imHistoryProviderRetryAt
     ) {
       const now = Date.now();
       const available = Math.min(MESSAGE_PREVIEW_BUDGET - results.length, Math.max(0, 2 - S.conversationPreviewLoadingPeers.size));
@@ -7123,6 +7126,24 @@ function requireChatPage(result, fallback) {
 function isCompatibilityChatPage(data) {
   return S.conversationAuthorityProvider === "jd-chat" &&
     [data?.source, data?.provider].some(value => /^(tim(?:[-_]rest)?|history)$/i.test(String(value || "")));
+}
+
+async function requestChatHistory(path, options) {
+  // A session-wide pause only applies to JD history GETs. Keep the list,
+  // live events, archive and writes independent, even when switching peers.
+  const generation = S.sessionGeneration;
+  const jd = S.conversationAuthorityProvider === "jd-chat";
+  const remaining = S.imHistoryProviderRetryAt - Date.now();
+  if (jd && remaining > 0) {
+    throw new ApiRequestError("聊天记录正在恢复", { retryAfterMs: remaining, retryable: true });
+  }
+  const result = await api(path, options);
+  const seconds = Number(result?.data?.jd_history_retry_after);
+  if (jd && generation === S.sessionGeneration && Number.isInteger(seconds) && seconds > 0 &&
+      (result?.ok === false || isCompatibilityChatPage(result?.data))) {
+    S.imHistoryProviderRetryAt = Math.max(S.imHistoryProviderRetryAt, Date.now() + Math.min(seconds, 600) * 1000);
+  }
+  return result;
 }
 
 function envelopeHtml(envelope, renderer, emptyTitle = "暂无内容", emptyDetail = "稍后再来看看") {
@@ -14502,7 +14523,8 @@ async function loadConversationMessages(peer, { force = false, automatic = false
     const inflight = S.imMessageLoadingPromises?.get?.(target);
     return inflight || false;
   }
-  if (automatic && Date.now() < Number(S.imHistoryRetryAt.get(target) || 0)) return false;
+  const paused = automatic && Date.now() < Number(S.imHistoryRetryAt.get(target) || 0);
+  if (paused && !reconcileSend) return false;
   const targetConversation = S.conversations.find((item) => conversationPeer(item) === target);
   if (!force && S.imMessageLoadedPeers.has(target) && !S.imHistoryGapPeers.has(target) &&
       conversationUnreadCount(targetConversation) <= 0 &&
@@ -14528,8 +14550,8 @@ async function loadConversationMessages(peer, { force = false, automatic = false
     let historyAccepted = false;
     let compatibilityOnly = false;
     const pages = chatHistoryPages(target);
-    const tasks = [
-      api(`/api/im/messages?peer=${encodeURIComponent(target)}`, {
+    const tasks = paused ? [] : [
+      requestChatHistory(`/api/im/messages?peer=${encodeURIComponent(target)}`, {
         timeout: 8000, headers: pendingSendHeaders(target),
       }).then((result) => {
         const { data, rows } = requireChatPage(result, "服务器聊天记录暂时不可用");
@@ -14580,6 +14602,7 @@ async function loadConversationMessages(peer, { force = false, automatic = false
     if (shouldLoadArchive && !archiveFresh && !archiveTask) requestArchive();
     let sdkTaskIndex = -1;
     if (
+      !paused &&
       S.imMode === "sdk" &&
       S.conversationAuthorityProvider !== "jd-chat" &&
       !S.jdLiveConnected &&
@@ -14599,8 +14622,15 @@ async function loadConversationMessages(peer, { force = false, automatic = false
       );
     }
     try {
+      if (paused) {
+        // A committed send can already be in the archive. Check that ID
+        // without resetting the live retry time, clearing a gap or reporting read.
+        await archiveTask;
+        return false;
+      }
       const results = await Promise.allSettled(tasks);
       if (sessionGeneration !== S.sessionGeneration) return false;
+      const checkedAt = Date.now();
       const liveLoaded = (results[0]?.status === "fulfilled" && !compatibilityOnly) ||
         (sdkTaskIndex >= 0 && results[sdkTaskIndex]?.status === "fulfilled");
       const fulfilled = results
@@ -14636,7 +14666,9 @@ async function loadConversationMessages(peer, { force = false, automatic = false
         }
       } else {
         const retryAfter = Number(results[0]?.reason?.retryAfterMs || 0);
-        S.imHistoryRetryAt?.set(target, Date.now() + Math.max(12000, retryAfter));
+        const next = S.imHistoryProviderRetryAt > checkedAt
+          ? S.imHistoryProviderRetryAt : checkedAt + MESSAGE_PEER_SYNC_FALLBACK_MS;
+        S.imHistoryRetryAt?.set(target, Math.max(next, checkedAt + retryAfter));
         if (!wasLoaded) S.imMessageUnavailablePeers.add(target);
         S.imHistoryGapPeers?.add?.(target);
       }
@@ -14824,7 +14856,7 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
     const beforeMs = boundary.timestamp || oldestTimestamp;
     const before = S.conversationAuthorityProvider === "jd-chat" ? beforeMs : Math.max(1, Math.floor(beforeMs / 1000));
     const beforeSeqQuery = boundary.sequence > 0 ? `&before_seq=${encodeURIComponent(boundary.sequence)}` : "";
-    tasks.push(api(
+    tasks.push(requestChatHistory(
       `/api/im/messages?peer=${encodeURIComponent(target)}&before=${encodeURIComponent(before)}${beforeSeqQuery}`,
       { timeout: 8000 }
     ).then((result) => {
@@ -27311,6 +27343,7 @@ function resetMessageSession(restoredUser = null) {
   S.imSubmittingDrafts.clear();
   S.imMessagePendingForcePeers.clear();
   S.imHistoryRetryAt.clear();
+  S.imHistoryProviderRetryAt = 0;
   S.messageLastResumeAt = 0;
   S.unreadOnly = false;
   S.conversationBatchMode = false;

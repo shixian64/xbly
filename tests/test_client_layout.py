@@ -625,6 +625,71 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(requests[0], requests[1])
         page.locator("#im-log").get_by_text("同步消息 79", exact=True).wait_for()
 
+    def test_sync_shared_history_cooldown_keeps_archive_and_list_available_and_resumes_on_time(self):
+        live, archive, summaries = [], [], []
+
+        def handle(r, url, event, summary):
+            if url.path == "/api/im/conversations":
+                summaries.append(url.path)
+            if url.path == "/api/archive/messages":
+                target = parse_qs(url.query)["peer"][0]
+                archive.append(target)
+                r.fulfill(json={"ok": True, "items": [event(55, target)]})
+                return True
+            if url.path == "/api/im/messages":
+                live.append(parse_qs(url.query)["peer"][0])
+                if len(live) == 2:
+                    r.fulfill(status=502, headers={"Retry-After": "5"}, json={
+                        "ok": False, "code": "UPSTREAM_HISTORY_UNAVAILABLE", "retry_after": 5,
+                        "jd_history_retry_after": 5,
+                    })
+                    return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        first = len(summaries)
+        p.evaluate("""async () => {
+          window.testClock = Date.now();
+          Date.now = () => window.testClock;
+          await loadConversationMessages("88002", {force:true});
+          await loadConversationMessages("88003", {force:true});
+          await loadConversationPreview("88004", Date.now());
+          await refreshConversationSummary({force:true});
+          window.testClock += 4000;
+          await syncMessagesInBackground();
+        }""")
+        self.assertEqual(live, ["88002", "88002"])
+        self.assertGreater(len(summaries), first)
+        self.assertIn("88003", archive)
+        self.assertTrue(p.evaluate("""S.imMessages.some(m => m.peer === '88003' && m.text === '同步消息 55')
+          && S.imHistoryGapPeers.has('88003') && !S.imMessageLoadedPeers.has('88003')"""))
+        p.evaluate("""async () => {
+          window.testClock += 1500;
+          await Promise.all([syncMessagesInBackground(), syncMessagesInBackground()]);
+        }""")
+        self.assertEqual(live, ["88002"] * 3)
+        self.assertFalse(p.evaluate("S.imHistoryGapPeers.has('88002')"))
+
+    def test_sync_peer_failure_is_not_a_shared_history_pause(self):
+        live = []
+
+        def handle(r, url, event, summary):
+            if url.path == "/api/im/messages":
+                target = parse_qs(url.query)["peer"][0]
+                live.append(target)
+                if len(live) == 2:
+                    r.fulfill(status=503, headers={"Retry-After": "25"}, json={"ok": False})
+                else:
+                    r.fulfill(json={"ok": True, "provider": "jd-chat", "items": [event(100, target)]})
+                return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        p.evaluate("""async () => {
+          await loadConversationMessages("88002", {force:true});
+          await loadConversationMessages("88003", {force:true});
+        }""")
+        self.assertEqual(live, ["88002", "88002", "88003"])
+        self.assertTrue(p.evaluate("S.imHistoryGapPeers.has('88002') && S.imMessageLoadedPeers.has('88003')"))
+
     def test_sync_history_uses_first_visible_tick_after_cooldown_even_if_previous_tick_skipped(self):
         reads = []
 
@@ -2128,6 +2193,38 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual((len(writes), len(archives), len(histories)), (1, 2, 1))
         self.assertEqual(p.locator(".conversation-preview").first.text_content(), "待回执")
         self.assertEqual(p.locator("#im-log").get_by_text("待回执", exact=True).count(), 1)
+
+    def test_delivery_pending_uses_archive_during_history_pause_without_restarting_its_clock(self):
+        writes, archives, histories = [], [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                writes.append(request.request.post_data_json)
+                request.fulfill(status=202, json={"ok": True, "provider": "jd-chat", "delivery": "pending",
+                                                "message_id": event(101)["id"]})
+                return True
+            if url.path == "/api/archive/messages":
+                archives.append(url.query)
+                items = [] if not writes else [{**event(101), "from": "88001", "to": "88002",
+                    "text": "暂停期间发送", "canonical_message_id": event(101)["id"]}]
+                request.fulfill(json={"ok": True, "items": items})
+                return True
+            if url.path == "/api/im/messages":
+                histories.append(url.query)
+                if len(histories) > 1:
+                    request.fulfill(status=502, json={"ok": False, "retry_after": 30, "jd_history_retry_after": 30})
+                    return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        p.wait_for_function("S.imArchiveLoadedPeers.has('88002')")
+        p.evaluate("loadConversationMessages('88002', {force:true})")
+        retry_at = p.evaluate("S.imHistoryRetryAt.get('88002')")
+        p.evaluate("sendTextMessage('88002', '暂停期间发送')")
+        p.wait_for_function("S.imMessages.some(m => m.text === '暂停期间发送' && m.delivery === 'sent')")
+        self.assertEqual((len(writes), len(archives), len(histories)), (1, 2, 2))
+        self.assertTrue(p.evaluate("S.imHistoryGapPeers.has('88002')"))
+        self.assertEqual(p.evaluate("S.imHistoryRetryAt.get('88002')"), retry_at)
+        self.assertEqual(p.locator("#im-log").get_by_text("暂停期间发送", exact=True).count(), 1)
 
     def test_delivery_failed_send_is_marked_on_card_and_double_retry_only_issues_one_write(self):
         sends = []

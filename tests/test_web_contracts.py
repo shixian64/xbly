@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import quote
 
 from bbw_protocol.client import ApiResult
@@ -1444,6 +1444,8 @@ class SocialBffRoutingTests(unittest.TestCase):
         visitor_pages: list[ApiResult] | None = None,
         relation_pages: dict[str, ApiResult] | None = None,
         authorized_peer: bool = True,
+        jd_history=None,
+        breakers=None,
     ):
         result = im_result if im_result is not None else ApiResult(True, 200, "[]", data=[])
         false_result = ApiResult(
@@ -1515,6 +1517,7 @@ class SocialBffRoutingTests(unittest.TestCase):
             blocked_message_peers_snapshot_at=time.monotonic(),
             blocked_by_message_peers_snapshot_at=time.monotonic(),
             native=SimpleNamespace(
+                jd_chat=SimpleNamespace(history=jd_history) if jd_history else None,
                 tim_rest=SimpleNamespace(
                     recent_contacts=lambda user_id, **_kwargs: calls.append(
                         ("recent_contacts", user_id)
@@ -1572,6 +1575,7 @@ class SocialBffRoutingTests(unittest.TestCase):
                 return self.response
 
         harness = Harness()
+        harness._request_dependency_breakers = breakers
         bff_server.Handler.do_GET(harness)
         return calls, harness.response
 
@@ -2084,6 +2088,42 @@ class SocialBffRoutingTests(unittest.TestCase):
         self.assertEqual(metadata["pending_incoming_count"], 2)
         self.assertFalse(metadata["has_more"])
         self.assertEqual(metadata["next_page"], "")
+
+    def test_history_cooldown_only_announces_the_jd_read_circuit_and_keeps_the_archive(self) -> None:
+        now = [0.0]
+        breakers = DependencyCircuitBreakerRegistry(
+            failure_threshold=1, cooldown_seconds=30, clock=lambda: now[0],
+        )
+        history = Mock(return_value=SimpleNamespace(ok=False, status_code=502))
+
+        def read(*, failed=True):
+            return self._run_get(
+                "/api/im/messages?peer=9", jd_history=history, breakers=breakers,
+                im_result=ApiResult(False, 200, "false", data=False) if failed else None,
+            )[1]
+
+        status, page = read()
+        self.assertEqual(status, 502)
+        self.assertEqual(page["jd_history_retry_after"], 30)
+        self.assertEqual(page["retry_after"], 30)
+        now[0] = 26
+        status, page = read(failed=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(page["source"], "history")
+        self.assertEqual(page["jd_history_retry_after"], 4)
+        self.assertEqual(history.call_count, 1)
+        now[0] = 30
+        history.return_value = SimpleNamespace(ok=True, status_code=200, data=[])
+        status, page = read()
+        self.assertEqual(status, 200)
+        self.assertNotIn("jd_history_retry_after", page)
+        self.assertEqual(history.call_count, 2)
+        breakers.record_failure("jd-chat", "im-read-receipt")
+        breakers.record_failure("beibeiwu", "im-read")
+        history.return_value = SimpleNamespace(ok=False, status_code=403)
+        status, page = read()
+        self.assertEqual(status, 503)
+        self.assertNotIn("jd_history_retry_after", page)
 
     def test_message_history_rejects_unexpected_html_response(self) -> None:
         html = "<!DOCTYPE html><html><body>not message json</body></html>"
@@ -6297,7 +6337,7 @@ if (merged.profile_resolved !== false) throw new Error("partial merged profile m
         self.assertIn('S.dependencyMode = "provider";', dependency_mode)
         self.assertIn("ensureTimSdkLoaded()", connect)
         self.assertNotIn("webLocalDependencyMode", connect)
-        self.assertIn('api(`/api/im/messages?peer=', load_messages)
+        self.assertIn('requestChatHistory(`/api/im/messages?peer=', load_messages)
         self.assertIn('api(`/api/archive/messages?peer=', load_messages)
         self.assertIn("S.chat.getMessageList", load_messages)
         self.assertNotIn("localOnly", load_messages)

@@ -349,7 +349,9 @@ docker system df
 - `jd_send_pending` 只记录固定分类：`ack_timeout`（已尝试写入，等待确认超时）、`ws_unconfirmed`（写入结果不明）、`ack_unverified`（确认不充分）、`provider_pending`（上游 202）、`unverified_response`（其他未确认）。不采集消息、编号、令牌、请求参数或回包内容。
 - 文本和二进制 JSON 确认帧使用相同的消息标识校验。心跳、无效帧或其他消息的确认不结束当前等待，也不会延长发送后 5 秒的回执时限（不含连接和上传）。已读控制帧仅在原有的 30 毫秒窗口内检查对应拒绝，不要求上游返回正向确认。
 - 线上排查用 [按状态码汇总的脱敏日志](21_WEB_EXPERIENCE.md#上线后日志口径)。历史接口的可选 `X-XBLY-Pending-Sends` 只用于本次响应的精确核对，不要将该头加入接入日志或透传上游。
-- 列表和历史查询（`im-read`）与标记已读（`im-read-receipt`）分别熔断。仅当浏览器标明纯 JD 会话、没有 TIM 逐条回执且服务端已成功向 JD 标记全部目标时，返回 `compatibility_sync=not_required`，不再排队执行无关的 TIM 已读。混合历史、旧客户端和显式 TIM 回执保留原有流程。TIM 暂停期间不要手动重放过时的已读任务。
+- 列表（`im-list`）、历史查询（`im-read`）与标记已读（`im-read-receipt`）分别熔断。仅当浏览器标明纯 JD 会话、没有 TIM 逐条回执且服务端已成功向 JD 标记全部目标时，返回 `compatibility_sync=not_required`，不再排队执行无关的 TIM 已读。混合历史、旧客户端和显式 TIM 回执保留原有流程。TIM 暂停期间不要手动重放过时的已读任务。
+- 本地 502 不等于上游返回了 502。用 `interactive_dependency_call` 区分 JD 返回的 5xx（`failure_http_status`）和请求未发出的 `short_circuit`。只在 JD 历史熔断时，`/api/im/messages` 才会返回 `jd_history_retry_after`（秒）。此时当前网页暂缓其他会话的同源历史与预览，列表、实时消息及归档核对不受影响；普通单会话错误不暂停其他会话。兼容历史可展示，但不能据此确认 JD 已读、补齐缺口或翻页到底。
+- 发送时遇到没有明确拒绝信息的 5xx，不要把它当作未发出去。文字和附件以同一条消息的回执或回显核对，不能用内容匹配；闪图没有可核对的 JD 消息标识，结果不明时不自动重发。
 
 #### TIM 暂停时的后台历史补拉
 

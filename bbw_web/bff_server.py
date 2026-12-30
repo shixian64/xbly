@@ -204,6 +204,7 @@ def _dependency_call(
     started_at = time.monotonic()
     outcome = "exception"
     failure_class = ""
+    failure_http_status = 0
     try:
         if breakers is not None:
             breakers.before_call(provider, domain)
@@ -226,13 +227,16 @@ def _dependency_call(
                 if isinstance(result, Mapping)
                 else getattr(result, "status_code", getattr(result, "status", None))
             )
-            # Only report a fixed category; never log upstream response bodies.
+            # An HTTP error and an open circuit can both become a local 502.
+            # Never log error strings, business codes, URLs or payloads.
             if type(status) is int and status == -1:
                 failure_class = "transport"
             elif type(status) is int and status == 429:
                 failure_class = "rate_limited"
             elif type(status) is int and 500 <= status < 600:
                 failure_class = "server_error"
+                if provider == "jd-chat":
+                    failure_http_status = status
             else:
                 failure_class = "other"
         if breakers is not None:
@@ -268,6 +272,7 @@ def _dependency_call(
                     "domain": domain,
                     "outcome": outcome,
                     **({"failure_class": failure_class} if failure_class else {}),
+                    **({"failure_http_status": failure_http_status} if failure_http_status else {}),
                     "duration_ms": round((time.monotonic() - started_at) * 1000, 2),
                 },
                 ensure_ascii=False,
@@ -5113,9 +5118,35 @@ class Handler(BaseHTTPRequestHandler):
             deadline = RequestDeadline(im_budget) if im_budget > 0 else None
             breakers = getattr(self, "_request_dependency_breakers", None)
             request_id = str(getattr(self, "_request_id", "") or "")
+            jd_chat = getattr(u.native, "jd_chat", None)
+            has_jd_history = callable(getattr(jd_chat, "history", None))
+
+            def history_cooldown() -> int:
+                # Only the shared JD history breaker covers other peers.
+                # A missing page, TIM fallback or receipt failure does not.
+                if not has_jd_history or breakers is None:
+                    return 0
+                return int(breakers.retry_after("jd-chat", "im-read"))
+
+            def unavailable_history(
+                status: int, detail: str, retry_after: int = 0, *, code: str = "UPSTREAM_HISTORY_UNAVAILABLE",
+            ) -> None:
+                shared = history_cooldown()
+                retry_after = shared or retry_after
+                return self.ok(
+                    {
+                        "ok": False, "code": code,
+                        "error": {"title": "上游聊天记录暂时不可用", "detail": detail},
+                        "retryable": True, "retry_after": retry_after,
+                        **({"jd_history_retry_after": shared} if shared else {}),
+                        "items": [], "list": [], "count": 0,
+                    },
+                    status,
+                    extra_headers={"Retry-After": str(retry_after)} if retry_after > 0 else None,
+                )
+
             try:
-                jd_chat = getattr(u.native, "jd_chat", None)
-                if jd_chat is not None and callable(getattr(jd_chat, "history", None)):
+                if has_jd_history:
                     jd_hist_kwargs: Dict[str, Any] = {
                         "peer_id": str(peer),
                         "limit": 200 if not summary_only else 50,
@@ -5163,22 +5194,8 @@ class Handler(BaseHTTPRequestHandler):
                 )
             except Exception:
                 if deadline is not None and deadline.expired:
-                    return self.ok(
-                        {
-                            "ok": False,
-                            "code": "IM_INTERACTIVE_BUDGET_EXHAUSTED",
-                            "error": {
-                                "title": "上游聊天记录暂时不可用",
-                                "detail": "请求预算已用尽，请稍后重试",
-                            },
-                            "retryable": True,
-                            "retry_after": 2,
-                            "items": [],
-                            "list": [],
-                            "count": 0,
-                        },
-                        503,
-                        extra_headers={"Retry-After": "2"},
+                    return unavailable_history(
+                        503, "请求预算已用尽，请稍后重试", 2, code="IM_INTERACTIVE_BUDGET_EXHAUSTED",
                     )
                 try:
                     result = _dependency_call(
@@ -5192,73 +5209,18 @@ class Handler(BaseHTTPRequestHandler):
                         request_id=request_id,
                     )
                 except DependencyCircuitOpen as exc:
-                    return self.ok(
-                        {
-                            "ok": False,
-                            "code": "UPSTREAM_HISTORY_UNAVAILABLE",
-                            "error": {
-                                "title": "上游聊天记录暂时不可用",
-                                "detail": "上游服务正在恢复，请稍后重试",
-                            },
-                            "retryable": True,
-                            "retry_after": exc.retry_after,
-                            "items": [],
-                            "list": [],
-                            "count": 0,
-                        },
-                        503,
-                        extra_headers={"Retry-After": str(exc.retry_after)},
-                    )
+                    return unavailable_history(503, "上游服务正在恢复，请稍后重试", exc.retry_after)
                 except Exception:
-                    return self.ok(
-                        {
-                            "ok": False,
-                            "code": "UPSTREAM_HISTORY_UNAVAILABLE",
-                            "error": {
-                                "title": "上游聊天记录暂时不可用",
-                                "detail": "请稍后重试",
-                            },
-                            "retryable": True,
-                            "items": [],
-                            "list": [],
-                            "count": 0,
-                        },
-                        502,
-                    )
+                    return unavailable_history(502, "请稍后重试")
                 if _is_html_protocol_result(result) or not getattr(result, "ok", False):
                     if breakers is not None and _is_html_protocol_result(result):
                         breakers.record_failure("beibeiwu", "im-read", retryable=True)
-                    retry_after = (
-                        max(
-                            int(breakers.retry_after("beibeiwu", "im-read")),
-                            int(breakers.retry_after("jd-chat", "im-read")),
-                        )
-                        if breakers is not None
-                        else 0
-                    )
-                    return self.ok(
-                        {
-                            "ok": False,
-                            "code": "UPSTREAM_HISTORY_UNAVAILABLE",
-                            "error": {
-                                "title": "上游聊天记录暂时不可用",
-                                "detail": "已改用服务器归档的聊天记录",
-                            },
-                            "retryable": True,
-                            "retry_after": retry_after,
-                            "items": [],
-                            "list": [],
-                            "count": 0,
-                        },
-                        502,
-                        extra_headers=(
-                            {"Retry-After": str(retry_after)}
-                            if retry_after > 0
-                            else None
-                        ),
-                    )
+                    retry_after = int(breakers.retry_after("beibeiwu", "im-read")) if breakers is not None else 0
+                    return unavailable_history(502, "已改用服务器归档的聊天记录", retry_after)
                 payload = RE(result, "message")
                 payload["source"] = "history"
+            if shared := history_cooldown():
+                payload["jd_history_retry_after"] = shared
             if summary_only:
                 latest_items = sorted(
                     [item for item in payload.get("items", []) if isinstance(item, Mapping)],

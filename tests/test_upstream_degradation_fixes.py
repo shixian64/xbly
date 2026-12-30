@@ -355,6 +355,10 @@ class LogAuditRemediationRegressionTests(unittest.TestCase):
                 )
                 logged = warning.call_args.args[0]
                 self.assertIn(f'"failure_class": "{kind}"', logged)
+                if status == 504:
+                    self.assertIn('"failure_http_status": 504', logged)
+                else:
+                    self.assertNotIn("failure_http_status", logged)
                 self.assertNotIn("private", logged)
 
 
