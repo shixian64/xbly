@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, tuple_
 
 from bbw_prod.db import session_scope
 from bbw_prod.models import Conversation, ExternalAccount, MediaFlashClaim, Message, User
@@ -949,6 +949,44 @@ def _match_pending_archive_sends(
             item["client_message_id"] = local_id
 
 
+def _archive_context_window(
+    items: list[dict[str, Any]],
+    pivot: dict[str, Any],
+    *,
+    limit: int,
+    before_full: bool,
+    after_full: bool,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+    # Trim after folding compatibility copies. If a mirror changed identity,
+    # use the insertion point at its original timestamp, creation time and ID.
+    center = next(
+        (i for i, item in enumerate(items) if _archived_items_refer_to_same_message(item, pivot)),
+        None,
+    )
+    if center is None:
+        center = sum(item["_archive_cursor_key"] < pivot["_archive_cursor_key"] for item in items)
+    start = max(0, min(len(items) - limit, center - (limit - 1) // 2))
+    end = min(len(items), start + limit)
+
+    # Continue from a visible row, never from the outer overfetch boundary.
+    # A full raw page can contain fewer than 'limit' distinct messages. In
+    # that case allow continuation even if the next ID isn't known yet.
+    edges = {}
+    for side, index, neighbor, full in (
+        ("before", start, start - 1, before_full),
+        ("after", end - 1, end, after_full),
+    ):
+        adjacent = items[neighbor] if 0 <= neighbor < len(items) else None
+        if not adjacent and not full:
+            continue
+        row = items[index]
+        edge = {"id": row.get("canonical_message_id") or row["id"], "cursor": row["_archive_cursor"]}
+        if adjacent:
+            edge["neighbor_id"] = adjacent.get("canonical_message_id") or adjacent["id"]
+        edges[side] = edge
+    return items[start:end], edges
+
+
 @router.get("/messages")
 def archived_messages(
     request: Request,
@@ -957,6 +995,7 @@ def archived_messages(
     before: datetime | None = None,
     around: datetime | None = None,
     cursor: str = "",
+    around_cursor: str = "",
 ) -> dict[str, Any]:
     persistence = request.app.state.persistence
     identity = persistence.require_identity(_sid(request))
@@ -977,6 +1016,14 @@ def archived_messages(
 
     bounded_limit = min(max(1, int(limit)), 200)
     cursor_value: tuple[datetime, datetime, uuid.UUID] | None = None
+    anchor = None
+    if around_cursor:
+        if around is None:
+            raise HTTPException(status_code=400, detail="定位游标缺少消息时间")
+        try:
+            anchor = _decode_archive_message_cursor(around_cursor)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="定位消息游标不合法") from error
     if cursor and around is not None:
         raise HTTPException(status_code=400, detail="定位消息时不能同时使用分页游标")
     if cursor:
@@ -1067,11 +1114,14 @@ def archived_messages(
         if around is not None:
             before_limit = fetch_limit // 2 + fetch_limit % 2
             after_limit = fetch_limit // 2
+            # Search can distinguish hits within the same millisecond. This
+            # cursor is only a boundary inside the owner/peer filters above.
+            position = tuple_(Message.occurred_at, Message.created_at, Message.id)
             before_rows = list(
                 db.scalars(
                     select(Message)
-                    .where(*base_conditions, Message.occurred_at <= around)
-                    .order_by(Message.occurred_at.desc(), Message.created_at.desc())
+                    .where(*base_conditions, position <= anchor if anchor else Message.occurred_at <= around)
+                    .order_by(Message.occurred_at.desc(), Message.created_at.desc(), Message.id.desc())
                     .limit(before_limit)
                 )
             )
@@ -1079,20 +1129,15 @@ def archived_messages(
                 list(
                     db.scalars(
                         select(Message)
-                        .where(*base_conditions, Message.occurred_at > around)
-                        .order_by(
-                            Message.occurred_at.asc(), Message.created_at.asc()
-                        )
+                        .where(*base_conditions, position > anchor if anchor else Message.occurred_at > around)
+                        .order_by(Message.occurred_at.asc(), Message.created_at.asc(), Message.id.asc())
                         .limit(after_limit)
                     )
                 )
                 if after_limit
                 else []
             )
-            ordered_rows = sorted(
-                [*before_rows, *after_rows],
-                key=lambda message: (message.occurred_at, message.created_at),
-            )
+            ordered_rows = [*reversed(before_rows), *after_rows]
             cursor_rows = before_rows
         else:
             statement = select(Message).where(*base_conditions)
@@ -1132,7 +1177,15 @@ def archived_messages(
             raw_items.append(item)
         items = _deduplicate_archived_message_items(raw_items, rows=ordered_rows)
         page_was_trimmed = len(items) > bounded_limit
-        if page_was_trimmed:
+        context_edges = {}
+        if around is not None and items:
+            items, context_edges = _archive_context_window(
+                items, raw_items[max(0, len(before_rows) - 1)],
+                limit=bounded_limit,
+                before_full=len(before_rows) == before_limit,
+                after_full=len(after_rows) == after_limit,
+            )
+        elif page_was_trimmed:
             items = items[-bounded_limit:]
         _annotate_native_flash_claims(db, identity.user_id, items)
         _match_pending_archive_sends(request, str(identity.upstream_uid or ""), target, items, ordered_rows)
@@ -1161,6 +1214,7 @@ def archived_messages(
         "next_before": next_before,
         "next_cursor": next_cursor,
         "context": around is not None,
+        **({"context_edges": context_edges} if around is not None else {}),
     }
 
 
@@ -1263,6 +1317,7 @@ def archived_message_search(
             candidates.append(
                 {
                     **_archived_message_item(message),
+                    "context_cursor": _encode_archive_message_cursor(message),
                     **conversation_fields,
                     "conversation_id": str(
                         current_conversation.upstream_conversation_id

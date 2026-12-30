@@ -308,13 +308,15 @@ class MessageSearchFrontendContracts(unittest.TestCase):
     def test_search_target_identity_prefers_exact_message_id(self) -> None:
         source = self._app_js()
         identity = source.split(
-            'function chatMessageRowByIdentity({ id = "", messageRandom = "", sequence = "" } = {})',
+            'function chatMessageRowByIdentity(',
             1,
         )[1].split("\nfunction highlightSearchTargetMessage", 1)[0]
 
         id_match = identity.index("row.dataset.messageId === targetId")
         random_match = identity.index("row.dataset.messageRandom === targetRandom")
         sequence_match = identity.index("row.dataset.messageSequence === targetSequence")
+        self.assertIn('row.classList.contains("mine") === mine', identity)
+        self.assertLess(id_match, identity.index("row.dataset.messageKey === msgKey"))
         self.assertLess(id_match, sequence_match)
         self.assertLess(sequence_match, random_match)
 

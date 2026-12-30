@@ -375,6 +375,7 @@ const S = {
   imNextReconnectAt: 0,
   imLastError: "",
   imMessages: [],
+  imLocalSendOrder: 0,
   imPendingRevocations: new Map(),
   imMessageLoadingPeers: new Set(),
   imMessageLoadingPromises: new Map(),
@@ -729,7 +730,7 @@ function syncVisualViewport() {
     if (composerFocused && (keyboardChanged || viewportWidthChanged || (keyboardVisible && heightChanged))) {
       syncChatComposerInput();
     }
-    if (shouldMaintainChatBottom && S.route === "msg" && S.activePeer) {
+    if ((shouldMaintainChatBottom || chatSearchAnchor()) && S.route === "msg" && S.activePeer) {
       scheduleChatLogBottomMaintenance(chatLog);
     }
   });
@@ -1216,7 +1217,17 @@ function chatStatusBannerState() {
     S.imHistoryHintTimer = setTimeout(updateImConnectionStatus, remaining);
     return null;
   }
-  if (S.conversationAuthorityProvider === "jd-chat" && S.imHistoryProviderRetryAt > now) {
+  const cooldown = S.conversationAuthorityProvider === "jd-chat" && S.imHistoryProviderRetryAt > now;
+  if (S.jdLiveConnected && gap.failures && S.imHistoryPages.get(activePeer)?.archiveNewest &&
+      !S.imHistoryRepairs.has(activePeer)) {
+    return {
+      text: "历史更新延迟，正在自动重试",
+      actionLabel: gap.failures >= 2 && !cooldown ? "重试" : "",
+      busy: S.imMessageLoadingPeers.has(activePeer),
+      warn: false,
+    };
+  }
+  if (cooldown) {
     return { text: "同步暂缓，稍后自动重试", actionLabel: "", warn: false };
   }
   if (gap.failures < 2) {
@@ -4290,7 +4301,7 @@ function forgetConversationReadThrough(peer) {
 }
 
 function peerMessageReadPosition(entry) {
-  if (!entry || entry.type === "system" || chatMessageAwaitingDelivery(entry)) return null;
+  if (!entry || entry.type === "system" || entry._searchOnly || chatMessageAwaitingDelivery(entry)) return null;
   if (S.conversationAuthorityProvider !== "jd-chat") return entry;
   if (entry._providerReadPosition !== undefined) return entry._providerReadPosition;
   // A JD UUID in the archive identifies the message, not the point the
@@ -5863,15 +5874,35 @@ function syncConversationSummaryInBackground({ force = false } = {}) {
   if (!S.authenticated || document.hidden) return Promise.resolve([]);
   const now = Date.now();
   const retryDue = S.route === "msg" && S.conversationNextRefreshAt > 0 && now >= S.conversationNextRefreshAt;
+  const archiveDue = S.route === "msg" && S.conversationNextRefreshAt && !S.conversationArchiveFailed &&
+    now - S.conversationArchiveLoadedAt >= MESSAGE_PEER_SYNC_FALLBACK_MS;
   if (force || retryDue || now - S.messageLastSummarySyncAt >= conversationSummarySyncInterval()) {
     S.messageLastSummarySyncAt = now;
     return Promise.allSettled([
       refreshConversationSummary({ force }),
-      force ? loadArchivedConversationSummary({ force: true }) : loadArchivedConversationSummary(),
+      force || archiveDue ? loadArchivedConversationSummary({ force: true }) : loadArchivedConversationSummary(),
       refreshVisiblePeerPresence(),
     ]);
   }
+  if (archiveDue) return loadArchivedConversationSummary({ force: true });
   return Promise.resolve([]);
+}
+
+// Coalesce successful writes on the existing visible-chat tick. A stale
+// replica gets one follow-up; never send again or bypass a history cooldown.
+function takeChatOrderCheck(peer, now) {
+  const pages = S.imHistoryPages.get(peer);
+  if (!pages?.orderCheckAt || now < pages.orderCheckAt || now < S.imHistoryProviderRetryAt ||
+      S.imMessageLoadingPeers.has(peer)) return false;
+  const missing = S.imMessages.some((row) => row.peer === peer && row.localSendOrder &&
+    row.delivery === "sent" && !row.revoked && !conversationSequenceValue(row.sequence) &&
+    isJdSequenceAuthoritativeMessage(row));
+  pages.orderCheckAt = missing && !pages.orderRetried ? now + MESSAGE_PEER_SYNC_FALLBACK_MS : 0;
+  if (missing) {
+    pages.orderRetried = true;
+    pages.lastOrderCheck = now;
+  }
+  return missing;
 }
 
 function syncMessagesInBackground({ force = false } = {}) {
@@ -5911,10 +5942,17 @@ function syncMessagesInBackground({ force = false } = {}) {
       : MESSAGE_PEER_SYNC_FALLBACK_MS;
     const peerChanged = S.messageLastPeerSyncPeer !== S.activePeer;
     const retryAt = S.imHistoryRetryAt.get(S.activePeer) || 0;
-    if (force || peerChanged || (retryAt ? now >= retryAt : now - S.messageLastPeerSyncAt >= peerInterval)) {
+    // A regular retry becoming eligible at the same time also counts as the
+    // position check. Don't issue another read on the very next tick.
+    const checkOrder = now >= retryAt && takeChatOrderCheck(S.activePeer, now);
+    if (force || peerChanged || checkOrder || (retryAt ? now >= retryAt : now - S.messageLastPeerSyncAt >= peerInterval)) {
       S.messageLastPeerSyncAt = now;
       S.messageLastPeerSyncPeer = S.activePeer;
       tasks.push(loadConversationMessages(S.activePeer, { force: true, automatic: !force }));
+    } else if (retryAt > now && S.imHistoryGapPeers.has(S.activePeer) && !S.imMessageLoadingPeers.has(S.activePeer)) {
+      const lastArchive = Math.max(S.imArchiveLoadedAt.get(S.activePeer) || 0,
+        S.imHistoryPages.get(S.activePeer)?.archiveAttemptAt || 0);
+      if (now - lastArchive >= MESSAGE_PEER_SYNC_FALLBACK_MS) tasks.push(requestPeerArchive(S.activePeer));
     }
   }
   if (!S.imConnected && !S.jdLiveConnected && !S.imConnecting && Date.now() >= S.imNextReconnectAt) {
@@ -8711,6 +8749,16 @@ function compareConversationPreviewRevision(left, right) {
     const cached = leftFallback ? left : right;
     const direct = leftFallback ? right : left;
     if (isJdConversationAuthority(direct) && conversationPreview(direct)) {
+      // A successful send can already be in our archive while the JD list
+      // is stale. Accept its actual timestamp for display only, never as a
+      // sequence or receipt. Unidentified compatibility rows stay secondary.
+      if (cached.preview_source === "archive" && cached.preview_client_id && !cached.preview_delivery &&
+          !conversationPreviewSequence(cached) && cached.preview_timestamp_inferred !== true &&
+          !direct.preview_delivery && cached.provider !== "web-local" &&
+          isJdConversationRevisionItem({ message_id: cached.preview_message_id }) &&
+          conversationPreviewTimestamp(cached) > Math.max(conversationTimestamp(direct), conversationPreviewTimestamp(direct))) {
+        return leftFallback ? 1 : -1;
+      }
       // Legacy TIM ids and clocks cannot be ordered against JD positions.
       const verified = cached.preview_source === "archive" && leftSeq && rightSeq &&
         cached.preview_timestamp_inferred !== true && cached.provider !== "web-local" &&
@@ -12750,10 +12798,9 @@ function messagesReferToSameMessage(left, right) {
 function compareMessageOrder(a, b) {
   const aJdSeq = effectiveJdMessageSequence(a);
   const bJdSeq = effectiveJdMessageSequence(b);
-  const aTier = aJdSeq > 0 ? 1 : 0;
-  const bTier = bJdSeq > 0 ? 1 : 0;
-  if (aTier !== bTier) return aTier - bTier;
-  if (aTier && aJdSeq !== bJdSeq) return aJdSeq - bJdSeq;
+  if (aJdSeq !== bJdSeq) return aJdSeq - bJdSeq;
+  const bySlot = (a?.orderSlot || 0) - (b?.orderSlot || 0);
+  if (bySlot) return bySlot;
   const byTime = Number(a?.timestamp || 0) - Number(b?.timestamp || 0);
   if (byTime) return byTime;
   const bySequence = conversationSequenceValue(a?.sequence) - conversationSequenceValue(b?.sequence);
@@ -12794,24 +12841,80 @@ function effectiveJdMessageSequence(entry) {
 }
 
 function nextLocalPeerSequenceFloor(peer) {
-  const target = String(peer || "").trim();
-  if (!target) return 0;
-  let maxJdSeq = 0;
-  const list = Array.isArray(S.imMessages) ? S.imMessages : [];
-  for (const entry of list) {
-    if (!entry || entry.type === "system" || String(entry.peer || "") !== target) continue;
-    const seq = effectiveJdMessageSequence(entry);
-    if (seq > maxJdSeq) maxJdSeq = Math.floor(seq);
-  }
-  if (maxJdSeq <= 0 && Array.isArray(S.conversations)) {
-    const conv = S.conversations.find((item) => conversationPeer(item) === target);
-    if (conv && isJdConversationRevisionItem(conv)) {
-      maxJdSeq = Math.max(conversationActivitySequence(conv), conversationPreviewSequence(conv));
+  const target = String(peer || "");
+  let floor = 0;
+  for (const row of S.imMessages) {
+    if (row.peer === target && row.type !== "system" && !row._searchOnly) {
+      floor = Math.max(floor, effectiveJdMessageSequence(row));
     }
   }
-  if (maxJdSeq <= 0) return 0;
-  S.imLocalSequenceSubcounter = (Number(S.imLocalSequenceSubcounter || 0) % 900000) + 1;
-  return maxJdSeq + S.imLocalSequenceSubcounter * 1e-6;
+  const item = S.conversations.find((row) => conversationPeer(row) === target);
+  if (item && isJdConversationRevisionItem(item)) {
+    floor = Math.max(floor, conversationActivitySequence(item), conversationPreviewSequence(item));
+  }
+  return floor;
+}
+
+// A successful send often has an ID but no position. Keep display positions
+// separate from sequence: read receipts, identity and pagination need real data.
+function rebaseChatDisplayOrder(rows) {
+  const submissions = [];
+  let historyEnd = 0;
+  let missingPosition = false;
+  for (const row of rows) {
+    if (row.localSendOrder) {
+      submissions.push(row);
+    } else if (!row.awaitingOriginal && isJdSequenceAuthoritativeMessage(row)) {
+      const seq = conversationSequenceValue(row.sequence);
+      if (seq) {
+        if (!row._searchOnly) historyEnd = Math.max(historyEnd, seq);
+        if (row.orderSlot) row.orderSlot = 0;
+      } else missingPosition = true;
+    }
+  }
+
+  // Reopening a chat loses the local submission order. Place unnumbered
+  // archive rows after their time neighbours without ever comparing a pair
+  // of numbered messages by clock (the two devices may disagree).
+  if (missingPosition) {
+    let anchor = 0;
+    const timeline = rows.filter(isJdSequenceAuthoritativeMessage).sort((a, b) => a.timestamp - b.timestamp);
+    for (const row of timeline) {
+      const seq = conversationSequenceValue(row.sequence);
+      if (seq) anchor = Math.max(anchor, seq);
+      else if (!row.localSendOrder && !row.awaitingOriginal) {
+        row.localSequenceFloor = anchor;
+        row.orderSlot = anchor ? 1 : 0;
+      }
+    }
+  }
+
+  // A peer reply may have arrived during a cold open, raising the tentative
+  // position of the whole batch. Bound it from both directions: a later
+  // sibling can be confirmed first, just as an earlier one can.
+  submissions.sort((a, b) => a.localSendOrder - b.localSendOrder);
+  let ceiling = Infinity;
+  for (let i = submissions.length - 1; i >= 0; i--) {
+    const row = submissions[i];
+    const seq = conversationSequenceValue(row.sequence);
+    if (seq && isJdSequenceAuthoritativeMessage(row)) ceiling = seq - 1;
+    else if (!seq && row.localSequenceFloor > ceiling) row.localSequenceFloor = ceiling;
+  }
+  const coldFloor = Math.min(historyEnd, ceiling);
+  let floor = 0;
+  for (const row of submissions) {
+    const seq = conversationSequenceValue(row.sequence);
+    if (seq) {
+      if (isJdSequenceAuthoritativeMessage(row)) floor = Math.max(floor, seq);
+      row.localSequenceFloor = 0;
+      row.orderSlot = 0;
+    } else if (row.localSequenceFloor || historyEnd || S.conversationAuthorityProvider === "jd-chat" ||
+               isJdSequenceAuthoritativeMessage(row)) {
+      floor = Math.max(floor, row.localSequenceFloor || coldFloor);
+      row.localSequenceFloor = floor;
+      row.orderSlot = 1 + row.localSendOrder;
+    }
+  }
 }
 
 function timMessagePeer(message, me = String(S.user?.uid || S.user?.id || "")) {
@@ -13467,7 +13570,7 @@ function chatMessageRowHtml(entry, previous = null) {
     entry.messageRandom || timMessageRandom(entry)
   )}" data-message-sequence="${esc(entry.sequence || timMessageSequence(entry))}" data-message-order-seq="${esc(
     effectiveJdMessageSequence(entry) || ""
-  )}" data-message-timestamp="${esc(
+  )}" data-message-order-slot="${Number(entry.orderSlot) || 0}" data-message-timestamp="${esc(
     entry.timestamp
   )}" data-message-key="${esc(entry.msgKey || "")}" data-message-identity="${esc(
     messageIdentityKey(entry)
@@ -13483,26 +13586,22 @@ function chatMessageRowHtml(entry, previous = null) {
   }</div></div>${metaHtml ? `<div class="chat-message-meta">${metaHtml}</div>` : ""}</div>`;
 }
 
+function waitingForChatTranscript(peer) {
+  return Boolean(peer && S.imMessageLoadingPeers.has(peer) && !S.imMessageLoadedPeers.has(peer) &&
+    !S.imMessageUnavailablePeers.has(peer) && !S.imHistoryPages.get(peer)?.archiveTranscript &&
+    S.messageSearchReturn?.target !== peer);
+}
+
 function chatLogHtml() {
   const activePeer = String(S.activePeer || "");
-  const allEntries = peerChatMessageEntries(activePeer);
-  if (
-    allEntries.length &&
-    S.activePeer &&
-    S.imMessageLoadingPeers.has(S.activePeer) &&
-    !S.imMessageLoadedPeers.has(S.activePeer) &&
-    (
-      allEntries.every((entry) => entry.revoked) ||
-      (!S.imArchiveLoadedPeers?.has?.(S.activePeer) &&
-        allEntries.every((entry) => entry._unloadedLiveBuffer === true || entry.revoked))
-    )
-  ) {
-    return `<div class="chat-line system is-loading" role="status">正在加载聊天记录…</div>`;
-  }
+  const holding = waitingForChatTranscript(activePeer);
+  const entries = peerChatMessageEntries(activePeer);
+  // Never hide a message the user just submitted while history was pending.
+  const allEntries = holding ? entries.filter((row) => row.localSendOrder) : entries;
+  const loading = `<div class="chat-line system is-loading" role="status">正在加载聊天记录…</div>`;
+  if (holding && allEntries.every((entry) => entry.revoked)) return loading;
   if (!allEntries.length) {
-    if (S.activePeer && S.imMessageLoadingPeers.has(S.activePeer)) {
-      return `<div class="chat-line system is-loading" role="status">正在加载聊天记录…</div>`;
-    }
+    if (S.activePeer && S.imMessageLoadingPeers.has(S.activePeer)) return loading;
     if (S.imMessageUnavailablePeers.has(activePeer)) {
       return `<div class="chat-line system"><span>聊天记录暂时无法加载</span><button type="button" class="btn secondary small" data-action="retry-chat-history">重新加载</button></div>`;
     }
@@ -13514,7 +13613,36 @@ function chatLogHtml() {
   const renderLimit = chatMessageRenderLimit(activePeer);
   const hiddenCount = Math.max(0, allEntries.length - renderLimit);
   const visibleEntries = hiddenCount ? allEntries.slice(hiddenCount) : allEntries;
-  return `${chatHistoryStatusHtml(hiddenCount)}${visibleEntries.map((entry, i) => chatMessageRowHtml(entry, visibleEntries[i - 1])).join("")}`;
+  let status = holding ? loading : chatHistoryStatusHtml(hiddenCount);
+  const html = visibleEntries.map((entry, i) => chatMessageRowHtml(entry, visibleEntries[i - 1]));
+  // A search window may be months away from the latest page. Don't present
+  // those two disconnected ranges as consecutive replies.
+  const origin = S.messageSearchReturn;
+  if (origin?.target === activePeer && origin.contextStatus) {
+    const hit = S.messageSearchResults[origin.index];
+    const index = visibleEntries.findIndex((row) => row._searchOnly && messagesReferToSameMessage(row, hit));
+    if (index >= 0) {
+      const content = origin.contextStatus === "loading" ? "正在加载前后消息…"
+        : '<button type="button" class="btn small soft" data-action="retry-chat-context">重新加载前后消息</button>';
+      html[index] += `<div class="chat-history-status" data-chat-context-gap role="status">${content}</div>`;
+    }
+  }
+  if (origin?.target === activePeer && origin.contextEdges) {
+    for (const side of ["before", "after"]) {
+      const edge = origin.contextEdges[side];
+      if (!edge?.cursor || !edge.id) continue;
+      if (edge.neighbor_id && allEntries.some((row) =>
+        row.id === edge.neighbor_id || row.msgKey === edge.neighbor_id)) continue;
+      const index = visibleEntries.findIndex((row) => row.id === edge.id || row.msgKey === edge.id);
+      if (index < 0) continue;
+      const before = side === "before";
+      if (before && index === 0) status = "";
+      const gap = `<div class="chat-history-status" data-chat-context-gap><button type="button"
+        class="btn small soft" data-action="extend-search-context" data-context-side="${side}">${before ? "加载更早消息" : "加载后续消息"}</button></div>`;
+      html[index] = before ? gap + html[index] : html[index] + gap;
+    }
+  }
+  return status + html.join("");
 }
 
 /* APK 162 parity: export the currently loaded conversation as CSV. */
@@ -13742,6 +13870,7 @@ function renderedChatMessageOrderEntry(row) {
     msgKey: row?.dataset.messageKey || "",
     sequence: row?.dataset.messageSequence || "",
     orderSequence: Number(row?.dataset.messageOrderSeq || 0),
+    orderSlot: Number(row?.dataset.messageOrderSlot || 0),
     timestamp: Number(row?.dataset.messageTimestamp || 0),
   };
 }
@@ -13772,7 +13901,7 @@ function firstRenderedChatMessageRow(log) {
 
 function syncChatHistoryStatusNode(log) {
   if (!log) return;
-  log.querySelector(".chat-history-status")?.remove();
+  log.querySelector(".chat-history-status:not([data-chat-context-gap])")?.remove();
   const statusHtml = chatHistoryStatusHtml();
   if (statusHtml) log.insertAdjacentHTML("afterbegin", statusHtml);
 }
@@ -13814,13 +13943,8 @@ function renderChatMessageIncrementally(log, entry, previousEntry = null) {
   ) {
     return false;
   }
-  if (
-    entry.revoked &&
-    S.imMessageLoadingPeers.has(String(entry.peer || "")) &&
-    !S.imMessageLoadedPeers.has(String(entry.peer || ""))
-  ) {
-    return false;
-  }
+  // A live delta is not the first page. Use the same gate as a full paint.
+  if (waitingForChatTranscript(entry.peer)) return false;
   if (!CHAT_LOG_MESSAGE_NODES.has(log)) rebuildChatMessageNodeIndex(log);
   const entryRow = findRenderedChatMessageNode(log, entry);
   const previousEntryRow = previousEntry
@@ -13832,6 +13956,9 @@ function renderChatMessageIncrementally(log, entry, previousEntry = null) {
   // merged state entry instead of leaving the local "sending" row behind.
   if (entryRow && previousEntryRow && entryRow !== previousEntryRow) return false;
   const previousRow = entryRow || previousEntryRow;
+  // A replacement drops the selected bubble and its text ranges. Use the
+  // indexed full render to resolve its identity again after reconciliation.
+  if (previousRow?.classList.contains("is-search-target")) return false;
   if (previousRow && !chatMessageFitsRenderedOrder(entry, previousRow)) return false;
   const precedingRow = previousRow
     ? adjacentRenderedChatMessageRow(previousRow, "previousElementSibling")
@@ -13964,8 +14091,13 @@ function chatLogIsNearBottom(log = $("im-log"), threshold = 96) {
   return log.scrollHeight - log.scrollTop - log.clientHeight <= threshold;
 }
 
+function chatSearchAnchor() {
+  const origin = S.messageSearchReturn;
+  return origin?.followMatch && origin.target === S.activePeer ? origin.identity : null;
+}
+
 function chatLogShouldFollowBottom(log = $("im-log")) {
-  if (!log) return false;
+  if (!log || chatSearchAnchor()) return false;
   const tracked = CHAT_LOG_BOTTOM_FOLLOW.get(log);
   return tracked === undefined ? chatLogIsNearBottom(log) : tracked;
 }
@@ -13983,12 +14115,17 @@ function chatLogHasRecentUserScrollIntent(log = $("im-log")) {
 
 function scheduleChatLogBottomMaintenance(node = $("im-log")) {
   const log = node?.id === "im-log" ? node : node?.closest?.("#im-log");
-  if (!log || !chatLogShouldFollowBottom(log)) return false;
+  if (!log || (!chatSearchAnchor() && !chatLogShouldFollowBottom(log))) return false;
   const previousFrame = CHAT_LOG_MAINTENANCE_FRAMES.get(log);
   if (previousFrame !== undefined) cancelAnimationFrame(previousFrame);
   const frame = requestAnimationFrame(() => {
     CHAT_LOG_MAINTENANCE_FRAMES.delete(log);
-    if (log.isConnected && chatLogShouldFollowBottom(log)) scrollChatLogToBottom(log);
+    if (!log.isConnected) return;
+    // An image above the hit can acquire its height only after decoding.
+    // Recheck intent here: a gesture before this frame cancels anchoring.
+    const anchor = chatSearchAnchor();
+    if (anchor) highlightSearchTargetMessage(anchor, { behavior: "auto" });
+    else if (chatLogShouldFollowBottom(log)) scrollChatLogToBottom(log);
   });
   CHAT_LOG_MAINTENANCE_FRAMES.set(log, frame);
   return true;
@@ -14179,6 +14316,10 @@ function refreshChatMessageEntries(
     activeEntries.every(({ entry, previousEntry }) =>
       renderChatMessageIncrementally(log, entry, previousEntry)
     );
+  if (!incrementallyRendered && !forceBottom && chatSearchAnchor()) {
+    refreshChatLog({ suppressBottom: true });
+    return true;
+  }
   if (!incrementallyRendered) renderChatLog(log);
   if (shouldStickToBottom) scrollChatLogToBottom(log);
   else restore();
@@ -14379,6 +14520,8 @@ function peerMessageRevision(peer, entries = S.imMessages) {
       entry.clientMessageId || entry.client_message_id,
       entry.msgKey,
       entry.sequence,
+      entry.localSequenceFloor || 0,
+      entry.orderSlot || 0,
       entry.messageRandom,
       entry.timestamp,
       entry.type,
@@ -14432,7 +14575,7 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
     }
   });
   const previousRevision = peerMessageRevision(target, targetMessages);
-  const clearingLiveBufferOnly = incoming.some((item) => item && !item._unloadedLiveBuffer);
+  const clearingLiveBufferOnly = incoming.some((item) => item && !item._unloadedLiveBuffer && !item._searchOnly && !item.localSendOrder);
   if (clearingLiveBufferOnly) {
     targetMessages.forEach((item) => {
       if (item && item._unloadedLiveBuffer) {
@@ -14550,6 +14693,9 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
                 : Number(previous.voiceTextStatus || 0),
           }
         : entry;
+    // A real page or live echo promotes a temporary search hit in either
+    // arrival order. Merely locating an old match must not extend history.
+    if (previous && (!entry._searchOnly || !previous._searchOnly)) delete merged._searchOnly;
     if (previous && S.conversationAuthorityProvider === "jd-chat" &&
         (entry.source === "archive" || previous.source === "archive" || previous._providerReadPosition !== undefined)) {
       // An optional archive response can replace the rendering projection in
@@ -14584,6 +14730,8 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
         const pending = byKey.get(alias);
         if (!pending || !chatMessageAwaitingDelivery(pending) || pending.kind !== merged.kind) continue;
         optimistic = pending;
+        merged.localSendOrder = pending.localSendOrder;
+        merged.localSequenceFloor = pending.localSequenceFloor;
         if (!merged.revoked && merged.kind === "image" && !merged.media?.url) {
           merged.media = mergeMediaResult(pending.media, merged.media);
         }
@@ -14599,7 +14747,9 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
     addIndexedMessage(identityIndex, aliasesByKey, orderByKey, mergedKey, merged);
     if (onIncoming && index >= targetMessages.length) onIncoming(entry, merged, optimistic || previous);
   });
-  S.imMessages = [...otherPeers, ...byKey.values()];
+  const mergedRows = [...byKey.values()];
+  rebaseChatDisplayOrder(mergedRows);
+  S.imMessages = [...otherPeers, ...mergedRows];
   trimChatMessages();
   const retainedBlobUrls = new Set();
   S.imMessages.forEach((entry) => collectBlobObjectUrls(entry.media, retainedBlobUrls));
@@ -14728,7 +14878,8 @@ async function loadConversationMessages(peer, { force = false, automatic = false
   const archiveFresh =
     !reconcileSend &&
     S.imArchiveLoadedPeers.has(target) &&
-    Date.now() - Number(archiveLoadedAtMap.get(target) || 0) < 45000;
+    Date.now() - Number(archiveLoadedAtMap.get(target) || 0) <
+      (S.imHistoryGapPeers.has(target) ? MESSAGE_PEER_SYNC_FALLBACK_MS : 45000);
   S.imMessageLoadingPeers.add(target);
   if (S.activePeer === target) {
     S.messageLastPeerSyncAt = Date.now();
@@ -14764,34 +14915,7 @@ async function loadConversationMessages(peer, { force = false, automatic = false
     // The archive can paint first, but it is not a lock on the next live
     // request. Reuse an outstanding lookup and never rewind its older cursor.
     let archiveTask = S.imArchiveLoadingPromises.get(target);
-    const requestArchive = () => {
-      const summarySequence = isJdConversationRevisionItem(targetConversation)
-        ? conversationDisplaySequence(targetConversation) : 0;
-      archiveTask = api(`/api/archive/messages?peer=${encodeURIComponent(target)}&limit=200`, { timeout: 6000, headers })
-        .then((result) => {
-          if (sessionGeneration !== S.sessionGeneration ||
-              S.imArchiveLoadingPromises.get(target) !== archiveTask) return false;
-          const { data, rows } = requireChatPage(result, "归档聊天记录暂时不可用");
-          const entries = rows.map((item) =>
-            timMessageEntry({ ...item, source: "archive" }, target, me)
-          );
-          S.imArchiveLoadedPeers.add(target);
-          archiveLoadedAtMap.set(target, Date.now());
-          pages.archiveCheckedSequence = summarySequence;
-          seedChatHistoryPage(target, pages, "archive", entries, data);
-          if (entries.length && mergePeerMessages(target, mergePendingMessageRevocations(target, entries, { keepMissing: true }))) {
-            syncConversationCardFromHistory(target);
-            if (S.activePeer === target) refreshChatLog();
-          }
-          return true;
-        })
-        .catch(() => false)
-        .finally(() => {
-          if (S.imArchiveLoadingPromises.get(target) === archiveTask) S.imArchiveLoadingPromises.delete(target);
-        });
-      S.imArchiveLoadingPromises.set(target, archiveTask);
-    };
-    if (shouldLoadArchive && !archiveFresh && !archiveTask) requestArchive();
+    if (shouldLoadArchive && !archiveFresh && !archiveTask) archiveTask = requestPeerArchive(target, headers);
     let sdkTaskIndex = -1;
     if (
       !paused &&
@@ -14836,7 +14960,7 @@ async function loadConversationMessages(peer, { force = false, automatic = false
             sequence > latestLoadedPeerMessageSequence(target) &&
             (!liveLoaded || !results[0].value?.some((entry) =>
               isJdSequenceAuthoritativeMessage(entry) && conversationSequenceValue(entry.sequence) >= sequence))) {
-          requestArchive();
+          archiveTask = requestPeerArchive(target, headers);
         }
       }
       if (archiveTask && !fulfilled.some((entries) => entries.length)) {
@@ -14943,13 +15067,61 @@ async function loadConversationMessages(peer, { force = false, automatic = false
   return runPromise;
 }
 
+// Read the local tail independently of the provider retry window. This may
+// repaint messages but must never clear a gap, acknowledge a read or resend.
+function requestPeerArchive(target, headers = pendingSendHeaders(target)) {
+  const existing = S.imArchiveLoadingPromises.get(target);
+  if (existing) return existing;
+  const sessionGeneration = S.sessionGeneration;
+  const targetConversation = S.conversations.find((item) => conversationPeer(item) === target);
+  const me = String(S.user?.uid || S.user?.id || "");
+  const pages = chatHistoryPages(target);
+  pages.archiveAttemptAt = Date.now();
+  const summarySequence = isJdConversationRevisionItem(targetConversation)
+    ? conversationDisplaySequence(targetConversation) : 0;
+  const archiveTask = api(`/api/archive/messages?peer=${encodeURIComponent(target)}&limit=200`, { timeout: 6000, headers })
+    .then((result) => {
+      if (sessionGeneration !== S.sessionGeneration ||
+          S.imArchiveLoadingPromises.get(target) !== archiveTask) return false;
+      const { data, rows } = requireChatPage(result, "归档聊天记录暂时不可用");
+      const entries = rows.map((item) =>
+        timMessageEntry({ ...item, source: "archive" }, target, me)
+      );
+      S.imArchiveLoadedPeers.add(target);
+      S.imArchiveLoadedAt.set(target, Date.now());
+      pages.archiveCheckedSequence = summarySequence;
+      // A successful empty lookup (or just a replay of the incoming tail)
+      // is not a transcript. A real archive may paint before the provider,
+      // including one-sided chats with an independently verified preview.
+      if (!S.imMessageLoadedPeers.has(target) && entries.length) {
+        const bothSides = entries.some((row) => row.type === "mine") && entries.some((row) => row.type !== "mine");
+        const reachesPreview = summarySequence && entries.some((row) =>
+          isJdSequenceAuthoritativeMessage(row) && conversationSequenceValue(row.sequence) === summarySequence);
+        const replay = S.imMessages.some((row) => row.peer === target && row._unloadedLiveBuffer);
+        pages.archiveTranscript = entries.some((row) => !row.revoked) && (bothSides || (reachesPreview && !replay));
+      }
+      seedChatHistoryPage(target, pages, "archive", entries, data);
+      if (entries.length && mergePeerMessages(target, mergePendingMessageRevocations(target, entries, { keepMissing: true }))) {
+        syncConversationCardFromHistory(target);
+        if (S.activePeer === target) refreshChatLog();
+      }
+      return true;
+    })
+    .catch(() => false)
+    .finally(() => {
+      if (S.imArchiveLoadingPromises.get(target) === archiveTask) S.imArchiveLoadingPromises.delete(target);
+    });
+  S.imArchiveLoadingPromises.set(target, archiveTask);
+  return archiveTask;
+}
+
 function oldestPeerMessageSequence(peer) {
   const target = String(peer || "").trim();
   if (!target || !Array.isArray(S.imMessages)) return 0;
   let oldest = 0;
   for (let i = 0; i < S.imMessages.length; i += 1) {
     const entry = S.imMessages[i];
-    if (String(entry?.peer || "") !== target || entry?.source === "local") continue;
+    if (String(entry?.peer || "") !== target || entry?.source === "local" || entry?._searchOnly) continue;
     const seq =
       typeof conversationSequenceValue === "function"
         ? conversationSequenceValue(entry?.sequence)
@@ -14964,7 +15136,7 @@ function oldestPeerMessageSequence(peer) {
 function oldestPeerMessageTimestamp(peer) {
   const target = String(peer || "");
   const timestamps = S.imMessages
-    .filter((entry) => entry.type !== "system" && String(entry.peer || "") === target)
+    .filter((entry) => entry.type !== "system" && !entry._searchOnly && String(entry.peer || "") === target)
     .map((entry) => messageTimestampMs(entry))
     .filter((value) => Number.isFinite(value) && value > 0);
   return timestamps.length ? Math.min(...timestamps) : 0;
@@ -14988,7 +15160,7 @@ function revealOlderRenderedMessages(
 
 function syncChatHistoryStatus(log) {
   const restore = log.scrollTop > 0 ? chatViewportAnchor(log) : null;
-  log.querySelector(".chat-history-status")?.remove();
+  log.querySelector(".chat-history-status:not([data-chat-context-gap])")?.remove();
   log.insertAdjacentHTML("afterbegin", chatHistoryStatusHtml());
   restore?.();
 }
@@ -15000,6 +15172,7 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
     !target ||
     !log ||
     String(S.activePeer || "") !== target ||
+    waitingForChatTranscript(target) ||
     (!providerReady && !S.imArchiveLoadedPeers.has(target)) ||
     (providerReady && S.imMessageLoadingPeers.has(target)) ||
     S.imMessageOlderLoadingPeers.has(target)
@@ -15401,7 +15574,7 @@ function conversationListControlsHtml() {
   const retrying = stale && S.conversationRefreshPromise;
   const waiting = stale && Date.now() < S.conversationRetryAfterAt;
   const warning = `<div id="conversation-sync-warning" role="status" ${stale ? "" : "hidden"}>
-    <span>${retrying ? "正在重新同步会话…" : "列表同步中断，稍后自动重试"}</span>
+    <span>列表更新延迟，正在自动重试</span>
     <button type="button" class="btn secondary small" data-action="retry-conversation-list" ${retrying || waiting ? "disabled" : ""}>重试</button></div>`;
   return `<div class="pane-head"><div class="pane-head-copy"><h2>${
     S.conversationBatchMode ? "批量管理" : "消息"
@@ -15443,13 +15616,26 @@ function setMessageSearchBackgroundInactive(inactive = S.messageSearchOpen) {
   return true;
 }
 
+function discardSearchWindow(peer) {
+  const remaining = S.imMessages.filter((row) => !row._searchOnly || row.peer !== peer);
+  if (remaining.length === S.imMessages.length) return false;
+  S.imMessages = remaining;
+  rebaseChatDisplayOrder(remaining.filter((row) => row.peer === peer));
+  return true;
+}
+
 function clearMessageSearchReturn() {
   if (!S.messageSearchReturn) return;
-  S.messageSearchReturn.controller?.abort();
+  const { target, controller, renderLimit } = S.messageSearchReturn;
+  controller?.abort();
+  discardSearchWindow(target);
+  if (renderLimit) S.imMessageRenderLimits.set(target, renderLimit);
+  else S.imMessageRenderLimits.delete(target);
   S.messageSearchReturn = null;
   window.CSS?.highlights?.delete("chat-match");
   document.querySelector("#im-log .is-search-target")?.classList.remove("is-search-target");
   document.querySelector(".chat-search-nav")?.remove();
+  document.querySelectorAll("#im-log [data-chat-context-gap]").forEach((node) => node.remove());
   const back = document.querySelector(".chat-results-back");
   if (back) back.hidden = true;
 }
@@ -15524,7 +15710,10 @@ function leaveMessageSearchContext() {
 }
 
 function openMessageSearch(scope = "global") {
-  leaveMessageSearchContext();
+  if (S.messageSearchReturn) {
+    leaveMessageSearchContext();
+    refreshChatLog({ forceBottom: true });
+  }
   const conversation = scope === "conversation";
   if (conversation && !S.activePeer) throw new Error("请先打开一个聊天");
   cancelOpeningConversation();
@@ -15858,6 +16047,7 @@ function messageSearchEntryFromPayload(item) {
     peer,
     item?.conversation_avatar_fallback || item?.avatar_fallback
   );
+  if (item?.context_cursor) entry.contextCursor = String(item.context_cursor);
   entry.matchCount = Math.max(0, Number(item?.match_count || 0));
   return entry;
 }
@@ -16301,7 +16491,7 @@ function seedChatSearchMessages(uid, seedMessages) {
     evictChatMessages(new Set(older.filter((entry) => !chatMessageAwaitingDelivery(entry))));
     S.imMessageRenderLimits.delete(uid);
   }
-  mergePeerMessages(uid, seedMessages.map((entry) => ({ ...entry, peer: uid })));
+  mergePeerMessages(uid, seedMessages.map(({ contextCursor, ...entry }) => ({ ...entry, peer: uid, _searchOnly: true })));
 }
 
 async function openPrivateConversation(
@@ -16386,20 +16576,22 @@ async function openPrivateConversation(
   return true;
 }
 
-function chatMessageRowByIdentity({ id = "", messageRandom = "", sequence = "" } = {}) {
+function chatMessageRowByIdentity({ id = "", msgKey = "", messageRandom = "", sequence = "", mine } = {}) {
   const targetId = String(id || "");
   const targetRandom = String(messageRandom || "");
   const targetSequence = String(sequence || "");
-  const rows = [...document.querySelectorAll("#im-log .chat-message-row")];
+  const rows = [...document.querySelectorAll("#im-log .chat-message-row")]
+    .filter((row) => mine === undefined || row.classList.contains("mine") === mine);
   return (
     (targetId && rows.find((row) => row.dataset.messageId === targetId)) ||
+    (msgKey && rows.find((row) => row.dataset.messageKey === msgKey)) ||
     (targetSequence && rows.find((row) => row.dataset.messageSequence === targetSequence)) ||
     (targetRandom && rows.find((row) => row.dataset.messageRandom === targetRandom)) ||
     null
   );
 }
 
-function highlightSearchTargetMessage(identity, { scroll = true, behavior = "smooth" } = {}) {
+function highlightSearchTargetMessage(identity, { scroll = S.messageSearchReturn?.followMatch ?? true, behavior = "smooth" } = {}) {
   const target = chatMessageRowByIdentity(identity);
   if (!target) return false;
   document.querySelector("#im-log .is-search-target")?.classList.remove("is-search-target");
@@ -16408,8 +16600,8 @@ function highlightSearchTargetMessage(identity, { scroll = true, behavior = "smo
   const bubble = target.querySelector(".chat-line");
   const query = S.messageSearchQuery.trim().toLocaleLowerCase("zh-CN");
   let firstMatch;
-  if (window.CSS?.highlights && window.Highlight && query) {
-    const matches = new Highlight();
+  if (query) {
+    const matches = window.CSS?.highlights && window.Highlight ? new Highlight() : null;
     const nodes = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
     while (nodes.nextNode()) {
       const node = nodes.currentNode;
@@ -16420,24 +16612,21 @@ function highlightSearchTargetMessage(identity, { scroll = true, behavior = "smo
         range.setStart(node, i);
         range.setEnd(node, i + query.length);
         firstMatch ??= range;
-        matches.add(range);
+        matches?.add(range);
       }
     }
-    CSS.highlights.set("chat-match", matches);
+    if (matches) CSS.highlights.set("chat-match", matches);
   }
   if (scroll) {
     const log = $("im-log");
-    if (firstMatch && bubble.offsetHeight > log.clientHeight) {
-      const line = firstMatch.getBoundingClientRect(), view = log.getBoundingClientRect();
-      log.scrollBy({ behavior, top: (line.top + line.bottom - view.top - view.bottom) / 2 });
-    } else {
-      bubble.scrollIntoView({ behavior, block: "center" });
-    }
+    const focus = firstMatch && bubble.offsetHeight > log.clientHeight ? firstMatch : bubble;
+    const line = focus.getBoundingClientRect(), view = log.getBoundingClientRect();
+    log.scrollBy({ behavior, top: (line.top + line.bottom - view.top - view.bottom) / 2 });
   }
   return true;
 }
 
-async function loadMessageSearchContext(entry, signal) {
+async function loadMessageSearchContext(entry, signal, side = "") {
   const peer = String(entry?.peer || "").trim();
   const timestamp = messageTimestampMs(entry);
   if (!peer || !timestamp) return false;
@@ -16446,6 +16635,7 @@ async function loadMessageSearchContext(entry, signal) {
     around: new Date(timestamp).toISOString(),
     limit: "60",
   });
+  if (entry.contextCursor) params.set("around_cursor", entry.contextCursor);
   const { data, ok } = await api(`/api/archive/messages?${params.toString()}`, {
     timeout: 8000, signal,
   });
@@ -16457,7 +16647,35 @@ async function loadMessageSearchContext(entry, signal) {
       String(S.user?.uid || S.user?.id || "")
     )
   );
-  return context.length && mergePeerMessages(peer, context);
+  const origin = S.messageSearchReturn;
+  if (!context.length || origin?.target !== peer) return false;
+  const hidden = side ? hiddenChatMessageCount(peer) : 0;
+  const changed = mergePeerMessages(peer, context.map((row) => ({ ...row, _searchOnly: true })));
+  if (side) {
+    origin.contextEdges[side] = data.context_edges?.[side];
+    // Extend only by newly visible rows after deduplication. Appending a
+    // later page must not push the opposite continuation out of the DOM.
+    const overflow = changed ? hiddenChatMessageCount(peer) - hidden : 0;
+    if (overflow > 0) expandChatMessageRenderLimit(peer, overflow);
+  } else {
+    origin.contextEdges = data.context_edges;
+  }
+  return true;
+}
+
+async function extendSearchContext(side) {
+  const origin = S.messageSearchReturn;
+  const signal = origin?.controller?.signal;
+  const edge = origin?.contextEdges?.[side];
+  if (!edge || !signal || signal.aborted || origin.target !== S.activePeer) return;
+  const row = S.imMessages.find((item) => item.peer === origin.target &&
+    (item.id === edge.id || item.msgKey === edge.id));
+  if (!row) return;
+  origin.followMatch = false;
+  const changed = await loadMessageSearchContext({ ...row, contextCursor: edge.cursor }, signal, side).catch(() => false);
+  if (signal.aborted || origin !== S.messageSearchReturn || S.activePeer !== origin.target) return;
+  if (changed) refreshChatLog({ suppressBottom: true });
+  else toast("暂时无法加载这段记录，请重试", "error");
 }
 
 function chatSearchNavHtml() {
@@ -16519,6 +16737,7 @@ async function jumpToMessageSearchResult(index) {
   const log = $("im-log");
   const origin = {
     peer: String(S.activePeer || ""), name: S.activePeerName, target: peer,
+    renderLimit: S.imMessageRenderLimits.get(peer),
     logPosition: log && !chatLogShouldFollowBottom(log) ? chatViewportPosition(log) : null,
     resultScroll: $("message-search-results")?.scrollTop || 0,
   };
@@ -16567,23 +16786,37 @@ function moveMessageSearchHit(step) {
     nav.querySelector('[data-action="newer-search-result"]').disabled = origin.index === 0;
     if (focused?.disabled) nav.querySelector("button:enabled")?.focus({ preventScroll: true });
   }
-  if (!findRenderedChatMessageNode($("im-log"), entry)) seedChatSearchMessages(entry.peer, [entry]);
   return locateMessageSearchHit(entry, origin);
 }
 
 async function locateMessageSearchHit(entry, origin) {
   origin.controller?.abort();
+  // Neighbouring hits can share a window. For a distant hit discard only
+  // the temporary rows so two unrelated passages never look consecutive.
+  const inWindow = origin.contextEdges && S.imMessages.some((row) =>
+    row._searchOnly && messagesReferToSameMessage(row, entry));
+  const reset = !inWindow && origin.identity && discardSearchWindow(origin.target);
+  if (!inWindow) {
+    origin.contextEdges = null;
+    if (origin.identity && (reset || !findRenderedChatMessageNode($("im-log"), entry))) {
+      seedChatSearchMessages(entry.peer, [entry]);
+    }
+  }
+  const needsContext = !inWindow && (messageSearchCriteriaPresent() || origin.peer !== origin.target);
+  origin.contextStatus = needsContext ? "loading" : "";
   origin.controller = new AbortController();
   const { signal } = origin.controller;
   const identity = {
     id: String(entry.id || ""),
+    msgKey: String(entry.msgKey || ""),
+    mine: entry.type === "mine",
     messageRandom: String(entry.messageRandom || timMessageRandom(entry) || ""),
     sequence: String(entry.sequence || timMessageSequence(entry) || ""),
   };
   origin.identity = identity;
   origin.followMatch = true;
   cancelChatLogAutoScroll();
-  if (ensureChatMessageRenderWindowIncludes(entry) || !chatMessageRowByIdentity(identity)) {
+  if (ensureChatMessageRenderWindowIncludes(entry) || reset || needsContext || !chatMessageRowByIdentity(identity)) {
     refreshChatLog({ suppressBottom: true });
   }
   await new Promise((resolve) => requestAnimationFrame(resolve));
@@ -16591,13 +16824,12 @@ async function locateMessageSearchHit(entry, origin) {
   cancelChatLogAutoScroll();
   let found = highlightSearchTargetMessage(identity, { behavior: "auto" });
   // Paint the selected message first; a slow context lookup must not stall navigation.
-  if (messageSearchCriteriaPresent() || !found || origin.peer !== origin.target) {
-    const changed = await loadMessageSearchContext(entry, signal).catch(() => false);
+  if (needsContext || !found) {
+    const loaded = await loadMessageSearchContext(entry, signal).catch(() => false);
     if (signal.aborted || S.activePeer !== origin.target) return false;
-    if (changed) {
-      refreshChatLog({ suppressBottom: true });
-      found = Boolean(chatMessageRowByIdentity(identity));
-    }
+    origin.contextStatus = loaded ? "" : "failed";
+    refreshChatLog({ suppressBottom: true });
+    found = Boolean(chatMessageRowByIdentity(identity));
   }
   if (!found) toast("已打开对应聊天，但原消息暂时无法定位", "error", 3600);
   return found;
@@ -17710,6 +17942,9 @@ function refreshMessageConversationRegion({
     ? previousInput.selectionEnd
     : previousSelectionStart;
   const restoreComposerFocus = preserveComposer && document.activeElement === previousInput;
+  const search = refreshPane && S.messageSearchReturn?.target === S.activePeer && S.messageSearchReturn;
+  const previousLog = search && !search.followMatch && pane.querySelector("#im-log");
+  const reading = previousLog ? chatViewportPosition(previousLog) : null;
   const reusableChatMedia = refreshPane ? captureReusableChatMedia(pane.querySelector("#im-log")) : [];
   if (preserveComposer) setChatComposerDraft(previousInput.value);
   page.classList.toggle("conversation-open", Boolean(S.activePeer));
@@ -17739,7 +17974,16 @@ function refreshMessageConversationRegion({
       );
       if (restoreComposerFocus && !S.imVoicePreview && !S.imRecordingState) nextInput.focus({ preventScroll: true });
     }
-    scrollChatLogToBottom(pane.querySelector("#im-log"));
+    const log = pane.querySelector("#im-log");
+    if (log && search?.identity) {
+      cancelChatLogAutoScroll(log);
+      rebuildChatMessageNodeIndex(log);
+      highlightSearchTargetMessage(search.identity, { scroll: search.followMatch, behavior: "auto" });
+      if (reading) restoreChatViewportPosition(log, reading);
+      syncChatJumpLatestUi(log);
+    } else {
+      scrollChatLogToBottom(log);
+    }
   }
   const count = document.querySelector("[data-conversation-count]");
   if (count) count.textContent = conversationSummary(visibleConversations().length, selectedConversationCount());
@@ -18406,6 +18650,13 @@ function updateLocalMessage(id, patch) {
     ) ||
     findChatMessageByClientMessageId(next.clientMessageId || next.client_message_id, next.peer) ||
     next;
+  if (merged.peer && merged.localSendOrder && current.delivery !== "sent" && merged.delivery === "sent" &&
+      !merged.revoked && !conversationSequenceValue(merged.sequence) && isJdSequenceAuthoritativeMessage(merged)) {
+    const pages = chatHistoryPages(merged.peer);
+    const due = Math.max(Date.now() + 1500, (pages.lastOrderCheck || 0) + 2 * MESSAGE_SYNC_TICK_MS);
+    pages.orderCheckAt = Math.min(due, pages.orderCheckAt || Infinity);
+    pages.orderRetried = false;
+  }
   if (merged.peer && (current.delivery !== merged.delivery || current.id !== merged.id)) {
     syncConversationCardFromHistory(merged.peer);
   }
@@ -18416,6 +18667,10 @@ function updateLocalMessage(id, patch) {
 }
 
 function appendLocalMessage(entry) {
+  if (entry?.peer && entry.type === "mine") {
+    entry.localSendOrder = ++S.imLocalSendOrder;
+    entry.localSequenceFloor = nextLocalPeerSequenceFloor(entry.peer);
+  }
   if (entry?.peer) mergePeerMessages(entry.peer, [entry]);
   else {
     S.imMessages.push(entry);
@@ -18583,7 +18838,7 @@ function updateConversationPreviewFromMessages(peer) {
   if (!conversation) return;
   let latest = null;
   for (const entry of S.imMessages) {
-    if (entry.type === "system" || String(entry.peer || "") !== target) continue;
+    if (entry.type === "system" || entry._searchOnly || String(entry.peer || "") !== target) continue;
     if (!latest || compareMessageOrder(latest, entry) <= 0) latest = entry;
   }
   if (!latest) return;
@@ -18611,6 +18866,8 @@ function updateConversationPreviewFromMessages(peer) {
   ).trim();
   const preview = messagePreview(latest);
   const sameSubmission = Boolean(conversation.preview_client_id && conversation.preview_client_id === latest.clientMessageId);
+  const archivedSendId = latest.source === "archive" && latest.type === "mine" && latest.delivery === "sent" && !latestSeq
+    ? latest.clientMessageId || "" : "";
   if (!sameSubmission && existingPreview && typeof compareConversationPreviewRevision === "function") {
     const candidate = {
       last_message: preview,
@@ -18621,6 +18878,7 @@ function updateConversationPreviewFromMessages(peer) {
       preview_timestamp: latestTs,
       preview_sequence: latestSeq,
       preview_message_id: latest.id,
+      preview_client_id: archivedSendId,
       preview_revoked: latest.revoked === true,
       _liveActivity: latest._unloadedLiveBuffer === true,
     };
@@ -18641,7 +18899,7 @@ function updateConversationPreviewFromMessages(peer) {
   conversation.preview_sequence = latest.sequence || "";
   conversation.preview_provider = latest.provider || "";
   conversation.preview_message_id = latest.id || "";
-  conversation.preview_client_id = delivery ? latest.clientMessageId || "" : "";
+  conversation.preview_client_id = delivery ? latest.clientMessageId || "" : archivedSendId;
   conversation.preview_delivery = delivery;
   conversation.preview_revoked = latest.revoked === true;
   conversation.preview_source = latest.source || "message";
@@ -18946,7 +19204,6 @@ async function sendTextMessage(peer, text, { retryMessageId = "", peerName = "",
     ...(previous || {}),
     id: pendingID,
     clientMessageId: previous?.clientMessageId || pendingID,
-    localSequenceFloor: previous?.localSequenceFloor || nextLocalPeerSequenceFloor(target),
     msgKey: "",
     text: content,
     kind: "text",
@@ -19418,9 +19675,6 @@ async function sendTimMediaFile(kind, file, meta = {}) {
     ...(previous || {}),
     id: pendingID,
     clientMessageId: previous?.clientMessageId || pendingID,
-    localSequenceFloor:
-      previous?.localSequenceFloor ||
-      (typeof nextLocalPeerSequenceFloor === "function" ? nextLocalPeerSequenceFloor(peer) : 0),
     text: "",
     kind,
     objectName:
@@ -19715,7 +19969,6 @@ async function sendFlashPhoto(file, { retryMessageId = "", peer: requestedPeer =
     ...(previous || {}),
     id: pendingID,
     clientMessageId: previous?.clientMessageId || pendingID,
-    localSequenceFloor: previous?.localSequenceFloor || nextLocalPeerSequenceFloor(peer),
     text: "点击查看5秒闪图",
     kind: "flash",
     objectName: "TIMTextElem",
@@ -19855,7 +20108,6 @@ async function sendChatSticker(index, data, { retryMessageId = "" } = {}) {
     ...(previous || {}),
     id: pendingID,
     clientMessageId: previous?.clientMessageId || pendingID,
-    localSequenceFloor: previous?.localSequenceFloor || nextLocalPeerSequenceFloor(peer),
     text: "",
     kind: "face",
     objectName: "TIMFaceElem",
@@ -27417,6 +27669,7 @@ function resetMessageSession(restoredUser = null) {
   S.momentsTab = "推荐";
   resetJdLiveMessages();
   S.imMessages = [];
+  S.imLocalSendOrder = 0;
   S.imPendingRevocations.clear();
   S.imMessageLoadingPeers.clear();
   S.imMessageLoadingPromises.clear();
@@ -28864,6 +29117,21 @@ async function handleAction(action, button, activation = null) {
   }
   if (action === "open-conversation-message-search") {
     openMessageSearch("conversation");
+    return;
+  }
+  if (action === "retry-chat-context") {
+    const origin = S.messageSearchReturn;
+    const hit = origin && S.messageSearchResults[origin.index];
+    if (hit && origin.target === S.activePeer) return locateMessageSearchHit(hit, origin);
+    return;
+  }
+  if (action === "extend-search-context") {
+    button.disabled = true;
+    try {
+      await extendSearchContext(button.dataset.contextSide);
+    } finally {
+      button.disabled = false;
+    }
     return;
   }
   if (action === "load-older-messages") {
@@ -30420,6 +30688,10 @@ document.addEventListener(
     const hasUserIntent = chatLogHasRecentUserScrollIntent(log);
     const movedUp = hasPreviousTop && currentTop < previousTop - 1;
     CHAT_LOG_LAST_SCROLL_TOP.set(log, currentTop);
+    if (chatSearchAnchor()) {
+      syncChatJumpLatestUi(log);
+      return;
+    }
     if (hasUserIntent && movedUp) {
       cancelChatLogAutoScroll(log, { preserveUserIntent: true });
     } else if (chatLogIsNearBottom(log)) {
@@ -30432,7 +30704,8 @@ document.addEventListener(
       // The keyboard can clamp scrollTop without a user gesture.
       scheduleChatLogBottomMaintenance(log);
     }
-    if (currentTop <= 72 && (!S.imHistoryPages.get(S.activePeer)?.manual || log.querySelector("[data-chat-window-hidden]"))) {
+    if (currentTop <= 72 && !log.querySelector('[data-context-side="before"]') &&
+        (!S.imHistoryPages.get(S.activePeer)?.manual || log.querySelector("[data-chat-window-hidden]"))) {
       void loadOlderConversationMessages(S.activePeer, log);
     }
     syncChatJumpLatestUi(log);

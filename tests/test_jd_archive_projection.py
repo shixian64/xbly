@@ -62,6 +62,75 @@ class ArchiveMirrorTests(unittest.TestCase):
             db.delete.assert_not_called()
         return result
 
+    def test_around_keeps_the_hit_and_both_sides_after_overfetch_and_deduplication(self):
+        def get_page(before, after, limit, **options):
+            with patch.object(archive, "session_scope") as scope:
+                db = scope.return_value.__enter__.return_value
+                db.scalars.side_effect = [[self.thread], list(reversed(before)), after]
+                result = archive.archived_messages(
+                    self.request, peer="88002", around=self.when, limit=limit, **options,
+                )
+                self.assertEqual(db.scalars.call_count, 3)
+                db.add.assert_not_called()
+            self.assertFalse(result["has_more"])
+            self.assertFalse(result["next_cursor"])
+            self.assertTrue(result["context"])
+            self.assertFalse(any(k.startswith("_") for item in result["items"] for k in item))
+            return [item["id"] for item in result["items"]]
+
+        rows = [self.row(offset=i) for i in range(180)]
+        for i, row in enumerate(rows):
+            row.occurred_at = self.when + timedelta(seconds=i - 89)
+        expected = [row.upstream_message_id for row in rows]
+        # The normal query reads 90 + 90 physical rows for a 60-message window.
+        self.assertEqual(get_page(rows[:90], rows[90:], 60), expected[60:120])
+        self.assertEqual(get_page(rows[88:90], rows[90:91], 1), [expected[89]])
+        self.assertEqual(get_page(rows[89:90], rows[90:99], 6), expected[89:95])
+        self.assertEqual(get_page(rows[81:90], rows[90:91], 6), expected[85:91])
+        self.assertEqual(get_page([], rows[90:99], 5), expected[90:95])
+        self.assertEqual(get_page(rows[82:90] + [rows[89]], rows[90:97], 5), expected[87:92])
+
+        # Many rows can share the same timestamp. The search cursor identifies
+        # the selected physical row, not the last hit in that second.
+        for row in rows:
+            row.occurred_at = self.when
+        anchor = archive._encode_archive_message_cursor(rows[89])
+        self.assertEqual(get_page(rows[:90], rows[90:], 60, around_cursor=anchor), expected[60:120])
+        with self.assertRaises(archive.HTTPException) as error:
+            archive.archived_messages(self.request, "88002", around=self.when, around_cursor="bad")
+        self.assertEqual(error.exception.status_code, 400)
+
+    def test_around_continuations_start_at_the_displayed_edges_not_the_latest_page(self):
+        rows = [self.row(offset=i) for i in range(18)]
+        with patch.object(archive, "session_scope") as scope:
+            db = scope.return_value.__enter__.return_value
+            db.scalars.side_effect = [[self.thread], rows[8::-1], rows[9:]]
+            result = archive.archived_messages(
+                self.request, peer="88002", around=self.when, limit=6,
+                around_cursor=archive._encode_archive_message_cursor(rows[8]),
+            )
+        for side, index, neighbour in (("before", 6, 5), ("after", 11, 12)):
+            edge = result["context_edges"][side]
+            self.assertEqual(edge["cursor"], archive._encode_archive_message_cursor(rows[index]))
+            self.assertEqual(edge["id"], rows[index].upstream_message_id)
+            self.assertEqual(edge["neighbor_id"], rows[neighbour].upstream_message_id)
+            self.assertNotIn("text", edge)
+
+    def test_around_has_continuation_when_physical_limit_is_full_of_mirrors(self):
+        rows = [self.row(offset=i) for i in range(4)]
+        with patch.object(archive, "session_scope") as scope:
+            db = scope.return_value.__enter__.return_value
+            # Near the first hit, nine physical copies represent just three
+            # following messages. No extra logical neighbour fits this query.
+            db.scalars.side_effect = [[self.thread], rows[:1], [r for r in rows[1:] for _ in range(3)]]
+            result = archive.archived_messages(self.request, "88002", around=self.when, limit=6)
+        self.assertEqual(len(result["items"]), 4)
+        self.assertNotIn("before", result["context_edges"])
+        edge = result["context_edges"]["after"]
+        self.assertEqual(edge["id"], rows[-1].upstream_message_id)
+        self.assertEqual(edge["cursor"], archive._encode_archive_message_cursor(rows[-1]))
+        self.assertNotIn("neighbor_id", edge)
+
     def test_lost_send_is_matched_only_on_the_authorized_outgoing_jd_row(self):
         provider = LegacyBanghuaProvider()
         self.request.app.state.persistence.runtime_provider = provider
@@ -259,4 +328,5 @@ class ArchiveMirrorTests(unittest.TestCase):
         self.assertEqual(result["count"], 1)
         self.assertEqual(result["items"][0]["id"], self.jd.upstream_message_id)
         self.assertEqual(result["items"][0]["match_count"], 1)
+        self.assertEqual(result["items"][0]["context_cursor"], archive._encode_archive_message_cursor(self.jd))
         self.assertEqual(result["groups"][0]["count"], 1)

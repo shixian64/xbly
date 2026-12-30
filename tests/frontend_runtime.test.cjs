@@ -1522,6 +1522,7 @@ test('compareMessageOrder orders clock-skewed JD and optimistic messages by sequ
       'isJdSequenceAuthoritativeMessage',
       'effectiveJdMessageSequence',
       'nextLocalPeerSequenceFloor',
+      'rebaseChatDisplayOrder',
     ]
       .map((name) => fn(app, name))
       .join('\n') + '\nconst JD_UUID_MESSAGE_KEY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;',
@@ -1550,6 +1551,7 @@ test('compareMessageOrder orders clock-skewed JD and optimistic messages by sequ
   // Optimistic local reply sent at 14:10:39 (24s earlier than peerFast2.timestamp!) before server sequence arrives
   const optimisticReply = {
     id: 'local-text-1',
+    localSendOrder: 1,
     peer: '5279',
     source: 'local',
     sequence: '',
@@ -1558,6 +1560,7 @@ test('compareMessageOrder orders clock-skewed JD and optimistic messages by sequ
   };
   const optimisticReply2 = {
     id: 'local-image-2',
+    localSendOrder: 2,
     peer: '5279',
     source: 'jd_chat',
     provider: 'jd-chat',
@@ -1575,9 +1578,9 @@ test('compareMessageOrder orders clock-skewed JD and optimistic messages by sequ
     timestamp: 1797487700000, // 2.5 minutes behind!
   };
 
-  const sortedJd = [peerSlowIncoming, optimisticReply2, peerFast2, optimisticReply, peerFast1].sort(
-    ctx.compareMessageOrder
-  );
+  const rows = [peerSlowIncoming, optimisticReply2, peerFast2, optimisticReply, peerFast1];
+  ctx.rebaseChatDisplayOrder(rows);
+  const sortedJd = rows.sort(ctx.compareMessageOrder);
   assert.deepEqual(
     sortedJd.map((m) => m.id),
     [
@@ -1588,6 +1591,37 @@ test('compareMessageOrder orders clock-skewed JD and optimistic messages by sequ
       '33333333-65e5-4c14-990d-333333333333',
     ]
   );
+
+  // No floating point offsets, even when a sequence is too large to add 1e-6.
+  const base = 2 ** 45;
+  const issued = [1, 2, 3].map(i => ({
+    id: 'issued-' + i, provider: 'jd-chat', timestamp: 100 - i, localSendOrder: i, localSequenceFloor: base,
+  }));
+  const reorder = () => {
+    ctx.rebaseChatDisplayOrder(issued);
+    return [...issued].reverse().sort(ctx.compareMessageOrder).map(row => row.localSendOrder);
+  };
+  assert.deepEqual(reorder(), [1, 2, 3]);
+  issued[0].sequence = String(base + 1);
+  assert.deepEqual(reorder(), [1, 2, 3]);
+  assert.equal(issued[1].sequence, undefined);
+  issued[2].sequence = String(base + 2);
+  assert.deepEqual(reorder(), [1, 2, 3]);
+  issued[1].sequence = String(base + 3);
+  assert.deepEqual(reorder(), [1, 3, 2], 'the final provider positions always win');
+
+  // Cold open: a newer peer reply is seen before either outgoing sequence.
+  // A later sibling's position must also correct the earlier provisional one.
+  const cold = [1, 2].map(i => ({
+    id: 'cold-' + i, provider: 'jd-chat', timestamp: 200 - i, localSendOrder: i,
+  }));
+  const latePeer = { id: 'late-peer', provider: 'jd-chat', sequence: '103', timestamp: 300 };
+  const batch = [...cold, latePeer];
+  ctx.rebaseChatDisplayOrder(batch);
+  cold[1].sequence = '102';
+  ctx.rebaseChatDisplayOrder(batch);
+  assert.deepEqual([...batch].sort(ctx.compareMessageOrder).map(row => row.id), ['cold-1', 'cold-2', 'late-peer']);
+  assert.equal(cold[0].sequence, undefined);
 
   // 2. Historical TIM messages (per-sender non-monotonic MsgSeq) still sort strictly by server timestamp
   const timIn = { id: '42_111_1754910000', provider: 'tim', source: 'archive', sequence: '2704240911', timestamp: 1754910000000 };
@@ -3014,9 +3048,9 @@ test("clicking into conversation after cold live replay: holds partial peer-only
   };
 
   vm.createContext(context);
-  vm.runInContext(["requireApiSuccess", "requireChatPage", "isCompatibilityChatPage", "requestChatHistory", "chatLogHtml", "conversationSequenceValue", "chatHistoryPages",
+  vm.runInContext(["requireApiSuccess", "requireChatPage", "isCompatibilityChatPage", "requestChatHistory", "waitingForChatTranscript", "chatLogHtml", "conversationSequenceValue", "chatHistoryPages",
     "chatPageBounds", "seedChatHistoryPage", "pendingSendHeaders", "noteHistoryGap", "reconcileChatHistoryGap",
-    "loadConversationMessages"].map((name) => fn(app, name)).join("\n"), context);
+    "requestPeerArchive", "loadConversationMessages"].map((name) => fn(app, name)).join("\n"), context);
 
   const loadTask = context.loadConversationMessages("9", { force: true });
 

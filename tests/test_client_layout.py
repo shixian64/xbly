@@ -2302,6 +2302,375 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(rows, [["live-101", "sent", True]])
         self.assertEqual(len(sends), 1)
 
+    def test_delivery_partial_history_does_not_reverse_successful_sends(self):
+        sends, held, reads = [], [], []
+
+        def mine(row, text):
+            return {**row, "text": text, "from": "88001", "to": "88002", "status": "SENT"}
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                body = request.request.post_data_json
+                sends.append(body["text"])
+                row = event(100 + len(sends))
+                request.fulfill(headers={"X-XBLY-Archive": "accepted"}, json={
+                    "ok": True, "provider": "jd-chat", "source": "jd_chat",
+                    "message_id": row["id"], "client_message_id": body["client_message_id"],
+                    "timestamp": row["timestamp"],  # confirmed but no provider sequence
+                })
+                return True
+            if url.path == "/api/im/messages" and sends:
+                reads.append(len(sends))
+                if len(reads) == 1:
+                    held.append(request)
+                else:
+                    request.fulfill(headers={"X-XBLY-Archive": "accepted"}, json={
+                        "ok": True, "provider": "jd-chat", "items": [
+                            mine(event(i), text) for i, text in enumerate(sends, 101)
+                        ],
+                    })
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        p.evaluate("sendTextMessage('88002','先发')")
+        p.evaluate("() => { void loadConversationMessages('88002',{force:true}); }")
+        self.wait_for_held(p, held)
+        p.evaluate("sendTextMessage('88002','后发')")
+        held[0].fulfill(headers={"X-XBLY-Archive": "accepted"}, json={
+            "ok": True, "provider": "jd-chat", "items": [mine(event(101), sends[0])],
+        })
+        p.wait_for_function("!S.imMessageLoadingPeers.size")
+        rows = p.locator("#im-log .chat-message-row.mine")
+        self.assertEqual(rows.locator(".chat-message-text").all_text_contents(), sends)
+        self.assertEqual(p.evaluate("""() => [latestLoadedPeerMessageSequence('88002'),
+            activeConversation().last_message, S.imHistoryGapPeers.size]"""), [101, "后发", 0])
+        # The short check runs on the existing visible tick, not once per write.
+        now = p.evaluate("Date.now()")
+        for elapsed in (5000, 21000):
+            p.clock.set_fixed_time((now + elapsed) / 1000)
+            p.evaluate("syncMessagesInBackground()")
+        self.assertEqual(reads, [1, 2])
+        self.assertEqual(sends, ["先发", "后发"])
+        self.assertEqual(rows.evaluate_all("rs=>rs.map(r=>r.dataset.messageSequence)"), ["101", "102"])
+
+    def test_delivery_receipt_and_live_echo_preserve_unsequenced_siblings(self):
+        sends = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                sends.append(request)
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        p.evaluate("""() => { window.writes = ['甲','乙','丙'].map(text=>sendTextMessage('88002',text)); }""")
+        self.wait_for_held(p, sends, 3)
+        order = ["甲", "乙", "丙"]
+        rows = p.locator("#im-log .chat-message-row.mine .chat-message-text")
+        for i in (0, 2, 1):
+            sends[i].fulfill(headers={"X-XBLY-Archive": "accepted"}, json={
+                "ok": True, "provider": "jd-chat", "source": "jd_chat",
+                "timestamp": event(103 - i)["timestamp"], "message_id": event(101 + i)["id"],
+                "sequence": 101 if i == 0 else None,
+            })
+            p.evaluate("async i=>{await writes[i]}", i)
+            self.assertEqual(rows.all_text_contents(), order)
+        p.evaluate("row=>applyJdLiveMessages([row])", {
+            **event(102), "from": "88001", "to": "88002", "text": "乙", "status": "SENT",
+        })
+        self.assertEqual(rows.all_text_contents(), order)
+        self.assertEqual(p.evaluate("activeConversation().last_message"), "丙")
+
+    def test_sync_cold_chat_keeps_local_send_after_previous_history_without_a_sequence_hint(self):
+        history = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/messages":
+                history.append(request)
+                return True
+            if url.path == "/api/im/conversations":
+                item = {**summary(100), "preview_sequence": "", "activity_sequence": ""}
+                request.fulfill(json={"ok": True, "provider": "jd-chat", "items": [item]})
+                return True
+            if url.path == "/api/im/rest/send":
+                request.fulfill(headers={"X-XBLY-Archive": "accepted"}, json={
+                    "ok": True, "provider": "jd-chat", "message_id": event(101)["id"],
+                })
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle, enter=False)
+        p.locator(".conversation-card").first.tap()
+        self.wait_for_held(p, history)
+        p.evaluate("sendTextMessage('88002','刚刚发送')")
+        p.locator("#im-log").get_by_text("刚刚发送", exact=True).wait_for()
+        history[0].fulfill(json={"ok": True, "provider": "jd-chat", "items": [event(i) for i in range(80, 101)]})
+        p.wait_for_function("!S.imMessageLoadingPeers.size")
+        self.assertEqual(p.locator("#im-log .chat-message-text").last.text_content(), "刚刚发送")
+        self.assertEqual(p.evaluate("latestLoadedPeerMessageSequence('88002')"), 100)
+
+    def test_sync_cold_replay_and_partial_archives_do_not_paint_a_peer_only_transcript(self):
+        for variant in ("empty", "behind", "complete"):
+            with self.subTest(variant=variant):
+                history, archive, reads = [], [], []
+
+                def handle(request, url, event, summary):
+                    if url.path == "/api/im/messages":
+                        history.append(request)
+                        return True
+                    if url.path == "/api/archive/messages":
+                        archive.append(request)
+                        return True
+                    if url.path == "/api/im/read":
+                        reads.append(request.request.post_data_json)
+
+                p, event, _ = self.open_sync_fixture(handle, enter=False)
+                p.evaluate("row=>applyJdLiveMessages([row])", event(91))
+                p.locator(".conversation-card").first.tap()
+                self.wait_for_held(p, history)
+                self.wait_for_held(p, archive)
+                log = p.locator("#im-log")
+                p.evaluate("row=>applyJdLiveMessages([row])", event(99))
+                self.assertEqual(log.locator(".chat-message-row").count(), 0)
+                rows = [event(91), {**event(96), "from": "88001", "to": "88002", "text": "我的回复"},
+                        event(99), event(100)]
+                cached = {"empty": [], "behind": [rows[0], rows[2]], "complete": rows}[variant]
+                archive[0].fulfill(json={"ok": True, "items": cached})
+                p.wait_for_function("S.imArchiveLoadedPeers.has('88002')")
+                p.evaluate("refreshChatLog()")
+                if variant == "complete":
+                    self.assertEqual(log.locator(".chat-message-row").count(), 4)
+                else:
+                    self.assertEqual(log.locator(".chat-message-row").count(), 0)
+                    self.assertTrue(log.locator(".chat-line.system.is-loading").is_visible())
+                self.assertFalse(reads)
+                history[0].fulfill(json={"ok": True, "provider": "jd-chat", "items": rows})
+                p.wait_for_function("!S.imMessageLoadingPeers.size")
+                self.assertEqual(log.locator(".chat-message-text").all_text_contents(), [r["text"] for r in rows])
+                p.context.close()
+
+    def test_sync_archive_without_outgoing_positions_interleaves_by_time_until_verified(self):
+        history = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/messages":
+                history.append(request)
+                return True
+            if url.path == "/api/archive/messages":
+                request.fulfill(json={"ok": True, "items": [
+                    {**r, "provider": "tim", "sequence": "" if r["from"] == "88001" else r["sequence"]}
+                    for r in rows
+                ]})
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle, enter=False)
+        rows = [event(i) if i % 2 else {**event(i), "from": "88001", "to": "88002"} for i in range(81, 101)]
+        p.locator(".conversation-card").first.tap()
+        self.wait_for_held(p, history)
+        p.wait_for_function("S.imArchiveLoadedPeers.has('88002')")
+        log = p.locator("#im-log .chat-message-row")
+        ids = [r["id"] for r in rows]
+        self.assertEqual(log.evaluate_all("rs=>rs.map(r=>r.dataset.messageId)"), ids)
+        self.assertEqual(p.evaluate("latestLoadedPeerMessageSequence('88002')"), 0)
+        history[0].fulfill(json={"ok": True, "provider": "jd-chat", "items": rows})
+        p.wait_for_function("!S.imMessageLoadingPeers.size")
+        self.assertEqual(log.evaluate_all("rs=>rs.map(r=>r.dataset.messageId)"), ids)
+
+    def test_chat_search_disconnected_context_can_continue_on_each_side_without_skipping(self):
+        cursors = []
+
+        def handle(request, url, event, summary):
+            # A second extension crosses the 400-row rendering budget.
+            if url.path == "/api/im/messages":
+                request.fulfill(headers={"X-XBLY-Archive": "accepted"}, json={
+                    "ok": True, "provider": "jd-chat", "items": [event(i) for i in range(120, 421)],
+                })
+                return True
+            if url.path == "/api/im/conversations":
+                request.fulfill(json={"ok": True, "provider": "jd-chat", "items": [summary(420)]})
+                return True
+            if url.path == "/api/archive/search":
+                request.fulfill(json={"ok": True, "items": [{**rows[40], "context_cursor": "hit"}]})
+                return True
+            if url.path != "/api/archive/messages" or "around=" not in url.query:
+                return
+            cursor, = parse_qs(url.query)["around_cursor"]
+            cursors.append(cursor)
+            start, end = {"hit": (11, 70), "older": (1, 60), "newer": (41, 100), "last": (71, 130)}[cursor]
+            edges = {}
+            if start > 1:
+                edges["before"] = {"id": rows[start]["id"], "neighbor_id": rows[start-1]["id"], "cursor": "older"}
+            if end < 130:
+                edges["after"] = {"id": rows[end]["id"], "neighbor_id": rows[end+1]["id"],
+                                  "cursor": "newer" if end == 70 else "last"}
+            request.fulfill(json={"ok": True, "context": True, "context_edges": edges,
+                                  "items": [rows[i] for i in range(start, end + 1)]})
+            return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        rows = {i: event(i) for i in range(1, 131)}
+        rows[40]["text"] = "周日买书"
+        p.locator(".chat-head [data-action=open-conversation-message-search]").tap()
+        p.locator("#message-search-input").fill("买书")
+        p.locator("#message-search-input").press("Enter")
+        p.locator(".message-search-result").first.tap()
+        log = p.locator("#im-log")
+        log.get_by_text(rows[70]["text"], exact=True).wait_for()
+        button = log.get_by_role("button", name="加载后续消息", exact=True)
+        self.assertEqual(button.count(), 1)
+        button.tap()
+        log.get_by_text(rows[71]["text"], exact=True).wait_for()
+        button.tap()
+        log.get_by_text(rows[101]["text"], exact=True).wait_for()
+        self.assertEqual(button.count(), 0)
+        self.assertEqual(log.get_by_role("button", name="加载更早消息", exact=True).count(), 1)
+        log.get_by_role("button", name="加载更早消息", exact=True).tap()
+        log.get_by_text(rows[1]["text"], exact=True).wait_for()
+        self.assertEqual(cursors, ["hit", "newer", "last", "older"])
+        self.assertEqual(log.locator(".is-search-target").get_attribute("data-message-id"), rows[40]["id"])
+        self.assertEqual(log.locator(".chat-message-row").evaluate_all(
+            "rs=>rs.map(r=>Number(r.dataset.messageSequence))"), list(range(1, 421)))
+        p.get_by_role("button", name="返回结果", exact=True).tap()
+        p.locator("#message-search-input").wait_for()
+        self.assertEqual(p.evaluate("chatMessageRenderLimit('88002')"), 400)
+
+    def test_delivery_missing_position_probe_is_bounded_and_respects_cooldowns(self):
+        calls, sends = [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                sends.append(request.request.post_data_json["text"])
+                request.fulfill(headers={"X-XBLY-Archive": "accepted"}, json={
+                    "ok": True, "provider": "jd-chat", "message_id": event(100 + len(sends))["id"],
+                })
+                return True
+            if url.path == "/api/im/messages":
+                calls.append(url.query)  # intentionally stale provider replica
+
+        p, _, _ = self.open_sync_fixture(handle)
+        now = p.evaluate("Date.now()")
+        p.clock.set_fixed_time(now / 1000)
+        p.evaluate("""async () => {
+          await Promise.all(['先发', '后发', '最后'].map(text => sendTextMessage('88002', text)));
+          S.imHistoryProviderRetryAt = Date.now() + 7000;
+          S.imHistoryRetryAt.set('88002', Date.now() + 4000);
+        }""")
+        for seconds, total in ((3, 1), (5, 1), (8, 2), (11, 2), (21, 3), (40, 3), (60, 3)):
+            p.clock.set_fixed_time((now + 1000 * seconds) / 1000)
+            p.evaluate("syncMessagesInBackground()")
+            self.assertEqual(len(calls), total, seconds)
+        self.assertEqual(sends, ["先发", "后发", "最后"])
+        self.assertEqual(p.locator("#im-log .chat-message-row.mine .chat-message-text").all_text_contents(), sends)
+
+    def test_chat_search_distinguishes_equal_times_and_keeps_hit_on_echo_and_pane_refresh(self):
+        contexts, images = [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/test-search-image.png":
+                images.append(request)
+                return True
+            if url.path == "/api/archive/search":
+                request.fulfill(json={"ok": True, "items": [rows[30], rows[29]]})
+                return True
+            if url.path == "/api/archive/messages" and "around=" in url.query:
+                contexts.append(parse_qs(url.query))
+                request.fulfill(json={"ok": True, "items": rows, "context": True})
+                return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        rows = [event(i) for i in range(11, 71)]
+        rows[27].update(type="image", text="", media={"url": "https://xbly.test/api/test-search-image.png"})
+        for i in (29, 30):
+            rows[i].update(text="周末去看展", timestamp=rows[29]["timestamp"], context_cursor=f"anchor-{i}")
+        p.locator(".chat-head [data-action=open-conversation-message-search]").tap()
+        field = p.locator("#message-search-input")
+        field.fill("看展")
+        field.press("Enter")
+        p.locator(".message-search-result").nth(1).tap()
+        log = p.locator("#im-log")
+        log.get_by_text(rows[28]["text"], exact=True).wait_for()
+
+        def assert_selected():
+            hit = log.locator(".is-search-target")
+            self.assertEqual(hit.count(), 1)
+            self.assertEqual(hit.get_attribute("data-message-id"), rows[29]["id"])
+            self.assertTrue(log.evaluate("""el=>{
+              const view=el.getBoundingClientRect(), bubble=el.querySelector('.is-search-target .chat-line');
+              const rect=bubble.getBoundingClientRect();
+              return Math.abs(rect.top+rect.bottom-view.top-view.bottom)<6;
+            }"""))
+
+        assert_selected()
+        self.wait_for_held(p, images)
+        for image in images:
+            image.fulfill(content_type="image/png", body=PIXEL_PNG)
+        p.wait_for_function("document.querySelector('#im-log .chat-image-button img')?.naturalWidth")
+        frames = "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
+        p.evaluate(frames)
+        assert_selected()
+        p.set_viewport_size({"width": 412, "height": 784})
+        p.evaluate(frames)
+        assert_selected()
+        self.assertEqual(contexts[0].get("around_cursor"), ["anchor-29"])
+        self.assertNotIn("看展", str(contexts[0]))
+        p.evaluate("row=>applyJdLiveMessages([row])", {**rows[29], "timestamp": rows[29]["timestamp"] + 1})
+        assert_selected()
+        p.evaluate("refreshMessageConversationRegion({refreshPane:true})")
+        assert_selected()
+        p.evaluate("row=>applyJdLiveMessages([row])", event(101))
+        assert_selected()
+        self.assertEqual(log.locator(".chat-message-row").count(), 82)
+        # Search-only fragments must not become a fake continuous page when
+        # the reader exits. The live echo and the new delivery are durable.
+        p.get_by_role("button", name="返回结果", exact=True).tap()
+        field.wait_for()
+        p.keyboard.press("Escape")
+        field.wait_for(state="hidden")
+        self.assertEqual(log.locator(".chat-message-row").evaluate_all(
+            "rs=>rs.map(r=>Number(r.dataset.messageSequence))"), [40, *range(80, 102)])
+
+    def test_chat_search_switches_windows_and_retries_only_the_missing_context(self):
+        calls = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/archive/search":
+                request.fulfill(json={"ok": True, "items": [rows[60], rows[20]]})
+                return True
+            if url.path != "/api/archive/messages" or "around=" not in url.query:
+                return
+            pos = int(parse_qs(url.query)["around_cursor"][0])
+            calls.append(pos)
+            if len(calls) == 2:
+                request.fulfill(status=503, json={"ok": False})
+            else:
+                request.fulfill(json={"ok": True, "context": True,
+                                      "items": rows[pos-10:pos+11], "context_edges": {}})
+            return True
+
+        p, event, _ = self.open_sync_fixture(handle)
+        rows = [event(i) for i in range(80)]
+        for i in (20, 60):
+            rows[i].update(text=f"预约看展 {i}", context_cursor=str(i))
+        p.locator(".chat-head [data-action=open-conversation-message-search]").tap()
+        p.locator("#message-search-input").fill("看展")
+        p.locator("#message-search-input").press("Enter")
+        p.locator(".message-search-result").first.tap()
+        log = p.locator("#im-log")
+        context = log.get_by_text(rows[59]["text"], exact=True)
+        context.wait_for()
+        p.get_by_role("button", name="更早的结果").tap()
+        self.wait_for_held(p, calls, 2)
+        self.assertEqual(context.count(), 0)
+        retry = log.get_by_role("button", name="重新加载前后消息")
+        retry.tap()
+        log.get_by_text(rows[19]["text"], exact=True).wait_for()
+        self.assertEqual(retry.count(), 0)
+        self.assertEqual(log.locator(".is-search-target").get_attribute("data-message-id"), rows[20]["id"])
+        self.assertEqual(p.evaluate("oldestPeerMessageSequence('88002')"), 80)
+        self.assertEqual(p.evaluate("oldestPeerMessageTimestamp('88002')"), event(80)["timestamp"])
+        p.get_by_role("button", name="更新的结果").tap()
+        context.wait_for()
+        self.assertEqual(log.get_by_text(rows[19]["text"], exact=True).count(), 0)
+        self.assertEqual(calls, [60, 20, 20, 60])
+
     def test_delivery_identical_rapid_sends_keep_distinct_rows_and_late_first_ack_never_wins(self):
         sends = []
 
@@ -4736,6 +5105,69 @@ class ClientLayoutTests(unittest.TestCase):
         retry.click()
         page.locator("#im-log").get_by_text("一条测试消息 14", exact=True).wait_for()
         self.assertFalse(retry.is_visible())
+
+    def test_sync_uses_fresh_archive_during_provider_outage_without_ack_or_resend(self):
+        calls = []
+        failing = [False]
+
+        def handle(r, url, event, summary):
+            if url.path not in ("/api/im/conversations", "/api/im/messages", "/api/im/rest/send",
+                                "/api/im/read", "/api/archive/messages", "/api/archive/conversations"):
+                return
+            calls.append(url.path)
+            own = {**event(101), "from": "88001", "to": "88002", "text": "已发的回复",
+                   "status": "sent", "client_message_id": "local-text-cold123", "provider": "tim"}
+            if url.path.startswith("/api/archive/"):
+                if url.path.endswith("messages"):
+                    items = [event(100)]
+                    if failing[0]:
+                        items.append({**own, "sequence": ""})
+                else:
+                    items = [summary(100)]
+                    if failing[0]:
+                        items.append({**summary(99), "peer_id": "88099", "last_message": "其他会话"})
+                r.fulfill(json={"ok": True, "items": items})
+                return True
+            if failing[0]:
+                r.fulfill(status=502, json={"ok": False, "retry_after": 45})
+                return True
+            if url.path == "/api/im/messages":
+                r.fulfill(headers={"X-XBLY-Archive": "accepted"}, json={"ok": True, "provider": "jd-chat",
+                          "items": [event(100)] if calls.count(url.path) == 1 else [event(100), own]})
+                return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        p.wait_for_function("!S.imArchiveLoadingPromises.size && !S.conversationArchivePromise")
+        now = p.evaluate("Date.now()")
+        p.clock.set_fixed_time(now / 1000)
+        failing[0] = True
+        p.evaluate("""async () => {
+            await Promise.all([refreshConversationSummary({force:true}),
+                               loadConversationMessages('88002', {force:true})]);
+        }""")
+        self.assertTrue(p.evaluate("S.imHistoryGapPeers.has('88002') && !!S.conversationNextRefreshAt"))
+        before = len(calls)
+        for sec in (3, 13, 15):
+            p.clock.set_fixed_time((now + sec * 1000) / 1000)
+            p.evaluate("async () => { await Promise.all([syncMessagesInBackground(),syncConversationSummaryInBackground()]); }")
+        self.assertCountEqual(calls[before:], ["/api/archive/messages", "/api/archive/conversations"])
+        self.assertEqual(p.locator("#im-log .chat-message-text").all_text_contents(), ["同步消息 100", "已发的回复"])
+        self.assertTrue(p.evaluate("S.conversations.some(c=>conversationPeer(c)==='88099')"))
+        self.assertEqual(p.evaluate("activeConversation().last_message"), "已发的回复")
+        self.assertTrue(p.evaluate("S.imHistoryGapPeers.has('88002') && !!S.conversationNextRefreshAt"))
+        self.assertEqual(p.evaluate("latestLoadedPeerMessageSequence('88002')"), 100)
+        self.assertIn("列表更新延迟", p.locator("#conversation-sync-warning").text_content())
+        p.evaluate("updateImConnectionStatus()")
+        self.assertIn("历史更新延迟", p.locator("[data-chat-status-banner]").text_content())
+        failing[0] = False
+        p.clock.set_fixed_time((now + 46000) / 1000)
+        p.evaluate("async () => { await Promise.all([syncMessagesInBackground(),syncConversationSummaryInBackground()]); }")
+        self.assertEqual(p.evaluate("latestLoadedPeerMessageSequence('88002')"), 101)
+        self.assertTrue(p.locator("#conversation-sync-warning").is_hidden())
+        self.assertTrue(p.locator("[data-chat-status-banner]").is_hidden())
+        self.assertEqual(p.locator("#im-log").get_by_text("已发的回复", exact=True).count(), 1)
+        self.assertEqual(p.evaluate("activeConversation().last_message"), "已发的回复")
+        self.assertNotIn("/api/im/rest/send", calls)
 
     def test_list_failure_recovers_on_next_sync_after_backoff(self):
         failed = {"/api/im/conversations", "/api/archive/conversations"}
