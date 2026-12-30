@@ -19,7 +19,8 @@ from bbw_prod import db as database
 from bbw_prod import migrate_chat_sessions as migration
 from bbw_prod.compatibility import CompatibilityMode
 from bbw_prod.crypto import CredentialCipher, phone_lookup_hmac
-from bbw_prod.models import ActivityEvent, Conversation, ExternalAccount, Message, Relationship, SyncCursor, User
+from bbw_prod.models import (ActivityEvent, Conversation, ExternalAccount, Message, Relationship,
+                             SyncCursor, User, WebSession)
 from bbw_prod.services import LoginAccountService
 from bbw_protocol.client import ApiResult
 from bbw_web import jobs, persistence
@@ -110,6 +111,82 @@ class JdHistoryPostgresTests(unittest.TestCase):
         return db.scalar(select(SyncCursor).where(
             SyncCursor.owner_user_id == self.owner, SyncCursor.stream == "chat-history",
         ))
+
+    def claim_history(self):
+        return jobs._claim_due_history(
+            now=self.now, active_seconds=300, inactive_seconds=3600, limit=20,
+        )
+
+    def test_history_filters_due_accounts_before_limiting_to_a_batch(self):
+        with self.scope() as db:
+            ids = [uuid.uuid4() for _ in range(500)]
+            db.add_all(User(id=owner, status="active", profile={}) for owner in ids)
+            db.flush()
+            db.add_all(ExternalAccount(
+                user_id=owner, provider="beibeiwu", upstream_uid=str(index),
+                phone_hmac=uuid.uuid4().hex, login_account_encrypted={}, sync_enabled=True,
+                last_sync_at=self.now - timedelta(minutes=10),
+            ) for index, owner in enumerate(ids))
+            account = db.get(ExternalAccount, self.account)
+            account.last_sync_at = self.now - timedelta(minutes=6)
+            db.add(WebSession(
+                user_id=self.owner, external_account_id=self.account, sid_hash=uuid.uuid4().hex,
+                last_seen_at=self.now, idle_expires_at=self.now + timedelta(hours=1),
+                absolute_expires_at=self.now + timedelta(days=1),
+            ))
+        claim, = self.claim_history()
+        self.assertEqual(claim[:2], (self.owner, self.account))
+        self.now += timedelta(minutes=1)
+        self.assertEqual(self.claim_history(), [])
+
+    def test_history_claim_is_consumed_once_and_released_with_its_checkpoint(self):
+        claim, = self.claim_history()
+        self.assertEqual(self.claim_history(), [])
+        with self.scope() as db:
+            row = self.cursor(db)
+            self.assertEqual(row.history_lease_id, claim[2])
+            self.assertIsNone(row.last_attempted_at)
+            self.assertIsNone(row.last_succeeded_at)
+        args = tuple(map(str, claim))
+        actual = jobs._sync_history
+
+        def while_running(*params, **kwargs):
+            self.assertTrue(jobs.sync_account_history(*args)["ignored"])
+            jobs._release_history_lease(self.owner, claim[2])  # enqueue ACK was lost
+            self.assertEqual(self.claim_history(), [])
+            return actual(*params, **kwargs)
+
+        with patch.object(jobs, "_sync_history", side_effect=while_running):
+            self.assertTrue(jobs.sync_account_history(*args)["ok"])
+        self.assertTrue(jobs.sync_account_history(*args)["ignored"])
+        with self.scope() as db:
+            row = self.cursor(db)
+            self.assertIsNone(row.history_lease_id)
+            self.assertIsNone(row.history_lease_until)
+            self.assertEqual(row.last_succeeded_at, self.now)
+        self.assertEqual(self.claim_history(), [])
+        self.remote.assert_called_once()
+
+    def test_history_lost_job_recovers_without_letting_a_stale_worker_complete(self):
+        first, = self.claim_history()
+        self.now += timedelta(minutes=16)
+        second, = self.claim_history()
+        self.assertNotEqual(first[2], second[2])
+        self.assertTrue(jobs.sync_account_history(*map(str, first))["ignored"])
+        jobs._save_sync_result(
+            owner_user_id=self.owner, external_account_id=self.account,
+            active_seconds=300, inactive_seconds=3600, succeeded=True, lease_id=first[2],
+        )
+        jobs._release_history_lease(self.owner, first[2])
+        with self.scope() as db:
+            row = self.cursor(db)
+            self.assertEqual(row.history_lease_id, second[2])
+            self.assertIsNone(row.last_succeeded_at)
+            self.assertIsNone(db.get(ExternalAccount, self.account).last_sync_at)
+        self.remote.assert_not_called()
+        jobs._release_history_lease(self.owner, second[2])  # failure before queue acceptance
+        third, = self.claim_history()
+        self.assertNotEqual(third[2], second[2])
 
     def test_display_snapshot_cas_preserves_clears_and_rejects_a_late_reader(self):
         service = persistence.RuntimePersistence.__new__(persistence.RuntimePersistence)

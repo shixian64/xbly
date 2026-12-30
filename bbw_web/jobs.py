@@ -25,10 +25,10 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from botocore.exceptions import ClientError
 from redis import Redis
-from rq import Queue
+from rq import Queue, get_current_job
 from rq.exceptions import DuplicateJobError, InvalidJobOperation
-from sqlalchemy import and_, delete, exists, func, or_, select
-from sqlalchemy.orm import aliased
+from sqlalchemy import and_, case, delete, exists, func, or_, select, update
+from sqlalchemy.orm import aliased, load_only
 
 from bbw_prod.message_visibility import expired, is_revoked, redact_provider_message
 from bbw_web import archive_recalls
@@ -3420,15 +3420,21 @@ def _setting_seconds(settings: Settings, attribute: str, env_name: str, default:
     return max(60, _as_int(value, default, minimum=60, maximum=86400))
 
 
-def _active_owner_ids(db: Any, *, now: datetime, active_seconds: int) -> set[uuid.UUID]:
+def _active_sessions(now: datetime, active_seconds: int):
     cutoff = now - timedelta(seconds=max(600, active_seconds * 2))
-    stmt = select(WebSession.user_id).where(
+    return select(WebSession.user_id).where(
         WebSession.revoked_at.is_(None),
         WebSession.idle_expires_at > now,
         WebSession.absolute_expires_at > now,
         WebSession.last_seen_at >= cutoff,
     )
-    return set(db.scalars(stmt))
+
+
+def _active_owner_ids(
+    db: Any, *, owner_user_id: uuid.UUID, now: datetime, active_seconds: int
+) -> set[uuid.UUID]:
+    stmt = _active_sessions(now, active_seconds).where(WebSession.user_id == owner_user_id)
+    return set(db.scalars(stmt.limit(1)))
 
 
 def _cursor_values(
@@ -4468,6 +4474,10 @@ def _jd_notice_holds(cursor: Any, now: datetime) -> dict[str, float]:
 def _history_due_at(
     account: ExternalAccount, cursor: SyncCursor | None, interval: int,
 ) -> datetime | None:
+    leased_until = getattr(cursor, "history_lease_until", None)
+    if leased_until is not None:
+        # A lost queue item must recover even if this was the very first sync.
+        return _as_utc(leased_until)
     # Failed/blocked attempts must not advance last_succeeded_at. Without
     # last_attempted_at, an old success defeats backoff on every scheduler tick.
     anchors = [account.last_sync_at]
@@ -4479,6 +4489,99 @@ def _history_due_at(
     due_candidates = [t for t in (stored_due_at, interval_due_at) if t is not None]
     due_at = min(due_candidates) if due_candidates else None
     return due_at
+
+
+HISTORY_JOB_TIMEOUT = 900
+_HISTORY_QUEUE_LEASE = timedelta(minutes=15)
+_HISTORY_EXECUTION_LEASE = timedelta(seconds=HISTORY_JOB_TIMEOUT + 60)
+
+
+def _claim_due_history(
+    *, now: datetime, active_seconds: int, inactive_seconds: int, limit: int,
+) -> list[tuple[uuid.UUID, uuid.UUID, uuid.UUID]]:
+    active = _active_sessions(now, active_seconds).where(
+        WebSession.user_id == ExternalAccount.user_id,
+        WebSession.external_account_id == ExternalAccount.id,
+    ).exists()
+    interval = case(
+        (active, timedelta(seconds=active_seconds)),
+        else_=timedelta(seconds=inactive_seconds),
+    )
+    # PostgreSQL GREATEST / LEAST ignore null inputs. Keep this equivalent
+    # to _history_due_at, including a never-attempted account with no cursor.
+    anchor = func.greatest(
+        ExternalAccount.last_sync_at, SyncCursor.last_succeeded_at, SyncCursor.last_attempted_at,
+    )
+    due = func.coalesce(
+        SyncCursor.history_lease_until, func.least(SyncCursor.next_sync_at, anchor + interval),
+    )
+    stmt = (
+        select(ExternalAccount.id, ExternalAccount.user_id, ExternalAccount.last_sync_at, active.label("active"))
+        .join(User, User.id == ExternalAccount.user_id)
+        .outerjoin(SyncCursor, and_(
+            SyncCursor.owner_user_id == ExternalAccount.user_id,
+            SyncCursor.source == SYNC_SOURCE, SyncCursor.stream == SYNC_STREAM,
+        ))
+        .where(
+            ExternalAccount.sync_enabled.is_(True),
+            User.status == "active", User.disabled_at.is_(None),
+            or_(due.is_(None), due <= now),
+        )
+        .order_by(due.asc().nullsfirst(), ExternalAccount.id)
+        .with_for_update(of=ExternalAccount, skip_locked=True)
+        .limit(limit)
+    )
+    claimed = []
+    with session_scope() as db:
+        accounts = list(db.execute(stmt))
+        if not accounts:
+            return []
+        # The account lock also serializes creation of the owner's first cursor.
+        # Re-read due state under the same lock order as _save_sync_result.
+        cursors = {
+            row.owner_user_id: row for row in db.scalars(
+                select(SyncCursor).where(
+                    SyncCursor.owner_user_id.in_([a.user_id for a in accounts]),
+                    SyncCursor.source == SYNC_SOURCE, SyncCursor.stream == SYNC_STREAM,
+                ).options(load_only(
+                    SyncCursor.owner_user_id, SyncCursor.history_lease_until, SyncCursor.next_sync_at,
+                    SyncCursor.last_succeeded_at, SyncCursor.last_attempted_at, SyncCursor.version,
+                )).with_for_update().execution_options(populate_existing=True)
+            )
+        }
+        for account in accounts:
+            seconds = active_seconds if account.active else inactive_seconds
+            row = cursors.get(account.user_id)
+            latest_due = _history_due_at(account, row, seconds)
+            if latest_due is not None and latest_due > now:
+                continue
+            if row is None:
+                row = SyncCursor(owner_user_id=account.user_id, source=SYNC_SOURCE, stream=SYNC_STREAM)
+                db.add(row)
+            else:
+                row.version += 1
+            row.history_lease_id = uuid.uuid4()
+            row.history_lease_until = now + _HISTORY_QUEUE_LEASE
+            row.next_sync_at = now + timedelta(seconds=seconds)
+            claimed.append((account.user_id, account.id, row.history_lease_id))
+    return claimed
+
+
+def _history_lease(owner_id: uuid.UUID, token: uuid.UUID):
+    return update(SyncCursor).where(
+        SyncCursor.owner_user_id == owner_id, SyncCursor.source == SYNC_SOURCE,
+        SyncCursor.stream == SYNC_STREAM, SyncCursor.history_lease_id == token,
+    )
+
+
+def _release_history_lease(owner_id: uuid.UUID, token: uuid.UUID) -> None:
+    # A lost enqueue acknowledgement might race a consumer. It is safe to
+    # release only the exact token, never a running or subsequently leased job.
+    with session_scope() as db:
+        db.execute(_history_lease(owner_id, token).values(
+            history_lease_id=None, history_lease_until=None, next_sync_at=utcnow(),
+            version=SyncCursor.version + 1,
+        ))
 
 
 def schedule_due_syncs() -> dict[str, Any]:
@@ -4493,79 +4596,30 @@ def schedule_due_syncs() -> dict[str, Any]:
     )
     batch_size = max(1, min(100, _as_int(os.getenv("BBW_SYNC_BATCH_SIZE"), 20, minimum=1, maximum=100)))
     now = utcnow()
-    candidates: list[tuple[uuid.UUID, uuid.UUID, int]] = []
-    with session_scope() as db:
-        active_ids = _active_owner_ids(db, now=now, active_seconds=active_seconds)
-        account_rows = (
-            list(
-                db.execute(
-                    select(ExternalAccount, User)
-                    .join(User, User.id == ExternalAccount.user_id)
-                    .where(
-                        ExternalAccount.sync_enabled.is_(True),
-                        User.status == "active",
-                    )
-                    .order_by(ExternalAccount.last_sync_at.asc().nullsfirst())
-                    .limit(500)
-                )
-            )
-            if legacy_dispatch_enabled
-            else []
-        )
-        cursor_rows = {
-            row.owner_user_id: row
-            for row in db.scalars(
-                select(SyncCursor).where(
-                    SyncCursor.source == SYNC_SOURCE, SyncCursor.stream == SYNC_STREAM
-                )
-            )
-        }
-        for account, _user in account_rows:
-            interval = active_seconds if account.user_id in active_ids else inactive_seconds
-            cursor = cursor_rows.get(account.user_id)
-            due_at = _history_due_at(account, cursor, interval)
-            if due_at is not None and due_at > now:
-                continue
-            candidates.append((account.user_id, account.id, interval))
-            if len(candidates) >= batch_size:
-                break
-
     connection = Redis.from_url(settings.redis_url)
     queue = Queue("sync", connection=connection)
-    scheduled: list[tuple[uuid.UUID, int]] = []
+    candidates = _claim_due_history(
+        now=now, active_seconds=active_seconds, inactive_seconds=inactive_seconds, limit=batch_size,
+    ) if legacy_dispatch_enabled else []
+    scheduled = 0
     queue_errors = 0
-    for owner_id, account_id, interval in candidates:
-        slot = int(now.timestamp() // max(60, interval))
+    for owner_id, account_id, token in candidates:
         try:
             queue.enqueue(
                 "bbw_web.jobs.sync_account_history",
                 str(owner_id),
                 str(account_id),
-                job_id=f"sync-history-{account_id}-{slot}",
-                job_timeout=900,
+                str(token),
+                job_id=f"sync-history-{account_id}-{token.hex}",
+                job_timeout=HISTORY_JOB_TIMEOUT,
                 result_ttl=600,
                 failure_ttl=7 * 86400,
             )
-            scheduled.append((owner_id, interval))
-        except Exception as exc:
-            if _duplicate_queue_error(exc):
-                scheduled.append((owner_id, interval))
-            else:
-                queue_errors += 1
+            scheduled += 1
+        except Exception:
+            queue_errors += 1
+            _release_history_lease(owner_id, token)
 
-    if scheduled:
-        with session_scope() as db:
-            repo = SyncCursorRepository(db)
-            for owner_id, interval in scheduled:
-                row = repo.get(owner_id, SYNC_SOURCE, SYNC_STREAM, for_update=True)
-                repo.upsert(
-                    **_cursor_values(
-                        row,
-                        owner_user_id=owner_id,
-                        next_sync_at=now + timedelta(seconds=interval),
-                        error=row.last_error if row else None,
-                    )
-                )
     media_recovered = _maybe_recover_failed_media_configuration_outboxes(
         settings,
         connection,
@@ -4592,7 +4646,7 @@ def schedule_due_syncs() -> dict[str, Any]:
     return {
         "ok": True,
         "compatibility_mode": mode.value,
-        "scheduled": len(scheduled),
+        "scheduled": scheduled,
         "queue_errors": queue_errors,
         "media_recovered": media_recovered,
         "media_dispatched": media_dispatched,
@@ -4611,6 +4665,7 @@ def _save_sync_result(
     active_seconds: int,
     inactive_seconds: int,
     succeeded: bool,
+    lease_id: uuid.UUID | None = None,
     summary: Mapping[str, Any] | None = None,
     watermark_at: datetime | None = None,
     error: str | None = None,
@@ -4620,12 +4675,21 @@ def _save_sync_result(
         account = ExternalAccountRepository(db).get_for_user(owner_user_id, for_update=True)
         if account is None or account.id != external_account_id:
             return
-        active = owner_user_id in _active_owner_ids(db, now=now, active_seconds=active_seconds)
+        active = owner_user_id in _active_owner_ids(
+            db, owner_user_id=owner_user_id, now=now, active_seconds=active_seconds,
+        )
         interval = active_seconds if active else inactive_seconds
         if not succeeded and (summary or {}).get("history_state") not in {"idle", "blocked"}:
             interval = min(interval, 300)
         repo = SyncCursorRepository(db)
         row = repo.get(owner_user_id, SYNC_SOURCE, SYNC_STREAM, for_update=True)
+        if getattr(row, "history_lease_id", None) != lease_id:
+            return
+        if lease_id is not None:
+            if row.history_lease_until is None or _as_utc(row.history_lease_until) <= now:
+                return
+            row.history_lease_id = None
+            row.history_lease_until = None
         repo.upsert(
             **_cursor_values(
                 row,
@@ -4941,6 +5005,7 @@ def _tim_roaming_history(
 def sync_account_history(
     owner_user_id: str,
     external_account_id: str,
+    lease_id: str | None = None,
     *,
     transport_factory: Callable[[], MessageHistoryTransport] | None = None,
 ) -> dict[str, Any]:
@@ -4948,6 +5013,10 @@ def sync_account_history(
 
     mode = compatibility_mode()
     if mode is not CompatibilityMode.ENABLED:
+        if lease_id is not None:
+            _release_history_lease(
+                _uuid(owner_user_id, field="owner_user_id"), _uuid(lease_id, field="lease_id"),
+            )
         return {
             "ok": True,
             "ignored": True,
@@ -4956,6 +5025,50 @@ def sync_account_history(
         }
     owner_id = _uuid(owner_user_id, field="owner_user_id")
     account_id = _uuid(external_account_id, field="external_account_id")
+    if lease_id is None:
+        # Do not let pre-upgrade queue entries opt into the direct-call path.
+        if get_current_job() is not None:
+            return {"ok": True, "ignored": True, "reason": "missing history lease"}
+        return _sync_history(owner_id, account_id, transport_factory=transport_factory, lease_id=None)
+
+    queued_token = _uuid(lease_id, field="lease_id")
+    running_token = uuid.uuid4()
+    now = utcnow()
+    with session_scope() as db:
+        # Rotate the queue token once. A redelivered copy cannot start twice.
+        claimed = db.execute(
+            _history_lease(owner_id, queued_token)
+            .where(
+                SyncCursor.history_lease_until > now,
+                exists(select(ExternalAccount.id).where(
+                    ExternalAccount.id == account_id, ExternalAccount.user_id == owner_id,
+                    ExternalAccount.sync_enabled.is_(True),
+                )),
+            )
+            .values(
+                history_lease_id=running_token, history_lease_until=now + _HISTORY_EXECUTION_LEASE,
+                version=SyncCursor.version + 1,
+            )
+        )
+        if claimed.rowcount != 1:
+            return {"ok": True, "ignored": True, "reason": "stale history lease"}
+    try:
+        return _sync_history(
+            owner_id, account_id, transport_factory=transport_factory, lease_id=running_token,
+        )
+    finally:
+        # Covers early return, failure before checkpointing and disabled users.
+        # Normal completion has already cleared the lease in its transaction.
+        _release_history_lease(owner_id, running_token)
+
+
+def _sync_history(
+    owner_id: uuid.UUID,
+    account_id: uuid.UUID,
+    *,
+    transport_factory: Callable[[], MessageHistoryTransport] | None,
+    lease_id: uuid.UUID | None,
+) -> dict[str, Any]:
     settings = get_settings()
     active_seconds = _setting_seconds(settings, "active_sync_seconds", "BBW_ACTIVE_SYNC_SECONDS", 300)
     inactive_seconds = _setting_seconds(
@@ -5001,6 +5114,8 @@ def sync_account_history(
         if not account_uid:
             raise RuntimeError("upstream account UID is missing")
         cursor_row = SyncCursorRepository(db).get(owner_id, SYNC_SOURCE, SYNC_STREAM)
+        if getattr(cursor_row, "history_lease_id", None) != lease_id:
+            return {"ok": True, "ignored": True, "reason": "stale history lease"}
         try:
             previous_cursor = json.loads(cursor_row.cursor) if cursor_row and cursor_row.cursor else {}
         except (TypeError, json.JSONDecodeError):
@@ -5035,7 +5150,7 @@ def sync_account_history(
             else None
         )
         owner_is_active = owner_id in _active_owner_ids(
-            db, now=now, active_seconds=active_seconds
+            db, owner_user_id=owner_id, now=now, active_seconds=active_seconds,
         )
         durable_conversations = _durable_message_conversations(
             db,
@@ -5344,6 +5459,7 @@ def sync_account_history(
                 "at": denied_at.isoformat(), "independent": has_chat_session, "cause": cause,
             }
         _save_sync_result(
+            lease_id=lease_id,
             owner_user_id=owner_id,
             external_account_id=account_id,
             active_seconds=active_seconds,
@@ -5374,6 +5490,7 @@ def sync_account_history(
             json.dumps({"event": "history_sync_result", **failure}, separators=(",", ":"))
         )
         _save_sync_result(
+            lease_id=lease_id,
             owner_user_id=owner_id,
             external_account_id=account_id,
             active_seconds=active_seconds,

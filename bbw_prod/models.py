@@ -1882,6 +1882,8 @@ class SyncCursor(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Base):
     cursor: Mapped[str | None] = mapped_column(Text)
     watermark_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     next_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    history_lease_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    history_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_succeeded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(Text)
