@@ -1662,7 +1662,7 @@ class SocialBffRoutingTests(unittest.TestCase):
 
         def agree_friend(value):
             calls.append(("agree", value))
-            if value == "9":
+            if value == application["id"]:
                 accepted.add("9")
             return ApiResult(True, 200, "T", data=True)
 
@@ -2535,10 +2535,10 @@ class SocialBffRoutingTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(response[0], 400)
 
-    def test_agree_friend_uses_applicant_uid_and_verifies_friend_state(self) -> None:
+    def test_agree_friend_uses_application_id_and_verifies_applicant_friend_state(self) -> None:
         calls, response = self._run_agree_post({"uid": "9", "apply_id": "apply-1"})
 
-        self.assertEqual(calls, [("friend_apply", "1"), ("agree", "9"), ("friends", None)])
+        self.assertEqual(calls, [("friend_apply", "1"), ("agree", "apply-1"), ("friends", None)])
         self.assertTrue(response[1]["ok"])
         self.assertTrue(response[1]["verified"])
         self.assertEqual(response[1]["application_status"], "accepted")

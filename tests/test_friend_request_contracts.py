@@ -174,11 +174,61 @@ class FriendDecisionTests(unittest.TestCase):
             self.assertTrue(result["verified"])
             self.assertEqual(self.social.reject_friend.call_count, 2)
 
+    def test_accept_sends_the_checked_application_record_not_the_applicant(self):
+        row = dict(self.incoming, id="913457", userInfoList={"id": "9"})
+        accepted = False
+
+        def call(action, **fields):
+            nonlocal accepted
+            if action == "Friendsapply0":
+                self.assertEqual(fields, {"uid": "42", "pageIndex": "3"})
+                return self.page([dict(row, agree="1" if accepted else "0")])
+            if action == "getAddFriend":
+                return self.page([])
+            self.assertEqual(action, "agreefriend0")
+            accepted = fields == {"id": row["id"]}
+            return ApiResult(True, 200, "T", data=True)
+
+        client = Mock(session=self.app.session)
+        client.call.side_effect = call
+        self.app.social = SocialAPI(client)
+        result, status = BFF._decide_friend_request(
+            self.app, dict(self.body, apply_id=row["id"], page="3"), reject=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["application_status"], "accepted")
+        writes = [c.kwargs for c in client.call.call_args_list if c.args[0] == "agreefriend0"]
+        self.assertEqual(writes, [{"id": "913457"}])
+
+    def test_delayed_acceptance_rechecks_the_same_request_without_writing_again(self):
+        self.social.agree_friend.return_value = ApiResult(True, 200, "T", data=True)
+        with patch.object(BFF.time, "sleep"):
+            result, status = self.run_decision(
+                [self.incoming], [self.incoming], [dict(self.incoming, agree="1")],
+                page="3", reject=False,
+            )
+        self.assertTrue(result["verified"])
+        self.assertEqual(status, 200)
+        self.assertEqual([c.args for c in self.social.friend_apply_list.call_args_list], [("3",)] * 3)
+        self.social.agree_friend.assert_called_once_with("req-1")
+
+    def test_pending_or_replaced_application_does_not_authorize_after_an_ack(self):
+        self.social.agree_friend.return_value = ApiResult(True, 200, "T", data=True)
+        for last in ([self.incoming], [], [dict(self.incoming, agree="1", id="new")],
+                     [dict(self.incoming, agree="1", yourid="80")], TimeoutError()):
+            with self.subTest(last=last), patch.object(BFF.time, "sleep"):
+                self.social.agree_friend.reset_mock()
+                result, status = self.run_decision([self.incoming], [self.incoming], last, reject=False)
+                self.assertEqual(status, 409)
+                self.assertFalse(result["verified"])
+                self.social.agree_friend.assert_called_once_with("req-1")
+
     def test_disappearance_cannot_authorize_a_conversation(self):
         result, code = self.run_decision([self.incoming], [], reject=False)
         self.assertFalse(result["ok"])
         self.assertEqual(code, 409)
-        self.social.agree_friend.assert_called_once_with("9")
+        self.social.agree_friend.assert_called_once_with("req-1")
         self.social.reject_friend.assert_not_called()
 
 

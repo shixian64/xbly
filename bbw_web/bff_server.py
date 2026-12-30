@@ -928,12 +928,14 @@ def _friend_applications(
     return primary, normalized, metadata
 
 
-def _decision_page(app: Any, owner: str, page: int) -> Optional[List[Dict[str, Any]]]:
+def _decision_page(
+    app: Any, owner: str, page: int, *, timeout: Optional[float] = None
+) -> Optional[List[Dict[str, Any]]]:
     """A failed or unrecognizable list is never evidence of removal."""
     try:
-        result = app.social.friend_apply_list(str(page))
+        result = app.social.friend_apply_list(str(page), **_budget_kwargs(timeout, None))
     except Exception:
-        LOGGER.warning("friend application list unavailable", exc_info=True)
+        LOGGER.warning("friend application list unavailable")
         return None
     if _is_false_response(result, "false"):
         return []  # Friendsapply0's explicit end-of-list sentinel
@@ -960,6 +962,10 @@ def _decide_friend_request(
     page_text = str(data.get("page", "1")).strip()
 
     def failure(code: str, message: str, status: int = 409) -> Tuple[Dict[str, Any], int]:
+        LOGGER.warning(json.dumps({
+            "event": "friend_request_decision", "action": "reject" if reject else "accept",
+            "code": code, "status": status,
+        }, sort_keys=True))
         return {
             "ok": False, "verified": False, "code": code, "message": message, "error": message,
         }, status
@@ -989,10 +995,15 @@ def _decide_friend_request(
         return failure("FRIEND_REQUEST_CHANGED", "申请信息已变更，请刷新列表后确认")
 
     try:
-        result = app.social.reject_friend(peer) if reject else app.social.agree_friend(peer)
+        # v162: agreefriend0(id=AddFriendList.id) addresses the application.
+        # Only DeleteFriendsapply addresses the two users (myid, yourid).
+        result = (
+            app.social.reject_friend(peer) if reject
+            else app.social.agree_friend(matches[0]["apply_id"])
+        )
     except Exception:
         # A timed-out write can still have taken effect. Only check by reading.
-        LOGGER.warning("friend application decision unconfirmed", exc_info=True)
+        LOGGER.warning("friend application decision unconfirmed")
         result = None
     # Becoming a friend is a positive assertion. A vanished application
     # alone cannot authorize private messages (it may have been withdrawn).
@@ -1002,10 +1013,20 @@ def _decide_friend_request(
         remaining = _decision_page(app, owner, page)
         if remaining is not None:
             current = [row for row in remaining if row["apply_id"] == request_id]
+            if (
+                not reject and (getattr(result, "ok", False) is True or getattr(result, "kind", "") == "empty")
+                and len(current) == 1 and current[0]["id"] == peer and current[0]["can_accept"]
+            ):
+                # A positive ACK can precede replication. Allow one bounded
+                # read of the same page, never a second write or a UID fallback.
+                time.sleep(0.2)
+                refreshed = _decision_page(app, owner, page, timeout=1.25)
+                current = [row for row in refreshed or [] if row["apply_id"] == request_id]
             expected = "rejected" if reject else "accepted"
             if current:
                 verified = (
                     len(current) == 1 and current[0]["id"] == peer
+                    and current[0]["to_uid"] == owner and current[0]["from_uid"] == peer
                     and current[0]["direction"] == "incoming" and current[0]["status"] == expected
                 )
             elif reject and result is not None and 200 <= result.status < 300 and (

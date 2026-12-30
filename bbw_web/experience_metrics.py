@@ -21,6 +21,7 @@ EXPERIENCE_ROUTES = frozenset({
     "GET /api/profile/me", "GET /api/profile/user", "GET /api/profile/users",
     "GET /api/social/fans", "GET /api/social/friends", "GET /api/social/follows",
     "GET /api/social/visitors", "GET /api/social/friend-apply", "POST /api/social/visit",
+    "POST /api/social/agree-friend", "POST /api/social/reject-friend",
 })
 BOUNDS_MS = (50, 100, 250, 500, 750, 1000, 1500, 2000, 3000, 5000, 8000, 15000)
 

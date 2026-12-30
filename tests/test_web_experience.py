@@ -168,6 +168,22 @@ class ExperienceMetricsTests(unittest.TestCase):
         self.assertEqual(owner.default_queue.enqueue.call_args.args[-1]["items"], [{"id": "61"}])
         self.assertEqual(owner._queue_product_event.call_count, 2)
 
+    def test_friend_decisions_only_record_fixed_routes_and_response_counters(self):
+        now = 0.0
+        metrics = ExperienceWindow(lambda: now)
+        for action in ("agree-friend", "reject-friend"):
+            path = "/api/social/" + action
+            metrics.observe("POST", path, 409, 280, {"uid": "private", "apply_id": "secret"})
+            metrics.observe("POST", path + "?uid=private", 200, 280, {})
+        now = 301
+        data = metrics.observe("GET", "/readyz", 200, 2, {})
+        self.assertNotIn("private", json.dumps(data))
+        self.assertNotIn("secret", json.dumps(data))
+        self.assertEqual({key: row["statuses"] for key, row in data["routes"].items()}, {
+            "POST /api/social/agree-friend": {"409": 1},
+            "POST /api/social/reject-friend": {"409": 1},
+        })
+
     def test_window_counts_all_completed_requests_and_keeps_dynamic_fields_out(self):
         now = 0.0
         metrics = ExperienceWindow(lambda: now)
