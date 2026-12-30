@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 from bbw_protocol.adapters.tim_rest import RestResult, TimRestClient
-from bbw_web.archive_api import MessageReport
+from bbw_web.archive_api import MessageReport, MessageReportBatch, archive_message, archive_message_batch
 from bbw_web.jobs import _history_message_report
 from bbw_web.message_quote import (
     encode_message_quote,
@@ -262,6 +264,27 @@ class MessageQuoteTransportTests(unittest.TestCase):
         self.assertEqual((report["canonical_message_id"], report["client_message_key"]), ("", ""))
         recalled = _history_message_report(dict(item, revoked=True), account_uid="42", requested_peer="9")
         self.assertFalse(recalled["quote"])
+
+    def test_browser_archive_never_claims_server_provider_or_legacy_receipt(self) -> None:
+        persistence = Mock()
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(persistence=persistence)),
+                                  cookies={}, headers={}, client=None)
+        item = {"peer_uid": "9", "direction": "incoming", "upstream_message_id": "id",
+                "canonical_message_id": "not-from-server", "idempotency_key": "browser:abc"}
+        jd = {**item, "message_provider": "jd-chat"}
+        reserved = {**item, "source": "rest", "idempotency_key": "jd-send:legacy"}
+        for raw in (jd, reserved):
+            self.assertFalse(archive_message(MessageReport.model_validate(raw), request)["accepted"])
+        persistence.enqueue_message_archive.assert_not_called()
+        rejected = archive_message_batch(MessageReportBatch(items=[jd, reserved]), request)
+        self.assertEqual(rejected, {"ok": True, "accepted": False, "count": 0})
+        persistence.enqueue_message_archive_batch.assert_not_called()
+        mixed = archive_message_batch(MessageReportBatch(items=[jd, item, reserved]), request)
+        self.assertEqual(mixed, {"ok": True, "accepted": True, "count": 1})
+        payload, = persistence.enqueue_message_archive_batch.call_args.kwargs["payloads"]
+        self.assertNotIn("message_provider", payload)
+        self.assertNotIn("canonical_message_id", payload)
+        self.assertEqual(payload["upstream_message_id"], "id")
 
     def test_archive_report_accepts_quote_snapshot(self) -> None:
         report = MessageReport.model_validate(

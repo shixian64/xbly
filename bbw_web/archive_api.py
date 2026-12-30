@@ -91,7 +91,8 @@ class MessageReport(BaseModel):
     client_message_key: str = Field(default="", max_length=512)
     message_random: str = Field(default="", max_length=80)
     message_sequence: str = Field(default="", max_length=80)
-    message_provider: Literal["tim", "jd-chat"] = "tim"
+    # A browser hint can suppress a duplicate, but cannot attest JD ownership.
+    message_provider: Literal["tim", "jd-chat"] = Field(default="tim", exclude=True)
     peer_uid: str = Field(min_length=1, max_length=128)
     conversation_id: str = Field(default="", max_length=256)
     message_type: str = Field(default="text", max_length=80)
@@ -104,6 +105,15 @@ class MessageReport(BaseModel):
     media: Optional[MediaReport] = None
     quote: Optional[QuoteReport] = None
     flash_id: str = Field(default="", max_length=512)
+
+    def browser_payload(self) -> dict[str, Any] | None:
+        # JD sends, live frames and history are archived by the server. Do
+        # not promote a browser hint to a trusted row or replay it as TIM.
+        # Reject the reserved legacy key too: it may combine with an older
+        # "rest" source during a metadata merge.
+        if self.message_provider != "tim" or self.idempotency_key.startswith("jd-send:"):
+            return None
+        return self.model_dump(mode="json")
 
     @field_validator("peer_uid", "upstream_message_id", "message_key", "conversation_id")
     @classmethod
@@ -1440,7 +1450,9 @@ def archive_message(report: MessageReport, request: Request) -> dict[str, Any]:
     ):
         raise HTTPException(status_code=429, detail="消息归档请求过于频繁")
 
-    payload = report.model_dump(mode="json")
+    payload = report.browser_payload()
+    if payload is None:
+        return {"ok": True, "accepted": False}
     accepted = persistence.enqueue_message_archive(
         identity=identity,
         payload=payload,
@@ -1469,7 +1481,9 @@ def archive_message_batch(
     ):
         raise HTTPException(status_code=429, detail="消息归档请求过于频繁")
 
-    payloads = [item.model_dump(mode="json") for item in batch.items]
+    payloads = [payload for item in batch.items if (payload := item.browser_payload()) is not None]
+    if not payloads:
+        return {"ok": True, "accepted": False, "count": 0}
     accepted = persistence.enqueue_message_archive_batch(
         identity=identity,
         payloads=payloads,
