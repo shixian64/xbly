@@ -6,6 +6,8 @@ import math
 from datetime import UTC, datetime, timedelta
 from typing import Any, Mapping
 
+from bbw_prod.message_visibility import expired
+
 SYSTEM_CUSTOMER_SERVICE_UID = "1"
 
 
@@ -65,10 +67,32 @@ def _preview_text(message: Any) -> str:
     }.get(str(getattr(message, "message_type", "") or "").lower(), "消息")
 
 
+def visible_preview_metadata(metadata: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+    data = dict(metadata)
+    if data.get("preview_expires_at"):
+        deadline = metadata_time(data["preview_expires_at"])
+        if deadline is None or deadline <= now:
+            for key in list(data):
+                if key.startswith("preview_") or key in {"last_message", "content", "last_message_id"}:
+                    data.pop(key)
+    if data.get("preview_revoked") is True:
+        data.pop("content", None)
+        data["last_message"] = "消息已撤回"
+    return data
+
+
 def archived_preview(
     metadata: Mapping[str, Any], last_at: datetime | None, message: Any
 ) -> dict[str, Any]:
     """Select a whole revision. Missing fields must not come from another row."""
+    now = datetime.now(UTC)
+    if message is not None and expired(message, now):
+        message = None
+    metadata = visible_preview_metadata(metadata, now)
+    if metadata.get("preview_origin") == "message" and message is None:
+        # A deleted/expired local projection cannot be recovered from an
+        # auxiliary preview, even if a legacy deadline was wrong.
+        metadata = {}
     if last_at and last_at.tzinfo is None:
         last_at = last_at.replace(tzinfo=UTC)
     occurred_at = getattr(message, "occurred_at", None)
@@ -92,8 +116,9 @@ def archived_preview(
     # sequence numbers only in the same namespace. Preserve the old one-second
     # precision tolerance for legacy timestamps with no usable sequence.
     comparable = not msg_provider or not summary_provider or msg_provider == summary_provider
-    same = bool(mid and mid == summary_id) or bool(
-        comparable and msg_seq and msg_seq == summary_seq and not (mid and summary_id)
+    direction = metadata.get("preview_direction")
+    same = comparable and (not direction or direction == getattr(message, "direction", "")) and (
+        bool(mid and mid == summary_id) or bool(msg_seq and msg_seq == summary_seq and not (mid and summary_id))
     )
     use_summary = message is None
     if message is not None and summary_text and not same:

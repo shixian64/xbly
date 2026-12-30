@@ -1363,6 +1363,10 @@ class SqlAlchemyMediaNativeRepository:
                 conversation.extra_data = {
                     **dict(conversation.extra_data or {}),
                     "last_message": preview_text,
+                    "preview_message_id": str(canonical.id), "preview_origin": "message",
+                    "preview_expires_at": (
+                        canonical.occurred_at + timedelta(days=details[owner_id][1])
+                    ).isoformat(timespec="microseconds"),
                     "preview_authoritative": True,
                     "preview_timestamp": canonical.occurred_at.isoformat(),
                     "source": MEDIA_NATIVE_PROVIDER,

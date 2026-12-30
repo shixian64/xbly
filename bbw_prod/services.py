@@ -23,6 +23,7 @@ from .models import (
     AdminUser,
     AuditLog,
     ChatMessage,
+    Conversation,
     ExternalAccount,
     InviteCode,
     MediaObject,
@@ -2328,6 +2329,23 @@ class RetentionService:
 
     def purge_expired_messages(self, *, at: datetime | None = None, limit: int = 1000) -> int:
         now = at or utcnow()
+        # Expire summaries even when a linked object still awaits deletion.
+        # UTC ISO strings have a fixed fractional width. Lock the revision
+        # before removing only the preview, not read/dismissal watermarks.
+        cutoff = _aware(now).astimezone(UTC).isoformat(timespec="microseconds")
+        deadline = Conversation.extra_data["preview_expires_at"].astext
+        due = self.db.scalars(
+            select(Conversation)
+            .where(deadline <= cutoff, Conversation.extra_data["last_message"].astext.is_not(None))
+            .order_by(deadline, Conversation.id).limit(min(limit, 5000))
+            .with_for_update(skip_locked=True).execution_options(populate_existing=True)
+        )
+        for conversation in due:
+            data = dict(conversation.extra_data or {})
+            if data.get("preview_expires_at", "") <= cutoff:
+                data.pop("last_message", None)
+                data.pop("content", None)
+                conversation.extra_data = data
         ids = list(
             self.db.scalars(
                 select(Message.id)

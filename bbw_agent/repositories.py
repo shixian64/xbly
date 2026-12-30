@@ -1627,6 +1627,7 @@ class AgentContactPolicyRepository:
         )
         message_conditions = (
             Message.owner_user_id == owner_user_id,
+            Message.retention_expires_at > utcnow(),
             Message.conversation_id.in_(conversation_ids),
             Message.direction.in_(("incoming", "outgoing")),
             func.lower(Message.status) != "revoked",
@@ -2923,6 +2924,7 @@ class AgentAutonomyTaskRepository:
             .join(Conversation, Conversation.id == Message.conversation_id)
             .where(
                 Message.owner_user_id == owner_user_id,
+                Message.retention_expires_at > utcnow(),
                 Conversation.owner_user_id == owner_user_id,
                 Message.provider.in_(tuple(AUTONOMY_MESSAGE_PROVIDERS)),
                 Conversation.provider.in_(tuple(AUTONOMY_MESSAGE_PROVIDERS)),
@@ -2983,6 +2985,7 @@ class AgentAutonomyTaskRepository:
             Conversation.provider.in_(tuple(AUTONOMY_MESSAGE_PROVIDERS)),
             Message.provider == Conversation.provider,
             Message.direction == "incoming",
+            Message.retention_expires_at > utcnow(),
             func.lower(Message.message_type).in_(("text", "timtextelem")),
             func.length(func.btrim(func.coalesce(Message.body, ""))) > 0,
             func.lower(Message.status) != "revoked",

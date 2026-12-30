@@ -201,6 +201,7 @@ def _current_legacy_media_allowed(
             select(Message).where(
                 Message.id == resource_id,
                 Message.owner_user_id == media.owner_user_id,
+                Message.retention_expires_at > utcnow(),
             )
         )
         if message is None or _message_revoked(message):
@@ -256,6 +257,7 @@ def _load_media(
             select(Message).where(
                 Message.id == media.message_id,
                 Message.owner_user_id == media.owner_user_id,
+                Message.retention_expires_at > utcnow(),
             )
         )
         if message is None or _message_revoked(message):

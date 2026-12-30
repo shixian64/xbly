@@ -334,22 +334,37 @@ class ConversationRepository(Repository[Conversation]):
                 excluded.last_message_at >= Conversation.last_message_at,
             ),
         )
-        same_message = or_(
-            and_(
-                current["preview_message_id"].astext != "",
-                current["preview_message_id"].astext == incoming["preview_message_id"].astext,
+        same_channel = or_(
+            current["preview_provider"].astext == incoming["preview_provider"].astext,
+            current["preview_provider"].astext.in_(("jd_chat", "jd-chat"))
+            & incoming["preview_provider"].astext.in_(("jd_chat", "jd-chat")),
+        )
+        same_message = and_(
+            same_channel,
+            or_(
+                func.coalesce(current["preview_direction"].astext, "") == "",
+                func.coalesce(incoming["preview_direction"].astext, "") == "",
+                current["preview_direction"].astext == incoming["preview_direction"].astext,
             ),
-            and_(comparable, current_seq == incoming_seq),
+            case(
+                (and_(current["preview_message_id"].astext != "", incoming["preview_message_id"].astext != ""),
+                 current["preview_message_id"].astext == incoming["preview_message_id"].astext),
+                else_=and_(comparable, current_seq == incoming_seq),
+            ),
         )
         use_incoming_preview = case(
             (and_(same_message, current["preview_revoked"].astext == "true"), False),
             (and_(same_message, incoming["preview_revoked"].astext == "true"), True),
+            (and_(same_message, current["preview_expires_at"].astext < incoming["preview_expires_at"].astext), False),
             (comparable, not_older),
             else_=last_message_is_newer,
         )
         metadata_without_preview = (
             excluded.metadata.op("-")("last_message")
             .op("-")("preview_timestamp")
+            .op("-")("preview_expires_at")
+            .op("-")("preview_origin")
+            .op("-")("preview_direction")
             .op("-")("preview_sequence")
             .op("-")("preview_message_id")
             .op("-")("preview_provider")
@@ -516,6 +531,7 @@ class ConversationRepository(Repository[Conversation]):
             .where(
                 latest_message.c.owner_user_id == owner_user_id,
                 latest_message.c.conversation_id == Conversation.id,
+                latest_message.c.retention_expires_at > utcnow(),
             )
             .order_by(
                 latest_message.c.occurred_at.desc(),
@@ -1109,7 +1125,8 @@ class MessageRepository(Repository[Message]):
         limit: int = 100,
     ) -> list[Message]:
         stmt = select(Message).where(
-            Message.owner_user_id == owner_user_id, Message.conversation_id == conversation_id
+            Message.owner_user_id == owner_user_id, Message.conversation_id == conversation_id,
+            Message.retention_expires_at > utcnow(),
         )
         if before:
             stmt = stmt.where(Message.occurred_at < before)
@@ -1130,6 +1147,7 @@ class MessageRepository(Repository[Message]):
         base_conditions = (
             Message.owner_user_id == owner_user_id,
             Message.conversation_id == conversation_id,
+            Message.retention_expires_at > utcnow(),
         )
         before = list(
             self.db.scalars(
@@ -1170,6 +1188,7 @@ class MessageRepository(Repository[Message]):
     ) -> tuple[list[Message], dict[uuid.UUID, int], bool]:
         conditions: list[Any] = [
             Message.owner_user_id == owner_user_id,
+            Message.retention_expires_at > utcnow(),
             Message.status != "revoked",
             func.coalesce(Message.extra_data["revoked"].astext, "false").notin_(
                 ("true", "1")
@@ -1248,6 +1267,7 @@ class MessageRepository(Repository[Message]):
             .where(
                 Message.owner_user_id == owner_user_id,
                 Message.conversation_id.in_(ids),
+                Message.retention_expires_at > utcnow(),
             )
             .distinct(Message.conversation_id)
             .order_by(Message.conversation_id, Message.occurred_at.desc(), Message.created_at.desc())

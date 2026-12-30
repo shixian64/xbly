@@ -1162,6 +1162,7 @@ def archived_messages(
         base_conditions = (
             Message.owner_user_id == identity.user_id,
             Message.conversation_id.in_(conversation_ids),
+            Message.retention_expires_at > datetime.now(UTC),
         )
         fetch_limit = min(600, bounded_limit * 3)
         if around is not None:

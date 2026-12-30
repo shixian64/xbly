@@ -35,6 +35,7 @@ from bbw_prod.crypto import normalize_phone, phone_lookup_hmac
 from bbw_prod.db import session_scope
 from bbw_prod import models as prod_models
 from bbw_prod.message_visibility import content_visible, expired, is_revoked
+from bbw_web.conversation_state import visible_preview_metadata
 from bbw_prod.models import (
     ActivityEvent,
     AiAgentActionExecution,
@@ -1183,7 +1184,7 @@ def _conversation_public(row: Conversation) -> dict[str, Any]:
         "title": row.title,
         "unread_count": int(row.unread_count),
         "last_message_at": _iso(row.last_message_at),
-        "metadata": _public_list_json(row.extra_data),
+        "metadata": _public_list_json(visible_preview_metadata(row.extra_data or {}, utcnow())),
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
     }
@@ -3980,7 +3981,7 @@ def list_user_messages(
     try:
         with session_scope() as db:
             _require_user(db, user_id)
-            conditions: list[Any] = [Message.owner_user_id == user_id]
+            conditions: list[Any] = [Message.owner_user_id == user_id, Message.retention_expires_at > utcnow()]
             if conversation_id is not None:
                 conversation = db.scalar(
                     select(Conversation).where(

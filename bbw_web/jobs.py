@@ -166,6 +166,9 @@ CONVERSATION_PREVIEW_METADATA_KEYS = frozenset(
     {
         "last_message",
         "preview_timestamp",
+        "preview_expires_at",
+        "preview_origin",
+        "preview_direction",
         "preview_sequence",
         "preview_message_id",
         "preview_provider",
@@ -606,8 +609,16 @@ def _jd_preview_order(current: Any, incoming: Any) -> int:
 
     before, after = position(current), position(incoming)
     mid = current.get("preview_message_id")
-    if (mid and mid == incoming.get("preview_message_id")) or (before and before == after):
-        return int(incoming.get("preview_revoked") is True) - int(current.get("preview_revoked") is True)
+    other_id = incoming.get("preview_message_id")
+    same_id = mid == other_id if mid and other_id else before and before == after
+    same_provider = current.get("preview_provider") == incoming.get("preview_provider") or (before and after)
+    direction = current.get("preview_direction")
+    if same_id and same_provider and (not direction or incoming.get("preview_direction") in (direction, "", None)):
+        order = int(incoming.get("preview_revoked") is True) - int(current.get("preview_revoked") is True)
+        if not order and current.get("preview_expires_at") and incoming.get("preview_expires_at"):
+            if current["preview_expires_at"] < incoming["preview_expires_at"]:
+                return -1
+        return order
     return after - before if before and after else 0
 
 
@@ -1051,9 +1062,19 @@ def _find_message_by_sequence(
     return row if weak_event or weak_row else None
 
 
+def _retention_days(user: User, settings: Settings) -> int:
+    return max(1, int(getattr(user, "chat_retention_days", None) or settings.message_retention_days))
+
+
+def _archive_deadline(occurred_at: datetime, days: int) -> datetime:
+    # Re-reading a late history page must not restart retention.
+    return min(_as_utc(occurred_at), utcnow()) + timedelta(days=max(1, int(days)))
+
+
 def _report_conversation_preview_metadata(
     report: Mapping[str, Any],
     occurred_at: datetime,
+    retention_days: int = 180,
 ) -> dict[str, Any]:
     revoked = _as_bool(report.get("revoked"))
     mtype = _normal_message_type(report.get("message_type") or report.get("type"))
@@ -1076,9 +1097,12 @@ def _report_conversation_preview_metadata(
     return {
         "last_message": preview,
         "preview_timestamp": occurred_at.isoformat(),
+        "preview_expires_at": _archive_deadline(occurred_at, retention_days).isoformat(timespec="microseconds"),
+        "preview_origin": "message",
+        "preview_direction": str(report.get("direction") or "unknown"),
         "preview_sequence": seq,
         "preview_message_id": _bounded(report.get("upstream_message_id"), 512),
-        "preview_provider": _bounded(report.get("message_provider"), 40),
+        "preview_provider": archive_channel(report),
         "preview_revoked": revoked,
         "preview_authoritative": True,
         "preview_timestamp_inferred": False,
@@ -1133,7 +1157,7 @@ def _ingest_message(
             metadata={
                 "reported_conversation_id": _bounded(report.get("conversation_id"), 256),
                 "last_source": _bounded(report.get("source"), 64) or "browser",
-                **_report_conversation_preview_metadata(report, occurred_at),
+                **_report_conversation_preview_metadata(report, occurred_at, _retention_days(user, settings)),
             },
         )
     upstream_uid = _bounded(account.upstream_uid, 128)
@@ -1173,7 +1197,7 @@ def _ingest_message(
         if raw_upstream_message_id
         else [],
     }
-    retention_days = max(1, int(user.chat_retention_days or settings.message_retention_days))
+    retention_days = _retention_days(user, settings)
     upstream_message_id = _message_identifier(
         report,
         peer_uid,
@@ -1234,7 +1258,7 @@ def _ingest_message(
             body=str(report.get("text") or "")[:100_000] or None,
             status=_message_status(report, direction),
             occurred_at=occurred_at,
-            retention_expires_at=utcnow() + timedelta(days=retention_days),
+            retention_expires_at=_archive_deadline(occurred_at, retention_days),
             extra_data=metadata,
         )
     if not created:
@@ -1258,6 +1282,7 @@ def _ingest_message(
         row.extra_data = merged_metadata
         if occurred_at < row.occurred_at:
             row.occurred_at = occurred_at
+            row.retention_expires_at = min(row.retention_expires_at, _archive_deadline(occurred_at, retention_days))
         if row.direction == "unknown" and direction != "unknown":
             row.direction = direction
         if not row.sender_upstream_uid and sender_uid:
@@ -1270,6 +1295,7 @@ def _ingest_message(
         redact_provider_message(db, row, utcnow())
         metadata = getattr(conversation, "extra_data", None) or {}
         if (metadata.get("preview_message_id") in (raw_upstream_message_id, row.upstream_message_id)
+                and metadata.get("preview_direction") in ("", None, direction)
                 and metadata.get("preview_message_id") and metadata.get("preview_provider") in (
                     None, "", row.extra_data.get("message_provider"),
                 )):
@@ -1279,7 +1305,7 @@ def _ingest_message(
 
     outbox_id: uuid.UUID | None = None
     media_spec = _media_spec_from_report(report, message_type)
-    if media_spec and enqueue_media_archive:
+    if media_spec and enqueue_media_archive and not expired(row, utcnow()):
         digest = hashlib.sha256(
             f"{row.id}\n{media_spec['source_url']}".encode("utf-8", errors="replace")
         ).hexdigest()
@@ -2444,7 +2470,7 @@ def archive_message_batch_job(
                     ),
                     "last_source": _bounded(report.get("source"), 64)
                     or "browser",
-                    **_report_conversation_preview_metadata(report, occurred_at),
+                    **_report_conversation_preview_metadata(report, occurred_at, _retention_days(user, settings)),
                 },
             )
             conversation_candidates.append(candidate)
@@ -2701,8 +2727,13 @@ def _ingest_history_response_in_session(
                 "last_source": "history",
             }
             if preview:
+                preview_at = _optional_time(item.get("preview_timestamp") or item.get("timestamp"))
+                deadline = _archive_deadline(preview_at or utcnow(), _retention_days(user, settings))
                 conversation_metadata.update(
                     last_message=preview,
+                    preview_expires_at=deadline.isoformat(timespec="microseconds"),
+                    preview_origin="summary",
+                    preview_direction="",
                     preview_timestamp=_bounded(
                         item.get("preview_timestamp") or item.get("timestamp"),
                         80,
@@ -2786,7 +2817,7 @@ def _ingest_history_response_in_session(
                             report.get("conversation_id"), 256
                         ),
                         "last_source": _bounded(report.get("source"), 64) or "browser",
-                        **_report_conversation_preview_metadata(report, occurred_at),
+                        **_report_conversation_preview_metadata(report, occurred_at, _retention_days(user, settings)),
                     },
                 )
             )
@@ -2918,7 +2949,7 @@ def ingest_history_responses_batch(
             archive_recalls.record(db, owner_id, account, [
                 {**event, "message_id": _stable_identifier(event["message_id"], prefix="message:")}
                 for event in jd_recalls
-            ], utcnow(), max(1, int(user.chat_retention_days or settings.message_retention_days)))
+            ], utcnow(), _retention_days(user, settings))
         for envelope in envelopes:
             results.append(
                 _ingest_history_response_in_session(
@@ -3508,6 +3539,7 @@ def _unanswered_autonomy_reply_candidates(
                 func.lower(Message.message_type).in_(("text", "timtextelem")),
                 func.length(func.btrim(func.coalesce(Message.body, ""))) > 0,
                 func.lower(Message.status) != "revoked",
+                Message.retention_expires_at > utcnow(),
                 metadata_revoked.notin_(("true", "1")),
                 func.lower(metadata_origin) != "agent",
                 ~client_key.like("agent:%"),

@@ -1690,6 +1690,7 @@ def build_style_analysis_plan(
         .join(Conversation, Conversation.id == Message.conversation_id)
         .where(
             Message.owner_user_id == owner_user_id,
+            Message.retention_expires_at > utcnow(),
             Conversation.owner_user_id == owner_user_id,
             Conversation.kind == "direct",
             Conversation.peer_upstream_uid.is_not(None),
@@ -1943,6 +1944,7 @@ def build_reply_draft_plan(
         select(Message)
         .where(
             Message.owner_user_id == owner_user_id,
+            Message.retention_expires_at > utcnow(),
             Message.conversation_id.in_(conversation_ids),
         )
         .order_by(
@@ -1988,6 +1990,7 @@ def build_reply_draft_plan(
             select(Message)
             .where(
                 Message.owner_user_id == owner_user_id,
+                Message.retention_expires_at > utcnow(),
                 Message.conversation_id.in_(conversation_ids),
                 Message.body.is_not(None),
                 Message.status != "revoked",

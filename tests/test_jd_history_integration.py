@@ -826,6 +826,36 @@ class JdHistoryPostgresTests(unittest.TestCase):
                 )
         self.remote.assert_not_called()
 
+    def test_late_archive_and_preview_expire_before_physical_cleanup(self):
+        from bbw_prod.repositories import MessageRepository
+        from bbw_prod.services import RetentionService
+        from bbw_web.conversation_state import archived_preview
+
+        then = self.now - timedelta(days=181)
+        with self.scope() as db:
+            row, new, _ = jobs._ingest_message(
+                db, settings=jobs.get_settings(), user=db.get(User, self.owner),
+                account=db.get(ExternalAccount, self.account),
+                report={"source": "history", "message_provider": "jd-chat", "peer_uid": self.peer,
+                        "direction": "incoming", "upstream_message_id": self.message_id, "text": "expired preview",
+                        "message_type": "text", "sent_at": then.isoformat()},
+            )
+            self.assertTrue(new)
+            self.assertLessEqual(row.retention_expires_at, self.now)
+            conversation = db.get(Conversation, row.conversation_id)
+            conversation.extra_data = {**conversation.extra_data, "read_through_sequence": "17"}
+            db.flush()
+            repo = MessageRepository(db)
+            self.assertFalse(repo.list_for_conversation(self.owner, conversation.id))
+            self.assertFalse(repo.list_around_conversation(self.owner, conversation.id, around=then))
+            self.assertFalse(repo.search_for_owner(self.owner, query="expired preview")[0])
+            self.assertFalse(archived_preview(conversation.extra_data, then, row)["last_message"])
+            self.assertEqual(RetentionService(db, jobs.get_settings()).purge_expired_messages(at=self.now), 1)
+            db.flush()
+            db.refresh(conversation)
+            self.assertNotIn("last_message", conversation.extra_data)
+            self.assertEqual(conversation.extra_data["read_through_sequence"], "17")
+
     def test_control_only_recall_precedes_history_and_replay_is_pair_scoped(self):
         from bbw_prod.models import JdMessageRecall
 

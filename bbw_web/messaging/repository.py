@@ -35,6 +35,7 @@ from bbw_prod.models import (
     Relationship,
     User,
     UserCredential,
+    utcnow,
 )
 from bbw_web.private_message_policy import private_message_permission_query
 
@@ -667,7 +668,12 @@ class SqlAlchemyCanonicalMessageStore:
                 or conversation.last_message_at <= canonical.occurred_at
             ):
                 conversation.last_message_at = canonical.occurred_at
-                conversation.extra_data = {**dict(conversation.extra_data or {}), **preview}
+                days = sender.retention_days if owner_id == sender.user_id else recipient.retention_days
+                conversation.extra_data = {
+                    **dict(conversation.extra_data or {}), **preview,
+                    "preview_message_id": str(canonical.id), "preview_origin": "message",
+                    "preview_expires_at": (canonical.occurred_at + timedelta(days=days)).isoformat(timespec="microseconds"),
+                }
             if owner_id == recipient.user_id and recipient_projection_created:
                 conversation.unread_count = int(conversation.unread_count or 0) + 1
                 conversation.unread_observed_at = canonical.occurred_at
@@ -1060,7 +1066,12 @@ class SqlAlchemyCanonicalMessageStore:
         )
         if thread is None:
             return []
-        statement = select(ChatMessage).where(ChatMessage.thread_id == thread.id)
+        now = utcnow()
+        statement = select(ChatMessage).where(
+            ChatMessage.thread_id == thread.id,
+            ChatMessage.retention_expires_at > now,
+            ChatMessage.occurred_at > now - timedelta(days=max(1, owner.retention_days)),
+        )
         if before_message_id is not None:
             cursor = self.db.scalar(
                 select(ChatMessage).where(
