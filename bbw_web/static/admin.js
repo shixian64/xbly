@@ -4542,23 +4542,30 @@ $("admin-invite-policy-form").addEventListener("submit", (event) => {
     if (!pending || typeof pending.inviteRequired !== "boolean") {
       throw new AdminApiError("邀请码准入策略操作已经失效，请重新打开确认窗口");
     }
+    const expected = pending.inviteRequired;
+    const generation = ADMIN_STATE.authGeneration;
+    const view = ADMIN_STATE.viewGeneration;
+    const list = ADMIN_STATE.listRequestGenerations.invites;
     const data = await adminApi(ADMIN_ENDPOINTS.invitePolicy, {
       method: "POST",
-      body: JSON.stringify({ invite_required: pending.inviteRequired }),
+      body: JSON.stringify({ invite_required: expected }),
     });
-    const updatedPolicy = data.policy || data.data?.policy || data.data || {};
+    if (generation !== ADMIN_STATE.authGeneration || view !== ADMIN_STATE.viewGeneration ||
+        pending !== ADMIN_STATE.pendingInvitePolicy) return;
+    const updatedPolicy = data?.policy || data?.data?.policy || data?.data;
     closeInvitePolicyDialog();
-    ADMIN_STATE.invitePolicyControl = {
-      ...(ADMIN_STATE.invitePolicyControl || {}),
-      ...updatedPolicy,
-      invite_required:
-        typeof updatedPolicy.invite_required === "boolean"
-          ? updatedPolicy.invite_required
-          : pending.inviteRequired,
-    };
+    if (data?.ok !== true || updatedPolicy?.invite_required !== expected ||
+        list !== ADMIN_STATE.listRequestGenerations.invites) {
+      toast("邀请码限制变更未确认，正在重新读取当前策略", "error", 4600);
+      await loadInvites();
+      return;
+    }
+    // An earlier list response must not revert the just-confirmed policy.
+    ADMIN_STATE.listRequestGenerations.invites += 1;
+    ADMIN_STATE.invitePolicyControl = { ...updatedPolicy };
     renderInvitePolicyControl();
     toast(
-      pending.inviteRequired
+      expected
         ? "已开启登录邀请码限制，新用户首次登录需验证邀请码"
         : "已关闭登录邀请码限制，所有用户可直接登录",
       "success",

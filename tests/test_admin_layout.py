@@ -462,6 +462,21 @@ class AdminLayoutTests(unittest.TestCase):
         self.assertEqual(f.requests, requests)
         self.assert_fits(p)
 
+    def test_invite_policy_conflicting_ack_requires_a_fresh_read(self):
+        f = self.fixture()
+        f.responses["POST", "invite-policy"] = {"ok": True, "policy": {"invite_required": True}}
+        p = f.open("invites")
+        switch = p.locator("#admin-invite-policy-control").get_by_role("switch")
+        self.assertTrue(switch.is_checked())
+        switch.focus()
+        p.keyboard.press("Space")
+        with p.expect_response(lambda r: r.request.method == "GET" and urlsplit(r.url).path.endswith("/invites")):
+            p.locator("#admin-invite-policy-submit").click()
+        switch.wait_for()
+        self.assertTrue(switch.is_checked())
+        self.assertEqual(p.locator("#admin-toast").get_attribute("data-type"), "error")
+        self.assertEqual(sum(m == "POST" and k == "invite-policy" for m, k, _ in f.requests), 1)
+
     def test_failed_invite_refresh_does_not_leave_a_stale_actionable_policy(self):
         f = self.fixture()
         p = f.open("invites")

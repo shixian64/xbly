@@ -4604,6 +4604,30 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.evaluate("reportedReads"), [56])
         page.evaluate("observerTab.close()")
 
+    def test_sms_cooldown_uses_its_own_retry_after_limit(self):
+        requests = []
+
+        def intercept(route, url):
+            if url.path == "/api/features":
+                route.fulfill(json={"ok": True, "capabilities": {"invite_login": True}})
+            elif url.path == "/api/auth/sms-send":
+                requests.append(url.path)
+                route.fulfill(status=429, headers={"Retry-After": "600"}, json={"ok": False, "error": "发送过于频繁"})
+            else:
+                return False
+            return True
+
+        page = self.open_page(375, 667, login=True, intercept=intercept)
+        page.locator("[data-mode=sms]").tap()
+        page.locator("#phone").fill("13800138000")
+        page.locator("#sms-accept").check()
+        page.locator("#send-sms").tap()
+        button = page.locator("#send-sms").filter(has_text="秒后重试")
+        button.wait_for()
+        self.assertEqual(requests, ["/api/auth/sms-send"])
+        self.assertGreaterEqual(int(button.inner_text().split()[0]), 595)
+        self.assertTrue(button.is_disabled())
+
     def test_phone_registration_over_http_keeps_an_invite_failure_separate_from_the_sms_exchange(self):
         from apk_browser_flow import BrowserAccount
         from bbw_web import bff_server
@@ -7534,8 +7558,9 @@ class ClientLayoutTests(unittest.TestCase):
         button = p.locator(".portrait-action")
         self.assertTrue(button.is_disabled())
         self.assertEqual(button.inner_text(), "保存中")
-        p.evaluate("go('settings')")
-        p.evaluate("void go('me')")
+        # Dispatch both changes in the same task: the first queued hashchange
+        # must not issue a second read for the final profile.
+        p.evaluate("() => { go('settings'); go('me'); }")
         self.wait_for_held(p, reads)
         uploads[0].fulfill(json={"ok": True, "user": {"avatar": image_url}})
         p.wait_for_function("!S.portraitUploading && S.user.avatar?.includes('approved.jpg')")
@@ -7545,6 +7570,7 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(button.locator("img").get_attribute("src"), image_url)
         self.assertEqual(p.evaluate("S.user.portrait"), image_url)
         self.assertEqual(len(uploads), 1)
+        self.assertEqual(len(reads), 1)
 
     def test_profile_avatar_timeout_provides_a_read_not_a_second_upload(self):
         calls = []
@@ -9478,18 +9504,6 @@ class ClientLayoutTests(unittest.TestCase):
             return True
 
         page = self.open_page(320, 568, intercept=intercept)
-        page.evaluate("""() => {
-          window.testVoice = {plays:0, stops:0};
-          Object.defineProperty(HTMLMediaElement.prototype, "src", {set(value) { this.setAttribute("src", ""); }});
-          HTMLMediaElement.prototype.play = function() {
-            window.testVoice.plays++;
-            if (window.testVoice.plays === 1) return Promise.reject(new Error("offline"));
-            return Promise.resolve();
-          };
-          HTMLMediaElement.prototype.pause = function() {
-            if (this.closest(".profile-public-intro")) window.testVoice.stops++;
-          };
-        }""")
         page.locator(".conversation-card").first.tap()
         page.locator(".chat-details summary").tap()
         page.locator(".chat-profile").tap()
@@ -9499,17 +9513,64 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertFalse(profile.locator(".profile-public-tags b").count())
         audio = profile.locator(".profile-public-intro audio")
         self.assertIsNone(audio.get_attribute("src"))
+        # Use an inert, media-shaped element. A native <audio src=""> issues
+        # its own delayed error even if a stubbed play() resolved successfully.
+        audio.evaluate("""real => {
+          const state = window.testVoice = {plays:0, stops:0, started:false};
+          const fake = document.createElementNS("urn:fixture", "audio");
+          Object.defineProperties(fake, {
+            src: {set(value) { this.setAttribute("src", value); }},
+            hidden: {set(value) { this.toggleAttribute("hidden", value); }}
+          });
+          fake.hidden = true;
+          fake.setAttribute("style", "display:block;height:32px");
+          fake.play = () => {
+            if (++state.plays === 1) return Promise.reject(new Error("offline"));
+            fake.dispatchEvent(new Event("playing"));
+            return Promise.resolve();
+          };
+          fake.addEventListener("playing", () => { state.started = true; });
+          fake.pause = () => { state.stops++; };
+          fake.focus = () => {};
+          fake.load = () => {};
+          real.replaceWith(fake);
+        }""")
         self.assertTrue(profile.evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
         start = profile.get_by_role("button", name="听语音介绍 · 18 秒")
         start.tap()
         profile.get_by_text("暂时无法播放", exact=False).wait_for()
         start.tap()
-        audio.wait_for()
+        audio.wait_for(state="attached")
+        page.wait_for_function("() => window.testVoice.started")
+        self.assertIsNone(audio.get_attribute("hidden"))
+        page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+        self.assertIsNotNone(audio.get_attribute("src"))
         self.assertEqual(page.evaluate("window.testVoice.plays"), 2)
         page.go_back()
         profile.wait_for(state="hidden")
         self.assertEqual(page.evaluate("window.testVoice.stops"), 1)
         self.assertIsNone(audio.get_attribute("src"))
+
+    def test_native_voice_intro_load_error_restores_the_play_button(self):
+        page = self.open_page()
+        page.locator(".conversation-card").first.wait_for()
+        page.evaluate("""() => {
+          const dialog = document.createElement("div");
+          dialog.id = "test-intro";
+          dialog.innerHTML = '<div class="profile-public-intro"><button data-src="invalid">播放</button>' +
+              '<audio hidden></audio><span role="status"></span></div>';
+          document.body.append(dialog);
+          const audio = dialog.querySelector("audio");
+          audio.addEventListener("error", e => { window.realMediaError = e.isTrusted; });
+          Object.defineProperty(audio, "src", {set() { this.setAttribute("src", ""); }});
+          audio.play = async () => {};
+          playProfileIntro(dialog.querySelector("button"));
+        }""")
+        page.wait_for_function("() => window.realMediaError")
+        dialog = page.locator("#test-intro")
+        dialog.get_by_text("暂时无法播放", exact=False).wait_for()
+        self.assertTrue(dialog.get_by_role("button", name="播放").is_visible())
+        self.assertIsNone(dialog.locator("audio").get_attribute("src"))
 
     def test_public_album_preview_returns_to_the_same_profile_without_duplicate_visit(self):
         requests = []

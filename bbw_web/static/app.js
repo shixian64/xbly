@@ -1723,11 +1723,12 @@ function responseRetryAfterMs(response) {
   const raw = String(response?.headers?.get?.("Retry-After") || "").trim();
   if (!raw) return 0;
   if (/^\d+(?:\.\d+)?$/.test(raw)) {
-    return Math.min(5 * 60 * 1000, Math.max(0, Number(raw) * 1000));
+    const milliseconds = Number(raw) * 1000;
+    return Number.isFinite(milliseconds) ? milliseconds : 0;
   }
   const retryAt = Date.parse(raw);
   if (!Number.isFinite(retryAt)) return 0;
-  return Math.min(5 * 60 * 1000, Math.max(0, retryAt - Date.now()));
+  return Math.max(0, retryAt - Date.now());
 }
 
 function requireApiSuccess(result, fallback = "请求未成功") {
@@ -1794,7 +1795,9 @@ async function api(path, options = {}) {
     requestStatus = Number(response.status || 0);
     requestServerDurationMs = serverTimingAppDuration(response.headers.get("Server-Timing"));
     requestOutcome = response.ok ? "ok" : "http-error";
-    const retryAfterMs = responseRetryAfterMs(response);
+    // SMS has a ten-minute rate window; background polling keeps its
+    // independent five-minute ceiling.
+    const retryAfterMs = Math.min(path === "/api/auth/sms-send" ? 600000 : 300000, responseRetryAfterMs(response));
     const requestId = String(response.headers.get("X-Request-ID") || "").trim();
     if (response.status === 401 && !authOptional && !path.includes("/api/auth/")) {
       S.authenticated = false;
@@ -31246,7 +31249,7 @@ $("send-sms").addEventListener("click", (event) => {
       if (security.required) resetTurnstileChallenge();
     }
     if (result.status === 429) {
-      startSmsCountdown(button, Math.min(600, Math.max(60, Math.ceil((result.retryAfterMs || 0) / 1000))));
+      startSmsCountdown(button, Math.ceil(result.retryAfterMs / 1000) || 60);
     }
     const pending = (result.status === 202 && result.data?.pending === true) ||
       (result.ok && result.data?.ok === true && result.data.sent !== true);
@@ -32475,8 +32478,19 @@ window.addEventListener("popstate", (event) => {
   }
 });
 
-window.addEventListener("hashchange", () => {
-  if (S.authenticated) void activateRoute(hashRoute());
+let hashActivation = null;
+window.addEventListener("hashchange", async (event) => {
+  if (!S.authenticated || (event.newURL && new URL(event.newURL).href !== location.href)) return;
+  const key = S.sessionGeneration + ":" + location.href;
+  if (hashActivation?.key === key && hashActivation.seq === S.routeSeq) return;
+  // Keep forced refreshes independent, and distinguish sub-tabs and queries.
+  const task = activateRoute(hashRoute());
+  const current = hashActivation = { key, seq: S.routeSeq };
+  try {
+    await task;
+  } finally {
+    if (hashActivation === current) hashActivation = null;
+  }
 });
 
 window.addEventListener("resize", syncVisualViewport, { passive: true });
