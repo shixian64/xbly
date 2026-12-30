@@ -733,8 +733,10 @@ class ByokAutonomousAgentSourceContractTests(unittest.TestCase):
         self.assertEqual(ast.unparse(enqueue.args[1]), "str(task_id)")
         self.assertEqual(
             {keyword.arg for keyword in enqueue.keywords},
-            {"job_id", "job_timeout", "result_ttl", "failure_ttl"},
+            {"job_id", "job_timeout", "result_ttl", "failure_ttl", "unique"},
         )
+        unique = next(item.value for item in enqueue.keywords if item.arg == "unique")
+        self.assertIs(ast.literal_eval(unique), True)
         enqueue_source = ast.get_source_segment(self.read("bbw_web/jobs.py"), enqueue)
         self.assertIsNotNone(enqueue_source)
         for forbidden in (

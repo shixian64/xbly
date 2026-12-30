@@ -26,7 +26,7 @@ import httpx
 from botocore.exceptions import ClientError
 from redis import Redis
 from rq import Queue
-from rq.exceptions import InvalidJobOperation
+from rq.exceptions import DuplicateJobError, InvalidJobOperation
 from sqlalchemy import and_, delete, exists, func, or_, select
 from sqlalchemy.orm import aliased
 
@@ -4312,25 +4312,27 @@ def schedule_due_agent_runs(
     queue = Queue("agent", connection=redis_connection)
     dispatched = 0
     queue_errors = 0
+    already_queued = 0
     for task_id in task_ids:
         try:
             queue.enqueue(
                 "bbw_web.jobs.run_unattended_agent",
                 str(task_id),
                 job_id=f"autonomy-task-v1-{task_id}",
+                unique=True,
                 job_timeout=300,
                 result_ttl=0,
                 failure_ttl=300,
             )
             dispatched += 1
-        except Exception as exc:
-            if _duplicate_queue_error(exc):
-                dispatched += 1
-            else:
-                queue_errors += 1
+        except DuplicateJobError:
+            already_queued += 1
+        except Exception:
+            queue_errors += 1
     return {
         "ok": queue_errors == 0,
         "enabled": True,
+        "already_queued": already_queued,
         "owners_due": len(due_owner_ids),
         "owners_eligible": eligible,
         "tasks_created": created,

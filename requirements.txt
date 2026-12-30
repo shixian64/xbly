@@ -12,7 +12,8 @@ alembic>=1.16,<2.0
 
 # Redis jobs and scheduling
 redis>=6.2,<7.0
-rq>=2.4,<3.0
+# Atomic unique enqueue and DuplicateJobError are required by the scheduler.
+rq==2.12.0
 
 # R2 / security / media
 boto3>=1.39,<2.0

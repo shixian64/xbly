@@ -9,7 +9,7 @@ import time
 
 from redis import Redis
 from rq import Queue
-from rq.exceptions import InvalidJobOperation
+from rq.exceptions import DuplicateJobError
 
 LOCK_TTL_SECONDS = 15
 SCHEDULER_POLL_SECONDS = 1
@@ -34,12 +34,9 @@ def _env_bool(name: str, default: bool) -> bool:
 
 def _enqueue_once(queue: Queue, function: str, **kwargs: object) -> None:
     try:
-        queue.enqueue(function, **kwargs)
-    except InvalidJobOperation:
+        queue.enqueue(function, unique=True, **kwargs)
+    except DuplicateJobError:
         return
-    except Exception as exc:
-        if "already exists" not in str(exc).lower():
-            raise
 
 
 def _tick(queue: Queue) -> None:
