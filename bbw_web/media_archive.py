@@ -91,6 +91,16 @@ def _limit_for_kind(kind: str, settings: Any = None) -> int:
     return int(getattr(settings, "media_max_attachment_bytes", FILE_LIMIT))
 
 
+def is_adts_audio(head: bytes) -> bool:
+    """Distinguish AAC ADTS (12 sync bits, layer 0) from MPEG audio."""
+    if len(head) < 7 or head[0] != 0xFF or head[1] & 0xF6 != 0xF0:
+        return False
+    frequency_index = (head[2] >> 2) & 15
+    frame_length = ((head[3] & 3) << 11) | (head[4] << 3) | (head[5] >> 5)
+    header_length = 7 if head[1] & 1 else 9
+    return frequency_index <= 12 and frame_length > header_length
+
+
 def _sniff(path: Path) -> tuple[str, str]:
     with path.open("rb") as handle:
         head = handle.read(512)
@@ -128,6 +138,8 @@ def _sniff(path: Path) -> tuple[str, str]:
         return _sniff_webm(path)
     if len(head) >= 12 and head[4:8] == b"ftyp":
         return _sniff_iso_bmff(path, head)
+    if is_adts_audio(head):
+        return "audio/aac", "aac"
     if head.startswith(b"ID3") or (len(head) > 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0):
         return "audio/mpeg", "mp3"
     if head.startswith(b"RIFF") and head[8:12] == b"WAVE":

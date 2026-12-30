@@ -7640,21 +7640,13 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
             "function isTencentRichMediaUrl",
             "function normalizeMessageKind",
         )
-        audio_render = self._app_fragment(
-            app_js, "function chatMessageBodyHtml", "function chatMessageContentHtml"
-        )
+        audio_render = self._app_fragment(app_js, "function chatVoiceHtml", "function chatImageDimensionAttributes")
+        audio_info = self._app_fragment(app_js, "function voiceInfo", "function reconcileChatVoice")
         audio_refresh = self._app_fragment(
-            app_js, "function chatAudioIdentity", "function syncChatAudioPlaybackUi"
+            app_js, "function chatAudioEntryMatchesIdentity", "function syncChatAudioPlaybackUi"
         )
-        audio_recovery = self._app_fragment(
-            app_js, "async function recoverChatAudioPlayback", "function syncChatAudioPlaybackUi"
-        )
-        audio_toggle = self._app_fragment(
-            app_js, "async function toggleChatAudioPlayback", "function ensureChatMediaViewer"
-        )
-        playback_error = self._app_fragment(
-            app_js, "function handleChatPlaybackError", "function openChatMediaViewer"
-        )
+        player = (root / "bbw_web" / "static" / "voice-playback.js").read_text(encoding="utf-8")
+        index = (root / "bbw_web" / "static" / "index.html").read_text(encoding="utf-8")
         cleanup = self._app_fragment(app_js, "async function cleanupIM", "function stopPresenceTimer")
 
         self.assertIn("imAudioSourceRefreshes: new Map()", app_js)
@@ -7664,16 +7656,23 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertIn('String(key).toLowerCase() === "authkey"', audio_url)
         self.assertLess(audio_url.index('"url"'), audio_url.index('"remoteAudioUrl"'))
         self.assertIn("!isUnauthenticatedTencentRichMediaUrl(url)", audio_url)
-        self.assertIn('data-audio-message-random="${esc(', audio_render)
-        self.assertIn('data-audio-message-sequence="${esc(', audio_render)
-        self.assertIn('data-audio-message-time="${esc(entry.timestamp)}"', audio_render)
-        self.assertIn('data-audio-peer="${esc(entry.peer)}"', audio_render)
-        self.assertIn('data-audio-source-needs-refresh="${sourceNeedsRefresh ? "1" : "0"}"', audio_render)
-        self.assertIn('sourceNeedsRefresh ? "" : ` src=', audio_render)
+        self.assertIn('data-voice-key="${esc(info.key)}"', audio_render)
+        self.assertIn('type="range"', audio_render)
+        self.assertNotIn("<audio", audio_render)
+        self.assertNotIn(" src=", audio_render)
+        self.assertIn("messageRandom: timMessageRandom(entry)", audio_info)
+        self.assertIn("messageSequence: String(entry.sequence || timMessageSequence(entry)", audio_info)
+        self.assertIn("timestamp: Number(entry.timestamp", audio_info)
+        self.assertIn("peer: String(entry.peer)", audio_info)
+        self.assertIn("needsRefresh: isUnauthenticatedTencentRichMediaUrl(source)", audio_info)
+        self.assertIn("return refreshChatAudioSource(info)", audio_info)
+        self.assertIn("requestNativeMediaAccess(info.attachment)", audio_info)
+        self.assertIn("voiceEntry(target.closest", audio_info)
+        self.assertNotIn("dataset.mediaSource", audio_info)
         self.assertIn("CHAT_AUDIO_REFRESH_PAGE_SIZE = 15", app_js)
         self.assertIn("CHAT_AUDIO_REFRESH_MAX_PAGES = 8", app_js)
         self.assertIn("CHAT_AUDIO_REFRESH_MAX_MS = 20 * 1000", app_js)
-        self.assertIn('source: String(audio?.dataset?.mediaSource || "").trim()', audio_refresh)
+        self.assertIn("const current = voiceEntry(identity.key)", audio_refresh)
         self.assertIn("function chatAudioEntryHasRefreshedSource", audio_refresh)
         self.assertIn("const sourceRequiresRenewal = isTencentRichMediaUrl(currentUrl)", audio_refresh)
         self.assertIn("candidateUrl !== currentUrl", audio_refresh)
@@ -7689,23 +7688,18 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertIn("updateRefreshedChatAudioEntry", audio_refresh)
         self.assertIn("if (!chatAudioEntryHasRefreshedSource(sdkEntry, identity))", audio_refresh)
         self.assertIn("archiveMessageBestEffort(next", audio_refresh)
-        self.assertIn("await recoverChatAudioPlayback(audio, { resumePlayback: true", audio_toggle)
-        self.assertIn("reloadChatPlayback(audio, { manual })", audio_recovery)
-        self.assertIn("!canRefreshChatAudioSourceFromSdk()", audio_recovery)
-        self.assertIn("const shouldRefresh = mustRefresh || isTencentRichMediaUrl(source)", audio_recovery)
-        self.assertIn("if (!shouldRefresh ||", audio_recovery)
-        refresh_index = playback_error.index("refreshChatAudioSource(media")
-        request_guard_index = playback_error.rfind(
-            'media.dataset.playbackRequested === "1"', 0, refresh_index
-        )
-        self.assertGreaterEqual(request_guard_index, 0)
-        self.assertIn("shouldRefresh &&", playback_error)
-        self.assertLess(
-            refresh_index,
-            playback_error.index("chatMediaRetryState(source)"),
-        )
-        self.assertIn("reloadChatPlayback(media)", playback_error)
-        self.assertIn("await recoverChatAudioPlayback(media, { resumePlayback: true", app_js)
+        self.assertIn("S.imAudioSourceRefreshes.get(key)", audio_refresh)
+        self.assertIn("!canRefreshChatAudioSourceFromSdk()", audio_refresh)
+        self.assertLess(index.index("/static/voice-playback.js"), index.index("/static/app.js"))
+        self.assertIn('document.createElement("audio")', player)
+        self.assertIn('audio.preload = "none"', player)
+        self.assertIn("!slot.renewed && mayRenew(slot.info", player)
+        self.assertIn("request(slot, true)", player)
+        self.assertIn("slot.intent === intent", player)
+        self.assertLess(player.index("if (!wanted()) return"), player.index("audio = attach(slot, slot.objectUrl || source)"))
+        self.assertIn("await audio.play()", player)
+        self.assertIn('on("playing"', player)
+        self.assertNotIn('on("play",', player)
         self.assertIn("语音播放地址已失效，请等待实时消息连接后重试", app_js)
         self.assertIn("S.imAudioSourceRefreshes.clear()", cleanup)
 

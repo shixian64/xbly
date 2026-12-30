@@ -12,6 +12,7 @@ EXPERIENCE_ROUTES = frozenset({
     "GET /api/me", "GET /api/im/conversations", "GET /api/im/messages",
     "GET /api/im/message-policy", "GET /api/im/live", "GET /api/im/presence",
     "GET /api/archive/conversations", "GET /api/archive/messages",
+    "POST /api/media/voice/playback",
     "POST /api/im/rest/send", "POST /api/im/rest/revoke", "POST /api/im/read", "POST /api/archive/messages/batch",
     "POST /api/im/sticker/send", "POST /api/im/image/send", "POST /api/im/media/send",
     "GET /api/match/status", "GET /api/match/history", "GET /api/match/online-users",
