@@ -2180,9 +2180,36 @@ def _enqueue_compatibility_outbox_dispatch(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _MediaClaim:
+    outbox_id: uuid.UUID
+    attempt: int
+    token: uuid.UUID
+
+    def marker(self, *, queued: bool = False) -> str:
+        phase = "queued" if queued else "running"
+        return f"media:{phase}:{self.token.hex}"
+
+
+def _locked_media_claim(db: Any, claim: _MediaClaim, *, queued: bool = False) -> OperationOutbox | None:
+    if not isinstance(claim, _MediaClaim):
+        return None
+    row = db.scalar(
+        select(OperationOutbox).where(
+            OperationOutbox.id == claim.outbox_id,
+            OperationOutbox.operation_type == MEDIA_OPERATION,
+        ).with_for_update().execution_options(populate_existing=True)
+    )
+    if (row is None or row.status != "processing" or row.attempt_count != claim.attempt
+            or row.locked_by != claim.marker(queued=queued) or row.locked_until is None
+            or _as_utc(row.locked_until) <= utcnow()):
+        return None
+    return row
+
+
 def _claim_media_outboxes(
     *, outbox_ids: Iterable[uuid.UUID] | None = None, limit: int = 20
-) -> list[tuple[uuid.UUID, int]]:
+) -> list[_MediaClaim]:
     now = utcnow()
     selected = list(outbox_ids or [])
     with session_scope() as db:
@@ -2236,28 +2263,17 @@ def _claim_media_outboxes(
         if selected:
             stmt = stmt.where(OperationOutbox.id.in_(selected))
         rows = list(db.scalars(stmt))
-        claimed: list[tuple[uuid.UUID, int]] = []
+        claimed: list[_MediaClaim] = []
         for row in rows:
             row.status = "processing"
             row.attempt_count += 1
-            row.locked_by = _worker_identity()
+            claim = _MediaClaim(row.id, row.attempt_count, uuid.uuid4())
+            row.locked_by = claim.marker(queued=True)
             row.locked_until = now + timedelta(minutes=10)
             row.last_error = None
-            claimed.append((row.id, row.attempt_count))
+            claimed.append(claim)
         db.flush()
         return claimed
-
-
-def _reset_outbox_dispatch(outbox_id: uuid.UUID, error: Exception) -> None:
-    with session_scope() as db:
-        row = db.scalar(select(OperationOutbox).where(OperationOutbox.id == outbox_id).with_for_update())
-        if row is None or row.status == "completed":
-            return
-        row.status = "retry" if row.attempt_count < row.max_attempts else "failed"
-        row.available_at = utcnow() + timedelta(seconds=min(3600, 30 * (2 ** min(row.attempt_count, 7))))
-        row.locked_by = None
-        row.locked_until = None
-        row.last_error = str(error)[:2000]
 
 
 def _dispatch_media_outboxes(
@@ -2274,22 +2290,20 @@ def _dispatch_media_outboxes(
     connection = Redis.from_url(settings.redis_url)
     queue = Queue("media", connection=connection)
     dispatched = 0
-    for outbox_id, attempt in claimed:
+    for claim in claimed:
         try:
             queue.enqueue(
                 "bbw_web.jobs.archive_media_job",
-                str(outbox_id),
-                job_id=f"archive-media-{outbox_id}-{attempt}",
+                str(claim.outbox_id), claim.attempt, str(claim.token),
+                job_id=f"archive-media-{claim.outbox_id}-{claim.attempt}",
                 job_timeout=360,
                 result_ttl=600,
                 failure_ttl=7 * 86400,
             )
             dispatched += 1
         except Exception as exc:
-            if _duplicate_queue_error(exc):
-                dispatched += 1
-            else:
-                _reset_outbox_dispatch(outbox_id, exc)
+            # If the consumer already started, a lost ACK cannot undo its lease.
+            _fail_outbox(claim, RuntimeError(type(exc).__name__), permanent=False, queued=True)
     return dispatched
 
 
@@ -5533,37 +5547,32 @@ def _media_hosts(settings: Settings) -> tuple[str, ...]:
     return values or DEFAULT_MEDIA_HOSTS
 
 
-def _outbox_payload(outbox_id: uuid.UUID) -> tuple[uuid.UUID, dict[str, Any], int] | None:
+def _outbox_payload(claim: _MediaClaim) -> tuple[uuid.UUID, dict[str, Any]] | None:
+    """Only the scheduler may consume an attempt; a queue token starts once."""
     with session_scope() as db:
-        row = db.scalar(select(OperationOutbox).where(OperationOutbox.id == outbox_id).with_for_update())
-        if row is None or row.operation_type != MEDIA_OPERATION:
-            return None
-        if row.status in {"completed", "failed"}:
-            return None
-        if row.status in {"pending", "retry"}:
-            row.status = "processing"
-            row.attempt_count += 1
-            row.locked_by = _worker_identity()
-            row.locked_until = utcnow() + timedelta(minutes=10)
-        return row.owner_user_id, dict(row.payload or {}), int(row.attempt_count)
-
-
-def _finish_outbox(outbox_id: uuid.UUID) -> None:
-    with session_scope() as db:
-        row = db.scalar(select(OperationOutbox).where(OperationOutbox.id == outbox_id).with_for_update())
+        row = _locked_media_claim(db, claim, queued=True)
         if row is None:
-            return
-        row.status = "completed"
-        row.completed_at = utcnow()
-        row.locked_by = None
-        row.locked_until = None
-        row.last_error = None
+            return None
+        row.locked_by = claim.marker()
+        row.locked_until = utcnow() + timedelta(minutes=10)
+        return row.owner_user_id, dict(row.payload or {})
 
 
-def _fail_outbox(outbox_id: uuid.UUID, exc: Exception, *, permanent: bool) -> None:
+def _finish_outbox(row: OperationOutbox) -> None:
+    # Only called while the running claim is locked in the media transaction.
+    row.status = "completed"
+    row.completed_at = utcnow()
+    row.locked_by = None
+    row.locked_until = None
+    row.last_error = None
+
+
+def _fail_outbox(
+    claim: _MediaClaim, exc: Exception, *, permanent: bool, queued: bool = False,
+) -> None:
     with session_scope() as db:
-        row = db.scalar(select(OperationOutbox).where(OperationOutbox.id == outbox_id).with_for_update())
-        if row is None or row.status == "completed":
+        row = _locked_media_claim(db, claim, queued=queued)
+        if row is None:
             return
         exhausted = row.attempt_count >= row.max_attempts
         row.status = "failed" if permanent or exhausted else "retry"
@@ -5575,16 +5584,12 @@ def _fail_outbox(outbox_id: uuid.UUID, exc: Exception, *, permanent: bool) -> No
         row.last_error = str(exc)[:2000]
 
 
-def _defer_outbox_configuration_error(outbox_id: uuid.UUID, exc: Exception) -> bool:
+def _defer_outbox_configuration_error(claim: _MediaClaim, exc: Exception) -> bool:
     """Keep a configuration-blocked media outbox recoverable and request periodic alerts."""
 
     with session_scope() as db:
-        row = db.scalar(
-            select(OperationOutbox).where(OperationOutbox.id == outbox_id).with_for_update()
-        )
+        row = _locked_media_claim(db, claim)
         if row is None:
-            return True
-        if row.status == "completed":
             return False
         # Configuration failures do not consume the ordinary transient-error
         # retry budget.  Extending the ceiling also keeps attempt numbers
@@ -5604,14 +5609,12 @@ def _defer_outbox_configuration_error(outbox_id: uuid.UUID, exc: Exception) -> b
         )
 
 
-def _release_disabled_media_outbox(outbox_id: uuid.UUID, mode: CompatibilityMode) -> None:
-    """兼容模式非 enabled 时，把已被派发 claim 的行退回 retry 并补回预算。"""
+def _release_disabled_media_outbox(claim: _MediaClaim, mode: CompatibilityMode) -> None:
+    """暂停期间只退回匹配代次、尚未消费的归档任务。"""
 
     with session_scope() as db:
-        row = db.scalar(
-            select(OperationOutbox).where(OperationOutbox.id == outbox_id).with_for_update()
-        )
-        if row is None or row.status in {"completed", "failed"}:
+        row = _locked_media_claim(db, claim, queued=True)
+        if row is None:
             return
         # 派发阶段 _claim_media_outboxes 已把行置为 processing 并消耗一次
         # attempt；模式切换导致的放弃不应占用瞬时错误的重试预算。这里抬高
@@ -5681,17 +5684,65 @@ def _media_storage_configuration_error(
     }
 
 
-def archive_media_job(outbox_id: str) -> dict[str, Any]:
+def _archive_message(db: Any, owner_id: uuid.UUID, message_id: uuid.UUID) -> Message:
+    message = db.scalar(select(Message).where(
+        Message.id == message_id, Message.owner_user_id == owner_id,
+    ).with_for_update())
+    if message is None or is_revoked(message) or expired(message, utcnow()):
+        raise NotFoundError("message was not found")
+    return message
+
+
+def _retire_archive_uploads(
+    claim: _MediaClaim, *, owner_id: uuid.UUID, storage: R2Storage, settings: Settings,
+    failed_id: uuid.UUID | None = None,
+) -> None:
+    """Retire only this outbox's earlier attempts or its exact failed reservation."""
+    pending = []
+    with session_scope() as db:
+        if _locked_media_claim(db, claim) is None:
+            return
+        stmt = select(MediaObject).where(
+            MediaObject.owner_user_id == owner_id,
+            MediaObject.extra_data["outbox_id"].astext == str(claim.outbox_id),
+            MediaObject.deleted_at.is_(None),
+            MediaObject.status.in_(("pending", "uploading")),
+        )
+        if failed_id is not None:
+            stmt = stmt.where(MediaObject.id == failed_id)
+        for media in db.scalars(stmt.with_for_update()):
+            # Older, pre-fence uploads have no attempt stamp. Never infer
+            # ownership from a shared source URL or message identifier.
+            attempt = media.extra_data.get("archive_attempt", 0)
+            if type(attempt) is not int:
+                continue
+            if failed_id is None and attempt >= claim.attempt:
+                continue
+            if failed_id is not None and attempt != claim.attempt:
+                continue
+            item = _claim_media_delete(media, bucket=storage.bucket, now=utcnow())
+            if item is not None:
+                pending.append(item)
+    for item in pending:
+        _delete_claimed_media(item, storage=storage, settings=settings)
+
+
+def archive_media_job(
+    outbox_id: str, attempt: int | None = None, token: str | None = None,
+) -> dict[str, Any]:
     """Download, validate and copy one media object to a private R2 bucket."""
 
     operation_id = _uuid(outbox_id, field="outbox_id")
     mode = compatibility_mode()
+    if attempt is None or token is None:
+        # Pre-upgrade queue entries can wake the scheduler but have no right
+        # to consume a retry, renew a lease or modify somebody else's attempt.
+        if mode is CompatibilityMode.ENABLED:
+            _dispatch_media_outboxes([operation_id], limit=1)
+        return {"ok": True, "ignored": True, "compatibility_mode": mode.value}
+    claim = _MediaClaim(operation_id, attempt, _uuid(token, field="token"))
     if mode is not CompatibilityMode.ENABLED:
-        # 已入队但模式已切换的任务直接放弃执行。行在派发时已被
-        # _claim_media_outboxes 置为 processing 并消耗一次 attempt，
-        # 必须退回 retry 并补回预算，否则反复暂停/恢复会耗尽
-        # MEDIA_MAX_ATTEMPTS，行永久卡在 processing 无人再派发。
-        _release_disabled_media_outbox(operation_id, mode)
+        _release_disabled_media_outbox(claim, mode)
         return {
             "ok": True,
             "ignored": True,
@@ -5699,11 +5750,15 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
             "reason": "legacy compatibility dispatch is disabled",
             "compatibility_mode": mode.value,
         }
-    loaded = _outbox_payload(operation_id)
+    loaded = _outbox_payload(claim)
     if loaded is None:
         return {"ok": True, "ignored": True}
-    owner_id, payload, _attempt = loaded
-    message_id = _uuid(payload.get("message_id"), field="message_id")
+    owner_id, payload = loaded
+    try:
+        message_id = _uuid(payload.get("message_id"), field="message_id")
+    except ValueError as exc:
+        _fail_outbox(claim, exc, permanent=True)
+        return {"ok": False, "permanent": True, "error": str(exc)}
     settings = get_settings()
     source_digest = _bounded(payload.get("source_url_hash"), 64)
     encrypted_source = payload.get("source_url_encrypted")
@@ -5713,7 +5768,7 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
         or not isinstance(encrypted_source, Mapping)
     ):
         exc = ValueError("encrypted media source URL is missing")
-        _fail_outbox(operation_id, exc, permanent=True)
+        _fail_outbox(claim, exc, permanent=True)
         return {"ok": False, "permanent": True, "error": str(exc)}
     try:
         source_url = CredentialCipher.from_settings(settings).decrypt_text(
@@ -5723,13 +5778,13 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
         )
     except Exception:
         exc = ValueError("encrypted media source URL cannot be decrypted")
-        _fail_outbox(operation_id, exc, permanent=True)
+        _fail_outbox(claim, exc, permanent=True)
         return {"ok": False, "permanent": True, "error": str(exc)}
     source_url_safe = _safe_url(source_url)
     kind = _bounded(payload.get("kind"), 32)
     if not source_url.startswith("https://"):
         exc = ValueError("media source URL must use HTTPS")
-        _fail_outbox(operation_id, exc, permanent=True)
+        _fail_outbox(claim, exc, permanent=True)
         return {"ok": False, "permanent": True, "error": str(exc)}
 
     storage: R2Storage | None = None
@@ -5739,9 +5794,10 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
     initializing_r2_storage = False
     try:
         with session_scope() as db:
-            message = MessageRepository(db).get(owner_id, message_id)
-            if message is None or is_revoked(message) or expired(message, utcnow()):
-                raise NotFoundError("message was not found")
+            _archive_message(db, owner_id, message_id)
+            row = _locked_media_claim(db, claim)
+            if row is None:
+                return {"ok": True, "ignored": True}
             existing = db.scalar(
                 select(MediaObject).where(
                     MediaObject.owner_user_id == owner_id,
@@ -5749,44 +5805,17 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
                     MediaObject.source_url == source_url_safe,
                     MediaObject.deleted_at.is_(None),
                     MediaObject.status == "available",
+                    MediaObject.retention_expires_at > utcnow(),
                 )
             )
             if existing is not None:
-                existing_id = existing.id
-            else:
-                existing_id = None
-        if existing_id:
-            _finish_outbox(operation_id)
-            return {"ok": True, "media_id": str(existing_id), "existing": True}
+                _finish_outbox(row)
+                return {"ok": True, "media_id": str(existing.id), "existing": True}
 
         initializing_r2_storage = True
         storage = R2Storage(settings)
         initializing_r2_storage = False
-        with session_scope() as db:
-            stale = list(
-                db.scalars(
-                    select(MediaObject).where(
-                        MediaObject.owner_user_id == owner_id,
-                        MediaObject.message_id == message_id,
-                        MediaObject.source_url == source_url_safe,
-                        MediaObject.deleted_at.is_(None),
-                        MediaObject.status.in_(("pending", "uploading", "delete_failed")),
-                    )
-                )
-            )
-            stale_objects = [
-                (item.id, item.r2_bucket, item.r2_object_key) for item in stale
-            ]
-        for stale_id, stale_bucket, stale_key in stale_objects:
-            if stale_bucket != storage.bucket:
-                raise RuntimeError("stale media object belongs to a different R2 bucket")
-            storage.delete(stale_key)
-            with session_scope() as db:
-                MediaQuotaService(db, settings).release(
-                    owner_user_id=owner_id,
-                    media_id=stale_id,
-                    final_status="failed",
-                )
+        _retire_archive_uploads(claim, owner_id=owner_id, storage=storage, settings=settings)
 
         prepared = download_and_prepare(
             url=source_url,
@@ -5795,8 +5824,13 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
             original_name=_bounded(payload.get("original_name"), 255),
             settings=settings,
         )
-        object_key = storage.object_key(str(owner_id), prepared.extension)
+        # R2Storage also includes a random nonce; never overwrite a prior key.
+        object_key = storage.object_key(f"{owner_id}/archive-{claim.attempt}", prepared.extension)
         with session_scope() as db:
+            _archive_message(db, owner_id, message_id)
+            row = _locked_media_claim(db, claim)
+            if row is None:
+                return {"ok": True, "ignored": True}
             reservation = MediaQuotaService(db, settings).reserve(
                 owner_user_id=owner_id,
                 kind=kind,
@@ -5810,11 +5844,15 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
                 source_url=source_url_safe,
                 metadata={
                     "outbox_id": str(operation_id),
+                    "archive_attempt": claim.attempt,
                     "reported_kind": _bounded(payload.get("reported_kind"), 40),
                     "reported": _json_safe(payload.get("reported")),
                 },
             )
             reservation.media.status = "uploading"
+            # Keep retention cleanup away from an in-flight PUT. A crash leaves
+            # a recoverable deadline even on the final budgeted attempt.
+            reservation.media.delete_after = row.locked_until
             reserved_media_id = reservation.media.id
 
         with prepared.path.open("rb") as handle:
@@ -5827,12 +5865,28 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
                 metadata={"archive": "v1"},
             )
         with session_scope() as db:
-            media = MediaQuotaService(db, settings).mark_available(owner_id, reserved_media_id)
+            message = _archive_message(db, owner_id, message_id)
+            row = _locked_media_claim(db, claim)
+            if row is None:
+                return {"ok": True, "ignored": True}
+            media = db.scalar(select(MediaObject).where(
+                MediaObject.id == reserved_media_id, MediaObject.owner_user_id == owner_id,
+                MediaObject.message_id == message_id, MediaObject.status == "uploading",
+                MediaObject.deleted_at.is_(None), MediaObject.r2_object_key == object_key,
+            ).with_for_update())
+            if (media is None or media.extra_data.get("outbox_id") != str(operation_id)
+                    or media.extra_data.get("archive_attempt") != claim.attempt):
+                raise NotFoundError("media reservation changed")
+            media.retention_expires_at = min(media.retention_expires_at, message.retention_expires_at)
+            if expired(media, utcnow()):
+                raise NotFoundError("media reservation expired")
+            media.status = "available"
+            media.delete_after = None
             media.extra_data = _merge_dict(
                 media.extra_data,
                 {"etag": stored.etag, "archived_at": utcnow().isoformat()},
             )
-        _finish_outbox(operation_id)
+            _finish_outbox(row)
         return {"ok": True, "media_id": str(reserved_media_id), "size": prepared.size}
     except Exception as exc:
         safe_error_text = re.sub(
@@ -5842,35 +5896,13 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
             flags=re.IGNORECASE,
         )[:2000]
         safe_exc = RuntimeError(safe_error_text or type(exc).__name__)
-        if reserved_media_id is not None:
-            safe_to_release = False
-            if storage is not None and object_key:
-                try:
-                    storage.delete(object_key)
-                    safe_to_release = True
-                except Exception:
-                    safe_to_release = False
-            if safe_to_release:
-                try:
-                    with session_scope() as db:
-                        MediaQuotaService(db, settings).release(
-                            owner_user_id=owner_id,
-                            media_id=reserved_media_id,
-                            final_status="failed",
-                        )
-                except Exception:
-                    pass
-            else:
-                try:
-                    with session_scope() as db:
-                        media = MediaObjectRepository(db).get(owner_id, reserved_media_id)
-                        if media is not None:
-                            media.status = "delete_failed"
-                            media.extra_data = _merge_dict(
-                                media.extra_data, {"last_error": safe_error_text[:1000]}
-                            )
-                except Exception:
-                    pass
+        if reserved_media_id is not None and storage is not None:
+            try:
+                _retire_archive_uploads(
+                    claim, owner_id=owner_id, storage=storage, settings=settings, failed_id=reserved_media_id,
+                )
+            except Exception as cleanup_error:
+                LOGGER.warning("Media retirement deferred: %s", type(cleanup_error).__name__)
         configuration_error = _media_storage_configuration_error(
             exc,
             during_r2_initialization=initializing_r2_storage,
@@ -5881,12 +5913,12 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
             # RQ job immediately.  Preserve a durable retry for recovery after
             # configuration is fixed, and periodically fail the RQ invocation
             # so exhausted configuration retries remain visible to operators.
-            should_alert = _defer_outbox_configuration_error(operation_id, safe_exc)
+            should_alert = _defer_outbox_configuration_error(claim, safe_exc)
             LOGGER.warning(
                 "Media archival deferred for an R2 configuration error: "
                 "outbox_id=%s attempt=%d error=%s",
                 operation_id,
-                _attempt,
+                claim.attempt,
                 safe_error_text[:500],
             )
             if should_alert:
@@ -5899,7 +5931,7 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
                 "configuration_error": True,
                 "error": safe_error_text[:500],
             }
-        _fail_outbox(operation_id, safe_exc, permanent=permanent)
+        _fail_outbox(claim, safe_exc, permanent=permanent)
         if permanent:
             return {"ok": False, "permanent": True, "error": safe_error_text[:500]}
         raise RuntimeError(f"media archival transient failure: {type(exc).__name__}") from None

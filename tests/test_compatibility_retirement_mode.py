@@ -6,7 +6,7 @@ import types
 import unittest
 import uuid
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from sqlalchemy.dialects import postgresql
@@ -321,13 +321,14 @@ class CompatibilityDispatchGateTests(unittest.TestCase):
         # 行在派发阶段已被 _claim_media_outboxes 置为 processing 并消耗
         # 一次 attempt；paused 下放弃执行必须退回 retry 并补回预算，
         # 否则反复暂停/恢复会耗尽预算，行永久卡在 processing。
+        claim = jobs._MediaClaim(uuid.uuid4(), 3, uuid.uuid4())
         row = types.SimpleNamespace(
             status="processing",
             attempt_count=3,
             max_attempts=8,
             available_at=None,
-            locked_by="worker-one",
-            locked_until=NOW,
+            locked_by=claim.marker(queued=True),
+            locked_until=NOW + timedelta(minutes=10),
             last_error=None,
         )
 
@@ -344,8 +345,9 @@ class CompatibilityDispatchGateTests(unittest.TestCase):
                 "os.environ", {"BBW_COMPATIBILITY_MODE": "paused"}, clear=False
             ),
             patch.object(jobs, "session_scope", fake_session_scope),
+            patch.object(jobs, "utcnow", return_value=NOW),
         ):
-            result = jobs.archive_media_job(str(uuid.uuid4()))
+            result = jobs.archive_media_job(str(claim.outbox_id), claim.attempt, str(claim.token))
 
         self.assertTrue(result["ok"])
         self.assertTrue(result["ignored"])

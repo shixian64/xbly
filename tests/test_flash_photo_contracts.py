@@ -4,6 +4,7 @@ import io
 import time
 import unittest
 import uuid
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -250,9 +251,12 @@ class MediaArchiveFailureTests(unittest.TestCase):
             for attempt in range(1, jobs.MEDIA_MAX_ATTEMPTS + 1):
                 row.status = "processing"
                 row.attempt_count = attempt
+                claim = jobs._MediaClaim(outbox_id, attempt, uuid.uuid4())
+                row.locked_by = claim.marker()
+                row.locked_until = jobs.utcnow() + timedelta(minutes=10)
                 alerts.append(
                     jobs._defer_outbox_configuration_error(
-                        outbox_id,
+                        claim,
                         RuntimeError("R2 configuration is invalid"),
                     )
                 )
