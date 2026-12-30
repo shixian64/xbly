@@ -66,7 +66,7 @@ const MESSAGE_COMPATIBILITY_DEDUPE_WINDOW_MS = 15 * 1000;
 const MESSAGE_COMPATIBILITY_BUCKET_MS = 5 * 1000;
 const CONVERSATION_REFRESH_MIN_MS = 8 * 1000;
 const CONVERSATION_FIRST_PAINT_GRACE_MS = 300;
-const CONVERSATION_REFRESH_ERROR_MS = 30 * 1000;
+const CONVERSATION_REFRESH_ERROR_MS = 6 * 1000;
 const ARCHIVED_CONVERSATION_TTL_MS = 30 * 1000;
 const CONVERSATION_PROFILE_TTL_MS = 15 * 60 * 1000;
 const CONVERSATION_PROFILE_ERROR_TTL_MS = 60 * 1000;
@@ -288,6 +288,9 @@ const S = {
   conversationFirstPaint: null,
   conversationLastRefreshAt: 0,
   conversationNextRefreshAt: 0,
+  conversationRetryAfterAt: 0,
+  conversationRefreshFailures: 0,
+  conversationSummaryRevision: 0,
   conversationArchivePromise: null,
   conversationArchiveLoadedAt: 0,
   conversationArchiveFailed: false,
@@ -4632,9 +4635,6 @@ function ensureMessageSyncChannel() {
     }
     // Only successful live summaries are broadcast. An empty one counts
     // as a completed first load for tabs that yielded the sync lock.
-    S.messageLastSummarySyncAt = Date.now();
-    S.conversationLastRefreshAt = S.messageLastSummarySyncAt;
-    S.conversationNextRefreshAt = 0;
     applyConversationSummaries(payload.items, { broadcast: false });
   };
   S.messageSyncChannel = channel;
@@ -4778,6 +4778,13 @@ function applyConversationSummaries(
     protectConversationPreviewRecall(peer, item);
   }
   S.conversations = mergeConversationSources(prepared, S.conversations);
+  if (authority === "live") {
+    // A completed refresh from another tab counts too. Archive reads and
+    // individual live messages never prove the whole list is current.
+    S.conversationSummaryRevision += 1;
+    S.messageLastSummarySyncAt = S.conversationLastRefreshAt = Date.now();
+    resetConversationRetry();
+  }
   if (confirmedPending) persistReadConversationPeers();
   const nextActive = activePeer
     ? S.conversations.find((item) => conversationPeer(item) === activePeer)
@@ -4967,16 +4974,19 @@ async function hydrateStaleConversationPreviews() {
   return task;
 }
 
+function resetConversationRetry() {
+  S.conversationNextRefreshAt = 0;
+  S.conversationRetryAfterAt = 0;
+  S.conversationRefreshFailures = 0;
+}
+
 function refreshEmptyConversationState() {
   if (S.route !== "msg" || !S.authenticated) return;
   const list = $("conversation-list");
   if (deferPressedConversationList(list)) return;
-  if (S.conversations.length) {
-    const stale = $("conversation-sync-warning");
-    if (stale) stale.hidden = !S.conversationNextRefreshAt;
-    return;
-  }
-  if (list) renderConversationList(list);
+  const controls = document.querySelector("[data-conversation-list-controls]");
+  if (controls) renderConversationListControls(controls);
+  if (!S.conversations.length && list) renderConversationList(list);
 }
 
 function loadArchivedConversationSummary({ force = false } = {}) {
@@ -5028,13 +5038,16 @@ function loadArchivedConversationSummary({ force = false } = {}) {
   return task;
 }
 
-function refreshConversationSummary({ force = false } = {}) {
+function refreshConversationSummary({ force = false, manual = false } = {}) {
   const now = Date.now();
   if (S.conversationRefreshPromise) return S.conversationRefreshPromise;
-  if (now < S.conversationNextRefreshAt) return Promise.resolve(S.conversations);
-  if (!force && now - S.conversationLastRefreshAt < CONVERSATION_REFRESH_MIN_MS) {
+  if (now < S.conversationRetryAfterAt || (!manual && now < S.conversationNextRefreshAt)) {
     return Promise.resolve(S.conversations);
   }
+  if (!force && !S.conversationNextRefreshAt && now - S.conversationLastRefreshAt < CONVERSATION_REFRESH_MIN_MS) {
+    return Promise.resolve(S.conversations);
+  }
+  const revision = S.conversationSummaryRevision;
   const showAllAtRequest = includesOlderConversations();
   // Return chat summaries immediately, including on first entry. Avatars
   // and nicknames are optional and use a separate, bounded batch below.
@@ -5083,8 +5096,6 @@ function refreshConversationSummary({ force = false } = {}) {
           typeof conversationActivitySequence === "function" ? conversationActivitySequence(item) : 0
         );
       });
-      S.conversationLastRefreshAt = Date.now();
-      S.conversationNextRefreshAt = 0;
       const merged = applyConversationSummaries(rows, {
         authority: "live",
         observedAt: Date.now(),
@@ -5206,11 +5217,18 @@ function refreshConversationSummary({ force = false } = {}) {
       return merged;
     })
     .catch((error) => {
+      // An older request can lose the race to a successful broadcast.
+      // Optional notification work after the merge is not a sync failure.
       if (S.conversationRefreshPromise !== task || error?.name === "AbortError" ||
+          revision !== S.conversationSummaryRevision ||
           !S.authenticated || showAllAtRequest !== includesOlderConversations()) return S.conversations;
+      const retryAfter = Number(error?.retryAfterMs || 0);
+      const cooldown = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 0;
+      S.conversationRetryAfterAt = cooldown ? Date.now() + cooldown : 0;
+      S.conversationRefreshFailures = Math.min(5, S.conversationRefreshFailures + 1);
       S.conversationNextRefreshAt = Date.now() + Math.max(
-        CONVERSATION_REFRESH_ERROR_MS,
-        Number(error?.retryAfterMs || 0)
+        Math.min(60000, CONVERSATION_REFRESH_ERROR_MS * 2 ** (S.conversationRefreshFailures - 1)),
+        cooldown
       );
       // The sync cycle already requested the archive in parallel. Reuse that request or its TTL.
       return S.conversations.length ? S.conversations : loadArchivedConversationSummary();
@@ -5799,7 +5817,8 @@ function conversationSummarySyncInterval() {
 function syncConversationSummaryInBackground({ force = false } = {}) {
   if (!S.authenticated || document.hidden) return Promise.resolve([]);
   const now = Date.now();
-  if (force || now - S.messageLastSummarySyncAt >= conversationSummarySyncInterval()) {
+  const retryDue = S.route === "msg" && S.conversationNextRefreshAt > 0 && now >= S.conversationNextRefreshAt;
+  if (force || retryDue || now - S.messageLastSummarySyncAt >= conversationSummarySyncInterval()) {
     S.messageLastSummarySyncAt = now;
     return Promise.allSettled([
       refreshConversationSummary({ force }),
@@ -9312,7 +9331,7 @@ async function refreshConversationRange() {
   const sessionGeneration = S.sessionGeneration;
   const next = includesOlderConversations();
   S.conversationLastRefreshAt = 0;
-  S.conversationNextRefreshAt = 0;
+  resetConversationRetry();
   S.conversationArchiveLoadedAt = 0;
   S.conversationArchiveFailed = false;
   S.messageLastSummarySyncAt = 0;
@@ -15030,7 +15049,11 @@ function conversationListHtml() {
   const noUnread = '<div class="empty-state" role="status"><div><strong>没有未读消息</strong><span>取消筛选即可回到会话列表。</span></div></div>';
   if (S.unreadOnly && S.conversations.length) return noUnread;
   if (S.conversationNextRefreshAt) {
-    return `<div class="empty-state" role="status"><div><strong>聊天列表暂时无法加载</strong><span>稍后会自动重试，也可以立即重新请求</span><button type="button" class="btn secondary small" data-action="retry-conversation-list">立即重试</button></div></div>`;
+    if (S.conversationRefreshPromise) {
+      return '<div class="loading-state" role="status"><span>正在重新同步聊天列表…</span></div>';
+    }
+    const waiting = Date.now() < S.conversationRetryAfterAt;
+    return `<div class="empty-state" role="status"><div><strong>聊天列表暂时无法加载</strong><span>稍后会自动重试</span><button type="button" class="btn secondary small" data-action="retry-conversation-list" ${waiting ? "disabled" : ""}>立即重试</button></div></div>`;
   }
   // Web Locks may grant the live request after the archive already resolved.
   // No in-flight promise does not prove that the first summary was empty.
@@ -15135,12 +15158,30 @@ function conversationListControlsHtml() {
   const range = S.previewAllConversations && !S.conversationBatchMode
     ? '<div class="conversation-range"><span>临时显示全部会话</span><button type="button" class="btn quiet" data-action="return-recent-conversations">返回近 7 天</button></div>'
     : "";
-  const warning = `<div id="conversation-sync-warning" role="status" ${S.conversations.length && S.conversationNextRefreshAt ? "" : "hidden"}><span>列表未更新，已保留现有会话</span><button type="button" class="utility-btn" data-action="retry-conversation-list">重试</button></div>`;
+  const stale = S.conversations.length && S.conversationNextRefreshAt;
+  const retrying = stale && S.conversationRefreshPromise;
+  const waiting = stale && Date.now() < S.conversationRetryAfterAt;
+  const warning = `<div id="conversation-sync-warning" role="status" ${stale ? "" : "hidden"}>
+    <span>${retrying ? "正在重新同步会话…" : "列表同步中断，稍后自动重试"}</span>
+    <button type="button" class="btn secondary small" data-action="retry-conversation-list" ${retrying || waiting ? "disabled" : ""}>重试</button></div>`;
   return `<div class="pane-head"><div class="pane-head-copy"><h2>${
     S.conversationBatchMode ? "批量管理" : "消息"
   }</h2><p class="${S.conversationBatchMode || S.unreadOnly ? "" : "sr-only"}" data-conversation-count aria-live="polite">${esc(
     summary
   )}</p></div><div class="pane-head-actions">${actions}</div></div>${searchTrigger}${range}${batchToolbar}${warning}`;
+}
+
+function renderConversationListControls(controls) {
+  // Keep warning visibility in the same render cache as the toolbar. A
+  // direct .hidden mutation would survive an identical cross-tab snapshot.
+  const html = conversationListControlsHtml();
+  if (CONVERSATION_CONTROLS_HTML.get(controls) === html) return;
+  const activeAction = controls.contains(document.activeElement) && document.activeElement.dataset.action;
+  controls.innerHTML = html;
+  CONVERSATION_CONTROLS_HTML.set(controls, html);
+  if (activeAction) {
+    controls.querySelector(`[data-action="${CSS.escape(activeAction)}"]:enabled`)?.focus({ preventScroll: true });
+  }
 }
 
 function stopMessageSearchRequest({ invalidate = true } = {}) {
@@ -17435,17 +17476,7 @@ function refreshMessageConversationRegion({
   layout.classList.toggle("is-list-collapsed", S.conversationListCollapsed);
   document.body.classList.toggle("chat-conversation-open", Boolean(S.activePeer));
   if (refreshList && !deferPressedConversationList(list)) {
-    const nextControlsHtml = conversationListControlsHtml();
-    if (CONVERSATION_CONTROLS_HTML.get(controls) !== nextControlsHtml) {
-      // A returning archive or unread count can replace the toolbar while
-      // someone is using it. Don't steal focus back from the list or editor.
-      const activeAction = controls.contains(document.activeElement) && document.activeElement.dataset.action;
-      controls.innerHTML = nextControlsHtml;
-      CONVERSATION_CONTROLS_HTML.set(controls, nextControlsHtml);
-      if (activeAction) {
-        controls.querySelector(`[data-action="${CSS.escape(activeAction)}"]:enabled`)?.focus({ preventScroll: true });
-      }
-    }
+    renderConversationListControls(controls);
     renderConversationList(list);
   } else if (!refreshList) {
     CONVERSATION_LIST_RENDER_HTML.delete(list);
@@ -27259,7 +27290,8 @@ function resetMessageSession(restoredUser = null) {
   S.conversationRefreshPromise = null;
   S.conversationFirstPaint = null;
   S.conversationLastRefreshAt = 0;
-  S.conversationNextRefreshAt = 0;
+  resetConversationRetry();
+  S.conversationSummaryRevision = 0;
   S.conversationArchivePromise = null;
   S.conversationArchiveLoadedAt = 0;
   S.conversationArchiveFailed = false;
@@ -28326,11 +28358,10 @@ async function handleAction(action, button, activation = null) {
     return;
   }
   if (action === "retry-conversation-list") {
-    S.conversationNextRefreshAt = 0;
-    refreshEmptyConversationState();
+    if (S.conversationRefreshPromise || Date.now() < S.conversationRetryAfterAt) return;
     await Promise.allSettled([
-      refreshConversationSummary({ force: true }),
-      loadArchivedConversationSummary({ force: true }),
+      refreshConversationSummary({ force: true, manual: true }),
+      loadArchivedConversationSummary({ force: !S.conversations.length || S.conversationArchiveFailed }),
     ]);
     return;
   }

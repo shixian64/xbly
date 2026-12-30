@@ -23,6 +23,34 @@ from bbw_web.interactive import PresenceCoordinator
 
 
 class UpstreamDegradationResilienceTests(unittest.TestCase):
+    def test_list_and_history_do_not_trip_or_reset_each_others_circuit(self) -> None:
+        breakers = DependencyCircuitBreakerRegistry(failure_threshold=1, cooldown_seconds=20)
+        app = SimpleNamespace(session=SimpleNamespace(uid="42"))
+        client = Mock()
+        client.conversations.return_value = JdChatResult(True, 200, [])
+        breakers.record_failure("jd-chat", "im-read")
+
+        def read_list():
+            return bff_server._jd_recent_conversation_envelope(
+                app, client, "42", breakers=breakers, fetch_profiles=False,
+            )
+
+        self.assertEqual(read_list()["items"], [])
+        self.assertGreater(breakers.retry_after("jd-chat", "im-read"), 0)
+        breakers.record_success("jd-chat", "im-read")
+        client.conversations.return_value = JdChatResult(False, 502, None)
+        with self.assertRaises(RuntimeError):
+            read_list()
+        with self.assertRaises(DependencyCircuitOpen):
+            read_list()
+        self.assertEqual(client.conversations.call_count, 2)
+        client.history.return_value = JdChatResult(True, 200, [])
+        history = bff_server._jd_dependency_call(
+            client.history, peer_id="9", provider="jd-chat", domain="im-read", breakers=breakers,
+        )
+        self.assertTrue(history.ok)
+        self.assertGreater(breakers.retry_after("jd-chat", "im-list"), 0)
+
     def test_jd_transport_timeout_sets_negative_status_and_trips_breaker(self) -> None:
         client = JdChatClient("valid-token", base_url="https://example.invalid")
         try:
@@ -316,6 +344,18 @@ class LogAuditRemediationRegressionTests(unittest.TestCase):
             )
         warning.assert_called_once()
         self.assertIn('"outcome": "retryable_failure"', warning.call_args.args[0])
+        self.assertIn('"failure_class": "server_error"', warning.call_args.args[0])
+
+    def test_jd_failure_diagnostics_have_no_content_or_error_strings(self) -> None:
+        for status, kind in [(-1, "transport"), (429, "rate_limited"), (504, "server_error")]:
+            with self.subTest(status=status), patch.object(bff_server.LOGGER, "warning") as warning:
+                bff_server._dependency_call(
+                    lambda: JdChatResult(False, status, {"body": "private"}, "private"),
+                    provider="jd-chat", domain="im-list",
+                )
+                logged = warning.call_args.args[0]
+                self.assertIn(f'"failure_class": "{kind}"', logged)
+                self.assertNotIn("private", logged)
 
 
 if __name__ == "__main__":

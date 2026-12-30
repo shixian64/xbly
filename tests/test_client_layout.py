@@ -3838,6 +3838,111 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator(".conversation-card").first.wait_for()
         self.assertNotIn("暂时无法加载", page.locator(".conversation-list").inner_text())
 
+    def test_list_existing_rows_recover_on_first_due_tick_not_the_normal_poll(self):
+        calls = []
+
+        def intercept(r, url):
+            if url.path == "/api/im/conversations":
+                calls.append(r)
+                if len(calls) == 2:
+                    r.fulfill(status=502, json={"ok": False, "retryable": True})
+                    return True
+
+        page = self.open_page(intercept=intercept)
+        card = page.locator(".conversation-card").first
+        card.wait_for()
+        page.evaluate("""async () => {
+          stopMessageSyncTimer();
+          await S.conversationRefreshPromise;
+          await refreshConversationSummary({force:true});
+          await loadArchivedConversationSummary({force:true});
+        }""")
+        warning = page.locator("#conversation-sync-warning")
+        self.assertTrue(warning.is_visible())
+        self.assertIn("测试消息", card.inner_text())
+        page.evaluate("""async () => {
+          const now = Date.now();
+          Date.now = () => now + 1000;
+          await syncConversationSummaryInBackground();
+        }""")
+        self.assertEqual(len(calls), 2)
+        page.evaluate("""async () => {
+          const now = Date.now();
+          Date.now = () => now + 8000;
+          S.messageLastSummarySyncAt = Date.now();
+          await Promise.all([syncConversationSummaryInBackground(), syncConversationSummaryInBackground()]);
+        }""")
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(warning.is_visible())
+        self.assertIn("测试消息", card.inner_text())
+
+    def test_list_broadcast_clears_cached_warning_and_beats_an_older_failed_request(self):
+        page = self.open_page()
+        page.locator(".conversation-card").first.wait_for()
+        held = []
+        page.route("**/api/im/conversations?*", lambda request: held.append(request))
+        page.evaluate("""async () => {
+          stopMessageSyncTimer();
+          await Promise.all([S.conversationArchivePromise, S.conversationRefreshPromise]);
+          refreshMessageConversationRegion({refreshList:true,refreshPane:false});
+          window.testGoodSummary = () => ensureMessageSyncChannel().onmessage({data: {
+            type:"conversations", account:messageSyncAccountId(), showAll:includesOlderConversations(),
+            items:[], updatedAt:Date.now()
+          }});
+          void refreshConversationSummary({force:true});
+        }""")
+        self.wait_for_held(page, held)
+        held[0].fulfill(status=502, json={"ok": False})
+        warning = page.locator("#conversation-sync-warning")
+        warning.wait_for()
+        page.evaluate("testGoodSummary()")
+        self.assertFalse(warning.is_visible())
+        page.evaluate("void refreshConversationSummary({force:true})")
+        self.wait_for_held(page, held, 2)
+        page.evaluate("testGoodSummary()")
+        held[1].fulfill(status=502, json={"ok": False})
+        page.wait_for_function("!S.conversationRefreshPromise")
+        self.assertFalse(warning.is_visible())
+        self.assertEqual(page.evaluate("S.conversationNextRefreshAt"), 0)
+
+    def test_list_retry_respects_provider_cooldown_and_manual_taps_are_coalesced(self):
+        page = self.open_page()
+        page.locator(".conversation-card").first.wait_for()
+        held = []
+        page.route("**/api/im/conversations?*", lambda request: held.append(request))
+        page.evaluate("""async () => {
+          stopMessageSyncTimer();
+          await S.conversationRefreshPromise;
+          void refreshConversationSummary({force:true});
+        }""")
+        self.wait_for_held(page, held)
+        held[0].fulfill(status=429, headers={"Retry-After": "20"}, json={"ok": False, "retry_after": 18})
+        warning = page.locator("#conversation-sync-warning")
+        warning.wait_for()
+        retry = warning.locator("button")
+        self.assertTrue(retry.is_disabled())
+        page.evaluate("""async () => {
+          const now = Date.now();
+          Date.now = () => now + 19000;
+          await syncConversationSummaryInBackground({force:true});
+        }""")
+        self.assertEqual(len(held), 1)
+        page.evaluate("""() => {
+          const now = Date.now();
+          Date.now = () => now + 2000;
+          void syncConversationSummaryInBackground();
+        }""")
+        self.wait_for_held(page, held, 2)
+        held[1].fulfill(status=502, json={"ok":False})
+        warning.locator("button:enabled").wait_for()
+        retry.click()
+        self.wait_for_held(page, held, 3)
+        self.assertTrue(retry.is_disabled())
+        page.evaluate("void refreshConversationSummary({force:true})")
+        held[2].fulfill(json={"ok":True, "items":[]})
+        warning.wait_for(state="hidden")
+        self.assertEqual(len(held), 3)
+
     def test_failed_page_reads_do_not_publish_empty_or_zero_values(self):
         for route, endpoint, restored in (
             ("me", "/api/profile/me", ".profile-summary-card"),

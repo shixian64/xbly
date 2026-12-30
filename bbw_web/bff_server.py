@@ -203,6 +203,7 @@ def _dependency_call(
 ) -> Any:
     started_at = time.monotonic()
     outcome = "exception"
+    failure_class = ""
     try:
         if breakers is not None:
             breakers.before_call(provider, domain)
@@ -219,6 +220,21 @@ def _dependency_call(
         )
         retryable = _dependency_retryable(result)
         outcome = "ok" if ok else "retryable_failure" if retryable else "rejected"
+        if not ok and retryable:
+            status = (
+                result.get("status_code", result.get("status"))
+                if isinstance(result, Mapping)
+                else getattr(result, "status_code", getattr(result, "status", None))
+            )
+            # Only report a fixed category; never log upstream response bodies.
+            if type(status) is int and status == -1:
+                failure_class = "transport"
+            elif type(status) is int and status == 429:
+                failure_class = "rate_limited"
+            elif type(status) is int and 500 <= status < 600:
+                failure_class = "server_error"
+            else:
+                failure_class = "other"
         if breakers is not None:
             if ok or not retryable:
                 breakers.record_success(provider, domain)
@@ -251,6 +267,7 @@ def _dependency_call(
                     "provider": provider,
                     "domain": domain,
                     "outcome": outcome,
+                    **({"failure_class": failure_class} if failure_class else {}),
                     "duration_ms": round((time.monotonic() - started_at) * 1000, 2),
                 },
                 ensure_ascii=False,
@@ -2114,10 +2131,12 @@ def _jd_recent_conversation_envelope(
     method = getattr(client, "conversations", None)
     if not callable(method):
         raise RuntimeError("JD conversations endpoint unavailable")
+    # History fans out per peer. Its circuit must not block the single
+    # recovery probe for the whole list (or be reset by a healthy list).
     result = _jd_dependency_call(
         method,
         provider="jd-chat",
-        domain="im-read",
+        domain="im-list",
         breakers=breakers,
         timeout=call_timeout,
         deadline=deadline,
@@ -2307,7 +2326,7 @@ def _tim_recent_conversation_envelope(
             top_timestamp=top_timestamp,
             top_start_index=top_start_index,
             provider="tim",
-            domain="im-read",
+            domain="im-list",
             breakers=breakers,
             timeout=call_timeout,
             deadline=deadline,
@@ -4393,7 +4412,7 @@ class Handler(BaseHTTPRequestHandler):
                     jd_result = _jd_dependency_call(
                         jd_health,
                         provider="jd-chat",
-                        domain="im-read",
+                        domain="im-health",
                         timeout=health_timeout,
                         breakers=breakers,
                         request_id=str(getattr(self, "_request_id", "") or ""),
@@ -4731,7 +4750,7 @@ class Handler(BaseHTTPRequestHandler):
                         st_res = _jd_dependency_call(
                             jd_stickers_fn,
                             provider="jd-chat",
-                            domain="im-read",
+                            domain="im-stickers",
                             breakers=getattr(self, "_request_dependency_breakers", None),
                             timeout=3.5,
                             request_id=str(getattr(self, "_request_id", "") or ""),
@@ -4871,7 +4890,7 @@ class Handler(BaseHTTPRequestHandler):
                         app.im.history_conversations,
                         q("page", "1"),
                         provider="beibeiwu",
-                        domain="im-read",
+                        domain="im-list",
                         breakers=breakers,
                         timeout=provider_timeout or None,
                         deadline=deadline,
@@ -4907,11 +4926,11 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 if _is_html_protocol_result(result) or not getattr(result, "ok", False):
                     if breakers is not None and _is_html_protocol_result(result):
-                        breakers.record_failure("beibeiwu", "im-read", retryable=True)
+                        breakers.record_failure("beibeiwu", "im-list", retryable=True)
                     retry_after = (
                         max(
-                            int(breakers.retry_after("beibeiwu", "im-read")),
-                            int(breakers.retry_after("jd-chat", "im-read")),
+                            int(breakers.retry_after("beibeiwu", "im-list")),
+                            int(breakers.retry_after("jd-chat", "im-list")),
                         )
                         if breakers is not None
                         else 0
