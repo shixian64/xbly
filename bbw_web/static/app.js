@@ -28543,39 +28543,52 @@ $("logout-retry").addEventListener("click", () => { void logout(); });
 // returned rows, and prefer the server's paging contract when available.
 const commentPages = new WeakMap();
 
-function nextCommentPage(data, page, card, visible) {
-  if (data?.has_more === false || !itemsOf(data).length || page >= 100000) return 0;
+function nextCommentPage(data, page, card, visible, emptyPages) {
+  if (data?.pagination_invalid === true) return { next: page, retry: true };
+  if (data?.has_more === false || page >= 100000) return {};
+  let next;
   if (Object.hasOwn(data, "next_page")) {
-    const next = Number(data.next_page);
-    return Number.isSafeInteger(next) && next > page && next <= 100000 ? next : 0;
+    if (data.next_page === "" || data.next_page == null) return {};
+    next = Number(data.next_page);
+    if (!/^[1-9]\d{0,5}$/.test(String(data.next_page)) || next <= page || next > 100000) {
+      return { next: page, retry: true };
+    }
+  } else {
+    const count = Number(card.querySelector("[data-comment-count]")?.textContent);
+    const infer = !emptyPages && card.dataset.hideComment !== "1" && count > visible;
+    if (data?.has_more !== true && !infer) return {};
+    next = page + 1;
   }
-  const count = Number(card.querySelector("[data-comment-count]")?.textContent);
-  return data?.has_more || (card.dataset.hideComment !== "1" && count > visible) ? page + 1 : 0;
+  // Hidden, duplicate or just-deleted rows can occupy a whole page. Follow
+  // explicit hints only on user action, and stop long runs without progress.
+  return emptyPages >= 3 ? { next: page, retry: true } : { next };
 }
 
-function mergeMomentComments(data, card, panel, page) {
+function mergeMomentComments(data, card, panel, page, more) {
   const saved = commentPages.get(panel);
-  const previous = page === 1 ? [] : saved?.items || [];
+  const previous = more ? saved?.items || [] : [];
   const removed = saved?.removed || new Set();
   const seen = new Set(previous.map((item) => String(item.id || "")));
   const fresh = itemsOf(data).filter((item) => {
     const id = String(item?.id || "");
     // A late page may still carry a comment that was just removed locally.
     if (removed.has(id) || removed.has(String(item?.main_id)) || removed.has(String(item?.parent_comment_id))) return false;
-    if (!id) return page === 1;
+    if (!id) return !more;
     if (seen.has(id)) return false;
     seen.add(id);
     return true;
   });
   const items = [...previous, ...fresh];
-  const next = fresh.length ? nextCommentPage(data, page, card, items.length) : 0;
+  const emptyPages = fresh.length ? 0 : (more ? saved?.emptyPages || 0 : 0) + 1;
+  const { next = 0, retry = false } = nextCommentPage(data, page, card, items.length, emptyPages);
   const template = document.createElement("template");
   template.innerHTML = momentCommentsHtml({ ...data, items }, card, card.dataset.commentForbid === "1");
   const thread = template.content.querySelector("[data-comment-thread]");
-  if (next) thread.insertAdjacentHTML("beforeend",
-    '<button type="button" class="btn soft small comment-load-more" data-action="moment-more-comments">更多评论</button>');
+  if (next) thread.insertAdjacentHTML("beforeend", retry
+    ? '<button type="button" class="btn soft small comment-load-more" data-action="moment-retry-comments">重试本页</button>'
+    : '<button type="button" class="btn soft small comment-load-more" data-action="moment-more-comments">更多评论</button>');
   const oldThread = panel.querySelector("[data-comment-thread]");
-  if (oldThread && page > 1) {
+  if (oldThread && more) {
     // New replies may belong to an earlier root. Reuse pending likes and
     // keep the live composer and its target intact when regrouping replies.
     const rows = new Map([...oldThread.querySelectorAll("[data-comment-row]")].map((row) => [row.dataset.commentId, row]));
@@ -28590,7 +28603,7 @@ function mergeMomentComments(data, card, panel, page) {
   } else {
     panel.replaceChildren(template.content);
   }
-  commentPages.set(panel, { items, next, removed });
+  commentPages.set(panel, { items, next, removed, emptyPages });
   panel.dataset.loaded = "1";
 }
 
@@ -28620,7 +28633,7 @@ async function loadMomentComments(card, { force = false, more = false } = {}) {
       "评论暂时无法加载"
     );
     if (!isCurrentAuthenticatedSession(generation) || panel.dataset.loadSeq !== seq) return;
-    mergeMomentComments(data, card, panel, page);
+    mergeMomentComments(data, card, panel, page, more);
   } catch (error) {
     if (!isCurrentAuthenticatedSession(generation) || panel.dataset.loadSeq !== seq) return;
     if (error instanceof AuthExpiredError || error?.name === "AbortError") return;
@@ -29226,7 +29239,7 @@ async function handleAction(action, button, activation = null) {
     panel.firstElementChild?.scrollIntoView({ block: "nearest", behavior: "instant" });
     return pending;
   }
-  if (action === "moment-more-comments") {
+  if (action === "moment-more-comments" || action === "moment-retry-comments") {
     return loadMomentComments(momentCardForButton(button), { more: true });
   }
   if (action === "moment-reload-comments") {

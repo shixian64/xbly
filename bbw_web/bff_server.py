@@ -2802,6 +2802,62 @@ def RM(r: Any, entity: str, current_uid: str = "") -> Dict[str, Any]:
     return d
 
 
+COMMENT_PAGE_LIMIT = 100_000
+
+
+def _comment_page_number(value: Any) -> Optional[int]:
+    if not re.fullmatch(r"[1-9][0-9]{0,5}", str(value)):
+        return None
+    number = int(value)
+    return number if number <= COMMENT_PAGE_LIMIT else None
+
+
+def _comment_page(result: Any, uid: str, page: int) -> Dict[str, Any]:
+    """Preserve only collection-level page hints, never comment counts or row fields."""
+    payload = RM(result, "comment", uid)
+    data = getattr(result, "data", None)
+    if not payload["ok"] or not isinstance(data, dict):
+        return payload
+
+    flags, cursors = set(), set()
+    invalid = False
+    for parent in (data, data.get("data"), data.get("json_obj")):
+        if not isinstance(parent, dict):
+            continue
+        for meta in (parent, parent.get("pagination"), parent.get("meta")):
+            if not isinstance(meta, dict):
+                continue
+            for key in ("has_more", "hasMore"):
+                if key in meta:
+                    value = str(meta[key]).lower()
+                    if value in ("0", "1", "true", "false"):
+                        flags.add(value in ("1", "true"))
+                    else:
+                        invalid = True
+            for key in ("next_page", "nextPage"):
+                if key not in meta:
+                    continue
+                if meta[key] in (None, ""):
+                    flags.add(False)
+                    continue
+                number = _comment_page_number(meta[key])
+                if number is None or number <= page:
+                    invalid = True
+                else:
+                    cursors.add(number)
+
+    if False in flags:
+        # A terminal flag always wins, even over a stale next-page hint.
+        payload["has_more"] = False
+    elif invalid or len(cursors) > 1:
+        payload.update(has_more=False, pagination_invalid=True)
+    elif cursors:
+        payload.update(has_more=True, next_page=cursors.pop())
+    elif True in flags:
+        payload["has_more"] = page < COMMENT_PAGE_LIMIT
+    return payload
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "bbw-app/3.0"
 
@@ -3835,13 +3891,16 @@ class Handler(BaseHTTPRequestHandler):
             author_id = q("author_id", q("authid", ""))
             if not postid or not author_id:
                 return self.ok({"ok": False, "error": "缺少动态或作者编号"}, 400)
+            page = _comment_page_number(q("page", "1"))
+            if page is None:
+                return self.ok({"ok": False, "error": "评论页码无效"}, 400)
             result = app.social.main_comments(
                 postid,
                 author_id,
                 hide_comment=q("hide_comment", "0"),
-                page=q("page", "1"),
+                page=str(page),
             )
-            return self.ok(RM(result, "comment", str(app.session.uid or "")))
+            return self.ok(_comment_page(result, str(app.session.uid or ""), page))
         if path == "/api/ads":
             return self.ok(R(app.content.is_show_ad(), include_value=True))
         if path == "/api/censor":

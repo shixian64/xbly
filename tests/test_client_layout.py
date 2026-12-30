@@ -9069,6 +9069,86 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(requests, ["昵称设置", "地区设置", "地区设置"])
         self.assertIn("苏州", page.locator(".profile-head").inner_text())
 
+    @staticmethod
+    def comment_response(page, **payload):
+        import json
+        from bbw_protocol.client import _parse_result
+        from bbw_web.bff_server import _comment_page
+
+        raw = _parse_result(200, json.dumps({"code": 200, **payload}), {})
+        return _comment_page(raw, "88001", page)
+
+    def test_private_comments_follow_only_valid_bff_pages_and_retry_without_losing_the_reply(self):
+        pages = []
+        first = {"id": "201", "author_id": "88003", "nickname": "岸边", "content": "第一条"}
+        responses = [
+            {"list": [first], "has_more": True, "next_page": 3},
+            {"list": [], "next_page": 5},
+            {"list": [first], "next_page": 6},
+            {"list": [], "next_page": 7},
+            {"list": [{"id": "202", "author_id": "88004", "content": "第二条"}], "next_page": 6},
+            {"list": [{"id": "203", "author_id": "88005", "content": "第三条"}], "has_more": False},
+        ]
+
+        def intercept(route, url):
+            if url.path == "/api/moments/posts":
+                route.fulfill(json={"ok": True, "has_more": False, "items": [
+                    {"id": "200", "author_id": "88002", "nickname": NAME,
+                     "content": "春天", "comment_count": 999, "hide_comment": True}
+                ]})
+            elif url.path == "/api/moments/comments":
+                params = parse_qs(url.query)
+                pages.append(int(params["page"][0]))
+                self.assertEqual(params["hide_comment"], ["1"])
+                route.fulfill(json=self.comment_response(pages[-1], **responses.pop(0)))
+            else:
+                return False
+            return True
+
+        page = self.open_page(route="moments", intercept=intercept)
+        page.locator("[data-action=moment-toggle-comments]").tap()
+        page.locator("[data-action=moment-comment-reply]").click()
+        text = page.get_by_role("textbox", name="评论内容")
+        text.fill("回复草稿")
+        more = page.locator("[data-action=moment-more-comments]")
+        retry = page.locator("[data-action=moment-retry-comments]")
+        for _ in range(3):
+            old = more.element_handle()
+            more.click()
+            old.wait_for_element_state("hidden")
+        retry.wait_for()
+        self.assertEqual(more.count(), 0)
+        self.assertEqual(pages, [1, 3, 5, 6])
+        retry.click()
+        page.locator('[data-comment-id="202"]').wait_for()
+        retry.click()
+        page.locator('[data-comment-id="203"]').wait_for()
+        self.assertEqual(pages, [1, 3, 5, 6, 6, 6])
+        self.assertEqual(page.locator("[data-comment-row]").count(), 3)
+        self.assertEqual(more.count() + retry.count(), 0)
+        self.assertEqual(text.input_value(), "回复草稿")
+        self.assertIn("岸边", page.locator("[data-reply-label]").inner_text())
+
+    def test_private_comment_badge_alone_does_not_reveal_a_next_page(self):
+        def intercept(route, url):
+            if url.path == "/api/moments/posts":
+                route.fulfill(json={"ok": True, "items": [
+                    {"id": "200", "author_id": "88002", "nickname": NAME,
+                     "content": "春天", "comment_count": 999, "hide_comment": True}
+                ]})
+            elif url.path == "/api/moments/comments":
+                route.fulfill(json=self.comment_response(1, list=[
+                    {"id": "201", "author_id": "72", "content": "hello"},
+                ]))
+            else:
+                return False
+            return True
+
+        page = self.open_page(route="moments", intercept=intercept)
+        page.locator("[data-action=moment-toggle-comments]").tap()
+        page.locator('[data-comment-id="201"]').wait_for()
+        self.assertEqual(page.locator(".comment-load-more").count(), 0)
+
     def test_comment_pagination_preserves_reply_and_prevents_unintended_public_comment(self):
         pages, sends = [], []
 
@@ -9084,7 +9164,7 @@ class ClientLayoutTests(unittest.TestCase):
                 if page_no == "2":
                     comments.append({"id": "202", "author_id": "88004", "nickname": "晴天", "main_id": "201",
                                      "content": "周六可以"})
-                route.fulfill(json={"ok": True, "items": comments, "has_more": page_no == "1"})
+                route.fulfill(json=self.comment_response(int(page_no), list=comments, has_more=page_no == "1"))
             elif url.path == "/api/moments/comment":
                 sends.append(route.request.post_data_json)
                 route.fulfill(json={"ok": True})
@@ -9386,11 +9466,11 @@ class ClientLayoutTests(unittest.TestCase):
         delete.click()
         page.locator('[data-comment-id="301"]').wait_for(state="detached")
         self.assertEqual(removed, [{"comment_id": "301"}])
-        late[0].fulfill(json={"ok": True, "has_more": False, "items": [
+        late[0].fulfill(json=self.comment_response(2, has_more=False, list=[
             {"id": "301", "author_id": "88001", "nickname": "我", "content": "桥上见"},
             {"id": "302", "main_id": "301", "author_id": "88003", "nickname": "岸边", "content": "几点"},
             {"id": "303", "author_id": "88004", "nickname": "晚风", "content": "想看照片"}
-        ]})
+        ]))
         page.locator('[data-comment-id="303"]').wait_for()
         self.assertEqual(page.locator("[data-comment-row]").count(), 1)
         self.assertEqual(text.input_value(), "周六好")

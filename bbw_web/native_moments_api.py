@@ -849,7 +849,7 @@ def comments(
                 items,
                 post_id=postid or post_id,
                 page=page_number,
-                next_page=page_number + 1 if len(items) == page_size else "",
+                next_page=page_number + 1 if len(items) == page_size and page_number < 100_000 else "",
             )
     except SocialContentError as exc:
         raise _social_error(exc) from exc

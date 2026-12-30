@@ -719,6 +719,41 @@ class PublicMomentProviderCase(OwnerProviderCase):
             images = (image_bytes(),)
         return parts + [("file", ("private-file.dat", value, "application/octet-stream")) for value in images]
 
+    def test_comment_page_only_exposes_trusted_feed_hints_and_keeps_explicit_false(self):
+        path = "/api/moments/comments?postid=701&author_id=72&hide_comment=1&page=3"
+        row = {"id": "201", "author_id": "42", "content": "留在这里", "has_more": True, "next_page": 88}
+        for hints, expected in (
+            ({"has_more": True, "next_page": 6}, {"has_more": True, "next_page": 6}),
+            ({"data": {"pagination": {"hasMore": "1", "nextPage": "5"}}}, {"has_more": True, "next_page": 5}),
+            ({"pagination": {"has_more": 1}}, {"has_more": True}),
+            ({"has_more": "false", "next_page": 7}, {"has_more": False}),
+            ({"next_page": ""}, {"has_more": False}),
+            ({"total": 9999, "count": 987}, {}),
+            ({"next_page": 7, "pagination": {"next_page": 5}}, {"has_more": False, "pagination_invalid": True}),
+        ):
+            with self.subTest(hints=hints):
+                self.replies.append({"code": 200, "list": [row], **hints})
+                data, status = self.dispatch(path)
+                self.assertEqual((status, data["ok"], data["count"]), (200, True, 1))
+                self.assertTrue(data["items"][0]["is_self"])
+                self.assertEqual({k: data[k] for k in ("has_more", "next_page", "pagination_invalid", "total")
+                                  if k in data}, expected)
+                self.assertEqual(body(self.requests[-1])["pageIndex"], "3")
+                self.assertEqual(body(self.requests[-1])["hide_comment"], "1")
+
+    def test_invalid_comment_pages_cannot_advance_or_reach_the_provider(self):
+        path = "/api/moments/comments?postid=701&author_id=72&page="
+        for page in ("-1", "0", "2.5", "false", "100001", "001", "1e2"):
+            with self.subTest(page=page):
+                self.assertEqual(self.dispatch(path + page)[1], 400)
+        self.assertEqual(self.requests, [])
+        for cursor in (1, 2, "0", True, [3], 3.5, "0x10", "1e2", 100001):
+            with self.subTest(cursor=cursor):
+                self.replies.append({"code": 200, "list": [], "has_more": True, "next_page": cursor})
+                data, status = self.dispatch(path + "2")
+                self.assertEqual((status, data["has_more"], data["pagination_invalid"]), (200, False, True))
+                self.assertNotIn("next_page", data)
+
     def test_public_photo_moment_verified_once_and_never_reported_live(self):
         self.replies.append({"code": 200, "message": "已提交审核，请稍等！"})
         images = [image_bytes(), image_bytes((125, 111))]
