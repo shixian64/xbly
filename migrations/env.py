@@ -74,6 +74,18 @@ def _compare_server_default(
     return None
 
 
+def _include_object(obj: Any, name: str, kind: str, reflected: bool, compare_to: Any) -> bool:
+    # 0029 deliberately retained this unmapped deny-by-default column for
+    # rolling downgrades. Never autogenerate its removal. Unexpected shapes
+    # and every other schema difference must still be reported.
+    if (reflected and compare_to is None and kind == "column" and name == "phone_only_login_enabled"
+            and obj.table.name == "users" and obj.table.schema in (None, "public")
+            and not obj.nullable and str(obj.type) == "BOOLEAN"
+            and str(getattr(obj.server_default, "arg", "")).lower() == "false"):
+        return False
+    return True
+
+
 def run_migrations_offline() -> None:
     context.configure(
         url=settings.database_url,
@@ -97,6 +109,7 @@ def run_migrations_online() -> None:
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
+            include_object=_include_object,
             compare_type=True,
             compare_server_default=_compare_server_default,
         )
