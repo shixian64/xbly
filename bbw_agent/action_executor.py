@@ -345,24 +345,23 @@ def _provider_result_id(result: Any, *keys: str) -> str:
     return ""
 
 
-def _provider_outcome_unknown(result: Any) -> bool:
-    """Return whether a mutating provider call lacks a reliable outcome."""
+def _provider_outcome_unknown(result: Any, *, match: bool = False) -> bool:
+    """A transport or contradictory receipt cannot authorize another write."""
+    from bbw_web.account_response import gateway_unknown, provider_declined, write_issue
 
-    try:
-        status = int(getattr(result, "status", 0) or 0)
-    except (TypeError, ValueError):
-        status = 0
-    try:
-        error_code = int(getattr(result, "error_code", 0) or 0)
-    except (TypeError, ValueError):
-        error_code = 0
-    code = str(getattr(result, "code", "") or "").strip().upper()
-    kind = str(getattr(result, "kind", "") or "").strip().lower()
-    return (
-        status < 0
-        or error_code < 0
-        or code in {"EMPTY_RESPONSE", "NULL_RESPONSE"}
-        or kind in {"empty", "unknown"}
+    if gateway_unknown(result) or int(result.status) == 202:
+        return True
+    if int(result.status) >= 400:
+        return False
+    if str(getattr(result, "code", "")).upper() in {"EMPTY_RESPONSE", "NULL_RESPONSE"}:
+        return True
+    if getattr(result, "kind", "") in {"empty", "unknown", "error"}:
+        return True
+    if not getattr(result, "ok", False):
+        return False
+    # Match receipts legitimately contain an array of candidates.
+    return provider_declined(getattr(result, "data", None)) or (
+        not match and bool(write_issue(result))
     )
 
 
@@ -463,7 +462,7 @@ def _send_private_message(
             ) from exc
         delivery = tim_send_state(result)
         if delivery is not DeliveryState.CONFIRMED:
-            if delivery is DeliveryState.PENDING or _provider_outcome_unknown(result):
+            if delivery is DeliveryState.PENDING:
                 raise AccountActionError(
                     "external_message_outcome_unknown",
                     "外部消息通道未返回明确结果，请先检查会话后再决定是否重试",
@@ -541,14 +540,14 @@ def _follow_action(
                 status_code=502,
                 outcome_unknown=True,
             ) from exc
+        if _provider_outcome_unknown(result):
+            raise AccountActionError(
+                "external_social_outcome_unknown",
+                "外部社交服务未返回明确结果，请先检查账号状态后再决定是否重试",
+                status_code=502,
+                outcome_unknown=True,
+            )
         if not bool(getattr(result, "ok", False)):
-            if _provider_outcome_unknown(result):
-                raise AccountActionError(
-                    "external_social_outcome_unknown",
-                    "外部社交服务未返回明确结果，请先检查账号状态后再决定是否重试",
-                    status_code=502,
-                    outcome_unknown=True,
-                )
             raise AccountActionError(
                 "external_social_action_failed",
                 "外部社交关系操作失败",
@@ -765,14 +764,14 @@ def _request_text_match(
             "property": filters["property"],
             "properties": [filters["property"]],
         }
+        if _provider_outcome_unknown(result, match=True):
+            raise AccountActionError(
+                "external_match_outcome_unknown",
+                "在线匹配结果无法确认，请先检查匹配记录",
+                status_code=502,
+                outcome_unknown=True,
+            )
         if not payload.get("ok"):
-            if _provider_outcome_unknown(result):
-                raise AccountActionError(
-                    "external_match_outcome_unknown",
-                    "在线匹配结果无法确认，请先检查匹配记录",
-                    status_code=502,
-                    outcome_unknown=True,
-                )
             raise AccountActionError(
                 "external_match_failed",
                 "在线匹配没有返回成功结果",
@@ -842,14 +841,14 @@ def _request_friend(
                 status_code=502,
                 outcome_unknown=True,
             ) from exc
+        if _provider_outcome_unknown(result):
+            raise AccountActionError(
+                "external_friend_request_outcome_unknown",
+                "好友申请结果无法确认，请先检查好友申请记录",
+                status_code=502,
+                outcome_unknown=True,
+            )
         if not bool(getattr(result, "ok", False)):
-            if _provider_outcome_unknown(result):
-                raise AccountActionError(
-                    "external_friend_request_outcome_unknown",
-                    "好友申请结果无法确认，请先检查好友申请记录",
-                    status_code=502,
-                    outcome_unknown=True,
-                )
             raise AccountActionError(
                 "external_friend_request_failed",
                 "原账号服务未接受好友申请",
@@ -897,6 +896,8 @@ def _publish_text_post(
     idempotency_key: str,
     db: Any | None = None,
 ) -> AccountActionResult:
+    from bbw_web.account_response import publish_verdict
+
     del db
     visibility_scope = {
         "public": "公开",
@@ -917,14 +918,15 @@ def _publish_text_post(
                 status_code=502,
                 outcome_unknown=True,
             ) from exc
-        if not bool(getattr(result, "ok", False)):
-            if _provider_outcome_unknown(result):
-                raise AccountActionError(
-                    "external_post_outcome_unknown",
-                    "动态发布结果无法确认，请先检查原账号动态后再决定是否重试",
-                    status_code=502,
-                    outcome_unknown=True,
-                )
+        verdict = publish_verdict(result)
+        if verdict == "unknown":
+            raise AccountActionError(
+                "external_post_outcome_unknown",
+                "动态发布结果无法确认，请先检查原账号动态后再决定是否重试",
+                status_code=502,
+                outcome_unknown=True,
+            )
+        if verdict != "review":
             raise AccountActionError(
                 "external_post_failed",
                 "原账号服务未接受动态发布请求",

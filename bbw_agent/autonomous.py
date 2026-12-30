@@ -19,7 +19,7 @@ import re
 import unicodedata
 import uuid
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from typing import Callable, Mapping, Protocol, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -1504,24 +1504,25 @@ def quiet_window_end(
         return None
     current = _aware_utc(now)
     zone = ZoneInfo(policy.quiet_timezone)
-    local = current.astimezone(zone)
-    minute = local.hour * 60 + local.minute
     start = int(policy.quiet_start_minute)
     end = int(policy.quiet_end_minute)
-    if start < end:
-        in_quiet = start <= minute < end
-        end_day = local.date()
-    else:
-        in_quiet = minute >= start or minute < end
-        end_day = local.date() + timedelta(days=1) if minute >= start else local.date()
-    if not in_quiet:
+
+    def is_quiet(instant: datetime) -> bool:
+        local = instant.astimezone(zone)
+        minute = local.hour * 60 + local.minute
+        return (start <= minute < end) if start < end else (minute >= start or minute < end)
+
+    if not is_quiet(current):
         return None
-    local_end = datetime.combine(
-        end_day,
-        time(hour=end // 60, minute=end % 60),
-        tzinfo=zone,
-    )
-    return local_end.astimezone(UTC)
+    # Walk real minutes, not wall time: a boundary may occur twice, never
+    # occur, or be crossed by a rollback before the configured end minute.
+    candidate = current.replace(second=0, microsecond=0)
+    for _ in range(3 * 1_440):
+        candidate += timedelta(minutes=1)
+        if not is_quiet(candidate):
+            return candidate
+    # Remain deferred and recheck the policy if no active minute was found.
+    return candidate
 
 
 def policy_budget_day(policy: AgentAutonomyPolicy, *, now: datetime) -> date:
@@ -2120,10 +2121,14 @@ class AgentAutonomyOrchestrator:
         code: str,
         now: datetime,
     ) -> AgentAutonomyRunResult:
+        not_before = _aware_utc(not_before)
+        if not_before <= _aware_utc(now):
+            not_before = _aware_utc(now) + timedelta(minutes=1)
+            code = "invalid_defer_time"
         deferred = self.store.defer_task(
             task_id=task.id,
             lease_token=task.lease_token,
-            not_before=_aware_utc(not_before),
+            not_before=not_before,
             stable_error_code=code,
             now=now,
         )

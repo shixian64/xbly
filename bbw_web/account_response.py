@@ -10,13 +10,18 @@ def write_issue(result: Any, *, otp: bool = False) -> str:
     if callable(inspect_receipt):
         return inspect_receipt(otp=otp)
     # Do not assume that an unknown provider's nested reply is a confirmation.
-    if isinstance(result.data, dict) and result.data.keys() & {"result", "data", "json", "json_obj"}:
+    data = getattr(result, "data", None)
+    if isinstance(data, dict) and data.keys() & {"result", "data", "json", "json_obj"}:
         return "conflict"
     return ""
 
 
 def gateway_unknown(result: Any) -> bool:
-    status, code = int(result.status or 0), str(result.code or "")
+    try:
+        status = int(getattr(result, "status", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    code = str(getattr(result, "code", "") or "").strip()
     return (status <= 0 or status == 408 or status >= 500 or 300 <= status < 400
             or code == "408" or (len(code) == 3 and code.isdecimal() and code.startswith("5")))
 
@@ -55,3 +60,35 @@ def provider_declined(data: Any) -> bool:
                for key in ("ok", "success") if key in data)
         or ("code" in data and str(data["code"]) not in {"0", "200", ""})
     )
+
+
+def publish_verdict(result: Any) -> str:
+    # Publishing is moderated. Acceptance never proves that a post is live.
+    if gateway_unknown(result):
+        return "unknown"
+    status, code = result.status, str(getattr(result, "code", "") or "")
+    if status in {400, 401, 403, 413, 422, 429} or code in {"400", "401", "403", "429", "700"}:
+        return "declined"
+    if status != 200:
+        return "unknown"
+    data = getattr(result, "data", None)
+    obj = data if isinstance(data, dict) else {}
+    message = str(getattr(result, "message", "") or obj.get("msg") or (
+        data if isinstance(data, str) else ""
+    ) or "").strip().rstrip("!！。")
+    if (any(t in message for t in ("审核中", "待审核", "提交审核", "等待审核"))
+            and write_issue(result) == "conflict"):
+        return "unknown"
+    if (data is False or any(t in message for t in (
+            "失败", "不成功", "不允许", "未实名", "违规", "敏感", "禁止发布", "过于频繁",
+    )) or (provider_declined(obj) and code in {"", "0", "200"})):
+        return "declined"
+    if write_issue(result) == "conflict":
+        return "unknown"
+    if getattr(result, "ok", False) and not provider_declined(obj) and (
+        data is True or (code == "200" and not message)
+        or message in {"成功", "发布成功", "发表成功", "提交成功", "已提交审核", "审核中",
+                       "发布成功，等待审核", "已提交审核，请稍等", "等待审核", "待审核"}
+    ):
+        return "review"
+    return "unknown"

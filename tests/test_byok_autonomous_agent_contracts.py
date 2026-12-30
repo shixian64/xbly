@@ -757,6 +757,39 @@ class AgentAutonomyPolicyContractTests(unittest.TestCase):
             datetime(2026, 7, 26, 7, 0, tzinfo=UTC),
         )
 
+    def test_quiet_windows_follow_real_minutes_across_clock_changes(self) -> None:
+        eastern = policy(
+            quiet_timezone="America/New_York",
+            quiet_start_minute=22 * 60,
+            quiet_end_minute=90,
+        )
+        for hour in (5, 6):
+            with self.subTest(hour=hour):
+                now = datetime(2026, 11, 1, hour, 15, 53, tzinfo=UTC)
+                end = now.replace(minute=30, second=0)
+                self.assertEqual(quiet_window_end(eastern, now=now), end)
+                self.assertIsNone(quiet_window_end(eastern, now=end))
+
+        spring = policy(
+            quiet_timezone="America/New_York",
+            quiet_start_minute=22 * 60,
+            quiet_end_minute=150,
+        )
+        before_gap = datetime(2026, 3, 8, 6, 55, tzinfo=UTC)
+        self.assertEqual(
+            quiet_window_end(spring, now=before_gap),
+            datetime(2026, 3, 8, 7, 0, tzinfo=UTC),
+        )
+        self.assertIsNone(quiet_window_end(policy(), now=before_gap))
+
+    def test_daytime_quiet_window_start_inclusive_end_exclusive(self) -> None:
+        local = policy(quiet_timezone="Asia/Shanghai", quiet_start_minute=600, quiet_end_minute=660)
+        start = datetime(2026, 7, 25, 2, 0, tzinfo=UTC)
+        end = start + timedelta(hours=1)
+        self.assertIsNone(quiet_window_end(local, now=start - timedelta(seconds=1)))
+        self.assertEqual(quiet_window_end(local, now=start), end)
+        self.assertIsNone(quiet_window_end(local, now=end))
+
 
 class AgentAutonomyOrchestratorTests(unittest.TestCase):
     def test_reply_requires_same_unanswered_last_inbound_message(self) -> None:
@@ -1074,6 +1107,7 @@ class AgentAutonomyOrchestratorTests(unittest.TestCase):
         self.assertEqual(len(dispatcher.commands), 1)
         completion = store.completions[-1]
         self.assertTrue(completion.outcome_unknown)
+        self.assertFalse(completion.refund_budget)
         self.assertTrue(completion.force_halt)
         self.assertTrue(completion.count_failure)
         self.assertFalse(

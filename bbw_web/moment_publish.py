@@ -11,7 +11,7 @@ import httpx
 from . import flash_photo as media
 from . import moment_clip, profile_images
 from .write_journal import UploadedObjects
-from .account_response import confirmed_unreferenced, gateway_unknown, provider_declined, write_issue
+from .account_response import confirmed_unreferenced, publish_verdict
 
 PATH = "/api/moments/publish-media"
 UPLOAD = ("动态附件", moment_clip.MAX_BYTES + 64 * 1024, 9)
@@ -28,39 +28,8 @@ def _uncertain() -> Reply:
             "error": "暂未确认发布结果，请先查看我的动态，避免重复发布"}, 202
 
 
-def _verdict(result: Any) -> str:
-    # Publishing is moderated. Acceptance never proves that a post is live.
-    status, code = result.status, str(result.code or "")
-    if gateway_unknown(result):
-        return "unknown"
-    if status in {400, 401, 403, 413, 422, 429} or code in {"400", "401", "403", "429", "700"}:
-        return "declined"
-    if status != 200:
-        return "unknown"
-    obj = result.data if isinstance(result.data, dict) else {}
-    message = str(result.message or obj.get("msg") or (
-        result.data if isinstance(result.data, str) else ""
-    ) or "").strip().rstrip("!！。")
-    if (any(t in message for t in ("审核中", "待审核", "提交审核", "等待审核"))
-            and write_issue(result) == "conflict"):
-        return "unknown"
-    if (result.data is False or any(t in message for t in (
-            "失败", "不成功", "不允许", "未实名", "违规", "敏感", "禁止发布", "过于频繁",
-    )) or (provider_declined(obj) and code in {"", "0", "200"})):
-        return "declined"
-    if write_issue(result) == "conflict":
-        return "unknown"
-    if result.ok and not provider_declined(obj) and (
-        result.data is True or (code == "200" and not message)
-        or message in {"成功", "发布成功", "发表成功", "提交成功", "已提交审核", "审核中",
-                       "发布成功，等待审核", "已提交审核，请稍等", "等待审核", "待审核"}
-    ):
-        return "review"
-    return "unknown"
-
-
 def _reply(result: Any, *, discard=None) -> Reply:
-    state = _verdict(result)
+    state = publish_verdict(result)
     if state == "declined":
         if discard is not None:
             if not confirmed_unreferenced(result):
