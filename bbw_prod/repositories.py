@@ -1050,6 +1050,14 @@ class ConversationRepository(Repository[Conversation]):
         return watermarks
 
 
+def archive_channel(metadata: Any) -> str:
+    """Match the database channel rule also used by pre-cutover writers."""
+    data = metadata or {}
+    provider = str(data.get("message_provider") or "").lower()
+    legacy_jd = data.get("source") == "rest" and str(data.get("idempotency_key") or "").startswith("jd-send:")
+    return "jd-chat" if legacy_jd or provider in {"jd_chat", "jd-chat"} else "tim"
+
+
 class MessageRepository(Repository[Message]):
     model = Message
 
@@ -1059,14 +1067,18 @@ class MessageRepository(Repository[Message]):
         )
 
     def get_by_upstream(
-        self, owner_user_id: uuid.UUID, provider: str, upstream_message_id: str
+        self, owner_user_id: uuid.UUID, provider: str, upstream_message_id: str, *,
+        conversation_id: uuid.UUID, direction: str, archive_channel: str,
     ) -> Message | None:
         return self.db.scalar(
             select(Message).where(
                 Message.owner_user_id == owner_user_id,
+                Message.conversation_id == conversation_id,
+                Message.direction == direction,
                 Message.provider == provider,
+                Message.archive_channel == archive_channel,
                 Message.upstream_message_id == upstream_message_id,
-            )
+            ).with_for_update()
         )
 
     def insert_idempotent(self, **values: Any) -> tuple[Message, bool]:
@@ -1080,7 +1092,9 @@ class MessageRepository(Repository[Message]):
         if created is not None:
             return created, True
         existing = self.get_by_upstream(
-            values["owner_user_id"], values.get("provider", "tim"), values["upstream_message_id"]
+            values["owner_user_id"], values.get("provider", "tim"), values["upstream_message_id"],
+            conversation_id=values["conversation_id"], direction=values["direction"],
+            archive_channel=archive_channel(values.get("extra_data")),
         )
         if existing is None:
             raise RuntimeError("message conflict occurred but existing row was not found")

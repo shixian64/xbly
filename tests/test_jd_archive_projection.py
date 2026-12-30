@@ -272,8 +272,8 @@ class ArchiveMirrorTests(unittest.TestCase):
                 "id": mid, "sequence": seq, "message_key": key, "text": "visible", **more,
             }
 
-        first = entry("old", "42", "common")
-        richer = entry("canonical", "43", "common", message_random="771")
+        first = entry("old", "42", "common", canonical_message_id="shared")
+        richer = entry("canonical", "43", "common", message_random="771", canonical_message_id="shared")
         distinct = entry("old", "99", "next")
         opposite = {**first, "flow": "in"}
         peer = {**first, "to": "88003"}
@@ -281,13 +281,25 @@ class ArchiveMirrorTests(unittest.TestCase):
             first, richer, distinct, opposite, peer,
         ])
         self.assertEqual([i["id"] for i in projected], ["canonical", "old", "old", "old"])
-        # The third input matches the first by sequence and the second by
-        # key; match the first only. Neither the set order nor ID type wins.
+        # A conflicting strong native ID must not revoke either candidate
+        # by sequence or key alone.
         projected = archive._deduplicate_archived_message_items([
             entry("a", "11", "one"), entry("b", "12", "two"),
             entry(" 11 ", "13", "two", revoked=True),
         ])
-        self.assertEqual([bool(i.get("revoked")) for i in projected], [True, False])
+        self.assertEqual([bool(i.get("revoked")) for i in projected], [False, False, True])
+
+    def test_equal_weak_identifiers_do_not_override_different_sources_or_canonical_ids(self):
+        first = {"from": "a", "to": "b", "flow": "out", "id": "a1", "sequence": "9",
+                 "message_provider": "tim", "message_random": "99"}
+        for second in (dict(first, id="a2"), dict(first, message_provider="jd-chat")):
+            for pair in ([first, second], [second, first]):
+                self.assertEqual(len(archive._deduplicate_archived_message_items(pair)), 2)
+        weak = dict(first, id="9", message_random="", revoked=True)
+        for pair in ([weak, first, dict(first, id="a2")], [first, dict(first, id="a2"), weak]):
+            self.assertEqual(len(archive._deduplicate_archived_message_items(pair)), 3)
+        different = [dict(first, canonical_message_id=id_) for id_ in ("x", "y")]
+        self.assertEqual(len(archive._deduplicate_archived_message_items(different)), 2)
 
     def test_large_distinct_page_does_not_require_pairwise_comparisons(self):
         rows = [{"id": str(i), "sequence": str(2000 + i)} for i in range(600)]

@@ -6,6 +6,7 @@ import base64
 import json
 import re
 import uuid
+from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Literal, Optional
 from zoneinfo import ZoneInfo
@@ -16,7 +17,7 @@ from sqlalchemy import and_, or_, select, tuple_
 
 from bbw_prod.db import session_scope
 from bbw_prod.models import Conversation, ExternalAccount, MediaFlashClaim, Message, User
-from bbw_prod.repositories import ConversationRepository, MessageRepository
+from bbw_prod.repositories import ConversationRepository, MessageRepository, archive_channel
 from bbw_web import bff_server as legacy
 from bbw_web import jd_messages
 from bbw_web.conversation_state import (
@@ -88,6 +89,8 @@ class MessageReport(BaseModel):
     )
     client_message_key: str = Field(default="", max_length=512)
     message_random: str = Field(default="", max_length=80)
+    message_sequence: str = Field(default="", max_length=80)
+    message_provider: Literal["tim", "jd-chat"] = "tim"
     peer_uid: str = Field(min_length=1, max_length=128)
     conversation_id: str = Field(default="", max_length=256)
     message_type: str = Field(default="text", max_length=80)
@@ -367,7 +370,7 @@ def _archived_message_item(message: Any) -> dict[str, Any]:
         "timestamp": message.occurred_at.isoformat(),
         "source": "archive",
         "provider": str(getattr(message, "provider", "") or ""),
-        "message_provider": str(metadata.get("message_provider") or ""),
+        "message_provider": archive_channel(metadata),
         "revoked": revoked,
         "is_peer_read": (
             metadata.get("is_peer_read")
@@ -427,6 +430,17 @@ _ARCHIVE_ID_PAIRS = (
 )
 
 
+def _weak_recall(item: dict[str, Any]) -> bool:
+    # Only TIM emits recalls identified by a bare sequence. A numeric JD
+    # native ID is still a native ID.
+    mid = str(item.get("id") or "").strip()
+    return bool(
+        archive_channel(item) == "tim" and item.get("revoked")
+        and not item.get("canonical_message_id") and not item.get("message_random")
+        and (not mid or (mid.isdigit() and mid == str(item.get("sequence") or "")))
+    )
+
+
 def _archived_items_refer_to_same_message(
     left: dict[str, Any], right: dict[str, Any]
 ) -> bool:
@@ -436,11 +450,21 @@ def _archived_items_refer_to_same_message(
         return False
     if left.get("to") and right.get("to") and left["to"] != right["to"]:
         return False
-    return any(
-        (value := str(left.get(first) or "").strip())
-        and value == str(right.get(second) or "").strip()
-        for first, second in _ARCHIVE_ID_PAIRS
-    )
+    if archive_channel(left) != archive_channel(right):
+        return False
+    first, second = (str(row.get("canonical_message_id") or "").strip() for row in (left, right))
+    if first and second:
+        return first == second
+    if (left.get("provider") == "web-local") != (right.get("provider") == "web-local"):
+        return False
+    left_id, right_id = (str(row.get("id") or "").strip() for row in (left, right))
+    if left_id and right_id and left_id == right_id:
+        return True
+    if _weak_recall(left) or _weak_recall(right):
+        return bool(left.get("sequence") and left.get("sequence") == right.get("sequence"))
+    if left_id and right_id:
+        return False
+    return bool(left.get("message_key") and left.get("message_key") == right.get("message_key"))
 
 
 def _merge_archived_message_items(
@@ -604,9 +628,12 @@ def _fold_imported_text_mirrors(
     Never use text proximity to identify live sends, change a stored ID or
     carry a TIM sequence/random into a JD receipt, recall or pagination key.
     """
+    # Never resolve a shared raw ID by whichever transport happened to be last.
+    occurrences = Counter(row.upstream_message_id for row in rows)
     history = {
         row.upstream_message_id: row for row in rows
-        if getattr(row, "provider", "") == "tim"
+        if occurrences[row.upstream_message_id] == 1
+        and getattr(row, "provider", "") == "tim"
         and getattr(row, "direction", "") in {"incoming", "outgoing"}
         and isinstance(row.extra_data, dict) and row.extra_data.get("source") == "history"
         and getattr(row, "owner_user_id", None) and getattr(row, "conversation_id", None)
@@ -664,6 +691,15 @@ def _deduplicate_archived_message_items(
     # order as a linear scan. A previously replaced alias is never proof.
     merged: list[dict[str, Any]] = []
     positions: dict[tuple[str, str], set[int]] = {}
+    # A weak recall must have just one possible full counterpart on the
+    # entire page (including rows that follow it in delivery order).
+    def scope(item: dict[str, Any]) -> tuple:
+        return (archive_channel(item), item.get("from"), item.get("to"), item.get("flow"), item.get("sequence"))
+
+    full: dict[tuple, set[str]] = {}
+    for item in items:
+        if item.get("sequence") and not _weak_recall(item):
+            full.setdefault(scope(item), set()).add(item.get("canonical_message_id") or item.get("id"))
     for item in items:
         candidates: set[int] = set()
         for first, second in _ARCHIVE_ID_PAIRS:
@@ -671,7 +707,10 @@ def _deduplicate_archived_message_items(
             if value:
                 candidates.update(positions.get((first, value), ()))
         index = next(
-            (i for i in sorted(candidates) if _archived_items_refer_to_same_message(merged[i], item)),
+            (i for i in sorted(candidates)
+             if _archived_items_refer_to_same_message(merged[i], item)
+             and (not (_weak_recall(item) or _weak_recall(merged[i]))
+                  or (scope(merged[i]) == scope(item) and len(full.get(scope(item), ())) <= 1))),
             len(merged),
         )
         if index == len(merged):
@@ -941,6 +980,7 @@ def _match_pending_archive_sends(
         row = history.get(item["id"])
         if (
             row is not None and item["provider"] == row.provider
+            and item.get("message_provider") == "jd-chat" and row.direction == "outgoing"
             and item["status"] in ("sent", "delivered", "read", "revoked")
             and item["kind"] != "flash" and not item["flash_id"]
             and item["message_key"] == item["id"] and item["canonical_message_id"] in ("", item["id"])

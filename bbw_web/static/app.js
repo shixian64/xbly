@@ -2085,10 +2085,10 @@ function messageArchivePayload(entry, direction = "") {
   const sentAt = archiveTimestamp(entry.timestamp);
   const media = archiveMediaPayload(entry);
   const quote = normalizeMessageQuote(entry.quote);
-  const identity = messageRandom
-    ? `${peer}|${normalizedDirection}|${messageRandom}`
-    : upstreamMessageId || upstreamMessageKey || [peer, sentAt, entry.kind, entry.text, media.url || media.uuid || ""].join("|");
-  const clientMessageKey = `web-message:${archiveHash(`${normalizedDirection}|${identity}`)}`;
+  const channel = messageTransport(entry) || "tim";
+  const identity = upstreamMessageId || upstreamMessageKey || messageRandom ||
+    [sentAt, entry.kind, entry.text, media.url || media.uuid || ""].join("|");
+  const clientMessageKey = `web-message:${archiveHash(JSON.stringify([peer, channel, normalizedDirection, identity]))}`;
   const revision = archiveHash(
     JSON.stringify({
       revoked: Boolean(entry.revoked),
@@ -2105,6 +2105,7 @@ function messageArchivePayload(entry, direction = "") {
     client_message_key: clientMessageKey,
     source,
     direction: normalizedDirection,
+    message_provider: channel,
     upstream_message_id: upstreamMessageId,
     upstream_message_key: upstreamMessageKey,
     message_key: upstreamMessageKey || clientMessageKey,
@@ -12815,11 +12816,45 @@ function timMessageDirection(message, me = String(S.user?.uid || S.user?.id || "
   return "";
 }
 
+function messageTransport(entry) {
+  const provider = String(entry?.message_provider || entry?.provider || "").toLowerCase();
+  const source = String(entry?.source || "").toLowerCase();
+  if (["jd-chat", "jd_chat", "jd", "jd_live"].includes(provider) ||
+      ["jd-chat", "jd_chat", "jd_live"].includes(source)) return "jd-chat";
+  if (["tim", "tim-rest", "tim_rest", "tim_sdk"].includes(provider) ||
+      ["tim", "tim-rest", "tim_rest", "tim_sdk"].includes(source)) return "tim";
+  return "";
+}
+
+function nativeMessageID(entry) {
+  const id = String(entry?.id || "").trim();
+  if (!id || entry?.source === "local" || /^(local-|pending-|web-message:)/.test(id)) return "";
+  if (messageTransport(entry) === "tim" && entry.revoked && /^\d+$/.test(id) &&
+      String(entry.sequence || id) === id && !entry.messageRandom) return "";
+  return id;
+}
+
+function timAliasStamp(entry) {
+  for (const value of [entry?.id, entry?.msgKey]) {
+    const sdk = /^\d{12,}-(\d{9,13})-(\d{1,20})$/.exec(value);
+    if (sdk) return sdk[1] + ":" + sdk[2];
+    const history = /^\d{1,20}_(\d{1,20})_(\d{9,13})$/.exec(value);
+    if (history) return history[2] + ":" + history[1];
+  }
+  return "";
+}
+
 function messageIdentityKey(entry) {
   const peer = String(entry?.peer || "");
   const direction = timMessageDirection(entry) || "unknown";
   const canonicalID = canonicalMessageID(entry);
+  const transport = messageTransport(entry);
+  const nativeID = nativeMessageID(entry);
+  if (transport === "jd-chat" && (canonicalID || nativeID)) {
+    return `jd|${peer}|${direction}|${canonicalID || nativeID}`;
+  }
   if (canonicalID) return `canonical|${canonicalID}`;
+  if (transport === "tim" && nativeID) return `tim-id|${peer}|${direction}|${nativeID}`;
   const messageRandom = String(entry?.messageRandom || timMessageRandom(entry) || "");
   if (peer && messageRandom) return `tim|${peer}|${direction}|${messageRandom}`;
   const messageKey = String(entry?.msgKey || "");
@@ -12992,10 +13027,20 @@ function messagesReferToSameMessage(left, right) {
   const leftDirection = timMessageDirection(left);
   const rightDirection = timMessageDirection(right);
   if (leftDirection && rightDirection && leftDirection !== rightDirection) return false;
+  const leftTransport = messageTransport(left);
+  const rightTransport = messageTransport(right);
+  if (leftTransport && rightTransport && leftTransport !== rightTransport) return false;
   const leftCanonicalID = canonicalMessageID(left);
   const rightCanonicalID = canonicalMessageID(right);
   if (leftCanonicalID && rightCanonicalID && leftCanonicalID === rightCanonicalID) return true;
   if (leftCanonicalID && rightCanonicalID) return false;
+  const a = nativeMessageID(left);
+  const b = nativeMessageID(right);
+  if (leftTransport && rightTransport && a && b && a !== b) {
+    // SDK and roaming IDs are the one explicit two-format TIM mapping.
+    const alias = leftTransport === "tim" && timAliasStamp(left);
+    return Boolean(alias && alias === timAliasStamp(right));
+  }
   const leftIdentity = messageIdentityKey(left);
   if (leftIdentity === messageIdentityKey(right) && !leftIdentity.startsWith("fallback|")) return true;
   const identities = [
@@ -14686,22 +14731,23 @@ function removeIndexedMessage(identityIndex, aliasesByKey, orderByKey, key) {
 }
 
 function findIndexedMessage(identityIndex, byKey, orderByKey, entry, key) {
-  if (byKey.has(key)) return [key, byKey.get(key)];
+  if (byKey.has(key) && messagesReferToSameMessage(byKey.get(key), entry)) return [key, byKey.get(key)];
   const candidates = new Set();
   const aliases = messageIdentityLookupKeys(entry).concat(messageCompatibilityLookupKeys(entry, true));
   aliases.forEach((alias) => {
     (identityIndex.get(alias) || []).forEach((candidateKey) => candidates.add(candidateKey));
   });
   if (!candidates.size) return undefined;
-  return [...candidates]
+  const matches = [...candidates]
     .map((candidateKey) => [candidateKey, byKey.get(candidateKey)])
-    .filter(([, previous]) => previous && messagesReferToSameMessage(previous, entry))
-    .sort((left, right) => {
-      const leftDistance = messageCompatibilityDistance(left[1], entry);
-      const rightDistance = messageCompatibilityDistance(right[1], entry);
-      if (leftDistance !== rightDistance) return leftDistance - rightDistance;
-      return Number(orderByKey.get(left[0]) || 0) - Number(orderByKey.get(right[0]) || 0);
-    })[0];
+    .filter(([, previous]) => previous && messagesReferToSameMessage(previous, entry));
+  if (entry.revoked && !nativeMessageID(entry) && matches.length !== 1) return undefined;
+  return matches.sort((left, right) => {
+    const leftDistance = messageCompatibilityDistance(left[1], entry);
+    const rightDistance = messageCompatibilityDistance(right[1], entry);
+    if (leftDistance !== rightDistance) return leftDistance - rightDistance;
+    return Number(orderByKey.get(left[0]) || 0) - Number(orderByKey.get(right[0]) || 0);
+  })[0];
 }
 
 function messageCompatibilityDistance(left, right) {

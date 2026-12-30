@@ -413,7 +413,8 @@ class Message(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Base):
         ),
         UniqueConstraint("id", "owner_user_id", name="uq_messages_id_owner"),
         UniqueConstraint(
-            "owner_user_id", "provider", "upstream_message_id", name="uq_messages_owner_source"
+            "owner_user_id", "conversation_id", "direction", "provider", "archive_channel",
+            "upstream_message_id", name="uq_messages_owner_source",
         ),
         Index("ix_messages_owner_occurred", "owner_user_id", "occurred_at"),
         Index("ix_messages_conversation_occurred", "conversation_id", "occurred_at"),
@@ -457,6 +458,9 @@ class Message(UUIDPrimaryKeyMixin, TimestampMixin, SerializableMixin, Base):
     owner_user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
     conversation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     provider: Mapped[str] = mapped_column(String(40), nullable=False, default="tim", server_default="tim")
+    archive_channel: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="tim", server_default="tim"
+    )
     upstream_message_id: Mapped[str] = mapped_column(String(256), nullable=False)
     direction: Mapped[str] = mapped_column(String(16), nullable=False)
     sender_upstream_uid: Mapped[str | None] = mapped_column(String(128))

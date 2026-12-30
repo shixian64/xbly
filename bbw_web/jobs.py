@@ -77,6 +77,7 @@ from bbw_prod.repositories import (
     ExternalAccountRepository,
     MediaObjectRepository,
     MessageRepository,
+    archive_channel,
     OperationOutboxRepository,
     RelationshipRepository,
     SyncCursorRepository,
@@ -819,6 +820,8 @@ def _prefer_message_status(current: str, incoming: str) -> str:
 
 
 def _tim_message_random(report: Mapping[str, Any]) -> str:
+    if archive_channel(report) != "tim":
+        return ""
     for key in ("message_random", "msg_random", "MsgRandom"):
         candidate = str(report.get(key) or "").strip()
         if candidate.isdigit() and len(candidate) <= 20:
@@ -846,12 +849,21 @@ def _tim_message_sequence(report: Mapping[str, Any]) -> str:
         candidate = str(report.get(key) or "").strip()
         if candidate:
             return candidate[:80]
-    if not _as_bool(report.get("revoked")):
+    if archive_channel(report) != "tim" or not _as_bool(report.get("revoked")):
         return ""
     for key in ("upstream_message_id", "message_key", "upstream_message_key"):
         candidate = str(report.get(key) or "").strip()
         if candidate.isdigit() and len(candidate) <= 20:
             return candidate
+    return ""
+
+
+def _tim_stamp(native: str) -> str:
+    sdk = _TIM_SDK_MESSAGE_ID.fullmatch(native)
+    if sdk:
+        return sdk.group(1)
+    if _TIM_HISTORY_MESSAGE_ID.fullmatch(native):
+        return native.rsplit("_", 1)[1]
     return ""
 
 
@@ -866,8 +878,16 @@ def _message_identifier(
     sender = str(sender_uid or "").strip()
     recipient = str(recipient_uid or "").strip()
     if message_random and sender and recipient:
-        identity = "\x1f".join(("tim-c2c", sender, recipient, message_random))
-        return f"tim-c2c:{hashlib.sha256(identity.encode('utf-8')).hexdigest()}"
+        native = str(report.get("upstream_message_id") or "").strip()
+        stamp = _tim_stamp(native)
+        # The SDK and roaming keys share both timestamp and random. An
+        # unrelated, opaque native ID takes precedence over a reused random.
+        if not native or stamp:
+            fields = ["tim-c2c", sender, recipient, message_random]
+            if stamp:
+                fields.append(stamp)
+            identity = "\x1f".join(fields)
+            return f"tim-c2c:{hashlib.sha256(identity.encode('utf-8')).hexdigest()}"
     for key in (
         "upstream_message_id",
         "message_key",
@@ -976,12 +996,17 @@ def _find_message_by_sequence(
     direction: str,
     sender_uid: str | None,
     recipient_uid: str | None,
+    channel: str,
+    native_id: str,
+    canonical_id: str,
+    revoked: bool,
 ) -> Message | None:
     normalized = str(sequence or "").strip()
-    if not normalized:
+    if not normalized or channel != "tim":
         return None
     conditions = [
         Message.owner_user_id == owner_user_id,
+        Message.archive_channel == channel,
         Message.conversation_id == conversation_id,
         Message.provider == CHAT_PROVIDER,
         or_(
@@ -1005,20 +1030,21 @@ def _find_message_by_sequence(
                 Message.recipient_upstream_uid.is_(None),
             )
         )
-    rows = list(db.scalars(select(Message).where(*conditions).limit(20)))
-    if not rows:
+    # Never choose the first/best of several messages with the same sequence.
+    rows = list(db.scalars(select(Message).where(*conditions).limit(2).with_for_update()))
+    if len(rows) != 1:
         return None
-
-    def quality(row: Message) -> tuple[int, int, int, int]:
-        metadata = dict(row.extra_data or {}) if isinstance(row.extra_data, Mapping) else {}
-        return (
-            1 if str(metadata.get("message_random") or "").strip() else 0,
-            1 if str(row.body or "") else 0,
-            1 if str(row.upstream_message_id or "").startswith("tim-c2c:") else 0,
-            len(str(metadata.get("raw_upstream_message_ids") or "")),
-        )
-
-    return max(rows, key=quality)
+    row = rows[0]
+    metadata = row.extra_data or {}
+    if canonical_id and metadata.get("canonical_message_id") not in ("", None, canonical_id):
+        return None
+    weak_event = revoked and native_id in ("", normalized)
+    weak_row = (
+        (row.status == "revoked" or metadata.get("revoked"))
+        and row.upstream_message_id == normalized
+        and not metadata.get("message_random")
+    )
+    return row if weak_event or weak_row else None
 
 
 def _report_conversation_preview_metadata(
@@ -1107,7 +1133,7 @@ def _ingest_message(
             report.get("message_key") or report.get("upstream_message_key"), 512
         ),
         "message_sequence": message_sequence,
-        "message_provider": _bounded(report.get("message_provider"), 40),
+        "message_provider": archive_channel(report),
         "message_random": message_random,
         "client_message_key": _bounded(report.get("client_message_key"), 512),
         "canonical_message_id": _bounded(report.get("canonical_message_id"), 128),
@@ -1133,6 +1159,7 @@ def _ingest_message(
         recipient_uid=recipient_uid or "",
     )
     repository = MessageRepository(db)
+    scope = dict(conversation_id=conversation.id, direction=direction, archive_channel=metadata["message_provider"])
     row = _find_message_by_sequence(
         db,
         owner_user_id=user.id,
@@ -1141,10 +1168,32 @@ def _ingest_message(
         direction=direction,
         sender_uid=sender_uid,
         recipient_uid=recipient_uid,
+        channel=metadata["message_provider"],
+        native_id=raw_upstream_message_id,
+        canonical_id=metadata["canonical_message_id"],
+        revoked=metadata["revoked"],
     )
     created = False
-    if row is not None and message_random and row.upstream_message_id != upstream_message_id:
-        canonical = repository.get_by_upstream(user.id, CHAT_PROVIDER, upstream_message_id)
+    if row is None and message_random and raw_upstream_message_id:
+        # Read pre-v2 TIM keys only when an actual stored native alias matches.
+        legacy_id = _message_identifier(
+            {"message_random": message_random}, peer_uid,
+            sender_uid=sender_uid or "", recipient_uid=recipient_uid or "",
+        )
+        if legacy_id != upstream_message_id:
+            old = repository.get_by_upstream(user.id, CHAT_PROVIDER, legacy_id, **scope)
+            if old is not None:
+                prior = old.extra_data or {}
+                aliases = [prior.get("raw_upstream_message_id"), prior.get("message_key"),
+                           *(prior.get("raw_upstream_message_ids") or [])]
+                if any(alias and _message_identifier(
+                    {"upstream_message_id": alias}, peer_uid,
+                    sender_uid=sender_uid or "", recipient_uid=recipient_uid or "",
+                ) == upstream_message_id for alias in aliases):
+                    row = old
+                    upstream_message_id = legacy_id
+    if row is not None and not metadata["revoked"] and row.upstream_message_id != upstream_message_id:
+        canonical = repository.get_by_upstream(user.id, CHAT_PROVIDER, upstream_message_id, **scope)
         if canonical is not None:
             row = canonical
         else:
@@ -1154,6 +1203,7 @@ def _ingest_message(
             owner_user_id=user.id,
             conversation_id=conversation.id,
             provider=CHAT_PROVIDER,
+            archive_channel=metadata["message_provider"],
             upstream_message_id=upstream_message_id,
             direction=direction,
             sender_upstream_uid=sender_uid,

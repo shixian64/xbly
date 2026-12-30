@@ -4303,6 +4303,7 @@ return 1
                     "client_message_id": client_msg_key[:160],
                     "canonical_message_id": sent_msg_id[:128],
                     "source": "rest",
+                    "message_provider": "jd-chat",
                     "direction": "outgoing",
                     "upstream_message_id": sent_msg_id,
                     "upstream_message_key": sent_msg_id,

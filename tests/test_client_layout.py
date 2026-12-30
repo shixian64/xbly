@@ -4415,6 +4415,24 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.evaluate("conversationUnreadCount(activeConversation())"), 0)
         self.assertEqual(page.locator("#im-log .chat-message-row").count(), 6)
 
+    def test_duplicate_sequence_and_native_id_are_scoped_by_message_transport(self):
+        page = self.open_page()
+        page.locator(".conversation-card").first.wait_for()
+        rows = page.evaluate("""() => {
+          const peer = '88002';
+          const message = {source:'archive', provider:'tim', id:'native', sequence:'99', text:'tim message',
+            timestamp:1800000000000, from:peer, to:'88001', message_type:'text', message_provider:'tim'};
+          const variants = [
+            message, {...message, message_provider:'jd-chat', text:'jd message'},
+            {...message, id:'other', text:'another TIM message'},
+          ].map(row => timMessageEntry(row, peer, '88001'));
+          S.imMessages = [];
+          mergePeerMessages(peer, variants);
+          mergePeerMessages(peer, variants.slice().reverse());
+          return S.imMessages.filter(row => row.peer === peer).map(row => row.text).sort();
+        }""")
+        self.assertEqual(rows, ["another TIM message", "jd message", "tim message"])
+
     def test_history_aliases_cover_legacy_projections_without_quadratic_scans(self):
         page = self.open_page()
         page.locator(".conversation-card").first.wait_for()

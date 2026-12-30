@@ -5090,7 +5090,10 @@ class SocialFrontendContractTests(unittest.TestCase):
         self.assertIn("S.voiceMatchDisabledCleanupGeneration === S.sessionGeneration", app_js)
         self.assertIn('body: JSON.stringify({ force_remote: true })', app_js)
         self.assertIn("if (!VOICE_MATCH_ENABLED) tasks.push(cleanupDisabledVoiceMatchQueue());", app_js)
-        self.assertIn("else await cleanupDisabledVoiceMatchQueue();", app_js)
+        logout = app_js.split("async function logout(", 1)[1].split("const commentPages", 1)[0]
+        self.assertIn("notifyServer ? cleanupDisabledVoiceMatchQueue() : null", logout)
+        self.assertLess(logout.index("logoutGuard.submit()"), logout.index("cleanupDisabledVoiceMatchQueue()"))
+        self.assertIn("Promise.allSettled([voice, cleanupIM(), clearSensitiveBrowserStorage()])", logout)
         self.assertGreaterEqual(app_js.count("JSON.stringify({ force_remote: true })"), 2)
         match_header = app_js.split("function matchHubHeader", 1)[1].split(
             "function normalizeMomentsTab", 1

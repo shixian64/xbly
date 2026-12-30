@@ -826,6 +826,40 @@ class JdHistoryPostgresTests(unittest.TestCase):
                 )
         self.remote.assert_not_called()
 
+    def test_scoped_collision_and_replay_never_move_a_message_between_channels_or_contacts(self):
+        def ingest(peer, channel, mid, direction, *, recalled=False):
+            with self.scope() as db:
+                row, created, _ = jobs._ingest_message(
+                    db, settings=jobs.get_settings(), user=db.get(User, self.owner),
+                    account=db.get(ExternalAccount, self.account),
+                    report={"source": "history", "message_provider": channel, "peer_uid": peer,
+                            "direction": direction, "upstream_message_id": mid, "message_sequence": "99",
+                            "message_random": "123", "text": channel + " " + mid, "message_type": "text",
+                            "revoked": recalled, "sent_at": self.now.isoformat()},
+                )
+                return row.id, created
+
+        inputs = [
+            (self.peer, "tim", "native", "incoming"),
+            (self.peer, "jd-chat", "native", "incoming"),
+            (self.peer, "jd-chat", "other", "incoming"),
+            (self.peer, "tim", "another", "incoming"),
+            (str(int(self.peer) + 1), "tim", "native", "incoming"),
+            (self.peer, "tim", "native", "outgoing"),
+        ]
+        ids = {item: ingest(*item)[0] for item in inputs}
+        self.assertEqual(len(set(ids.values())), len(inputs))
+        for item in reversed(inputs):
+            self.assertEqual(ingest(*item), (ids[item], False))
+        target = inputs[1]
+        self.assertEqual(ingest(*target, recalled=True), (ids[target], False))
+        with self.scope() as db:
+            rows = list(db.scalars(select(Message).where(Message.owner_user_id == self.owner)))
+            self.assertEqual(len(rows), len(inputs))
+            self.assertEqual([m.id for m in rows if m.status == "revoked"], [ids[target]])
+            for row in rows:
+                self.assertEqual(row.archive_channel, row.extra_data["message_provider"])
+
     def test_old_tim_and_imported_jd_history_keep_both_rows_but_show_one_receipt(self):
         from bbw_web import archive_api
 
