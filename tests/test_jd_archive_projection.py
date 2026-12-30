@@ -255,6 +255,24 @@ class ArchiveMirrorTests(unittest.TestCase):
         self.tim.extra_data["client_message_key"] = "different-send"
         self.assertEqual(self.page([self.tim, self.jd])["count"], 2)
 
+    def test_individual_recall_never_exports_a_body_quote_media_or_flash_reference(self):
+        for provider in ("jd-chat", "tim"):
+            for direction in ("incoming", "outgoing"):
+                row = copy.deepcopy(self.jd)
+                row.direction = direction
+                row.message_type = "image"
+                row.body = "private-original"
+                row.status = "revoked"
+                row.extra_data.update(
+                    message_provider=provider, revoked=True, quote={"text": "private-reference"},
+                    flash_id="private-flash", recalled_text="private-draft",
+                    media_report={"url": "https://example.invalid/private-image", "name": "private.jpg"},
+                )
+                item, = self.page([row])["items"]
+                self.assertEqual((item["text"], item["body"], item["media"], item["quote"]), ("", "", {}, None))
+                self.assertNotIn("private", str(item))
+                self.assertTrue(item["revoked"])
+
     def test_recall_on_either_side_cannot_restore_a_copy_of_the_text(self):
         for recalled in (self.tim, self.jd):
             with self.subTest(legacy=recalled is self.tim):

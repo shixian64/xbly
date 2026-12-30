@@ -30,6 +30,8 @@ from rq.exceptions import InvalidJobOperation
 from sqlalchemy import and_, delete, exists, func, or_, select
 from sqlalchemy.orm import aliased
 
+from bbw_prod.message_visibility import expired, is_revoked, redact_provider_message
+
 from bbw_agent.repositories import (
     AgentActionExecutionRepository,
     AgentRunRepository,
@@ -1243,6 +1245,17 @@ def _ingest_message(
         if not row.recipient_upstream_uid and recipient_uid:
             row.recipient_upstream_uid = recipient_uid
         db.flush()
+
+    if is_revoked(row):
+        redact_provider_message(db, row, utcnow())
+        metadata = getattr(conversation, "extra_data", None) or {}
+        if (metadata.get("preview_message_id") in (raw_upstream_message_id, row.upstream_message_id)
+                and metadata.get("preview_message_id") and metadata.get("preview_provider") in (
+                    None, "", row.extra_data.get("message_provider"),
+                )):
+            conversation.extra_data = {**metadata, "preview_revoked": True, "last_message": "消息已撤回"}
+        db.flush()
+        return row, created, None
 
     outbox_id: uuid.UUID | None = None
     media_spec = _media_spec_from_report(report, message_type)
@@ -5524,7 +5537,7 @@ def archive_media_job(outbox_id: str) -> dict[str, Any]:
     try:
         with session_scope() as db:
             message = MessageRepository(db).get(owner_id, message_id)
-            if message is None:
+            if message is None or is_revoked(message) or expired(message, utcnow()):
                 raise NotFoundError("message was not found")
             existing = db.scalar(
                 select(MediaObject).where(

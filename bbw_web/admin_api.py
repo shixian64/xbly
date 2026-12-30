@@ -34,6 +34,7 @@ from bbw_agent import repositories as agent_repositories
 from bbw_prod.crypto import normalize_phone, phone_lookup_hmac
 from bbw_prod.db import session_scope
 from bbw_prod import models as prod_models
+from bbw_prod.message_visibility import content_visible, expired, is_revoked
 from bbw_prod.models import (
     ActivityEvent,
     AiAgentActionExecution,
@@ -1222,7 +1223,8 @@ def _media_conversation_map(
 
 
 def _message_public(row: Message) -> dict[str, Any]:
-    body = str(row.body or "")
+    hidden = is_revoked(row) or expired(row, utcnow())
+    body = "" if hidden else str(row.body or "")
     return {
         "id": str(row.id),
         "conversation_id": str(row.conversation_id),
@@ -1232,12 +1234,12 @@ def _message_public(row: Message) -> dict[str, Any]:
         "sender_upstream_uid": row.sender_upstream_uid,
         "recipient_upstream_uid": row.recipient_upstream_uid,
         "message_type": row.message_type,
-        "body": body[:50_000] if row.body is not None else None,
+        "body": body[:50_000] if not hidden and row.body is not None else None,
         "body_truncated": len(body) > 50_000,
         "status": row.status,
         "occurred_at": _iso(row.occurred_at),
         "retention_expires_at": _iso(row.retention_expires_at),
-        "metadata": _public_list_json(row.extra_data),
+        "metadata": {} if hidden else _public_list_json(row.extra_data),
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
     }
@@ -4088,6 +4090,10 @@ def access_user_media(
                 or media.status != "available"
                 or media.deleted_at is not None
                 or _aware(media.retention_expires_at) <= utcnow()
+                or (media.message_id is not None and not db.scalar(
+                    select(Message.id).where(Message.owner_user_id == user_id,
+                                             Message.id == media.message_id, content_visible(utcnow()))
+                ))
             ):
                 raise NotFoundError("media object is not available")
             try:

@@ -16,6 +16,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import and_, or_, select, tuple_
 
 from bbw_prod.db import session_scope
+from bbw_prod.message_visibility import is_revoked
 from bbw_prod.models import Conversation, ExternalAccount, MediaFlashClaim, Message, User
 from bbw_prod.repositories import ConversationRepository, MessageRepository, archive_channel
 from bbw_web import bff_server as legacy
@@ -303,6 +304,15 @@ def _message_search_day_window(value: str) -> tuple[datetime | None, datetime | 
         raise HTTPException(status_code=400, detail="搜索日期格式不正确") from error
 
 
+def _redact_archived_item(item: dict[str, Any]) -> dict[str, Any]:
+    if item.get("revoked") or item.get("status") == "revoked":
+        item.update(status="revoked", revoked=True, text="", body="", quote=None, media={},
+                    object_name="", flash_id="")
+        if item.get("flow") != "out":
+            item["recalled_text"] = ""
+    return item
+
+
 def _archived_message_item(message: Any) -> dict[str, Any]:
     metadata = dict(message.extra_data) if isinstance(message.extra_data, dict) else {}
     media = projected_message_media(metadata)
@@ -320,9 +330,7 @@ def _archived_message_item(message: Any) -> dict[str, Any]:
         or metadata.get("client_message_key")
         or ""
     )
-    revoked = bool(
-        metadata.get("revoked") or str(getattr(message, "status", "") or "") == "revoked"
-    )
+    revoked = is_revoked(message)
     message_sequence = str(metadata.get("message_sequence") or "")
     if not message_sequence and revoked and message_id.isdigit() and len(message_id) <= 20:
         message_sequence = message_id
@@ -340,10 +348,12 @@ def _archived_message_item(message: Any) -> dict[str, Any]:
         == "web-local"
     )
     recalled_text = ""
-    if canonical_revoked and str(message.direction or "").strip().lower() == "outgoing":
-        recalled_text = str(metadata.get("recalled_text") or "")
-    body = "" if canonical_revoked else str(message.body or "")
-    return {
+    if (canonical_revoked and message.direction == "outgoing" and message.message_type == "text"):
+        revoked_at = _metadata_time(metadata.get("revoked_at"))
+        if revoked_at and revoked_at <= datetime.now(UTC) < revoked_at + timedelta(minutes=15):
+            recalled_text = str(metadata.get("recalled_text") or "")
+    body = "" if revoked else str(message.body or "")
+    return _redact_archived_item({
         "id": message_id,
         "message_id": message_id,
         "message_key": message_key,
@@ -383,7 +393,7 @@ def _archived_message_item(message: Any) -> dict[str, Any]:
         "read_at": str(metadata.get("read_at") or ""),
         "flash_id": str(metadata.get("flash_id") or ""),
         "media": media,
-    }
+    })
 
 
 def _annotate_native_flash_claims(
@@ -578,7 +588,7 @@ def _merge_archived_message_items(
             ),
             "",
         )
-    return merged
+    return _redact_archived_item(merged)
 
 
 def _has_client_send_id(item: dict[str, Any], row: Message) -> bool:
@@ -647,7 +657,9 @@ def _fold_imported_text_mirrors(
         if row is None or item.get("provider") != "tim" or item.get("kind") != "text":
             continue
         sender, recipient = item.get("from"), item.get("to")
-        body = item.get("text")
+        # Old rows may still contain a body in storage. It may identify an
+        # exact legacy mirror internally, but is never copied into the response.
+        body = row.body if item.get("revoked") else item.get("text")
         if not sender or not recipient or sender == recipient or not body or not body.strip():
             continue
         group = (
@@ -721,7 +733,8 @@ def _deduplicate_archived_message_items(
             value = str(merged[index].get(field) or "").strip()
             if value:
                 positions.setdefault((field, value), set()).add(index)
-    return _fold_imported_text_mirrors(merged, rows) if rows else merged
+    result = _fold_imported_text_mirrors(merged, rows) if rows else merged
+    return [_redact_archived_item(item) for item in result]
 
 
 @router.get("/conversations")

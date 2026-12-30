@@ -169,7 +169,7 @@ class TimMessageDeduplicationTests(unittest.TestCase):
             recipient_uid="24564",
         )
         existing = SimpleNamespace(
-            id=uuid.uuid4(),
+            id=uuid.uuid4(), owner_user_id=owner_id,
             upstream_message_id=canonical_id,
             direction="outgoing",
             sender_upstream_uid="467615",
@@ -217,7 +217,7 @@ class TimMessageDeduplicationTests(unittest.TestCase):
         self.assertFalse(created)
         self.assertIsNone(outbox_id)
         self.assertEqual(row.upstream_message_id, canonical_id)
-        self.assertEqual(row.body, "aa？！?")
+        self.assertIsNone(row.body)
         self.assertEqual(row.status, "revoked")
         self.assertEqual(row.extra_data["message_sequence"], "1819180101")
         self.assertEqual(row.extra_data["message_random"], "38490833")
@@ -228,7 +228,7 @@ class TimMessageDeduplicationTests(unittest.TestCase):
         conversation_id = uuid.uuid4()
         occurred_at = datetime(2026, 7, 21, 10, 52, 57, tzinfo=UTC)
         existing = SimpleNamespace(
-            id=uuid.uuid4(),
+            id=uuid.uuid4(), owner_user_id=owner_id,
             upstream_message_id="1819180101",
             direction="outgoing",
             sender_upstream_uid="467615",
@@ -285,7 +285,7 @@ class TimMessageDeduplicationTests(unittest.TestCase):
         self.assertFalse(created)
         self.assertIsNone(outbox_id)
         self.assertEqual(row.upstream_message_id, canonical_id)
-        self.assertEqual(row.body, "aa？！?")
+        self.assertIsNone(row.body)
         self.assertEqual(row.status, "revoked")
         self.assertEqual(row.extra_data["message_random"], "38490833")
         repository.insert_idempotent.assert_not_called()
@@ -330,7 +330,7 @@ class TimMessageDeduplicationTests(unittest.TestCase):
         self.assertEqual(items[0]["id"], "tim-c2c:canonical")
         self.assertEqual(items[0]["sequence"], "1819180101")
         self.assertEqual(items[0]["message_random"], "38490833")
-        self.assertEqual(items[0]["text"], "aa？！?")
+        self.assertEqual(items[0]["text"], "")
         self.assertTrue(items[0]["revoked"])
 
     def test_archive_output_hides_received_flash_source_addresses(self) -> None:
