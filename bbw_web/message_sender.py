@@ -32,6 +32,10 @@ def _pending_reason(payload: Mapping[str, Any]) -> str:
             return "ack_timeout"
         if isinstance(data.get("ack"), Mapping):
             return "ack_unverified"
+        if data.get("ws_stage") == "write":
+            return "ws_write_interrupted"
+        if data.get("ws_stage") == "await_ack":
+            return "ws_ack_interrupted"
         return "ws_unconfirmed"
     if status == "202":
         return "provider_pending"

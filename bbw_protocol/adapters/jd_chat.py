@@ -313,6 +313,10 @@ class JdChatClient:
         self._http = httpx.Client(follow_redirects=True, verify=ssl.create_default_context())
         self._live_lock = threading.RLock()
         self._live_receiver = None
+        # A peer read may overlap an outgoing message waiting for its ACK.
+        # A second connection with the same device can replace that socket.
+        # Reuse a separate control device for this runtime, never per message.
+        self._receipt_device = "web-read-" + uuid.uuid4().hex[:24]
         self._closed = False
 
     def close(self) -> None:
@@ -902,6 +906,7 @@ class JdChatClient:
             # ambiguous and a second attempt must not be made.
             sent = False
             send_started = False
+            outcome = None
             try:
                 import websockets
                 from .jd_realtime import websocket_headers
@@ -930,7 +935,7 @@ class JdChatClient:
                         while True:
                             remaining = ack_deadline - time.monotonic()
                             if remaining <= 0:
-                                return {"_timeout": True, "_sent": sent}
+                                raise asyncio.TimeoutError
                             raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
                             item = _ws_json_object(raw)
                             if item is not None:
@@ -963,18 +968,21 @@ class JdChatClient:
                                         continue
                                     if not rejected and not ack_id:
                                         continue
-                                    return {"_ack": item, "_sent": sent}
+                                    outcome = {"_ack": item, "_sent": sent}
+                                    break
                     except asyncio.TimeoutError:
-                        return {"_timeout": True, "_sent": sent}
+                        outcome = {"_timeout": True, "_sent": sent}
             except Exception as exc:
-                # Connection/open/send failures before a frame is accepted are
-                # safe to retry through the legacy HTTP endpoint.  Preserve a
-                # marker if the exception happened after send so callers never
-                # perform a second delivery attempt blindly.
-                return {
-                    "_transport_error": str(exc),
-                    "_sent": bool(sent or send_started),
-                }
+                # A close handshake failure cannot undo an ACK, a rejection
+                # or an expired ACK deadline. Only a pre-write failure may
+                # allow the text sender to try the legacy HTTP endpoint.
+                if outcome is None:
+                    return {
+                        "_transport_error": str(exc),
+                        "_sent": bool(sent or send_started),
+                        "_stage": "await_ack" if sent else "write" if send_started else "connect",
+                    }
+            return outcome
 
         try:
             with measure_upstream_call():
@@ -1023,7 +1031,7 @@ class JdChatClient:
                     },
                     "服务器未返回消息确认",
                 )
-            if isinstance(ack, Mapping) and ack.get("_transport_error"):
+            if isinstance(ack, Mapping) and "_transport_error" in ack:
                 sent = bool(ack.get("_sent"))
                 return JdChatResult(
                     False,
@@ -1033,6 +1041,7 @@ class JdChatClient:
                         "ack": None,
                         "delivery_uncertain": sent,
                         "ws_sent": sent,
+                        "ws_stage": ack["_stage"],
                     },
                     str(ack.get("_transport_error") or "WebSocket 连接失败"),
                 )
@@ -1278,16 +1287,7 @@ class JdChatClient:
             for partner in partners
         ]
 
-        session_device = str(getattr(self.session, "device_id", "") or "").strip()
-        if not session_device:
-            seed = str(getattr(self.session, "uid", "") or raw_sender or token)
-            session_device = "web-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
-            if self.session is not None:
-                try:
-                    self.session.device_id = session_device
-                except Exception:
-                    pass
-        effective_device = str(device_id or session_device or "web").strip() or session_device
+        effective_device = str(device_id or "").strip() or self._receipt_device
         from .jd_realtime import websocket_base, websocket_headers
 
         ws_base = websocket_base(self.base_url)

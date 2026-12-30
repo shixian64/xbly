@@ -6,6 +6,7 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from bbw_protocol.adapters import jd_chat
 from bbw_protocol.adapters.jd_chat import JdChatClient
@@ -102,7 +103,7 @@ class TimReadIntentRegressionTests(unittest.TestCase):
 
 
 class JdAckCorrelationRegressionTests(unittest.TestCase):
-    def send(self, frames):
+    def send(self, frames, *, interrupt=""):
         sent = []
         pending = list(frames)
         class Socket:
@@ -110,12 +111,17 @@ class JdAckCorrelationRegressionTests(unittest.TestCase):
                 return self
 
             async def __aexit__(self, *_args):
-                pass
+                if interrupt == "close":
+                    raise ConnectionError("close failed")
 
             async def send(self, value):
                 sent.append(json.loads(value))
+                if interrupt == "write":
+                    raise ConnectionError()
 
             async def recv(self):
+                if interrupt == "await_ack":
+                    raise ConnectionError("connection closed before ACK")
                 if not pending:
                     raise TimeoutError()
                 item = pending.pop(0)
@@ -133,6 +139,26 @@ class JdAckCorrelationRegressionTests(unittest.TestCase):
                 return result
         finally:
             client.close()
+
+    def test_close_failure_does_not_erase_the_correlated_receipt(self):
+        for kind in ("ACK", "NACK"):
+            with self.subTest(kind=kind):
+                result = self.send([lambda mid: {"type": kind, "messageId": mid}], interrupt="close")
+                self.assertEqual(result.ok, kind == "ACK")
+                self.assertEqual(result.data["ack"]["type"], kind)
+                self.assertFalse(result.data["delivery_uncertain"])
+        stale = self.send([{"type": "ACK", "messageId": "old"}], interrupt="close")
+        self.assertFalse(stale.ok)
+        self.assertTrue(stale.data["delivery_uncertain"])
+
+    def test_interrupted_write_and_ack_wait_are_pending_not_a_retry(self):
+        for stage in ("write", "await_ack"):
+            with self.subTest(stage=stage):
+                result = self.send([], interrupt=stage)
+                self.assertFalse(result.ok)
+                self.assertTrue(result.data["delivery_uncertain"])
+                self.assertTrue(result.data["ws_sent"])
+                self.assertEqual(result.data["ws_stage"], stage)
 
     def test_binary_ack_and_controls_do_not_lose_the_matching_message(self):
         for before in ([], ["PONG"], [b"\\xff", "{", "null", {"type": "PRESENCE"}],
@@ -167,6 +193,9 @@ class JdAckCorrelationRegressionTests(unittest.TestCase):
         for status, receipt, reason in (
             (504, {"ws_sent": True}, "ack_timeout"),
             (502, {"ws_sent": True}, "ws_unconfirmed"),
+            (502, {"ws_sent": True, "ws_stage": "write"}, "ws_write_interrupted"),
+            (502, {"ws_sent": True, "ws_stage": "await_ack"}, "ws_ack_interrupted"),
+            (502, {"ws_sent": True, "ws_stage": "synthetic-private-value"}, "ws_unconfirmed"),
             (200, {"ws_sent": True, "ack": {"status": "unknown"}}, "ack_unverified"),
             (202, {}, "provider_pending"),
             (502, {}, "unverified_response"),
@@ -284,6 +313,45 @@ class JdAckCorrelationRegressionTests(unittest.TestCase):
 
 
 class UnreadRegressionFixesTests(unittest.TestCase):
+    def test_concurrent_read_cannot_replace_the_socket_waiting_for_a_message_ack(self):
+        devices, receipts = [], []
+        session = SimpleNamespace(uid="42", token="local-test", device_id="web-original")
+        client = JdChatClient(session=session, base_url="https://example.invalid")
+        self.addCleanup(client.close)
+
+        class Socket:
+            def __init__(self, url, **_kwargs):
+                self.device = parse_qs(urlsplit(url).query)["deviceId"][0]
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def send(self, value):
+                self.frame = json.loads(value)
+                devices.append((self.frame["type"], self.device))
+
+            async def recv(self):
+                if self.frame["type"] != "READ_RECEIPT":
+                    receipts.append(client.send_read_receipt_ws("42", ["9"]))
+                    if devices[-1][1] == self.device:
+                        raise ConnectionError("same-device connection replaced")
+                return json.dumps({"type": "ACK", "content": self.frame["messageId"]})
+
+        with patch.dict(sys.modules, {"websockets": SimpleNamespace(connect=Socket)}), patch.object(
+            client, "_request", side_effect=AssertionError("no second delivery"),
+        ):
+            text = client.send_text("42", "9", "synthetic")
+            image = client.send_image("42", "9", image_url="https://example.invalid/img.png")
+        self.assertTrue(text.ok and image.ok and all(r.ok for r in receipts))
+        self.assertEqual([kind for kind, _ in devices], ["TEXT", "READ_RECEIPT", "IMAGE", "READ_RECEIPT"])
+        self.assertEqual(devices[0][1], devices[2][1])
+        self.assertEqual(devices[1][1], devices[3][1])
+        self.assertNotEqual(devices[0][1], devices[1][1])
+        self.assertEqual(session.device_id, "web-original")
+
     def test_binary_read_rejection_is_recognized_even_after_unrelated_control(self):
         sent, frames = [], ["PONG", b'{"type":"NACK","messageId":"unrelated"}']
 
@@ -338,7 +406,9 @@ class UnreadRegressionFixesTests(unittest.TestCase):
         client = JdChatClient("test-token", session=session, base_url="https://test.banghua.xin")
         try:
             with patch.dict(sys.modules, {"websockets": SimpleNamespace(connect=fake_connect)}):
-                outcome = client.send_read_receipt_ws("42", ["717476", "11375", "717476", "42"])
+                outcome = client.send_read_receipt_ws(
+                    "42", ["717476", "11375", "717476", "42"], device_id=session.device_id,
+                )
         finally:
             client.close()
 
