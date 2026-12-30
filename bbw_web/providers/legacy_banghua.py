@@ -81,6 +81,9 @@ class LegacyBanghuaProvider:
         self._session_state_factory = session_state_factory
         self._application_factory = application_factory
         self._native_bundle_factory = native_bundle_factory
+        # Allow archive-only reads to reconcile a dropped HTTP response
+        # without constructing a runtime or requiring a live connection.
+        self.jd_message_id_for_client = getattr(native_bundle_factory, "jd_message_id_for_client", None)
 
     def create_runtime(
         self,

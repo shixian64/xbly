@@ -7,6 +7,8 @@ The caller owns authorization, provider calls and persistence.
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, Mapping, NamedTuple
 from urllib.parse import urlparse
 
@@ -367,6 +369,28 @@ def message_format(message_type: Any) -> MessageFormat:
 
 def message_id(row: Mapping[str, Any]) -> str:
     return uid(first(row, _MESSAGE_ID_KEYS))
+
+
+def pending_send_matches(
+    make_id: Callable[[str, str, str], str] | None,
+    sender: str, peer: str, items: Iterable[dict[str, Any]], header: str,
+) -> Iterator[tuple[dict[str, Any], str]]:
+    """Match local sends only to exact, already authorized outgoing rows."""
+    if not header or len(header) > 1536 or not sender or not peer or not callable(make_id):
+        return
+    # No lookups or provider calls. Text and timestamps are never evidence.
+    pending = {
+        make_id(sender, peer, key): key
+        for key in header.split(",", 16)[:16]
+        if re.fullmatch(r"local-(?:text|image|audio|video|file|face|flash)-[a-zA-Z0-9-]{1,72}", key)
+    }
+    for item in items:
+        if (
+            item["id"] in pending
+            and item.get("direction", item.get("flow")) == "out"
+            and item.get("from") == sender and item.get("to") == peer
+        ):
+            yield item, pending[item["id"]]
 
 
 def message_timestamp(row: Mapping[str, Any]) -> Any:

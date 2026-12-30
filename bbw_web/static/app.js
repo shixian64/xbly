@@ -14555,9 +14555,10 @@ async function loadConversationMessages(peer, { force = false, automatic = false
     let historyAccepted = false;
     let compatibilityOnly = false;
     const pages = chatHistoryPages(target);
+    const headers = pendingSendHeaders(target);
     const tasks = paused ? [] : [
       requestChatHistory(`/api/im/messages?peer=${encodeURIComponent(target)}`, {
-        timeout: 8000, headers: pendingSendHeaders(target),
+        timeout: 8000, headers,
       }).then((result) => {
         const { data, rows } = requireChatPage(result, "服务器聊天记录暂时不可用");
         if (data.history_verified === false) {
@@ -14580,7 +14581,7 @@ async function loadConversationMessages(peer, { force = false, automatic = false
     const requestArchive = () => {
       const summarySequence = isJdConversationRevisionItem(targetConversation)
         ? conversationDisplaySequence(targetConversation) : 0;
-      archiveTask = api(`/api/archive/messages?peer=${encodeURIComponent(target)}&limit=200`, { timeout: 6000 })
+      archiveTask = api(`/api/archive/messages?peer=${encodeURIComponent(target)}&limit=200`, { timeout: 6000, headers })
         .then((result) => {
           if (sessionGeneration !== S.sessionGeneration ||
               S.imArchiveLoadingPromises.get(target) !== archiveTask) return false;

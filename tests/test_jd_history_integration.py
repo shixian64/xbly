@@ -749,6 +749,36 @@ class JdHistoryPostgresTests(unittest.TestCase):
             })
             check(seen)
 
+    def test_history_only_send_confirmation_is_exact_and_does_not_mutate_the_archive(self):
+        from bbw_protocol.adapters.jd_chat import JdChatClient
+        from bbw_web import archive_api
+
+        keys = ["local-text-lost-response", "local-text-second-send"]
+        mids = [JdChatClient.message_id_for_client(self.uid, self.peer, key) for key in keys]
+        self.remote.return_value = httpx.Response(200, json=[{
+            "messageId": mid, "fromUserId": self.uid, "toUserId": self.peer,
+            "content": "identical synthetic text", "type": "TEXT", "sequence": 120 + i,
+            "timestamp": int(self.now.timestamp() * 1000), "status": "SENT",
+        } for i, mid in enumerate(mids)])
+        self.assertEqual(self.sync()["messages_created"], 2)
+        self.remote.reset_mock()
+        stub = Mock(runtime_provider=LegacyBanghuaProvider())
+        stub.require_identity.return_value = SimpleNamespace(user_id=self.owner, upstream_uid=self.uid)
+        request = SimpleNamespace(
+            cookies={archive_api.legacy.COOKIE_NAME: "fixture"},
+            app=SimpleNamespace(state=SimpleNamespace(persistence=stub)),
+        )
+        with patch.object(archive_api, "session_scope", self.scope):
+            for hint in ("", keys[0], keys[1], ""):
+                request.headers = {"X-XBLY-Pending-Sends": hint}
+                result = archive_api.archived_messages(request, peer=self.peer)
+                self.assertEqual(result["count"], 2)
+                self.assertEqual(
+                    {item["id"]: item["client_message_id"] for item in result["items"]},
+                    {mid: key if hint == key else "" for mid, key in zip(mids, keys)},
+                )
+        self.remote.assert_not_called()
+
     def test_old_tim_and_imported_jd_history_keep_both_rows_but_show_one_receipt(self):
         from bbw_web import archive_api
 

@@ -17,6 +17,9 @@ if TYPE_CHECKING:
 class NativeBundle:
     """Attach IM / face / RoomKit adapters to a protocol app."""
 
+    # Offline lookup must use the exact same identity as the socket writer.
+    jd_message_id_for_client = staticmethod(JdChatClient.message_id_for_client)
+
     def __init__(self, app: BeibeiwuApp):
         self.app = app
         self.im = ImAdapter(app)

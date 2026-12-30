@@ -2303,6 +2303,40 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(p.locator(".conversation-preview").first.text_content(), "待回执")
         self.assertEqual(p.locator("#im-log").get_by_text("待回执", exact=True).count(), 1)
 
+    def test_lost_post_and_unavailable_history_match_only_the_exact_archive_echo(self):
+        writes, hints = [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                writes.append(request.request.post_data_json["client_message_id"])
+                request.abort("failed")
+                return True
+            if writes and url.path == "/api/im/messages":
+                request.fulfill(status=502, json={"ok": False, "jd_history_retry_after": 30})
+                return True
+            if url.path == "/api/archive/messages":
+                hint = request.request.headers.get("x-xbly-pending-sends")
+                hints.append(hint)
+                rows = [] if not writes else [{
+                    **event(101), "from": "88001", "to": "88002", "text": "只投递一次",
+                    "source": "archive", "provider": "tim", "message_provider": "jd-chat",
+                    "msg_key": event(101)["id"], "is_peer_read": True, "status": "read",
+                    "client_message_id": hint if hint == writes[0] else "",
+                }]
+                request.fulfill(json={"ok": True, "items": rows})
+                return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        p.wait_for_function("S.imArchiveLoadedPeers.has('88002')")
+        p.evaluate("sendTextMessage('88002', '只投递一次')")
+        p.wait_for_function("S.imMessages.some(m => m.type === 'mine' && m.delivery === 'sent')")
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(hints, [None, writes[0]])
+        self.assertEqual(p.evaluate("S.imMessages.filter(m => m.type === 'mine').map(m => [m.delivery, m.peerRead])"),
+                         [["sent", True]])
+        self.assertEqual(p.locator("#im-log").get_by_text("只投递一次", exact=True).count(), 1)
+        self.assertEqual(p.locator("#im-log [data-action=retry-chat-message]").count(), 0)
+
     def test_delivery_pending_uses_archive_during_history_pause_without_restarting_its_clock(self):
         writes, archives, histories = [], [], []
 

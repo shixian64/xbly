@@ -18,6 +18,7 @@ from bbw_prod.db import session_scope
 from bbw_prod.models import Conversation, ExternalAccount, MediaFlashClaim, Message, User
 from bbw_prod.repositories import ConversationRepository, MessageRepository
 from bbw_web import bff_server as legacy
+from bbw_web import jd_messages
 from bbw_web.conversation_state import (
     archived_preview,
     is_conversation_dismissed,
@@ -556,6 +557,17 @@ def _merge_archived_message_items(
     return merged
 
 
+def _has_client_send_id(item: dict[str, Any], row: Message) -> bool:
+    # A generated browser archive retry key is not an independent send ID.
+    # Any explicitly stored client ID takes precedence, even in that format.
+    value = item["client_message_id"]
+    return bool(value and (
+        row.extra_data.get("client_message_id")
+        or value != row.extra_data.get("client_message_key")
+        or not re.fullmatch(r"web-message:[0-9a-z]{2,14}", value)
+    ))
+
+
 def _is_imported_text_pair(
     tim: dict[str, Any], jd: dict[str, Any], old: Message, imported: Message,
 ) -> bool:
@@ -571,13 +583,7 @@ def _is_imported_text_pair(
     for item, row in ((tim, old), (jd, imported)):
         if item["canonical_message_id"] or item["quote"] or item["flash_id"] or any(item["media"].values()):
             return False
-        # A browser archive retry key is derived from the message, not an
-        # independent client send ID. Never ignore a real client identifier.
-        if item["client_message_id"] and (
-            row.extra_data.get("client_message_id")
-            or item["client_message_id"] != row.extra_data.get("client_message_key")
-            or not re.fullmatch(r"web-message:[0-9a-z]{2,14}", item["client_message_id"])
-        ):
+        if _has_client_send_id(item, row):
             return False
     when = old.occurred_at
     # A day between *archive writes*, never between message timestamps.
@@ -914,6 +920,35 @@ def archived_conversations(
     return {"ok": True, "items": items, "list": items, "count": len(items)}
 
 
+def _match_pending_archive_sends(
+    request: Request, sender: str, peer: str, items: list[dict[str, Any]], rows: list[Message],
+) -> None:
+    header = getattr(request, "headers", {}).get("X-XBLY-Pending-Sends", "")
+    if not header:
+        return
+    # Only project onto the returned page, after authorization and deduplication.
+    # Imported JD messages share the 'tim' table namespace with older records.
+    provider = getattr(request.app.state.persistence, "runtime_provider", None)
+    history = {
+        row.upstream_message_id: row for row in rows
+        if row.provider in ("tim", "jd-chat", "jd_chat")
+        and isinstance(row.extra_data, dict) and row.extra_data.get("source") == "history"
+        and row.extra_data.get("message_provider") in ("jd-chat", "jd_chat")
+    }
+    for item, local_id in jd_messages.pending_send_matches(
+        getattr(provider, "jd_message_id_for_client", None), sender, peer, items, header,
+    ):
+        row = history.get(item["id"])
+        if (
+            row is not None and item["provider"] == row.provider
+            and item["status"] in ("sent", "delivered", "read", "revoked")
+            and item["kind"] != "flash" and not item["flash_id"]
+            and item["message_key"] == item["id"] and item["canonical_message_id"] in ("", item["id"])
+            and not _has_client_send_id(item, row)
+        ):
+            item["client_message_id"] = local_id
+
+
 @router.get("/messages")
 def archived_messages(
     request: Request,
@@ -993,6 +1028,7 @@ def archived_messages(
             items = _deduplicate_archived_message_items(
                 [_archived_message_item(message) for message in ordered_rows], rows=ordered_rows,
             )[-bounded_limit:]
+            _match_pending_archive_sends(request, str(identity.upstream_uid or ""), target, items, ordered_rows)
             return {
                 "ok": True,
                 "items": items,
@@ -1099,6 +1135,7 @@ def archived_messages(
         if page_was_trimmed:
             items = items[-bounded_limit:]
         _annotate_native_flash_claims(db, identity.user_id, items)
+        _match_pending_archive_sends(request, str(identity.upstream_uid or ""), target, items, ordered_rows)
     # ``cursor_rows`` intentionally over-fetches because one canonical message
     # can have both ``web-local`` and TIM compatibility projections.  When the
     # deduplicated page is trimmed, advancing to the oldest *raw* row would

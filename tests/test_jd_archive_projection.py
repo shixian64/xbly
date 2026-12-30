@@ -9,7 +9,9 @@ import unittest
 from unittest.mock import Mock, patch
 import uuid
 
+from bbw_protocol.adapters.jd_chat import JdChatClient
 from bbw_web import archive_api as archive
+from bbw_web.providers import LegacyBanghuaProvider
 
 
 class ArchiveMirrorTests(unittest.TestCase):
@@ -59,6 +61,52 @@ class ArchiveMirrorTests(unittest.TestCase):
             db.execute.assert_not_called()
             db.delete.assert_not_called()
         return result
+
+    def test_lost_send_is_matched_only_on_the_authorized_outgoing_jd_row(self):
+        provider = LegacyBanghuaProvider()
+        self.request.app.state.persistence.runtime_provider = provider
+        key = "local-text-archive-confirmation"
+        mid = JdChatClient.message_id_for_client("88001", "88002", key)
+        self.jd.upstream_message_id = mid
+        self.jd.extra_data.update(message_provider="jd-chat", message_key=mid)
+        original = copy.deepcopy(self.jd)
+
+        def read(row, hint=key):
+            self.request.headers = {"X-XBLY-Pending-Sends": hint}
+            item, = self.page([row])["items"]
+            return item["client_message_id"]
+
+        with patch.object(provider, "create_runtime", side_effect=AssertionError("offline only")):
+            self.assertEqual(read(self.jd), key)
+            self.assertEqual(self.jd, original)
+            for hint in ("", "local-text-other", "x" * 1600 + "," + key, "local-text-x," * 16 + key):
+                self.assertEqual(read(self.jd, hint), "")
+            for change in (
+                {"sender_upstream_uid": "88003"}, {"recipient_upstream_uid": "88003"},
+                {"direction": "incoming"}, {"provider": "web-local"}, {"status": "failed"},
+                {"message_type": "flash"}, {"upstream_message_id": str(uuid.uuid4())},
+            ):
+                with self.subTest(change=list(change)):
+                    other = copy.deepcopy(self.jd)
+                    vars(other).update(change)
+                    self.assertEqual(read(other), "")
+            for fields in ({"message_provider": "tim"}, {"message_key": "other"}, {"source": "browser"},
+                           {"canonical_message_id": "other"}, {"client_message_id": "existing"}):
+                with self.subTest(fields=list(fields)):
+                    other = copy.deepcopy(self.jd)
+                    other.extra_data.update(fields)
+                    self.assertEqual(read(other), fields.get("client_message_id", ""))
+            # Browser archive retries generate a fallback key, not a send ID.
+            alternate = copy.deepcopy(self.jd)
+            alternate.extra_data["client_message_key"] = "web-message:abc123"
+            self.assertEqual(read(alternate, ""), "web-message:abc123")
+            self.assertEqual(read(alternate, "local-text-other"), "web-message:abc123")
+            self.assertEqual(read(alternate), key)
+            self.assertEqual(alternate.extra_data["client_message_key"], "web-message:abc123")
+            alternate.extra_data["client_message_id"] = "web-message:abc123"
+            self.assertEqual(read(alternate), "web-message:abc123")
+            self.request.app.state.persistence.runtime_provider = SimpleNamespace()
+            self.assertEqual(read(self.jd), "")
 
     def test_old_receipt_survives_but_the_new_id_and_order_stay_together(self):
         before = copy.deepcopy([self.tim, self.jd])
