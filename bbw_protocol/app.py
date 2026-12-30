@@ -13,6 +13,7 @@ from .modules.economy import EconomyAPI
 from .modules.im import ImAPI
 from .modules.match import MatchAPI
 from .modules.misc import MiscAPI
+from .modules.planner import PlannerAPI
 from .modules.profile import ProfileAPI
 from .modules.room import RoomAPI
 from .modules.social import SocialAPI
@@ -42,6 +43,7 @@ class BeibeiwuApp:
         self.content = ContentAPI(self.client)
         self.social = SocialAPI(self.client)
         self.profile = ProfileAPI(self.client)
+        self.planner = PlannerAPI(self.client)
         self.economy = EconomyAPI(self.client)
         self.room = RoomAPI(self.client)
         self.match = MatchAPI(self.client)

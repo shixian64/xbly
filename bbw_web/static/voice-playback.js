@@ -152,6 +152,8 @@ function createChatVoicePlayer({ isCurrent, resolveSource, mayRenew, draw, heard
   function attach(slot, source) {
     const audio = document.createElement("audio");
     slot.audio = audio;
+    // Keep the selected Blob itself for local decoding. Fetching its blob:
+    // playback URL as data would violate connect-src; do not relax the CSP.
     slot.source = source;
     slot.pendingSeek = slot.progress.time > 0 ? slot.progress.time : null;
     const value = slot.progress;
@@ -227,7 +229,7 @@ function createChatVoicePlayer({ isCurrent, resolveSource, mayRenew, draw, heard
     });
     on("error", () => onInterrupted(slot, audio, audio.error));
     document.body.append(audio);
-    audio.src = source;
+    audio.src = slot.objectUrl || source;
     audio.playbackRate = rate;
     return audio;
   }
@@ -252,7 +254,7 @@ function createChatVoicePlayer({ isCurrent, resolveSource, mayRenew, draw, heard
         slot.request = null;
         if (!source) { fail(slot, "暂时无法获取这条语音"); return; }
         if (source instanceof Blob) slot.objectUrl = URL.createObjectURL(source);
-        audio = attach(slot, slot.objectUrl || source);
+        audio = attach(slot, source);
       }
       if (audio.ended) slot.pendingSeek = slot.progress.time;
       applySeek(slot);

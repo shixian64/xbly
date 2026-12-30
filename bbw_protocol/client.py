@@ -7,6 +7,7 @@ import json
 import math
 import mimetypes
 import os
+import re
 import threading
 import time
 import uuid
@@ -18,12 +19,29 @@ from urllib import parse
 import httpx
 
 from . import sign
+from .receipts import receipt_issue
 from .session import Session
 from .telemetry import measure_upstream_call
 
 APPLET = "https://applet.banghua.xin/app/index.php"
 REDIS = os.getenv("BBW_PROTOCOL_REDIS_URL", APPLET).strip() or APPLET
 SMS_URL = "https://applet.banghua.xin/sms_beibeiwu.php"
+
+# The Web response hook normally archives raw replies. In particular the
+# self-profile can contain a login token and unpublished media references.
+_ACCOUNT_PRIVATE_ACTIONS = frozenset({
+    "smsVerify0", "SigninOneKeyLogin1", "getUserAttributesMe1", "resetNew", "resetNum",
+    "getprivatesetting", "setprivatesetting", "getAllow", "setAllow", "SetNotiContentHide",
+    "getUserAlbum", "applyUserAlbum", "cancelUserAlbum", "setUserAlbumAnonymity",
+    "getUserAudio", "resetAudio", "getMyUserTagList", "applyMyUserTag",
+    "getMBTIById", "feedback", "getAliyunSignature", "fabutiezi1", "ILikeAndLikeMe",
+    "getUserAttributes", "getUserAttributes0", "setfriendsremark", "getAddFriend",
+    "ReportViolation", "ReportViolationWithMultiImage",
+    "addblacklist", "deleteblacklist", "getMyBlackList", "getBlackListMe",
+    "getDatePlan", "getPlanTypeByUid", "newPlanType", "drawUpAPlan", "updateAPlan",
+    "completePlanById", "deletePlanById", "getAllStatisticsByUid",
+    "getConcentrationByUid", "submitConcentration",
+})
 TXIM_SIGN = "https://applet.banghua.xin/tximsign.php"
 RONG_REGISTER = (
     "https://applet.banghua.xin/otherinterface/rongyun/"
@@ -96,6 +114,23 @@ def disabled_commerce_target(url: str) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class MultipartBytes:
+    """A server-named, in-memory upload. Never accept client filesystem paths."""
+
+    filename: str
+    content: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9]{1,8}", self.filename):
+            raise ValueError("invalid upload name")
+        if not isinstance(self.content, bytes) or not self.content:
+            raise ValueError("missing upload data")
+
+
+UploadSource = Union[str, Path, MultipartBytes]
+
+
 @dataclass
 class ApiResult:
     ok: bool
@@ -110,6 +145,10 @@ class ApiResult:
 
     def __bool__(self) -> bool:
         return self.ok
+
+    def write_receipt_issue(self, *, otp: bool = False) -> str:
+        """Optional provider-specific signal, distinct from transport success."""
+        return receipt_issue(self.data, otp=otp)
 
 
 def _parse_result(status: int, raw: str, headers: Dict[str, str]) -> ApiResult:
@@ -379,7 +418,7 @@ class ProtocolClient:
         *,
         method: str = "POST",
         multipart: Optional[Dict[str, Any]] = None,
-        files: Optional[Dict[str, Union[str, Path]]] = None,
+        files: Optional[Dict[str, UploadSource]] = None,
         with_author_sig: bool = False,
         uid: Optional[str] = None,
         token: Optional[str] = None,
@@ -470,7 +509,18 @@ class ProtocolClient:
         }
         if self.response_hook is not None:
             try:
-                self.response_hook(request_meta, result)
+                action = parse.parse_qs(parse.urlsplit(url).query).get("do", [""])[0]
+                # Other feeds can embed a full UserInfoList within a card. Do
+                # not archive the private address book attached to those rows.
+                if (url == SMS_URL or action in _ACCOUNT_PRIVATE_ACTIONS
+                        or "friendsremark" in result.raw or "friendstag" in result.raw):
+                    observed = ApiResult(
+                        result.ok, result.status, "", kind=result.kind,
+                        code=result.code if re.fullmatch(r"[0-9]{1,4}", result.code) else "",
+                    )
+                else:
+                    observed = result
+                self.response_hook(request_meta, observed)
             except Exception:
                 # Archival/observability must not change protocol outcomes.
                 pass
@@ -541,7 +591,7 @@ class ProtocolClient:
         )
 
     def _encode_multipart(
-        self, fields: Dict[str, Any], files: Dict[str, Union[str, Path]]
+        self, fields: Dict[str, Any], files: Dict[str, UploadSource]
     ) -> tuple[bytes, str]:
         boundary = f"----BBW{uuid.uuid4().hex}"
         lines: List[bytes] = []
@@ -552,15 +602,18 @@ class ProtocolClient:
             )
             lines.append(str(v).encode("utf-8"))
             lines.append(b"\r\n")
-        for name, path in files.items():
-            p = Path(path)
-            content = p.read_bytes()
-            mime = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+        for name, source in files.items():
+            if isinstance(source, MultipartBytes):
+                filename, content = source.filename, source.content
+            else:
+                p = Path(source)
+                filename, content = p.name, p.read_bytes()
+            mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
             lines.append(f"--{boundary}\r\n".encode())
             lines.append(
                 (
                     f'Content-Disposition: form-data; name="{name}"; '
-                    f'filename="{p.name}"\r\n'
+                    f'filename="{filename}"\r\n'
                 ).encode()
             )
             lines.append(f"Content-Type: {mime}\r\n\r\n".encode())
@@ -644,7 +697,7 @@ class ProtocolClient:
         self,
         action: str,
         fields: Dict[str, Any],
-        files: Optional[Dict[str, Union[str, Path]]] = None,
+        files: Optional[Dict[str, UploadSource]] = None,
         **url_kw: Any,
     ) -> ApiResult:
         return self.request(

@@ -15,6 +15,8 @@
 
 ## 功能一览
 
+网页版现有「短信登录 / 注册」与「我的 → 编辑资料」共用原 App 账号。新号码是否可注册由原服务判定，首次使用网页仍可能需要邀请码。可从本人头像更换照片，或在编辑资料里管理相册、语音介绍及标签。「我的」可管理隐私、个人计划和专注统计；社区增加公开图文及短视频送审。参见 [v162 逐页对照与联调边界](docs/25_APK_WEB_PARITY.md) 和 [离线界面预览](output/ux/apk-account/index.html)。
+
 | 能力 | 状态 | 入口 |
 |---|---|---|
 | 签名与会话（SIGN / EXPIRE / AUTHOR） | ✅ 可本地复现 | `bbw_protocol.sign` |
@@ -468,6 +470,8 @@ Browser SPA（PC 侧栏 / 手机四项底栏）
 | [13 v154 diff](docs/13_APK_V154_DIFF.md) | 148→154 |
 | [14 生产部署](docs/14_PRODUCTION_DEPLOYMENT.md) | Docker、PostgreSQL、Redis、R2、管理端与运维 |
 | [23 Web 界面与验收](docs/23_WEB_UX_IMPLEMENTATION.md) | 手机及电脑页面、录音试听、用户级浏览任务开关及 0032 迁移 |
+| [25 APK 与 Web 逐页对照](docs/25_APK_WEB_PARITY.md) | 短信注册、编辑资料、头像、相册、语音介绍、标签、隐私及各模块差距 |
+| [26 聊天语音](docs/26_VOICE_EXPERIENCE.md) | 暂停续播、兼容播放、转文字范围及本机识别测试 |
 | [api_catalog.json](docs/api_catalog.json) | action 目录 |
 
 包内手册：

@@ -40,6 +40,7 @@ from bbw_prod.telemetry import measure_upstream_call, measured_pool_map, record_
 from bbw_web import jd_conversations, jd_messages  # noqa: E402
 from bbw_web import normalize as N  # noqa: E402
 from bbw_web import flash_photo as F  # noqa: E402
+from bbw_web import contact_remarks, moment_publish, personal_plan, profile_privacy, profile_service, profile_showcase, sms_auth, social_report  # noqa: E402
 from bbw_web.conversation_state import (  # noqa: E402
     SYSTEM_CUSTOMER_SERVICE_UID,
     apply_read_watermarks as _apply_conversation_read_watermarks,
@@ -1479,15 +1480,13 @@ def _submit_task(
 def _enrich_session_profile(web_user: Any, result: Any = None) -> Optional[Dict[str, Any]]:
     """Fill placeholder login names/avatars from the authoritative profile API."""
     try:
+        current_uid = str(web_user.app.session.uid or "")
         if result is None:
             result = web_user.app.profile.get_me()
-        items = N.normalize_users(result.data)
-        current_uid = str(web_user.app.session.uid or "")
-        profile = next(
-            (item for item in items if str(item.get("id") or "") == current_uid),
-            items[0] if items else None,
-        )
-        if not profile:
+        row = profile_service.own_record(result, current_uid)
+        profile = N.normalize_user(row) if row else None
+        if (not profile or str(profile.get("id") or "") != current_uid
+                or str(web_user.app.session.uid or "") != current_uid):
             return None
         nickname = str(profile.get("nickname") or "").strip()
         if nickname and nickname not in {current_uid, "用户", "游客"}:
@@ -2674,6 +2673,14 @@ def empty_list_envelope(
     return payload
 
 
+def _valid_block_target(owner: str, peer: str) -> bool:
+    return (
+        peer not in {owner, "1"}
+        and re.fullmatch(r"[1-9][0-9]{0,127}", owner) is not None
+        and re.fullmatch(r"[1-9][0-9]{0,127}", peer) is not None
+    )
+
+
 def _block_snapshot_failure(path: str, reason: str) -> Tuple[bool, Dict[str, Any]]:
     # Only internal categories, never response text, peer IDs or exception details.
     LOGGER.warning(
@@ -2970,6 +2977,33 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestBodyError(400, "JSON body must be an object")
         return d
 
+    def product_multipart_body(self, path: str) -> Tuple[Dict[str, str], list[F.UploadPart]]:
+        post = path == moment_publish.PATH
+        if post:
+            limits, field_count = moment_publish.UPLOAD, len(moment_publish.FIELDS)
+        elif path in social_report.PATHS:
+            limits, field_count = social_report.UPLOAD, len(social_report.FIELDS)
+        else:
+            limits, field_count = profile_showcase.UPLOADS[path], 0 if path == "/api/profile/avatar" else 1
+        label, max_bytes, max_files = limits
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError as exc:
+            raise RequestBodyError(400, "上传长度无效") from exc
+        if length <= 0 or length > max_bytes:
+            raise RequestBodyError(413, f"{label}过大或没有内容")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise RequestBodyError(400, f"{label}上传不完整")
+        try:
+            return F.parse_multipart_files(
+                self.headers.get("Content-Type") or "", raw, label=label,
+                max_bytes=max_bytes, max_files=max_files,
+                max_parts=max_files + field_count, max_field_bytes=8192 if post else 1024,
+            )
+        except F.FlashPhotoError as exc:
+            raise RequestBodyError(exc.status, exc.message) from exc
+
     def flash_multipart_body(self) -> Tuple[Dict[str, str], F.UploadPart]:
         """Read the one bounded multipart route used by flash-photo upload."""
         raw_length = self.headers.get("Content-Length") or "0"
@@ -3224,6 +3258,76 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return _block_snapshot_failure(path, "guard_or_fetch_failed")
 
+    def _set_own_message_block(
+        self, user: Any, data: Mapping[str, Any], *, blocked: bool,
+    ) -> Tuple[Dict[str, Any], int]:
+        """Apply one explicit direction. Only a complete readback authorizes a change."""
+        app = user.app
+        owner = str(app.session.uid or "")
+        # Older Web clients submitted the APK form; never pass through arbitrary parameters.
+        if set(data) == {"peer"}:
+            peer = str(data["peer"])
+        elif set(data) in ({"yourid"}, {"myid", "yourid"}) and str(data.get("myid", owner)) == owner:
+            peer = str(data["yourid"])
+        else:
+            peer = ""
+        if not _valid_block_target(owner, peer):
+            return {"ok": False, "error": "请选择其他用户"}, 400
+
+        path = "/api/social/blacklist"
+        guard = getattr(self, "_request_message_block_snapshot_guard", None)
+
+        def same_owner() -> bool:
+            return user.app is app and owner == str(app.session.uid or "")
+
+        def refresh() -> Tuple[bool, Dict[str, Any]]:
+            if not same_owner():
+                return _block_snapshot_failure(path, "owner_changed")
+            result = app.social.my_blacklist()
+            if not same_owner():
+                return _block_snapshot_failure(path, "owner_changed")
+            return Handler._store_message_block_snapshot(
+                self, user, path=path, result=result, peer_attribute="blocked_message_peers",
+                timestamp_attribute="blocked_message_peers_snapshot_at",
+            )
+
+        sent = False
+        response = {"ok": True, "peer": peer, "blocked": blocked}
+        try:
+            with guard(path) if callable(guard) else nullcontext():
+                stored, payload = refresh()
+                if not stored:
+                    return payload, 503
+                if (peer in user.blocked_message_peers) == blocked:
+                    return {**response, "changed": False}, 200
+
+                change = app.social.add_blacklist if blocked else app.social.delete_blacklist
+                sent = True
+                try:
+                    change(yourid=peer)
+                except Exception:
+                    # A timeout may have occurred after the provider acted. Do not replay.
+                    LOGGER.info("blacklist change needs readback")
+                try:
+                    stored, _payload = refresh()
+                except Exception:
+                    stored = False
+                if stored and (peer in user.blocked_message_peers) == blocked:
+                    return {**response, "changed": True}, 200
+                if not stored and same_owner():
+                    # Never restore an older durable allow-list after an uncertain mutation.
+                    if blocked:
+                        user.blocked_message_peers.add(peer)
+                    user.blocked_message_peers_snapshot_at = 0.0
+                    user.message_block_write_failures.add(path)
+        except Exception:
+            if not sent:
+                return _block_snapshot_failure(path, "guard_or_fetch_failed")[1], 503
+        return {
+            "ok": False, "pending": True, "code": "BLACKLIST_UNCONFIRMED",
+            "error": "尚未确认黑名单变化，请重新核对",
+        }, 202
+
     def _restore_durable_message_block_snapshots(self, user: Any) -> bool:
         """Seed both in-memory block directions from one trusted DB snapshot."""
 
@@ -3477,7 +3581,7 @@ class Handler(BaseHTTPRequestHandler):
         assert STORE is not None
         parsed = urlparse(self.path)
         path = parsed.path
-        qs = parse_qs(parsed.query)
+        qs = parse_qs(parsed.query, keep_blank_values=path == "/api/social/blacklist")
         q = lambda k, d="": (qs.get(k) or [d])[0]  # noqa: E731
 
         if path in ("/", "/index.html"):
@@ -3741,31 +3845,36 @@ class Handler(BaseHTTPRequestHandler):
             return self.ok(R(app.content.version(), include_value=True))
 
         # ---- profile ----
+        if path in personal_plan.READS:
+            return self.ok(*personal_plan.handle(
+                u, path, date_arg=q("date", ""), clock=getattr(self, "_request_plan_clock", None),
+            ))
         if path == "/api/profile/me":
-            r = app.profile.get_me()
-            items = N.normalize_users(r.data)
-            current_uid = str(app.session.uid or "")
-            profile_user = next(
-                (item for item in items if str(item.get("id") or "") == current_uid),
-                items[0] if items else None,
-            )
-            if profile_user and profile_user.get("avatar"):
-                # Some login responses omit the portrait while the profile API has it.
-                # Cache it in the session so every later /api/* user DTO stays complete.
-                app.session.portrait = str(profile_user["avatar"])
-            u.persist()
-            who = N.session_user_dto(app.whoami(), profile_user)
-            return self.ok({**R(r), "user": who, "items": items, "list": items})
+            return self.ok(*profile_service.read_me(u))
+        if path == "/api/profile/regions":
+            return self.ok({"ok": True, "regions": profile_service.regions()})
+        if path == "/api/profile/privacy":
+            return self.ok(*profile_privacy.snapshot(u))
+        if path == "/api/profile/album":
+            return self.ok(*profile_showcase.album(u))
+        if path == "/api/profile/tags":
+            return self.ok(*profile_showcase.tags(u))
+        if path == "/api/profile/intro":
+            return self.ok(*profile_showcase.intro(u))
+        if path == "/api/profile/remarks":
+            if set(qs) - {"peer"} or len(qs.get("peer", [])) > 1:
+                return self.ok({"ok": False, "error": "请检查好友编号"}, 400)
+            return self.ok(*contact_remarks.read(u, q("peer")))
+        if path == "/api/profile/likes":
+            return self.ok(*profile_service.likes(u, qs))
+        if path == "/api/profile/personality":
+            return self.ok(*profile_showcase.personality(u))
         if path == "/api/profile/user":
-            return self.ok(
-                RL(
-                    app.profile.get_user(
-                        q("uid") or app.session.uid,
-                        lat=q("lat", q("latitude", "0")),
-                        lng=q("lng", q("longitude", "0")),
-                    )
-                )
+            target = str(q("uid") or app.session.uid).strip()
+            result = app.profile.get_user(
+                target, lat=q("lat", q("latitude", "0")), lng=q("lng", q("longitude", "0")),
             )
+            return self.ok(*profile_service.public_profile(result, target))
         if path == "/api/profile/users":
             requested = _presence_uids((qs.get("uids") or []) + (qs.get("uid") or []), limit=100)
             if not requested:
@@ -3853,7 +3962,7 @@ class Handler(BaseHTTPRequestHandler):
                 }
             )
         if path == "/api/profile/reset-num":
-            return self.ok(R(app.profile.reset_num(q("type", "昵称")), include_value=True))
+            return self.ok(*profile_service.reset_history(u, q("type", "昵称")))
         if path == "/api/profile/etiquette":
             return self.ok(R(app.profile.etiquette(), include_value=True))
 
@@ -3960,6 +4069,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.ok(_relationship_summary(read_visitors, page, key_field="visitor_keys"))
             return self.ok(read_visitors(page))
         if path == "/api/social/blacklist":
+            peer = q("peer")
+            if "peer" in qs and (len(qs["peer"]) != 1 or not _valid_block_target(str(app.session.uid or ""), peer)):
+                return self.ok({"ok": False, "error": "请选择其他用户"}, 400)
             _stored, payload = Handler._load_message_block_snapshot(
                 self,
                 u,
@@ -3968,6 +4080,8 @@ class Handler(BaseHTTPRequestHandler):
                 peer_attribute="blocked_message_peers",
                 timestamp_attribute="blocked_message_peers_snapshot_at",
             )
+            if _stored and peer:
+                return self.ok({"ok": True, "peer": peer, "blocked": peer in u.blocked_message_peers})
             status = (
                 503
                 if payload.get("code")
@@ -4323,7 +4437,8 @@ class Handler(BaseHTTPRequestHandler):
                     ),
                     "match_peers": sorted(match_peers)[:5000],
                     "allowed_peers": sorted(allowed_peers)[:5000],
-                    "blocked_peers": sorted(blocked_peers)[:5000],
+                    **contact_remarks.cached(u, sorted(allowed_peers)[:5000]),
+                    "blocked_peers": sorted(blocked_peers),
                 }
             )
         if path == "/api/im/tim":
@@ -5238,10 +5353,16 @@ class Handler(BaseHTTPRequestHandler):
         if path in {"/api/call", "/api/call-redis", "/api/face/manual"} and not LAB_ENABLED:
             return self.ok({"ok": False, "error": "lab endpoint disabled"}, 404)
         flash_upload: Optional[F.UploadPart] = None
+        product_uploads: list[F.UploadPart] = []
         chat_image_upload: Optional[F.UploadPart] = None
         chat_media_upload: Optional[F.UploadPart] = None
         try:
-            if path == "/api/im/flash/send":
+            evidence = path in social_report.PATHS and str(
+                self.headers.get("Content-Type") or ""
+            ).lower().startswith("multipart/form-data")
+            if path in profile_showcase.UPLOADS or path == moment_publish.PATH or evidence:
+                data, product_uploads = self.product_multipart_body(path)
+            elif path == "/api/im/flash/send":
                 data, flash_upload = self.flash_multipart_body()
             elif path == "/api/im/image/send":
                 data, chat_image_upload = self.chat_image_multipart_body()
@@ -5322,43 +5443,46 @@ class Handler(BaseHTTPRequestHandler):
                     )
             return self.ok({"ok": True, "remote_logout_ok": False}, clear_cookie=True)
 
+        if path in sms_auth.SMS_ROUTES:
+            error = sms_auth.input_error(path, data)
+            if error:
+                return self.ok({"ok": False, "error": error}, 400)
+
         if path == "/api/auth/sms-send":
             phone = str(data.get("phone") or "").strip()
-            if not phone:
-                return self.ok({"ok": False, "error": "请输入手机号"}, 400)
             if not self._allow_sensitive_action(
                 "sms-send", phone, limit=3, window_sec=300.0
             ):
                 return
-            return self.ok(R(STORE.send_sms(phone), empty_ok=True))
+            try:
+                result = STORE.send_sms(phone)
+            except httpx.TransportError:
+                return self.ok(*sms_auth.pending_sms())
+            except Exception:
+                return self.ok({"ok": False, "error": "短信服务暂不可用，请稍后再试"}, 503)
+            return self.ok(*sms_auth.send_response(result))
 
         if path == "/api/auth/sms-login":
             phone = str(data.get("phone") or "").strip()
             code = str(data.get("code") or "").strip()
-            if not phone or not code:
-                return self.ok({"ok": False, "error": "需要手机号和验证码"}, 400)
             if not self._allow_sensitive_action(
                 "sms-login", phone, limit=8, window_sec=300.0
             ):
                 return
+            # The old browser session must never contribute a UID, provider
+            # token or credentials to a new verified-phone exchange.
+            user = None
+            authenticated = False
             try:
-                user = STORE.get(sid)
-                created = user is None
-                if user is None:
-                    user = STORE.create(label=phone)
+                user = STORE.create(label=phone)
                 with user.lock:
                     user.app.set_device(seed=phone)
-                    try:
-                        r = user.app.auth.sms_login(phone, code)
-                    except httpx.TransportError:
-                        if created:
-                            STORE.drop(user.web_sid)
-                        return self.ok(*_login_service_error(-1, interrupted=True))
-                    if not r.ok or not user.app.session.logged_in:
-                        if created:
-                            STORE.drop(user.web_sid)
-                        upstream_status = int(getattr(r, "status", 0) or 0)
-                        if upstream_status < 0 or upstream_status in (408, 429) or 500 <= upstream_status < 600:
+                    r = user.app.auth.sms_login(phone, code)
+                    upstream_status = int(getattr(r, "status", 0) or 0)
+                    if not r.ok or upstream_status != 200 or not user.app.session.logged_in:
+                        if (upstream_status < 0 or upstream_status in (408, 429)
+                                or 300 <= upstream_status < 400 or upstream_status >= 500
+                                or (r.ok and not user.app.session.logged_in)):
                             return self.ok(*_login_service_error(upstream_status, interrupted=upstream_status == 408))
                         return self.ok(
                             {"ok": False, "code": "UPSTREAM_AUTH_REJECTED",
@@ -5370,9 +5494,16 @@ class Handler(BaseHTTPRequestHandler):
                     user.persist()
                     if STORE.auto_heartbeat:
                         user.start_heartbeat(STORE.heartbeat_interval)
-                return self.ok({"ok": True, **user.public()}, set_cookie=user.web_sid)
-            except Exception as e:
-                return self.ok({"ok": False, "error": _safe_error(e, "短信登录失败")}, 400)
+                public = user.public()
+                authenticated = True
+                return self.ok({"ok": True, **public}, set_cookie=user.web_sid)
+            except httpx.TransportError:
+                return self.ok(*_login_service_error(-1, interrupted=True))
+            except Exception:
+                return self.ok(*_login_service_error(-1))
+            finally:
+                if user is not None and not authenticated:
+                    STORE.drop(user.web_sid)
 
         u = self.user(sid)
         if not u:
@@ -6978,22 +7109,10 @@ class Handler(BaseHTTPRequestHandler):
                 except F.FlashPhotoError as exc:
                     return self.ok({"ok": False, "error": exc.message}, exc.status)
 
-            if path == "/api/social/blacklist-add":
-                payload = R(app.social.add_blacklist(**_params(data)))
-                if payload.get("ok"):
-                    blocked = getattr(u, "blocked_message_peers", None)
-                    if blocked is None:
-                        blocked = set()
-                        setattr(u, "blocked_message_peers", blocked)
-                    blocked.update(_message_peer_ids({"items": [data]}))
-                return self.ok(payload)
-            if path == "/api/social/blacklist-del":
-                payload = R(app.social.delete_blacklist(**_params(data)))
-                if payload.get("ok"):
-                    blocked = getattr(u, "blocked_message_peers", None)
-                    if blocked is not None:
-                        blocked.difference_update(_message_peer_ids({"items": [data]}))
-                return self.ok(payload)
+            if path in {"/api/social/blacklist-add", "/api/social/blacklist-del"}:
+                return self.ok(*Handler._set_own_message_block(
+                    self, u, data, blocked=path == "/api/social/blacklist-add",
+                ))
             if path == "/api/moments/view":
                 postid = str(
                     data.get("postid") or data.get("post_id") or data.get("id") or ""
@@ -7107,6 +7226,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not postid:
                     return self.ok({"ok": False, "error": "缺少动态编号"}, 400)
                 return self.ok(R(app.social.toggle_profile_pin(postid), empty_ok=True))
+            if path in personal_plan.WRITES:
+                return self.ok(*personal_plan.handle(
+                    u, path, data=data, clock=getattr(self, "_request_plan_clock", None),
+                ))
+            if path == moment_publish.PATH:
+                return self.ok(*moment_publish.publish(u, data, product_uploads))
             if path == "/api/moments/publish":
                 text = str(data.get("text") or data.get("posttext") or "").strip()
                 if not text:
@@ -7135,16 +7260,8 @@ class Handler(BaseHTTPRequestHandler):
                         empty_ok=True,
                     )
                 )
-            if path in {"/api/social/report", "/api/report"}:
-                return self.ok(
-                    R(
-                        app.social.report(
-                            str(data.get("type") or data.get("target_type") or data.get("targetType") or "user"),
-                            str(data.get("itemid") or data.get("targetId") or data.get("target_id") or ""),
-                            str(data.get("reason") or data.get("reason_text") or "web report"),
-                        )
-                    )
-                )
+            if path in social_report.PATHS:
+                return self.ok(*social_report.submit(u, data, product_uploads))
 
             # APK 162 exposes ExportChatRecord for exporting one C2C
             # conversation.  Keep this as a deliberately narrow semantic
@@ -7235,20 +7352,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self.ok(payload)
 
             # profile
+            if path == "/api/profile/avatar":
+                return self.ok(*profile_service.change_portrait(u, product_uploads[0]))
+            if path in profile_showcase.UPLOADS:
+                return self.ok(*profile_showcase.submit(u, path, data, product_uploads))
+            if path in {"/api/profile/album/remove", "/api/profile/intro/remove"}:
+                return self.ok(*profile_showcase.remove(u, data, audio=path == "/api/profile/intro/remove"))
+            if path == "/api/profile/remarks":
+                return self.ok(*contact_remarks.update(u, data))
+            if path == "/api/profile/feedback":
+                return self.ok(*profile_showcase.feedback(u, data))
             if path == "/api/profile/nick":
-                r = app.profile.reset_nickname(str(data.get("name") or data.get("nickname") or ""))
-                u.persist()
-                return self.ok({**R(r), "user": N.session_user_dto(app.whoami())})
+                return self.ok(*profile_service.edit(u, {
+                    "type": "昵称设置", "value": data.get("name") or data.get("nickname"),
+                }))
             if path == "/api/profile/reset":
-                r = app.profile.reset_personal(
-                    str(data.get("value") or ""),
-                    type_=str(data.get("type") or data.get("type_") or "昵称设置"),
-                    as_form=_as_bool(data.get("as_form")),
-                )
-                u.persist()
-                return self.ok(R(r))
+                return self.ok(*profile_service.edit(u, data))
             if path == "/api/profile/privacy":
-                return self.ok(R(app.profile.set_privacy(**_params(data))))
+                return self.ok(*profile_privacy.update(u, data))
 
             # match
             if path == "/api/match/voice/bootstrap":

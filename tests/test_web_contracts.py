@@ -4477,6 +4477,17 @@ class PrivateMessagePermissionBffContractTests(unittest.TestCase):
         self.assertEqual(harness.response[1]["match_peers"], ["9"])
         self.assertEqual(harness.response[1]["allowed_peers"], ["12", "13", "9"])
         self.assertEqual(harness.response[1]["blocked_peers"], ["10", "11", "14"])
+
+        # The allow list is a hint. Dropping the tail of a deny list would
+        # make a blocked conversation look writable in a large account.
+        extra = {str(n) for n in range(20000, 25001)}
+        web_user.blocked_message_peers.update(extra)
+        web_user.blocked_by_message_peers.add("99999")
+        web_user.friend_message_peers.add("99999")
+        bff_server.Handler.do_GET(harness)
+        self.assertEqual(harness.response[0], 200)
+        self.assertEqual(set(harness.response[1]["blocked_peers"]), extra | {"10", "11", "14", "99999"})
+        self.assertNotIn("99999", harness.response[1]["allowed_peers"])
         self.assertFalse(
             harness.response[1]["capabilities"]["proactive_private_message"]
         )
@@ -5350,7 +5361,7 @@ class SocialFrontendContractTests(unittest.TestCase):
         self.assertIn('if path == "/api/im/message-policy"', bff_server_py)
         self.assertIn('"match_peers": sorted(match_peers)[:5000]', bff_server_py)
         self.assertIn('"allowed_peers": sorted(allowed_peers)[:5000]', bff_server_py)
-        self.assertIn('"blocked_peers": sorted(blocked_peers)[:5000]', bff_server_py)
+        self.assertIn('"blocked_peers": sorted(blocked_peers),', bff_server_py)
         self.assertIn("app.bootstrap(include_im=False)", bff_server_py)
         self.assertIn("Handler.can_message_peer(self, u, to_uid)", bff_server_py)
         self.assertIn("Handler.can_message_peer(self, u, target_id)", bff_server_py)
@@ -7696,7 +7707,11 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertIn("!slot.renewed && mayRenew(slot.info", player)
         self.assertIn("request(slot, true)", player)
         self.assertIn("slot.intent === intent", player)
-        self.assertLess(player.index("if (!wanted()) return"), player.index("audio = attach(slot, slot.objectUrl || source)"))
+        guard = player.index("if (!wanted()) return")
+        create_url = player.index("slot.objectUrl = URL.createObjectURL(source)")
+        self.assertLess(guard, create_url)
+        self.assertLess(create_url, player.index("audio = attach(slot, source)"))
+        self.assertIn("audio.src = slot.objectUrl || source", player)
         self.assertIn("await audio.play()", player)
         self.assertIn('on("playing"', player)
         self.assertNotIn('on("play",', player)
@@ -8182,12 +8197,20 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertNotIn("avatar_asset_id", app_js)
         self.assertNotIn('/api/auth/password', app_js)
         self.assertIn('api("/api/profile/reset"', details_form)
+        self.assertIn('"签名设置"', details_form)
+        self.assertIn('"地区设置"', details_form)
+        for field in ("age", "property"):
+            self.assertIn(f'name="{field}"', page_me)
+        tools = (root / "bbw_web" / "static" / "account-tools.js").read_text("utf-8")
+        self.assertIn('ui.api("/api/profile/avatar"', tools)
+        self.assertNotIn("avatar_asset_id", tools)
+        self.assertNotIn("/api/auth/password", tools)
         self.assertIn("type: item.type", details_form)
         self.assertIn("value: item.value", details_form)
         self.assertIn("operation_id: newProfileOperationId(item.field)", details_form)
         self.assertIn("clearMomentCache()", details_form)
 
-    def test_moment_composer_publishes_text_only_through_original_service(self) -> None:
+    def test_moment_composer_separates_text_from_public_uploads_without_web_asset_ids(self) -> None:
         root = Path(__file__).resolve().parents[1]
         app_js = (root / "bbw_web" / "static" / "app.js").read_text(encoding="utf-8")
         page = self._app_fragment(app_js, "async function pageMoments", "function syncMomentsTabUI")
@@ -8197,8 +8220,13 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         )[0]
 
         self.assertIn('placeholder="分享此刻的想法" required', page)
-        self.assertNotIn('data-moment-media="image"', page)
-        self.assertNotIn('data-moment-media="video"', page)
+        self.assertIn('data-moment-media="image"', page)
+        self.assertIn('data-moment-media="video"', page)
+        self.assertIn('api("/api/moments/publish-media"', publish)
+        self.assertIn('values.visibility_scope !== "公开"', publish)
+        self.assertIn('body: media.payload(values)', publish)
+        self.assertIn('S.momentNeedsCheck = true', publish)
+        self.assertIn('clearMomentAttachments()', publish)
         self.assertNotIn("media_asset_ids", app_js)
         self.assertNotIn("createNativeMediaAsset", app_js)
         self.assertNotIn("/api/im/media/uploads", app_js)
@@ -8253,6 +8281,23 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
                 with self.subTest(page=page, filename=filename):
                     version = hashlib.sha256((static / filename).read_bytes()).hexdigest()[:16]
                     self.assertIn(f'/static/{filename}?v={version}"', html)
+        account_version = hashlib.sha256((static / "account-tools.js").read_bytes()).hexdigest()[:16]
+        self.assertIn(
+            f'/static/account-tools.js?v={account_version}"',
+            (static / "app.js").read_text(encoding="utf-8"),
+        )
+        for parent, child in [("app.js", "moment-attachments.js"), ("account-tools.js", "personal-plan.js"),
+                              ("account-tools.js", "report-editor.js")]:
+            child_version = hashlib.sha256((static / child).read_bytes()).hexdigest()[:16]
+            self.assertIn(
+                f'/static/{child}?v={child_version}"',
+                (static / parent).read_text(encoding="utf-8"),
+            )
+        showcase_version = hashlib.sha256((static / "profile-showcase.js").read_bytes()).hexdigest()[:16]
+        self.assertIn(
+            f'/static/profile-showcase.js?v={showcase_version}"',
+            (static / "account-tools.js").read_text(encoding="utf-8"),
+        )
         css = (static / "app.css").read_text(encoding="utf-8")
         for illustration in ("riverside.svg", "profile-bay.svg"):
             version = hashlib.sha256((static / illustration).read_bytes()).hexdigest()[:16]

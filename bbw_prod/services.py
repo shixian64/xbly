@@ -163,6 +163,15 @@ _PROVIDER_PROFILE_SECRET_KEYS = frozenset(
         "pushid",
         "pushregid",
         "registrationid",
+        # v162 can attach a viewer's entire address book to a profile.
+        "friendsremark",
+        "friendsremarks",
+        "friendremark",
+        "friendremarks",
+        "friendstag",
+        "friendstags",
+        "friendtag",
+        "friendtags",
     }
 )
 _PROVIDER_PROFILE_SECRET_FRAGMENTS = frozenset(
@@ -182,7 +191,7 @@ def provider_profile_key_is_sensitive(value: object) -> bool:
 
 
 def sanitize_provider_profile(value: Any) -> Any:
-    """Return a bounded provider profile with credential fields removed.
+    """Return a bounded profile without credentials or private contact labels.
 
     This function deliberately preserves product profile values such as
     nickname, matching preferences and user-controlled location visibility.

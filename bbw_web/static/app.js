@@ -179,6 +179,10 @@ const S = {
   authenticationSource: "",
   dependencyMode: "provider",
   sessionGeneration: 0,
+  profileDraft: null,
+  profileSavingForm: null,
+  portraitUploading: false,
+  profileRevision: 0,
   route: DEFAULT_ROUTE,
   loginMode: "password",
   loginStage: "credentials",
@@ -207,6 +211,7 @@ const S = {
   privateMessagePeers: new Set(),
   matchMessagePeers: new Set(),
   blockedPrivateMessagePeers: new Set(),
+  blacklistRevision: 0,
   routeController: null,
   routeSeq: 0,
   pageCache: new Map(),
@@ -251,6 +256,9 @@ const S = {
   nearbyLoadSeq: 0,
   nearbyController: null,
   friendAppliedPeers: new Set(),
+  friendRemarks: new Map(),
+  friendRemarkRequest: null,
+  friendRemarksFresh: false,
   friendSummary: null,
   socialNotices: {},
   socialNoticesCheckedAt: 0,
@@ -261,6 +269,9 @@ const S = {
   messageSearchReturn: null,
   momentsSearch: "",
   momentDraft: null,
+  momentAttachments: null,
+  momentPreparing: false,
+  momentNeedsCheck: false,
   momentPublishing: false,
   withdrawalState: "",
   momentsFeedSeq: 0,
@@ -442,7 +453,7 @@ const S = {
   imMediaReconcileTimers: new Map(),
   imMediaRetryState: new Map(),
   imAudioSourceRefreshes: new Map(),
-  imVoiceTranscriptLoading: new Set(),
+  imVoiceTranscriptLoading: new Map(),
   presenceByUid: new Map(),
   presenceLoadingUids: new Set(),
   presenceRetryAt: new Map(),
@@ -1763,6 +1774,10 @@ async function api(path, options = {}) {
   }, timeout);
 
   const headers = { Accept: "application/json", ...customHeaders };
+  // A 307/308 redirect must not replay a credential, upload or one-shot decision.
+  if (fetchOptions.method === "POST" && ["/api/auth/", "/api/profile/", "/api/planner/", "/api/moments/publish-media",
+      "/api/social/blacklist-", "/api/social/report"]
+    .some((prefix) => String(path).startsWith(prefix))) fetchOptions.redirect = "error";
   const isFormData = typeof FormData !== "undefined" && fetchOptions.body instanceof FormData;
   if (fetchOptions.body != null && !isFormData && !headers["Content-Type"] && !headers["content-type"]) {
     headers["Content-Type"] = "application/json";
@@ -2343,6 +2358,7 @@ function withFormPending(form, button, task) {
     disabledStates.forEach(([control, wasDisabled]) => {
       control.disabled = wasDisabled || control.dataset.locked === "true";
     });
+    if (form.dataset.form === "profile-details") syncProfileEditor(form);
   });
 }
 
@@ -2373,6 +2389,7 @@ function loginFieldError(id, message) {
   input.setAttribute("aria-describedby", error.id);
   input.readOnly = false;
   input.focus();
+  if (input.disabled) requestAnimationFrame(() => { if (error.isConnected) input.focus(); });
 }
 
 function withLoginPending(button, task) {
@@ -2381,7 +2398,8 @@ function withLoginPending(button, task) {
   form.dataset.pending = "true";
   form.setAttribute("aria-busy", "true");
   // Keep the identity and method together while security and login requests are in flight.
-  const buttons = form.querySelectorAll("[data-mode], #login-submit, #login-back, #send-sms");
+  showPassword(false);
+  const buttons = form.querySelectorAll("[data-mode], #login-submit, #login-back, #send-sms, #sms-accept, #toggle-password");
   const fields = form.querySelectorAll("#phone, #password, #sms-code, #invite-code");
   fields.forEach((field) => { field.readOnly = true; });
   buttons.forEach((item) => {
@@ -2408,8 +2426,11 @@ function withLoginPending(button, task) {
 }
 
 function resetLoginInputs() {
+  showPassword(false);
   clearLoginFieldError();
   loginSecurityFlight = null;
+  $("sms-accept").checked = false;
+  $("sms-delivery").textContent = "";
   clearInterval(S.smsTimer);
   S.smsTimer = null;
   ["phone", "password", "sms-code", "invite-code"].forEach((id) => {
@@ -2562,6 +2583,12 @@ async function checkLoginSecurity(flight) {
 }
 
 function scrubAuthenticatedDom() {
+  const picker = $("portrait-file");
+  if (picker) {
+    picker.onchange = null;
+    picker.value = "";
+  }
+  document.querySelectorAll("dialog.account-dialog[open]").forEach((dialog) => dialog.close());
   document.querySelectorAll("#screen-app input, #screen-app textarea, #screen-app select").forEach((element) => {
     if (element instanceof HTMLInputElement && ["checkbox", "radio"].includes(element.type)) element.checked = false;
     else element.value = "";
@@ -3414,20 +3441,35 @@ function newAgentIdempotencyKey() {
 function setLoginMode(mode) {
   const next = mode === "sms" ? "sms" : "password";
   if (S.loginMode !== next) {
+    showPassword(false);
     clearLoginFieldError();
     if ($("session-recovery-retry").classList.contains("hide")) $("login-message").textContent = "";
     $("password").value = "";
     $("sms-code").value = "";
+    $("sms-delivery").textContent = "";
+    $("sms-accept").checked = false;
   }
   S.loginMode = next;
   $("password-field").classList.toggle("hide", S.loginMode !== "password");
   $("sms-field").classList.toggle("hide", S.loginMode !== "sms");
+  $("sms-intro").classList.toggle("hide", next !== "sms");
+  $("sms-agreement").classList.toggle("hide", next !== "sms");
+  document.querySelector(".login-note")?.classList.toggle("hide", next === "sms");
+  syncLoginLabels();
   $("login-tabs").querySelectorAll("[data-mode]").forEach((button) => {
     const on = button.dataset.mode === S.loginMode;
     button.classList.toggle("on", on);
     button.setAttribute("aria-selected", String(on));
     button.tabIndex = on ? 0 : -1;
   });
+}
+
+function syncLoginLabels() {
+  const invite = S.loginStage === "invite";
+  const sms = S.loginMode === "sms";
+  $("login-submit").textContent = invite ? "验证并进入" : sms ? "验证并继续" : "登录";
+  $("login-eyebrow").textContent = invite ? "账号已验证" : "XBLY";
+  $("login-title").textContent = invite ? "首次使用网页版" : sms ? "手机号登录或注册" : "欢迎回来";
 }
 
 function setLoginStage(stage) {
@@ -3438,9 +3480,7 @@ function setLoginStage(stage) {
   $("login-invite-step").classList.toggle("hide", !inviteStage);
   $("login-form").classList.toggle("invite-step", inviteStage);
   $("login-back").classList.toggle("hide", !inviteStage);
-  $("login-submit").textContent = inviteStage ? "验证并进入" : "登录";
-  $("login-eyebrow").textContent = inviteStage ? "账号已验证" : "XBLY";
-  $("login-title").textContent = inviteStage ? "首次登录" : "欢迎回来";
+  syncLoginLabels();
   if (inviteStage) {
     $("invite-code").value = "";
     resetTurnstileChallenge({ hide: true });
@@ -3687,7 +3727,7 @@ function refreshMessagePolicy() {
   if (Date.now() < S.messagePolicyRetryAt) return Promise.resolve({});
   const sessionGeneration = S.sessionGeneration;
   const failed = (retryAfterMs = 0) => {
-    if (!isCurrentAuthenticatedSession(sessionGeneration)) return {};
+    if (!isCurrentAuthenticatedSession(sessionGeneration) || S.messagePolicyRefreshPromise !== task) return {};
     S.messageLastPolicySyncAt = Date.now();
     S.messagePolicyRetryAt = S.messageLastPolicySyncAt + retryAfterMs;
     if (!S.messagePolicyReady) {
@@ -3698,8 +3738,9 @@ function refreshMessagePolicy() {
   };
   const task = api("/api/im/message-policy", { timeout: 6000 })
     .then(({ ok, data, retryAfterMs }) => {
-      if (!isCurrentAuthenticatedSession(sessionGeneration)) return {};
-      if (ok === false || data?.ok !== true) return failed(retryAfterMs);
+      if (!isCurrentAuthenticatedSession(sessionGeneration) || S.messagePolicyRefreshPromise !== task) return {};
+      if (ok === false || data?.ok !== true ||
+          (S.blockedPrivateMessagePeers.size && !Array.isArray(data.blocked_peers))) return failed(retryAfterMs);
       S.messagePolicyRetryAt = 0;
       S.messagePolicyFailures = 0;
       S.messageLastPolicySyncAt = Date.now();
@@ -3712,6 +3753,9 @@ function refreshMessagePolicy() {
       replaceMessagePolicyAllowedPeers(data.allowed_peers);
       replaceMessagePolicyMatchPeers(data.match_peers);
       replaceBlockedPrivateMessagePeers(data.blocked_peers);
+      if (!S.friendRemarksFresh && (data.friend_remarks || S.friendRemarks?.size)) {
+        replaceFriendRemarks(data.friend_remarks || {});
+      }
       const transition = setMessagePolicyReady(
         true,
         currentMessagePolicyFingerprint()
@@ -6513,6 +6557,8 @@ function minePanelCacheKey(route) {
 
 function isSensitiveRouteCacheKey(key) {
   const normalized = String(key || "");
+  // Never cache checked entitlements or a detached editor as a draft.
+  if ((S.profileDraft || S.profileSavingForm || S.portraitUploading) && ["me", "mine:me"].includes(normalized)) return true;
   // Reward eligibility can change in another tab or after the last send.
   // Neither a cached page nor a retained mine panel may restore old controls.
   if (["tasks", "mine:tasks", "social:apply", "mine:social:apply"].includes(normalized)) return true;
@@ -6911,12 +6957,14 @@ async function hydrateMeStats(signal, { force = false } = {}) {
 
 function hydrateRenderedRoute(route, signal, seq) {
   if (route === "msg") {
+    if (S.friendRemarksFresh || S.friendRemarks?.size) syncFriendRemarkLabels();
     void hydrateConversationProfiles();
     void hydrateStaleConversationPreviews();
   }
   if (route === "settings") refreshMessageReminderSetting();
   if (route === "social") hydrateSocialPanel(signal);
   if (route === "me") {
+    hydrateProfileEditor();
     syncProfileSignature();
     void hydrateMeStats(signal).catch((error) => {
       if (error?.name !== "AbortError" && seq === S.routeSeq && S.route === "me") {
@@ -7909,6 +7957,56 @@ function replaceBlockedPrivateMessagePeers(values) {
   });
 }
 
+function blockTargetAvailable(uid) {
+  return /^[1-9][0-9]{0,127}$/.test(uid) && !isSystemCustomerServicePeer(uid) &&
+    uid !== String(S.user?.uid || S.user?.id || "");
+}
+
+function blockMenuItem(uid, name) {
+  if (!blockTargetAvailable(uid)) return "";
+  const label = S.blockedPrivateMessagePeers.has(uid) ? "黑名单设置" : "加入黑名单";
+  return `<button type="button" data-action="manage-user-block" aria-haspopup="dialog"
+    data-uid="${esc(uid)}" data-name="${esc(name)}">${label}</button>`;
+}
+
+// My list is only one of the two block directions. It can immediately revoke
+// access, but only a newer, complete message policy may restore access.
+function restrictPrivateChats(values) {
+  const before = S.blockedPrivateMessagePeers.size;
+  rememberPrivateMessagePeers(values, S.blockedPrivateMessagePeers);
+  if (S.blockedPrivateMessagePeers.size === before) return;
+  S.messagePolicyRefreshPromise = null;
+  replaceBlockedPrivateMessagePeers([...S.blockedPrivateMessagePeers]);
+  if (S.messagePolicyReady) setMessagePolicyReady(true, currentMessagePolicyFingerprint());
+  else syncPrivateMessageControls();
+}
+
+async function manageUserBlock(button, removeOnly) {
+  const peer = String(button.dataset.uid || "");
+  if (!blockTargetAvailable(peer)) return;
+  const ui = accountToolContext();
+  const trigger = button.closest("details.action-disclosure")?.querySelector("summary") || button;
+  const tools = await accountTools();
+  if (!ui.current() || !button.isConnected) return;
+  await tools.editBlock(trigger, peer, button.dataset.name, ui, (blocked, change = {}) => {
+    if (!ui.current()) return;
+    if (blocked) restrictPrivateChats([peer]);
+    if (!change.checked && !change.uncertain) return;
+    S.blacklistRevision += 1;
+    clearRelationshipCache("black");
+    S.messagePolicyRefreshPromise = null;
+    if (change.uncertain) return;
+    if (!blocked) {
+      const row = Array.from(document.querySelectorAll('[data-action="unblock-user"]'))
+        .find((item) => item.dataset.uid === peer);
+      if (row) void Promise.resolve(removeRelationshipRow(row, "black")).catch(reportAsyncError);
+    }
+    if (change.confirmed) toast(blocked ? "已加入黑名单" : "已移出黑名单");
+    else if (removeOnly && !blocked) toast("对方已不在黑名单中", "info");
+    void refreshMessagePolicy();
+  }, removeOnly);
+}
+
 function syncPrivateMessageControls({ refreshChat = true } = {}) {
   document.querySelectorAll('[data-action="open-chat"]').forEach((button) => {
     const allowed = canOpenPrivateChatEntry(button.dataset.uid, button.dataset.chatOrigin);
@@ -7975,13 +8073,16 @@ function userCard(item, options = {}) {
   if (options.unfollow && id) {
     actions.push(`<button type="button" class="btn secondary small" data-action="unfollow-user" data-uid="${esc(id)}">取消关注</button>`);
   }
-  if (options.unblock && id) {
-    actions.push(`<button type="button" class="btn secondary small" data-action="unblock-user" data-uid="${esc(id)}">移出黑名单</button>`);
+  if (options.unblock && blockTargetAvailable(id)) {
+    actions.push(`<button type="button" class="btn secondary small" data-action="unblock-user" aria-haspopup="dialog" data-uid="${esc(id)}" data-name="${esc(name)}">移出黑名单</button>`);
   }
   if (options.profile !== false && id && !discoveryProfile) {
     actions.push(`<button type="button" class="btn soft small" data-action="open-profile" data-uid="${esc(id)}"${
       chatOrigin ? ` data-chat-origin="${esc(chatOrigin)}"` : ""
     } aria-haspopup="dialog" title="查看资料可能留下访客记录">资料</button>`);
+  }
+  if (options.reportApplication && blockTargetAvailable(id)) {
+    actions.push(`<button type="button" class="btn secondary small" data-action="application-report" data-uid="${esc(id)}" data-name="${esc(name)}" aria-haspopup="dialog" aria-label="举报好友申请">举报</button>`);
   }
   if (options.decision && id) {
     const target = `data-id="${esc(user.apply_id)}" data-uid="${esc(id)}"`;
@@ -8039,12 +8140,21 @@ function userCard(item, options = {}) {
       ${descriptionHtml}${actionsHtml}
     </article>`;
   }
-  const detailsHtml = descriptionHtml || metaHtml
+  const canEditRemark = options.editRemark && /^[1-9][0-9]{0,19}$/.test(id);
+  const remark = canEditRemark && S.friendRemarks?.get?.(id);
+  const identity = canEditRemark
+    ? `<button type="button" class="contact-name" data-action="edit-friend-remark" data-uid="${esc(id)}"
+        data-name="${esc(name)}" aria-label="设置${esc(name)}的备注" title="设置好友备注" aria-haspopup="dialog">
+        <strong>${esc(remark || name)}</strong>${uiIcon("write")}</button>`
+    : `<strong>${esc(name)}</strong>`;
+  const detailsHtml = canEditRemark
+    ? `<span data-contact-caption="${esc(subtitle)}">${esc(remark ? "昵称：" + name : subtitle)}</span>`
+    : descriptionHtml || metaHtml
     ? descriptionHtml + metaHtml
     : `<span${options.subtitleTitle ? ` title="${esc(options.subtitleTitle)}"` : ""}>${esc(subtitle)}</span>`;
   return `<article ${cardAttrs}>
     ${avatar}
-    <div class="card-copy"><div class="card-title-line"><div class="card-identity"><strong>${esc(name)}</strong>${presence}</div>${titleMetaHtml}${relation}</div>${detailMetaHtml}${detailsHtml}</div>
+    <div class="card-copy"><div class="card-title-line"><div class="card-identity">${identity}${presence}</div>${titleMetaHtml}${relation}</div>${detailMetaHtml}${detailsHtml}</div>
     ${actionsHtml}
   </article>`;
 }
@@ -9256,7 +9366,7 @@ function renderHydratedConversationProfiles() {
       S.activePeerName = activeName;
       const heading = document.querySelector(".chat-head h2");
       if (heading) {
-        heading.textContent = activeName;
+        heading.textContent = S.friendRemarks?.get?.(S.activePeer) || activeName;
         heading.title = activeName;
       }
     }
@@ -9492,21 +9602,6 @@ async function refreshConversationRange() {
   ]);
 }
 
-function conversationTimeHtml(item) {
-  const stamp = conversationPreviewTimestamp(item) || conversationTimestamp(item);
-  if (!stamp) return "";
-  const date = new Date(stamp);
-  if (!Number.isFinite(date.getTime())) return "";
-  const today = new Date();
-  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
-  const formats = messageDateFormats();
-  const label = date.toDateString() === today.toDateString() ? formats.clock.format(date)
-    : date.toDateString() === yesterday.toDateString() ? "昨天"
-    : date.getFullYear() === today.getFullYear() ? formats.shortDate.format(date)
-    : formats.fullDate.format(date);
-  return `<time datetime="${date.toISOString()}" title="${esc(formats.tooltip.format(date))}">${esc(label)}</time>`;
-}
-
 function conversationCard(item) {
   const conversation = item && typeof item === "object" ? item : {};
   const peer = conversationPeer(conversation);
@@ -9537,12 +9632,14 @@ function conversationCard(item) {
   const chatAllowed = canSelectConversation(peer);
   const chatDisabled = !S.conversationBatchMode && !chatAllowed;
   const batchSelected = S.conversationBatchMode && S.selectedConversationPeers.has(peer);
-  const selectionLabel = `${batchSelected ? "取消选择" : "选择"}与 ${name} 的聊天`;
+  // Never put private remarks in data-name: it feeds the conversation model and exports.
+  const displayName = S.friendRemarks?.get?.(peer) || name;
+  const selectionLabel = `${batchSelected ? "取消选择" : "选择"}与 ${displayName} 的聊天`;
   const cardLabel = S.conversationBatchMode
     ? selectionLabel
     : chatAllowed
-      ? `打开与 ${name} 的聊天${unread ? `，${unread} 条未读` : ""}${hasDraft ? "，有草稿" : ""}`
-      : `当前无法打开与 ${name} 的聊天`;
+      ? `打开与 ${displayName} 的聊天${unread ? `，${unread} 条未读` : ""}${hasDraft ? "，有草稿" : ""}`
+      : `当前无法打开与 ${displayName} 的聊天`;
   const person = { ...nestedUser, ...conversation };
   const presence = peer ? presenceBadgeHtml(peer, person) : "";
   const onlineLabel = peerPresence(peer, person);
@@ -9576,11 +9673,11 @@ function conversationCard(item) {
     )}">
       ${avatarMarkup}
       <span class="conversation-copy">
-        <span class="conversation-title-line"><strong>${esc(name)}</strong>${presence}<span class="conversation-draft" ${hasDraft ? "" : "hidden"}>有草稿</span></span>
+        <span class="conversation-title-line"><strong>${esc(displayName)}</strong><span class="conversation-draft" ${hasDraft ? "" : "hidden"}>有草稿</span></span>
         <span class="conversation-preview">${deliveryLabel}${esc(preview)}</span>
       </span>
       <span class="conversation-meta">
-        ${conversationTimeHtml(conversation)}
+        ${presence}
         ${unread > 0 ? `<span class="unread-badge" aria-label="${esc(unread)} 条未读">${esc(unread > 99 ? "99+" : unread)}</span>` : ""}
       </span>
     </button>
@@ -9634,8 +9731,10 @@ function friendListHtml(items) {
   );
   const renderFriend = (item) => {
     const searchText = [item.nickname, item.name, item.id, item.uid, item.user_id, item.city].filter(Boolean).join(" ").toLowerCase();
-    return `<div data-friend-row data-search-text="${esc(searchText)}">${userCard(item, {
-      directory: true, chat: true, profile: true, presence: true, chatOrigin: "friends",
+    const remark = S.friendRemarks?.get?.(String(item.user_id || item.uid || item.id || ""));
+    const search = remark ? searchText + " " + remark.toLowerCase() : searchText;
+    return `<div data-friend-row data-search-base="${esc(searchText)}" data-search-text="${esc(search)}">${userCard(item, {
+      directory: true, chat: true, profile: true, presence: true, chatOrigin: "friends", editRemark: true,
     })}</div>`;
   };
   const list = items.length >= 12 && letters.length > 1
@@ -9645,7 +9744,7 @@ function friendListHtml(items) {
     : `<div class="stack">${letters.flatMap((letter) => groups.get(letter)).map(renderFriend).join("")}</div>`;
   return `<div class="contact-book">${list}</div>
     <div id="friend-search-empty" class="empty-state compact-empty hide">
-      <div><strong>没有找到好友</strong><span>试试昵称、城市或用户编号</span>
+      <div><strong>没有找到好友</strong><span>试试昵称、备注、城市或用户编号</span>
         <button type="button" class="btn soft" data-action="lookup-friend-number" aria-haspopup="dialog" hidden>按编号查找</button>
       </div>
     </div>`;
@@ -9696,6 +9795,7 @@ function friendApplicationCard(item) {
       { ...item, user_id: uid, subtitle: message || `编号 ${uid}` },
       {
         profile: true, presence: true, directory: true, decision: pending, titleMetaHtml,
+        reportApplication: direction === "incoming" && status !== "accepted",
         chat: status === "accepted", chatOrigin: status === "accepted" ? "friends" : "",
       }
     )}</div>`;
@@ -9783,7 +9883,10 @@ function reflectFriendDecision(section, card, data) {
     const more = section.querySelector('[data-action="friend-apply-load-more"]');
     if (more) more.dataset.overlap = "true";
   } else {
-    if (accepted) markFriendApplicationAccepted(card.querySelector('[data-action="agree-friend"]'));
+    if (accepted) {
+      markFriendApplicationAccepted(card.querySelector('[data-action="agree-friend"]'));
+      card.querySelector('[data-action="application-report"]')?.remove();
+    }
     card.querySelectorAll('[data-action="agree-friend"], [data-action="reject-friend"]').forEach((item) => item.remove());
     card.dataset.applicationStatus = "record";
     const status = card.querySelector(".friend-application-status");
@@ -9816,6 +9919,8 @@ async function decideFriendRequest(button, reject) {
 
   S.friendDecisions.add(key);
   const other = card.querySelector(reject ? '[data-action="agree-friend"]' : '[data-action="reject-friend"]');
+  const report = card.querySelector('[data-action="application-report"]');
+  if (report) report.disabled = true;
   if (other) other.disabled = true;
   card.setAttribute("aria-busy", "true");
   try {
@@ -9853,6 +9958,7 @@ async function decideFriendRequest(button, reject) {
     });
   } finally {
     S.friendDecisions.delete(key);
+    if (report) report.disabled = false;
     if (other) other.disabled = false;
     card.removeAttribute("aria-busy");
   }
@@ -10024,10 +10130,80 @@ function acknowledgeVisibleSocialNotice() {
 
 const FRIEND_COUNT_REQUESTS = new WeakMap();
 
+function syncFriendRemarkLabels() {
+  // In-place only: the unread counter, scroll position and in-flight chat stay intact.
+  const page = root();
+  if (!page) return;
+  for (const card of page.querySelectorAll(".conversation-card[data-uid]")) {
+    const title = card.querySelector(".conversation-title-line strong");
+    const display = S.friendRemarks.get(card.dataset.uid) || card.dataset.name;
+    if (!title || !display || title.textContent === display) continue;
+    const previous = "与 " + title.textContent + " 的聊天";
+    for (const control of [card, card.parentElement.querySelector(".conversation-select-control input")]) {
+      const label = control?.getAttribute("aria-label") || "";
+      if (label.includes(previous)) {
+        control.setAttribute("aria-label", label.replace(previous, () => "与 " + display + " 的聊天"));
+      }
+    }
+    title.textContent = display;
+  }
+  const heading = page.querySelector(".chat-head h2");
+  if (heading && S.activePeer) {
+    const next = S.friendRemarks.get(S.activePeer) || S.activePeerName || heading.title;
+    if (next && next !== heading.textContent) heading.textContent = next;
+  }
+  const filter = page.querySelector("#friend-filter");
+  if (!filter) return;
+  for (const button of page.querySelectorAll("[data-action=edit-friend-remark]")) {
+    const row = button.closest("[data-friend-row]");
+    const remark = S.friendRemarks.get(button.dataset.uid) || "";
+    const title = button.querySelector("strong");
+    const caption = row.querySelector("[data-contact-caption]");
+    const display = remark || button.dataset.name;
+    if (title.textContent !== display) title.textContent = display;
+    const subtitle = remark ? "昵称：" + button.dataset.name : caption.dataset.contactCaption;
+    if (caption.textContent !== subtitle) caption.textContent = subtitle;
+    row.dataset.searchText = row.dataset.searchBase + (remark ? " " + remark.toLowerCase() : "");
+  }
+  scheduleFriendFilter(filter);
+}
+
+function replaceFriendRemarks(values) {
+  if (!values || typeof values !== "object" || Array.isArray(values)) return;
+  const next = new Map(Object.entries(values).filter(([id, value]) =>
+    /^[1-9][0-9]{0,19}$/.test(id) && typeof value === "string" && value.trim() && value.length <= 240
+  ));
+  if (S.friendRemarks.size === next.size &&
+      [...next].every(([key, name]) => S.friendRemarks.get(key) === name)) return;
+  S.friendRemarks = next;
+  syncFriendRemarkLabels();
+}
+
+async function hydrateFriendRemarks(signal) {
+  // A per-contact read or save can finish before this background list.
+  const request = { confirmed: new Map() };
+  S.friendRemarkRequest = request;
+  const generation = S.sessionGeneration;
+  try {
+    const result = await api("/api/profile/remarks", { signal, timeout: 15000, cache: "no-store" });
+    if (signal.aborted || S.friendRemarkRequest !== request || !isCurrentAuthenticatedSession(generation) ||
+        S.route !== "social" || S.socialTab !== "friends" || !result.ok || !result.data?.ok) return;
+    if (result.data.friend_remarks) {
+      S.friendRemarksFresh = true;
+      replaceFriendRemarks({ ...result.data.friend_remarks, ...Object.fromEntries(request.confirmed) });
+    }
+  } catch {
+    // A failed optional read must not hide the address book or erase a saved name.
+  } finally {
+    if (S.friendRemarkRequest === request) S.friendRemarkRequest = null;
+  }
+}
+
 function hydrateSocialPanel(signal) {
   // DOM snapshots keep input values, serialized snapshots do not.
   const filter = root().querySelector("#social-tab-panel :is(#friend-filter, [data-social-filter])");
   if (filter) scheduleFriendFilter(filter);
+  if (filter?.id === "friend-filter") void hydrateFriendRemarks(signal);
   if (S.socialTab !== "apply") {
     acknowledgeVisibleSocialNotice();
     void hydrateFriendApplicationCount(signal);
@@ -10441,7 +10617,7 @@ function momentMediaHtml(post) {
 function momentOwnershipMenu(post) {
   const id = esc(post.id || "");
   if (!post.is_self) {
-    return `<details class="moment-menu"><summary class="utility-btn" aria-label="更多操作" title="更多操作">${uiIcon("more")}</summary><div class="moment-menu-panel"><button type="button" data-action="moment-report" data-id="${id}">举报动态</button></div></details>`;
+    return `<details class="moment-menu"><summary class="utility-btn" aria-label="更多操作" title="更多操作">${uiIcon("more")}</summary><div class="moment-menu-panel"><button type="button" data-action="moment-report" aria-haspopup="dialog" data-id="${id}">举报动态</button></div></details>`;
   }
   const currentScope = String(post.visibility_scope || "").trim() || "公开";
   return `<details class="moment-menu"><summary class="utility-btn" aria-label="管理动态" title="管理动态">${uiIcon("more")}</summary><div class="moment-menu-panel">
@@ -12199,11 +12375,21 @@ function rememberAudioPlayed(id) {
   }
 }
 
+function voiceTranscriptStorage() {
+  try {
+    const value = JSON.parse(localStorage.getItem(VOICE_TRANSCRIPT_STORAGE_KEY) || "{}");
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
 // Only message identity and timing belong to the DOM. A URL is resolved
 // from the current authenticated message, never from the contents of a button.
 let voicePlayer = null;
+const sessionTranscripts = new Map();
 
-function voicePlaybackKey(entry) {
+function voiceTranscriptEntryKey(entry) {
   const peer = String(entry?.peer || "");
   const token = timMessageRandom(entry);
   const id = token && token !== "0" ? "random:" + token : entry.id ? "id:" + entry.id :
@@ -12214,7 +12400,7 @@ function voicePlaybackKey(entry) {
 function voiceEntry(key) {
   if (!key || !S.authenticated || S.route !== "msg") return null;
   return S.imMessages.find((entry) => entry.kind === "audio" && !entry.revoked &&
-    String(entry.peer) === S.activePeer && voicePlaybackKey(entry) === key);
+    String(entry.peer) === S.activePeer && voiceTranscriptEntryKey(entry) === key);
 }
 
 function voiceRow(key) {
@@ -12228,7 +12414,7 @@ function voiceInfo(entry) {
     ? [entry.msgKey, entry.id].find((id) => JD_UUID_MESSAGE_KEY_RE.test(String(id || ""))) : "";
   return {
     archiveId, account: messageSyncAccountId(),
-    key: voicePlaybackKey(entry),
+    key: voiceTranscriptEntryKey(entry),
     peer: String(entry.peer), id: String(entry.id || ""), mine: entry.type === "mine",
     messageRandom: timMessageRandom(entry),
     messageSequence: String(entry.sequence || timMessageSequence(entry) || ""),
@@ -12297,54 +12483,46 @@ function reconcileChatVoice() {
   const selected = voicePlayer?.current;
   if (selected && !voiceEntry(selected.key)) voicePlayer.forget(selected.key);
   else voicePlayer?.reconcile();
-}
-
-function leaveChatVoice({ reset = false } = {}) {
-  if (reset) voicePlayer?.reset();
-  else voicePlayer?.leave();
-}
-
-function voiceTranscriptStorage() {
-  try {
-    const value = JSON.parse(localStorage.getItem(VOICE_TRANSCRIPT_STORAGE_KEY) || "{}");
-    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-  } catch {
-    return {};
+  for (const [key, task] of S.imVoiceTranscriptLoading) {
+    if (!voiceEntry(key)) {
+      task.abort();
+      sessionTranscripts.delete(key);
+      S.imVoiceTranscriptLoading.delete(key);
+    }
   }
 }
 
-function voiceTranscriptEntryKey(entry) {
-  const account = String(S.user?.uid || S.user?.id || "anonymous");
-  return `${account}|${messageIdentityKey(entry)}`;
+function leaveChatVoice({ reset = false } = {}) {
+  if (reset) {
+    voicePlayer?.reset();
+    sessionTranscripts.clear();
+  } else voicePlayer?.leave();
+  for (const [key, task] of S.imVoiceTranscriptLoading) {
+    task.abort();
+    S.imVoiceTranscriptLoading.delete(key);
+    if (!reset) refreshVoiceText(key);
+  }
 }
 
 function storedVoiceTranscript(entry) {
-  const key = voiceTranscriptEntryKey(entry);
-  const stored = voiceTranscriptStorage()[key];
-  if (!stored || typeof stored !== "object") return { text: "", status: 0 };
-  const text = String(stored.text || "").trim().slice(0, 5000);
-  const status = Number(stored.status) === 1 ? 1 : text ? 3 : 0;
-  return { text, status };
+  const cached = sessionTranscripts.get(voiceTranscriptEntryKey(entry));
+  if (cached) return cached;
+  // Older versions stored transcripts on disk. Only read a legacy key if
+  // it includes the correct peer. ID-only keys can collide across chats.
+  const owner = messageSyncAccountId();
+  const key = messageIdentityKey(entry);
+  if (!owner || !["tim|", "key|"].some((prefix) => key.startsWith(prefix + entry.peer + "|"))) return null;
+  const stored = voiceTranscriptStorage()[owner + "|" + key];
+  const text = typeof stored?.text === "string" ? stored.text.trim().slice(0, 5000) : "";
+  return text ? { text, status: Number(stored.status) === 1 ? 1 : 3 } : null;
 }
 
-function persistVoiceTranscript(entry, text, status) {
-  const normalizedText = String(text || "").trim().slice(0, 5000);
-  if (!normalizedText) return;
-  try {
-    const stored = voiceTranscriptStorage();
-    stored[voiceTranscriptEntryKey(entry)] = {
-      text: normalizedText,
-      status: Number(status) === 1 ? 1 : 3,
-      at: Date.now(),
-    };
-    const limited = Object.fromEntries(
-      Object.entries(stored)
-        .sort((a, b) => Number(b[1]?.at || 0) - Number(a[1]?.at || 0))
-        .slice(0, VOICE_TRANSCRIPT_STORAGE_LIMIT)
-    );
-    localStorage.setItem(VOICE_TRANSCRIPT_STORAGE_KEY, JSON.stringify(limited));
-  } catch {
-    /* Voice text remains available for the current page when storage is unavailable. */
+function rememberVoiceTranscript(entry, text, status) {
+  const key = voiceTranscriptEntryKey(entry);
+  sessionTranscripts.delete(key);
+  sessionTranscripts.set(key, { text, status });
+  if (sessionTranscripts.size > VOICE_TRANSCRIPT_STORAGE_LIMIT) {
+    sessionTranscripts.delete(sessionTranscripts.keys().next().value);
   }
 }
 
@@ -12355,18 +12533,19 @@ function messageVoiceTranscript(message, payload = messagePayload(message)) {
     ""
   );
   const localCustom = parseJsonValue(localCustomRaw) || {};
-  const text = String(
-    firstMessageValue(
-      [localCustom, message, payload],
-      ["voice_to_text", "voiceToText", "convertedText", "speechText", "recognitionText"],
-      ""
-    ) || ""
-  )
-    .trim()
-    .slice(0, 5000);
+  const sources = [localCustom, message, payload, message?.media, payload?.media];
+  const fields = ["voice_to_text", "voiceToText", "voice_text", "voiceText", "convertedText", "speechText", "recognitionText"];
+  let text = "";
+  for (const source of sources) {
+    const field = fields.find((key) => typeof source?.[key] === "string" && source[key].trim());
+    if (field) {
+      text = source[field].trim().slice(0, 5000);
+      break;
+    }
+  }
   const rawStatus = Number(
     firstMessageValue(
-      [localCustom, message, payload],
+      sources,
       ["voice_to_text_view_status", "voiceToTextViewStatus", "voiceTextStatus"],
       0
     )
@@ -12378,107 +12557,146 @@ function messageVoiceTranscript(message, payload = messagePayload(message)) {
 }
 
 function hydrateVoiceTranscript(entry, message, payload) {
-  if (entry?.kind !== "audio") return entry;
+  if (entry?.kind !== "audio" || entry.revoked) return entry;
   const embedded = messageVoiceTranscript(message, payload);
-  const stored = storedVoiceTranscript(entry);
-  entry.voiceText = embedded.text || stored.text;
-  entry.voiceTextStatus = embedded.text ? embedded.status : stored.status;
-  if (S.imVoiceTranscriptLoading.has(voiceTranscriptEntryKey(entry))) entry.voiceTextStatus = 2;
+  const cached = storedVoiceTranscript(entry);
+  entry.voiceText = embedded.text || cached?.text || "";
+  entry.voiceTextStatus = cached?.text === entry.voiceText ? cached.status : embedded.status;
   return entry;
 }
 
-function voiceTranscriptActionInfo(entry) {
-  if (!entry || entry.kind !== "audio" || entry.revoked || entry.delivery === "sending" || entry.delivery === "failed") {
-    return null;
-  }
-  const text = String(entry.voiceText || "").trim();
-  const status = Number(entry.voiceTextStatus || 0);
-  if (status === 2 || S.imVoiceTranscriptLoading.has(voiceTranscriptEntryKey(entry))) {
-    return { label: "转换中", title: "正在将语音转换为文字", disabled: true };
-  }
-  if (text) {
-    return status === 1
-      ? { label: "显示文字", title: "显示这条语音的文字内容", disabled: false }
-      : { label: "收起文字", title: "收起这条语音的文字内容", disabled: false };
-  }
-  if (entry.rawMessage && S.imMode === "sdk" && typeof S.chat?.convertVoiceToText === "function") {
-    return { label: "转文字", title: "将这条语音转换为文字", disabled: false };
-  }
-  return null;
+function voiceMessageText(entry) {
+  if (!entry || entry.revoked) return "";
+  const session = entry.kind === "audio" && sessionTranscripts.get(voiceTranscriptEntryKey(entry));
+  return session?.text || (typeof entry.voiceText === "string" ? entry.voiceText.trim().slice(0, 5000) : "");
 }
 
-function updateVoiceTranscriptEntry(entry, text, status, { persist = true } = {}) {
-  const key = messageIdentityKey(entry);
-  const index = S.imMessages.findIndex((item) => messageIdentityKey(item) === key);
-  if (index < 0) return null;
-  const next = {
-    ...S.imMessages[index],
-    voiceText: String(text || "").trim().slice(0, 5000),
-    voiceTextStatus: Number(status) || 0,
+function voiceTextState(entry) {
+  const key = voiceTranscriptEntryKey(entry);
+  const task = S.imVoiceTranscriptLoading.get(key);
+  const cached = sessionTranscripts.get(key);
+  const text = voiceMessageText(entry);
+  const expanded = Boolean(text && Number(cached?.status || entry.voiceTextStatus) !== 1);
+  const note = text ? "" : cached?.note || "";
+  return {
+    task, text, expanded, note, install: cached?.install,
+    label: task ? "取消" : note || expanded ? "收起" : text ? "展开" : "转文字",
+    title: task ? "取消语音转文字" : note ? "收起转写提示" : expanded ? "收起文字" : text ? "显示文字" : "语音转文字",
   };
-  S.imMessages[index] = next;
-  if (persist && next.voiceText) persistVoiceTranscript(next, next.voiceText, next.voiceTextStatus);
-  if (!refreshChatMessageEntry(next)) refreshChatLog();
-  return next;
+}
+
+function voiceTextMarkup(view) {
+  if (view.task) return '<div class="chat-voice-transcript is-loading" role="status">' +
+    esc(view.task.label || "正在转换…") + '</div>';
+  if (view.expanded) return '<div class="chat-voice-transcript"><span dir="auto">' + esc(view.text) + '</span></div>';
+  if (!view.note) return "";
+  const install = view.install ?
+    '<button type="button" class="btn secondary small" data-action="install-voice-pack">下载中文离线包</button>' : "";
+  return '<div class="chat-voice-transcript is-loading" role="status">' + esc(view.note) + install + '</div>';
+}
+
+function refreshVoiceText(key) {
+  const entry = voiceEntry(key);
+  const row = voiceRow(key);
+  if (!row || !entry) return;
+  const button = row.querySelector('[data-action="voice-to-text"]');
+  const view = voiceTextState(entry);
+  const log = $("im-log");
+  const follow = chatLogShouldFollowBottom(log);
+  const restore = follow ? null : chatViewportAnchor(log);
+  if (button) {
+    button.textContent = view.label;
+    button.title = view.title;
+    button.setAttribute("aria-label", view.title);
+    button.setAttribute("aria-expanded", String(Boolean(view.expanded || view.task || view.note)));
+  }
+  row.querySelector("[data-voice-result]").innerHTML = voiceTextMarkup(view);
+  if (follow) scrollChatLogToBottom(log);
+  else restore?.();
 }
 
 function voiceTranscriptResultText(result) {
-  const candidates = [
-    result?.data?.result,
-    result?.result,
-    result?.data?.text,
-    result?.text,
-    result?.data?.voiceText,
-  ];
-  return String(candidates.find((value) => typeof value === "string" && value.trim()) || "")
-    .trim()
-    .slice(0, 5000);
+  const candidates = [result?.data?.result, result?.result, result?.data?.text, result?.text, result?.data?.voiceText];
+  return (candidates.find((value) => typeof value === "string" && value.trim()) || "").trim().slice(0, 5000);
 }
 
-async function convertChatVoiceToText(id, messageRandom = "") {
-  let entry = findChatMessageByIdentity(id, messageRandom);
-  if (!entry || entry.kind !== "audio" || entry.revoked) throw new Error("这条语音当前无法转文字");
-  const existingText = String(entry.voiceText || "").trim();
-  if (existingText) {
-    const nextStatus = Number(entry.voiceTextStatus) === 1 ? 3 : 1;
-    updateVoiceTranscriptEntry(entry, existingText, nextStatus);
+async function convertChatVoiceToText(button, install = false) {
+  const info = voiceControlInfo(button);
+  const entry = voiceEntry(info?.key);
+  if (!entry || ["sending", "failed"].includes(entry.delivery)) return;
+  const { key } = info;
+  const view = voiceTextState(entry);
+  if (view.task) {
+    view.task.abort();
+    S.imVoiceTranscriptLoading.delete(key);
+    refreshVoiceText(key);
     return;
   }
-  if (!entry.rawMessage || S.imMode !== "sdk" || typeof S.chat?.convertVoiceToText !== "function") {
-    throw new Error("当前消息通道暂不支持语音转文字");
+  if (view.note && !install) {
+    sessionTranscripts.delete(key);
+    refreshVoiceText(key);
+    return;
   }
-  const storageKey = voiceTranscriptEntryKey(entry);
-  if (S.imVoiceTranscriptLoading.has(storageKey)) return;
-  S.imVoiceTranscriptLoading.add(storageKey);
-  updateVoiceTranscriptEntry(entry, "", 2, { persist: false });
+  if (view.text) {
+    rememberVoiceTranscript(entry, view.text, view.expanded ? 1 : 3);
+    refreshVoiceText(key);
+    return;
+  }
+
+  const task = new AbortController();
+  const current = () => !task.signal.aborted && isCurrentAuthenticatedSession(info.generation) &&
+    S.imVoiceTranscriptLoading.get(key) === task && Boolean(voiceEntry(key));
+  const status = (label) => {
+    task.label = label;
+    if (current()) refreshVoiceText(key);
+  };
+  S.imVoiceTranscriptLoading.set(key, task);
+  sessionTranscripts.delete(key);
+  let text = "";
   try {
-    const result = await withTimeout(
-      Promise.resolve(
-        S.chat.convertVoiceToText({
-          message: entry.rawMessage,
-          language: "zh (cmn-Hans-CN)",
-        })
-      ),
-      30000,
-      "语音转文字"
-    );
-    const text = voiceTranscriptResultText(result);
-    if (!text) throw new Error("没有识别到可显示的文字");
-    S.imVoiceTranscriptLoading.delete(storageKey);
-    entry = findChatMessageByIdentity(id, messageRandom) || entry;
-    updateVoiceTranscriptEntry(entry, text, 3);
-    toast("语音已转换为文字");
-  } catch (error) {
-    S.imVoiceTranscriptLoading.delete(storageKey);
-    entry = findChatMessageByIdentity(id, messageRandom) || entry;
-    updateVoiceTranscriptEntry(entry, "", 0, { persist: false });
-    const detail = String(error?.message || error || "语音转文字失败");
-    if (/unsupported|voice format|format/i.test(detail)) {
-      throw new Error("这条语音的格式暂不支持转文字");
+    // Only the original IM message can go back to its existing provider.
+    // Never forward a JD/native attachment or a local recording to TIM.
+    if (!install && entry.rawMessage && S.imMode === "sdk" && !info.attachment &&
+        ["tim", "sdk", "tim_sdk"].includes(entry.source) &&
+        ["", "tim", "sdk", "tim_sdk"].includes(String(entry.provider || "").toLowerCase()) &&
+        typeof S.chat?.convertVoiceToText === "function") {
+      status("正在转换…");
+      try {
+        const result = await withTimeout(
+          Promise.resolve(S.chat.convertVoiceToText({ message: entry.rawMessage })), 30000, "语音转文字"
+        );
+        if (result?.code == null || Number(result.code) === 0) text = voiceTranscriptResultText(result);
+      } catch { /* Local-only recognition below; no second cloud service. */ }
     }
-    throw error;
+    if (!current()) return;
+    if (!text) {
+      status(install ? "正在准备中文离线包…" : "正在检查本机识别…");
+      const local = await import("/static/voice-local.js?v=0e407a6173b17ead");
+      if (!current()) return;
+      const playing = voicePlayer?.current?.key === key ? voicePlayer.source : "";
+      if (!playing && !info.source && !info.archiveId && !info.attachment && !info.needsRefresh) {
+        throw Object.assign(new Error("Missing voice source"), { voiceNote: "暂无可读取的语音" });
+      }
+      const source = (signal) => playing || resolveVoiceSource(info, false, signal);
+      // A JD original can play in <audio> but be unreadable by Web Audio
+      // (CORS/format). Only the same authorized recording may be retried.
+      const recover = info.archiveId && info.source && !(playing instanceof Blob)
+        ? (signal) => resolveVoiceSource(info, true, signal) : null;
+      text = await local.recognizeVoice({ source, recover, status, signal: task.signal, install });
+    }
+    if (!current()) return;
+    if (text) rememberVoiceTranscript(entry, text.trim().slice(0, 5000), 3);
+  } catch (error) {
+    if (!current()) return;
+    rememberVoiceTranscript(entry, "", 0);
+    const failure = sessionTranscripts.get(key);
+    failure.note = error?.voiceNote || "这条语音暂时无法转文字";
+    failure.install = error?.offerInstall === true;
   } finally {
-    S.imVoiceTranscriptLoading.delete(storageKey);
+    if (S.imVoiceTranscriptLoading.get(key) === task) {
+      S.imVoiceTranscriptLoading.delete(key);
+      refreshVoiceText(key);
+    }
   }
 }
 
@@ -13263,6 +13481,9 @@ function chatVoiceHtml(entry) {
   const phase = state?.phase || "idle";
   const { label, status } = voicePlaybackLabels(phase, time);
   const heard = entry.type === "mine" || state?.heard || isAudioPlayed(info.key);
+  const view = voiceTextState(entry);
+  const textButton = ["sending", "failed"].includes(entry.delivery) ? "" :
+    `<button type="button" data-action="voice-to-text" class="chat-voice-text" aria-expanded="${Boolean(view.expanded || view.task || view.note)}" aria-label="${esc(view.title)}" title="${esc(view.title)}">${esc(view.label)}</button>`;
   const canPlay = info.source || info.attachment || info.archiveId;
   const pct = duration ? Math.min(100, time * 100 / duration) : 0;
   const note = canPlay ? state?.note || "" : "语音暂不可用";
@@ -13279,20 +13500,11 @@ function chatVoiceHtml(entry) {
           aria-valuetext="${voiceTime(time)}，共 ${voiceTime(duration)}" style="--voice-progress:${pct}%" ${duration && canPlay ? "" : "disabled"} />
         <div class="chat-audio-time" aria-hidden="true"><span data-audio-status>${status}</span><span data-audio-duration>${voiceTime(time)} / ${duration ? voiceTime(duration) : "–:–"}</span></div>
       </div>
+      ${textButton}
     </div>
     <div class="chat-audio-note" role="status" ${note ? "" : "hidden"}>${esc(note)}</div>
-    ${chatVoiceTranscriptHtml(entry)}
+    <div data-voice-result>${voiceTextMarkup(view)}</div>
   </div>`;
-}
-
-function chatVoiceTranscriptHtml(entry) {
-  const text = String(entry?.voiceText || "").trim();
-  const status = Number(entry?.voiceTextStatus || 0);
-  if (status === 2) {
-    return '<div class="chat-voice-transcript is-loading" role="status">正在转换为文字，请稍候</div>';
-  }
-  if (!text || status === 1) return "";
-  return `<div class="chat-voice-transcript"><span>${esc(text)}</span></div>`;
 }
 
 function chatImageDimensionAttributes(media) {
@@ -13488,7 +13700,6 @@ function chatMessageRowHtml(entry, previous = null) {
   const canRetry = canRetryFailedChatMessage(entry);
   const canEditRevoked = canEditRevokedMessage(entry);
   const canQuote = canQuoteChatMessage(entry);
-  const voiceTranscriptAction = voiceTranscriptActionInfo(entry);
   const sentTime = chatMessageTimeInfo(entry.timestamp);
   const readTime = chatMessageReadTimeInfo(entry, sentTime);
   const stateIndicator =
@@ -13500,16 +13711,6 @@ function chatMessageRowHtml(entry, previous = null) {
   const contextualActionsHtml = `${
     entry.kind === "audio" && !entry.revoked && (entry.media?.url || nativeMediaAttachmentId(entry))
       ? `<button type="button" class="chat-message-action" data-action="voice-speed">倍速 ${voicePlayer?.speed || 1}×</button>`
-      : ""
-  }${
-    voiceTranscriptAction
-      ? `<button type="button" class="chat-message-action voice-text" data-action="voice-to-text" data-message-id="${esc(
-          entry.id
-        )}" data-message-random="${esc(
-          entry.messageRandom || timMessageRandom(entry)
-        )}" aria-label="${esc(voiceTranscriptAction.title)}" title="${esc(voiceTranscriptAction.title)}" ${
-          voiceTranscriptAction.disabled ? "disabled" : ""
-        }>${esc(voiceTranscriptAction.label)}</button>`
       : ""
   }${
     canQuote
@@ -15874,7 +16075,7 @@ function messageSearchEntryText(entry) {
   const quote = normalizeMessageQuote(entry?.quote);
   return [
     entry?.text,
-    entry?.voiceText,
+    voiceMessageText(entry),
     entry?.media?.name,
     quote?.text,
   ]
@@ -15903,7 +16104,7 @@ function messageSearchEntryPreview(entry, query = S.messageSearchQuery) {
   const text = String(entry?.text || "").trim();
   const mediaName = String(entry?.media?.name || "").trim();
   const quoteText = String(normalizeMessageQuote(entry?.quote)?.text || "").trim();
-  const voiceText = String(entry?.voiceText || "").trim();
+  const voiceText = voiceMessageText(entry);
   const candidates = [
     { searchable: text, preview: text },
     { searchable: mediaName, preview: mediaName },
@@ -17761,13 +17962,13 @@ function chatPaneHtml() {
   }
   const conversation = activeConversation() || {};
   const canSendPrivateMessage = canStartPrivateChat(S.activePeer);
-  const displayName = esc(S.activePeerName || `用户 ${S.activePeer}`);
+  const displayName = esc(S.friendRemarks?.get?.(S.activePeer) || S.activePeerName || `用户 ${S.activePeer}`);
   return `<div class="chat-head"><button type="button" class="utility-btn chat-results-back" data-action="return-to-results"
       aria-label="返回结果" title="返回结果" ${S.messageSearchReturn ? "" : "hidden"}>${uiIcon("back")}<span>返回结果</span></button>
     <button type="button" class="utility-btn mobile-only chat-back" data-action="close-conversation" aria-label="返回" title="返回消息列表">${uiIcon("back")}</button>${expandListButton}
     <div class="chat-head-copy">
       ${conversationAvatarHtml(conversationAvatar(conversation), S.activePeer, conversationAvatarFallback(conversation))}
-      <h2 title="${displayName}">${displayName}</h2>${presenceBadgeHtml(
+      <h2 title="${esc(S.activePeerName || `用户 ${S.activePeer}`)}">${displayName}</h2>${presenceBadgeHtml(
     S.activePeer,
     { ...(conversation.user || {}), ...conversation }
   )}</div>${chatSearchNavHtml()}<div class="chat-head-actions">
@@ -17777,6 +17978,8 @@ function chatPaneHtml() {
         <div class="action-popover">
           <button type="button" class="chat-profile" data-action="open-profile" data-uid="${esc(S.activePeer)}" aria-describedby="chat-profile-visit-hint">查看资料<small aria-hidden="true" id="chat-profile-visit-hint">可能留下访客记录</small></button>
           <button type="button" data-action="export-chat-record" aria-label="导出聊天记录">导出聊天记录</button>
+          ${blockMenuItem(S.activePeer, S.friendRemarks?.get?.(S.activePeer) || S.activePeerName)}
+          ${blockTargetAvailable(S.activePeer) ? `<button type="button" data-action="chat-report" aria-haspopup="dialog" data-uid="${esc(S.activePeer)}" data-name="${displayName}">举报对话</button>` : ""}
         </div>
       </details>
     </div></div>
@@ -17790,7 +17993,9 @@ function chatPaneHtml() {
         ? '<div class="chat-readonly-notice">系统客服消息无需回复</div>'
         : canSendPrivateMessage
           ? chatComposerHtml()
-          : '<div class="chat-readonly-notice">该私信入口需要管理员授权；成为好友或匹配成功后可以继续聊天</div>'
+          : S.blockedPrivateMessagePeers.has(S.activePeer)
+            ? '<div class="chat-readonly-notice">当前无法与对方私聊</div>'
+            : '<div class="chat-readonly-notice">该私信入口需要管理员授权；成为好友或匹配成功后可以继续聊天</div>'
     }`;
 }
 
@@ -18743,6 +18948,15 @@ function originalRecalledText(value) {
 }
 
 function redactRevokedContent(entry) {
+  if (entry.kind === "audio") {
+    const key = voiceTranscriptEntryKey(entry);
+    voicePlayer?.forget(key);
+    S.imVoiceTranscriptLoading.get(key)?.abort();
+    S.imVoiceTranscriptLoading.delete(key);
+    sessionTranscripts.delete(key);
+    entry.voiceText = "";
+    entry.voiceTextStatus = 0;
+  }
   if (entry.type !== "mine" || entry.kind !== "text") entry.recalledText = "";
   return Object.assign(entry, {
     revoked: true, text: "", payload: {}, quote: null, media: {}, flashId: "",
@@ -20793,7 +21007,6 @@ document.addEventListener("keydown", (event) => {
   slider.valueAsNumber = step ? slider.valueAsNumber + step : event.key === "Home" ? 0 : Number(slider.max);
   seekChatVoice(event, false);
 });
-
 
 let activeMediaGallery = null;
 const mediaGalleryPreloadCache = new Map();
@@ -23281,6 +23494,7 @@ function matchStatusResultHtml(data) {
 }
 
 async function pageMatching(signal) {
+  const revision = S.profileRevision;
   // Start both reads in parallel, but only status can block the controls.
   // Observe rejections immediately, even when the route is abandoned.
   const status = api("/api/match/status", { signal });
@@ -23290,7 +23504,7 @@ async function pageMatching(signal) {
   const { data } = requireApiSuccess(await status, "匹配状态暂时无法加载");
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
   applyCapabilities(data.capabilities);
-  if (data.user) applyUser(data.user);
+  if (data.user && revision === S.profileRevision) applyUser({ ...S.user, ...data.user });
   const filters = data.filters || data.status?.filters || {};
   const gender = MATCH_GENDERS.includes(filters.gender) ? filters.gender : "不限";
   const savedProperties = normalizedMatchProperties(filters.properties || filters.property);
@@ -23344,6 +23558,7 @@ async function pageMatching(signal) {
     <section class="section match-history-section" aria-labelledby="match-history-title">
       <div class="section-head match-section-head">
         <h2 id="match-history-title">匹配历史</h2>
+        <button type="button" class="btn secondary small" data-action="view-likes" aria-haspopup="dialog">喜欢记录</button>
         <button type="button" class="btn quiet small" data-action="match-history-refresh"
           aria-label="刷新历史" title="刷新历史">${uiIcon("refresh")}</button>
       </div>
@@ -23522,7 +23737,19 @@ async function pageMoments(signal, { force = false } = {}) {
       </div>
       <details class="moment-compose"><summary class="btn primary">${uiIcon("write")}<span data-compose-title>发布动态</span><span class="compose-collapse">收起编辑</span></summary><form data-form="moment-publish" autocomplete="off">
         <textarea class="ui-scrollbar" name="text" rows="4" maxlength="2000" aria-label="动态内容" placeholder="分享此刻的想法" required></textarea>
-        <div class="moment-compose-hint"><span>刷新将清空草稿</span><output data-moment-compose-count>0 / 2000</output></div>
+        <div class="moment-compose-hint">
+          <div class="moment-file-tools">
+            <button type="button" class="btn secondary small" data-action="add-moment-attachment" data-pick-moment="image" title="最多 9 张照片，每张不超过 8 MB，合计 20 MB">照片</button>
+            <button type="button" class="btn secondary small" data-action="add-moment-attachment" data-pick-moment="video" title="1 至 60 秒，20 MB 以内">视频</button>
+            <button type="button" class="btn secondary small" data-action="order-moment-photos" aria-haspopup="dialog" hidden>调整顺序</button>
+            <input type="file" data-moment-media="image" accept="image/jpeg,image/png,image/webp" multiple hidden />
+            <input type="file" data-moment-media="video" accept="video/mp4,video/quicktime,.mov" hidden />
+          </div>
+          <output data-moment-compose-count>0 / 2000</output>
+        </div>
+        <div class="moment-compose-preview-grid" hidden></div>
+        <p role="status" id="moment-media-note" data-moment-media-note></p>
+        <button type="button" class="btn secondary small" data-action="check-moment-publish" hidden>查看我的动态</button>
         <div class="moment-compose-options">
           <label>谁可以看<select name="visibility_scope"><option>公开</option><option>仅好友可见</option><option>好友及粉丝可见</option><option>仅自己可见</option></select></label>
           <label>评论设置<select name="comment_mode"><option value="open">允许评论</option><option value="private">仅双方可见</option><option value="closed">关闭评论</option></select></label>
@@ -23530,7 +23757,7 @@ async function pageMoments(signal, { force = false } = {}) {
         </div>
         <div class="moment-compose-submit-row">
           <button type="button" class="btn soft" data-action="clear-moment-draft" hidden>清空草稿</button>
-          <button type="submit" class="btn primary full" disabled>发布</button>
+          <button type="submit" class="btn primary full" aria-describedby="moment-media-note" disabled>发布</button>
         </div>
       </form></details>
     </section>
@@ -23781,7 +24008,9 @@ function showRelationshipDialog(dialog, trigger) {
       dialog.removeEventListener("click", dismiss);
       finishScreenLayer(dialog.id);
       const result = dialog.returnValue;
-      if (returnTo.isConnected && !hasOpenDialogSurface()) returnTo.focus({ preventScroll: true });
+      if (returnTo.isConnected && (!hasOpenDialogSurface() || returnTo.closest("dialog[open]"))) {
+        returnTo.focus({ preventScroll: true });
+      }
       resolve(result);
     }, { once: true });
   });
@@ -23798,19 +24027,53 @@ function friendLookupNumber(value) {
   return /^\d{1,128}$/.test(number) ? number : "";
 }
 
-function openRelationshipTool(button, report, number = "") {
+const REPORT_EDITORS = new WeakMap();
+
+async function openSafetyReport(button) {
   const dialog = $("relationship-dialog");
-  const findForm = dialog.querySelector('[data-form="social-user"]');
-  const reportForm = dialog.querySelector('[data-form="social-report"]');
-  const form = report ? reportForm : findForm;
-  if (form.dataset.pending === "true") return toast("上一项操作仍在处理");
-  $("relationship-dialog-title").textContent = report ? "按编号举报" : "查找用户";
-  findForm.hidden = report;
-  reportForm.hidden = !report;
+  const form = dialog.querySelector('[data-form="social-report"]');
+  if (dialog.open || form.dataset.pending === "true") return toast("上一项操作仍在处理");
+  const action = button.dataset.action;
+  const post = action === "moment-report";
+  const lookup = action === "relationship-report";
+  const chat = action === "chat-report";
+  const application = action === "application-report";
+  const id = String((post ? button.dataset.id : button.dataset.uid) || "").trim();
+  if (!lookup && !id) return;
+  const ui = accountToolContext();
+  const editor = await (await accountTools()).reportEditor();
+  if (!ui.current() || !button.isConnected || dialog.open || form.dataset.pending === "true") return;
+  dialog.querySelector('[data-form="social-user"]').hidden = true;
+  $("relationship-dialog-title").textContent = post ? "举报动态" : chat ? "举报对话" :
+    application ? "举报好友申请" : lookup ? "按编号举报" : "举报用户";
+  form.hidden = false;
+  const instance = editor(form, {
+    id, name: button.dataset.name || "", type: post ? "post" : "user",
+    scene: chat ? "聊天" : application ? "好友申请" : "", owner: messageSyncAccountId(),
+  }, ui);
+  REPORT_EDITORS.set(form, instance);
+  try {
+    const closed = showRelationshipDialog(dialog, button);
+    dialog.scrollTop = 0;
+    if (lookup) $("report-id").focus({ preventScroll: true });
+    if (await closed === "reported" && ui.current()) toast("举报已提交");
+  } finally {
+    REPORT_EDITORS.delete(form);
+    instance.dispose();
+  }
+}
+
+function openRelationshipTool(button, number = "") {
+  const dialog = $("relationship-dialog");
+  const form = dialog.querySelector('[data-form="social-user"]');
+  if (dialog.open || form.dataset.pending === "true") return toast("上一项操作仍在处理");
+  $("relationship-dialog-title").textContent = "查找用户";
+  form.hidden = false;
+  dialog.querySelector('[data-form="social-report"]').hidden = true;
   form.reset();
-  resetRelationshipResult(findForm);
+  resetRelationshipResult(form);
   // A local miss may prefill the dialog, but only an explicit submit visits a profile.
-  if (number && !report) $("social-uid").value = number;
+  if (number) $("social-uid").value = number;
   const closed = showRelationshipDialog(dialog, button);
   form.querySelector("input").focus({ preventScroll: true });
   return closed.then((result) => {
@@ -23841,7 +24104,7 @@ function socialSearchBar(tab, count, countLabel = "") {
     <div class="relationship-search-box">
       ${uiIcon("search")}
       <input ${friends ? 'id="friend-filter"' : "data-social-filter"} type="search" enterkeyhint="search"
-        placeholder="${title}" aria-label="${title}，支持昵称、城市或用户编号" autocomplete="off" />
+        placeholder="${title}" aria-label="${title}，支持昵称、${friends ? "备注、" : ""}城市或用户编号" autocomplete="off" />
       <button type="button" data-action="clear-relationship-search" aria-label="清空搜索">${uiIcon("close")}</button>
     </div>
     <span ${friends ? 'class="contact-total"' : "data-social-count"} role="status" aria-atomic="true">${
@@ -23988,9 +24251,11 @@ async function loadSocialTab(tab, signal) {
     const empty = { follows: "还没有关注任何人", fans: "还没有粉丝", black: "黑名单为空" };
     let items, total, next;
     if (activeTab === "black") {
-      const { data } = requireApiSuccess(await api("/api/social/blacklist", { signal }), "黑名单暂时无法加载");
+      const revision = S.blacklistRevision;
+      const { data } = requireApiSuccess(await api("/api/social/blacklist", { signal, cache: "no-store" }), "黑名单暂时无法加载");
+      if (signal?.aborted || revision !== S.blacklistRevision) throw new DOMException("Aborted", "AbortError");
       items = itemsOf(data);
-      replaceBlockedPrivateMessagePeers(items);
+      restrictPrivateChats(items);
       total = items.length;
     } else {
       ({ items, total, next } = await relationshipPage(activeTab, "0", signal));
@@ -24294,10 +24559,11 @@ function withdrawalStatusText() {
 }
 
 async function pageWallet(signal) {
+  const revision = S.profileRevision;
   const { data } = requireApiSuccess(await api("/api/wallet", { signal }), "资产信息暂时无法加载");
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
   const user = data.user || {};
-  if (data.user) applyUser({ ...S.user, ...user });
+  if (data.user && revision === S.profileRevision) applyUser({ ...S.user, ...user });
   const membership = data.membership || user;
   const gifts = itemsOf(data.my_gifts);
   const giftsUnavailable = !data.my_gifts || data.my_gifts.ok === false;
@@ -24422,24 +24688,159 @@ async function pageTasks(signal) {
     }</section><div id="task-result" class="result-panel" role="status"></div>`;
 }
 
+// Account-only controls are lazy; restoring messages never waits for
+// region data, an image editor, or the upstream privacy lists.
+async function accountTools() {
+  try {
+    return await import("/static/account-tools.js?v=aa27ab8d5637e5ae");
+  } catch {
+    throw new Error("编辑工具暂时无法加载，请刷新后再试");
+  }
+}
+
+function updateProfileSummary(patch) {
+  S.profileRevision += 1;
+  const user = { ...(S.user || {}), ...patch };
+  if (patch.gender) user.sex = patch.gender;
+  if (Object.prototype.hasOwnProperty.call(patch, "avatar")) {
+    user.portrait = patch.avatar;
+    user.avatarFallback = patch.avatar_fallback || "";
+    S.failedAvatarUrls.delete(avatarFailureSource(patch.avatar));
+  }
+  applyUser(user);
+  clearMomentCache();
+  clearViewCacheKey("me");
+  const heading = $("mine-tab-panel")?.querySelector("[data-profile-heading]");
+  if (heading && S.route === "me") {
+    heading.innerHTML = profileHeadingHtml(user, $("profile-editor")?.hidden === false);
+    syncProfileSignature();
+  }
+}
+
+function accountToolContext() {
+  const generation = S.sessionGeneration;
+  const current = () => isCurrentAuthenticatedSession(generation);
+  return {
+    api, current, push: pushScreenLayer, finish: finishScreenLayer, recorderMimeTypes,
+    invalidate() {
+      if (!current()) return;
+      clearViewCacheKey("me");
+      clearMomentCache();
+    },
+    uploadState(busy) {
+      if (!current()) return;
+      S.portraitUploading = busy;
+      clearViewCacheKey("me");
+      const trigger = $("mine-tab-panel")?.querySelector('[data-action="change-portrait"]');
+      if (!trigger) return;
+      trigger.disabled = busy;
+      trigger.setAttribute("aria-label", busy ? "正在保存头像" : "更换头像");
+      trigger.querySelector(".portrait-label").textContent = busy ? "保存中" : "换头像";
+    },
+    saved(patch, returnFocus) {
+      if (!current()) return;
+      updateProfileSummary({ avatar: patch.avatar, avatar_fallback: patch.avatar_fallback || "" });
+      toast("头像已更新");
+      if (returnFocus) $("mine-tab-panel")?.querySelector('[data-action="change-portrait"]')?.focus({ preventScroll: true });
+    },
+    uploadNotice(message) {
+      if (current()) toast(message, "info");
+    },
+    refresh() {
+      if (!current()) return;
+      clearViewCacheKey("me");
+      if (S.route !== "me") return;
+      // Preserve edits if a newer save completed while reading back.
+      const revision = S.profileRevision;
+      void api("/api/profile/me", { cache: "no-store" }).then((result) => {
+        if (!current() || revision !== S.profileRevision) return;
+        const { data } = requireApiSuccess(result, "资料暂时无法更新");
+        if (data.user) updateProfileSummary(data.user);
+        toast("已刷新当前资料", "info");
+      }).catch((error) => reportAsyncError(error));
+    },
+  };
+}
+
+function choosePortrait(button) {
+  if (S.portraitUploading) return;
+  const picker = $("portrait-file");
+  const ui = accountToolContext();
+  picker.value = "";
+  picker.onchange = () => {
+    const file = picker.files[0];
+    picker.value = "";
+    picker.onchange = null;
+    if (!file || !ui.current() || !button.isConnected) return;
+    void withPending(button, async () => {
+      const tools = await accountTools();
+      if (ui.current()) await tools.editPortrait(button, file, ui);
+    });
+  };
+  // Keep the file picker in the actual click; some mobile browsers reject
+  // input.click() after awaiting a JS module or network request.
+  picker.click();
+}
+
+const profileRegionReads = new WeakMap();
+function loadProfileRegions(form) {
+  const list = form.querySelector("#profile-region-list");
+  if (!list || list.childNodes.length) return list?.options;
+  if (profileRegionReads.has(list)) return profileRegionReads.get(list);
+  const generation = S.sessionGeneration;
+  const pending = api("/api/profile/regions", { signal: S.routeController.signal }).then(({ data }) => {
+    if (!form.isConnected || !data?.regions || !isCurrentAuthenticatedSession(generation)) return;
+    const options = document.createDocumentFragment();
+    for (const [province, cities] of Object.entries(data.regions)) {
+      if (!Array.isArray(cities)) continue;
+      for (const city of cities) {
+        const option = document.createElement("option");
+        option.value = province + "-" + city;
+        options.append(option);
+      }
+    }
+    list.replaceChildren(options);
+    return list.options;
+  }).catch(() => {
+    // Manual entry is still validated using the exact same region table.
+  }).finally(() => profileRegionReads.delete(list));
+  profileRegionReads.set(list, pending);
+  return pending;
+}
+
+function profileChoiceOptions(value, choices) {
+  const current = String(value || "").trim();
+  const known = choices.some(([key]) => key === current);
+  return (known ? "" : `<option value="" selected disabled>${esc(current || "未设置")}</option>`) +
+    choices.map(([key, label]) => `<option value="${esc(key)}" ${key === current ? "selected" : ""}>${esc(label)}</option>`).join("");
+}
+
+function canonicalProfileValue(form, field, value) {
+  const text = String(value ?? "").trim();
+  if (field === "gender") return normalizedProfileGender(text) || text;
+  if (field !== "city" || !text) return text;
+  const options = form.querySelector("#profile-region-list")?.options;
+  if (!options?.length) return text;
+  const tokens = text.split(/\s*[-/－—·]\s*|\s+/);
+  const matches = [];
+  for (const option of options) {
+    if (text === option.value) return text;
+    const [province, city] = option.value.split("-");
+    if (tokens.length > 2 || (tokens.length === 2 && tokens[0].replace(/[省市]$/, "") !== province.replace(/[省市]$/, ""))) continue;
+    if ([city, city + "市"].includes(tokens[tokens.length - 1])) matches.push(option.value);
+  }
+  return matches.length === 1 ? matches[0] : "";
+}
+
 function normalizedProfileGender(value) {
   const normalized = String(value || "").trim().toLowerCase();
-  if (["male", "男"].includes(normalized)) return "male";
-  if (["female", "女"].includes(normalized)) return "female";
-  if (["other", "其他"].includes(normalized)) return "other";
-  return "unspecified";
+  if (["male", "男"].includes(normalized)) return "男";
+  if (["female", "女"].includes(normalized)) return "女";
+  return "";
 }
 
 function profileGenderOptions(value) {
-  const current = normalizedProfileGender(value);
-  return [
-    ["unspecified", "保密"],
-    ["male", "男"],
-    ["female", "女"],
-    ["other", "其他"],
-  ]
-    .map(([key, label]) => `<option value="${key}" ${key === current ? "selected" : ""}>${label}</option>`)
-    .join("");
+  return profileChoiceOptions(normalizedProfileGender(value), [["男", "男"], ["女", "女"]]);
 }
 
 function syncProfileSignature() {
@@ -24455,20 +24856,25 @@ function profileHeadingHtml(user, editing = false) {
     user.city,
     user.is_realname != null && user.is_realname !== "" ? realNameStatus(user.is_realname) : "",
     user.uid || user.id ? `编号 ${user.uid || user.id}` : "",
-  ].filter(Boolean).join(" · ");
-  return `<div class="profile-head">${avatarHtml(
+  ].filter(Boolean).map((v) => `<span>${esc(v)}</span>`).join("");
+  return `<div class="profile-head"><button type="button" class="portrait-action" data-action="change-portrait" aria-label="${S.portraitUploading ? "正在保存头像" : "更换头像"}" aria-haspopup="dialog"${S.portraitUploading ? " disabled" : ""}>${avatarHtml(
     user.avatar || user.portrait,
     user.avatar_fallback || user.avatarFallback
-  )}<div><h2 title="${esc(name)}">${esc(
+  )}<span class="portrait-label">${S.portraitUploading ? "保存中" : "换头像"}</span></button><div><h2 title="${esc(name)}">${esc(
     name
-  )}</h2>${details ? `<p>${esc(details)}</p>` : ""}</div><button type="button" class="btn secondary small profile-edit-button" data-action="focus-profile-editor" aria-controls="profile-editor" aria-expanded="${editing}">编辑资料</button></div>
+  )}</h2>${details ? `<p class="account-facts">${details}</p>` : ""}</div><button type="button" class="btn secondary small profile-edit-button" data-action="focus-profile-editor" aria-controls="profile-editor" aria-expanded="${editing}">${!editing && S.profileDraft ? "继续编辑" : "编辑资料"}</button></div>
     ${user.signature ? `<p id="profile-signature-text" class="profile-signature">${esc(user.signature)}</p><button type="button" class="utility-btn signature-toggle" id="profile-signature-toggle" data-action="toggle-profile-signature" aria-controls="profile-signature-text" aria-expanded="false" hidden>展开签名</button>` : ""}`;
 }
 
 async function pageMe(signal) {
-  const { data } = requireApiSuccess(await api("/api/profile/me", { signal }), "个人资料暂时无法加载");
+  const revision = S.profileRevision;
+  // Don't race a delayed profile read against an in-progress multi-field save.
+  const { data } = S.profileSavingForm ? { data: {} } :
+    requireApiSuccess(await api("/api/profile/me", { signal }), "个人资料暂时无法加载");
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+  // A return navigation can finish reading the old image after a save.
   const user = { ...(S.user || {}), ...(data.user || {}) };
+  if (revision !== S.profileRevision) Object.assign(user, S.user);
   if (data.user) applyUser(user);
   return `<section class="profile-summary-card"><div data-profile-heading>${profileHeadingHtml(user)}</div>
     <div class="profile-stats ui-scrollbar ui-scrollbar--compact">
@@ -24478,35 +24884,58 @@ async function pageMe(signal) {
       <button type="button" data-action="social-open-tab" data-tab="visitors" data-visitor-tab="seen_me" aria-describedby="visitor-notice"><strong data-me-stat="visitors">${esc(meStatText("visitors"))}</strong><span>谁看过我</span></button>
     </div><div id="me-stats-retry" role="status" hidden><span>部分数据未更新</span><button type="button" class="utility-btn" data-action="retry-me-stats">重新获取</button></div></section>
     <section class="section" id="profile-editor" hidden>
+      <div class="profile-quick-links" aria-label="个性展示" role="group">
+        <button type="button" class="btn secondary" data-action="account-showcase" data-tool="album" aria-haspopup="dialog">个人相册</button>
+        <button type="button" class="btn secondary" data-action="account-showcase" data-tool="intro" aria-haspopup="dialog">语音介绍</button>
+        <button type="button" class="btn secondary" data-action="account-showcase" data-tool="tags" aria-haspopup="dialog">个人标签</button>
+      </div>
       <form class="profile-details-editor" data-form="profile-details">
         <h2>基本资料</h2>
+        <p class="field-help profile-resumed" role="status" hidden></p>
         <div class="field">
           <div class="profile-field-heading">
             <label for="profile-nickname">昵称</label>
-            <span id="profile-nickname-help">2 至 32 个字符</span>
+            <span id="profile-nickname-help">最多 10 个字</span>
           </div>
           <input id="profile-nickname" name="nickname" value="${esc(user.nickname || user.name || "")}"
-            minlength="2" maxlength="32" autocomplete="nickname" aria-describedby="profile-nickname-help" required />
+            maxlength="10" autocomplete="nickname" aria-describedby="profile-nickname-help" required />
+          <p class="field-help profile-rename-hint"><span data-last-change></span>普通用户每 180 天可改名一次，额外修改可能消耗改名卡。</p>
         </div>
         <div class="field">
           <div class="profile-field-heading">
             <label for="profile-signature">个性签名</label>
             <span id="profile-signature-count"></span>
           </div>
-          <textarea id="profile-signature" name="signature" rows="3" maxlength="280" placeholder="介绍一下自己（可选）"
+          <textarea id="profile-signature" name="signature" rows="2" maxlength="30" placeholder="介绍一下自己"
             aria-describedby="profile-signature-count">${esc(user.signature || "")}</textarea>
         </div>
         <div class="profile-edit-row">
           <div class="field">
-            <label for="profile-city">城市</label>
-            <input id="profile-city" name="city" value="${esc(user.city || "")}" maxlength="64" autocomplete="address-level2" placeholder="可选" />
+            <div class="profile-field-heading profile-region-heading">
+              <label for="profile-city">地区</label>
+              <button type="button" class="btn soft small" aria-label="选择地区" aria-haspopup="dialog" data-action="choose-profile-region">选择</button>
+            </div>
+            <input id="profile-city" name="city" value="${esc(user.city || "")}" maxlength="64" autocomplete="off" list="profile-region-list" placeholder="省份-城市" />
+            <datalist id="profile-region-list"></datalist>
           </div>
           <div class="field">
-            <label for="profile-gender">性别</label>
-            <select id="profile-gender" name="gender">${profileGenderOptions(user.gender || user.sex)}</select>
+            <label for="profile-gender" class="profile-gender-heading">性别${user.is_realname === true ? '<small>已实名，不可修改</small>' : ""}</label>
+            <select id="profile-gender" name="gender" ${user.is_realname === true ? "disabled" : ""}>${profileGenderOptions(user.gender || user.sex)}</select>
+          </div>
+        </div>
+        <div class="profile-edit-row">
+          <div class="field">
+            <label for="profile-age">年龄</label>
+            <select id="profile-age" name="age">${profileChoiceOptions(user.age, Array.from({ length: 33 }, (_, i) => [String(i + 18), (i + 18) + " 岁"]))}</select>
+          </div>
+          <div class="field">
+            <label for="profile-property">属性</label>
+            <select id="profile-property" name="property">${profileChoiceOptions(user.property, [["Z", "Z（主）"], ["B", "B（贝）"], ["双", "双"]])}</select>
+            <p class="field-help profile-property-hint"><span data-last-change></span>修改可能消耗属性卡。</p>
           </div>
         </div>
         <p id="profile-save-feedback" class="profile-save-feedback" role="alert"></p>
+        <label class="profile-card-consent" hidden><input type="checkbox" /><span></span></label>
         <div class="profile-edit-actions">
           <button type="button" class="btn secondary" data-action="cancel-profile-editor">取消</button>
           <button type="submit" class="btn primary">保存修改</button>
@@ -24526,15 +24955,19 @@ async function pageMe(signal) {
       <button type="button" data-action="mine-tab" id="mine-tab-social" data-tab="social">${uiIcon("contacts")}<strong>关系中心</strong><span>通讯录、申请与黑名单</span></button>
       <button type="button" data-action="mine-tab" id="mine-tab-wallet" data-tab="wallet">${uiIcon("wallet")}<strong>我的钱包</strong><span>${user.money == null || user.money === "" ? "余额与权益" : `乐园币 ${esc(user.money)}`}</span></button>
       <button type="button" data-action="mine-tab" id="mine-tab-tasks" data-tab="tasks">${uiIcon("tasks")}<strong>任务奖励</strong><span>进度与领取</span></button>
+      <button type="button" data-action="personal-plan" aria-haspopup="dialog">${uiIcon("calendar")}<strong>自律计划</strong><span>每日计划与专注统计</span></button>
+      <button type="button" data-action="account-privacy" aria-haspopup="dialog">${uiIcon("settings")}<strong>隐私设置</strong><span>好友申请与可见范围</span></button>
       <div data-mine-extra>${optionalMineLinks()}</div>
     </nav>
     <details class="section surface-card profile-service-card service-disclosure">
       <summary>${uiIcon("verified")}资料与礼仪</summary>
-      <div class="button-row profile-query-actions"><button type="button" class="btn secondary" data-action="face-status" aria-controls="me-result" aria-pressed="false">查看实名状态</button><button type="button" class="btn secondary" data-action="etiquette" aria-controls="me-result" aria-pressed="false">查看礼仪分</button><button type="button" class="btn secondary" data-action="referral-get" aria-controls="me-result" aria-pressed="false">查看推荐码</button></div><div id="me-result" class="result-panel profile-query-result-panel" aria-live="polite"></div><form class="inline-form profile-referral-form" data-form="referral-set"><div class="field"><label for="referral-value">设置推荐码</label><input id="referral-value" name="referral" placeholder="输入推荐码" required /><small class="field-help">推荐码与登录邀请码不同</small></div><button type="submit" class="btn secondary">保存</button></form></details>`;
+      <div class="button-row profile-query-actions"><button type="button" class="btn secondary" data-action="face-status" aria-controls="me-result" aria-pressed="false">查看实名状态</button><button type="button" class="btn secondary" data-action="etiquette" aria-controls="me-result" aria-pressed="false">查看礼仪分</button><button type="button" class="btn secondary" data-action="referral-get" aria-controls="me-result" aria-pressed="false">查看推荐码</button><button type="button" class="btn secondary" data-action="account-showcase" data-tool="personality" aria-haspopup="dialog">性格测试结果</button></div><div id="me-result" class="result-panel profile-query-result-panel" aria-live="polite"></div><form class="inline-form profile-referral-form" data-form="referral-set"><div class="field"><label for="referral-value">设置推荐码</label><input id="referral-value" name="referral" placeholder="输入推荐码" required /><small class="field-help">推荐码与登录邀请码不同</small></div><button type="submit" class="btn secondary">保存</button></form></details>`;
 }
 
 async function pageSettings() {
-  return `<section class="surface-card" id="message-reminders">${messageReminderHtml()}</section>
+  return `<button type="button" class="account-setting-link" data-action="account-privacy" aria-haspopup="dialog"><strong>隐私设置</strong><span>好友申请与可见范围</span></button>
+    <button type="button" class="account-setting-link" data-action="account-showcase" data-tool="feedback" aria-haspopup="dialog"><strong>意见反馈</strong><span>提交给小贝乐园</span></button>
+    <section class="surface-card" id="message-reminders">${messageReminderHtml()}</section>
     <section class="section surface-card">
       <label class="check-line setting-range"><input type="checkbox" role="switch" aria-labelledby="conversation-range-title" aria-describedby="conversation-range-help" data-setting="show-all-conversations" ${
         S.showAllConversations ? "checked" : ""
@@ -24555,12 +24988,137 @@ function profileHasChanges(form) {
   return [...form.querySelectorAll("[name]")].some((field) => field.value.trim() !== profileFieldBaseline(field));
 }
 
+// Only changed field values live in this page session. Never serialize them or
+// reuse a card confirmation when returning from another view.
+function captureProfileDraft(form) {
+  const edits = [];
+  for (const field of form.querySelectorAll("[name]")) {
+    const initial = profileFieldBaseline(field);
+    if (field.value.trim() === initial) {
+      field.closest(".field")?.querySelector(".profile-conflict")?.remove();
+      delete field.dataset.draftBase;
+      continue;
+    }
+    edits.push({
+      name: field.name, value: field.value, base: field.dataset.draftBase ?? initial,
+      pending: field.dataset.unconfirmed,
+    });
+  }
+  S.profileDraft = edits.length ? {
+    generation: S.sessionGeneration, owner: String(S.user?.uid || S.user?.id || ""), edits,
+  } : null;
+  if (edits.length) clearViewCacheKey("me");
+  else form.querySelector(".profile-resumed").hidden = true;
+  const trigger = root().querySelector(".profile-edit-button");
+  if (trigger && $("profile-editor")?.hidden) trigger.textContent = edits.length ? "继续编辑" : "编辑资料";
+}
+
+function setProfileBaseline(field, value) {
+  if (field.tagName === "SELECT") {
+    if (!value && ![...field.options].some((option) => !option.value)) {
+      const empty = new Option("未设置", "");
+      empty.disabled = true;
+      field.prepend(empty);
+    }
+    for (const option of field.options) option.defaultSelected = option.value === value;
+  } else field.defaultValue = value;
+  field.value = value;
+  delete field.dataset.historyRead;
+  const last = field.closest(".field")?.querySelector("[data-last-change]");
+  if (last) last.textContent = "";
+}
+
+function showProfileConflict(field, base, current) {
+  field.dataset.draftBase = base;
+  field.insertAdjacentHTML("afterend", `<div class="profile-conflict" role="group" aria-label="处理资料变化">
+    <p>最新资料：<bdi>${esc(current || "未设置")}</bdi></p>
+    <button type="button" class="btn secondary small" data-action="use-live-profile">使用最新</button>
+    <button type="button" class="btn secondary small" data-action="keep-profile-draft">保留草稿</button>
+  </div>`);
+}
+
+function hydrateProfileEditor() {
+  const form = $("profile-editor")?.querySelector("form");
+  if (!form) return;
+  if (S.profileSavingForm) {
+    // Reattach the locked editor instead of creating a second submit target.
+    S.profileSavingForm.querySelector(".profile-card-consent input").checked = false;
+    if (form !== S.profileSavingForm) form.replaceWith(S.profileSavingForm);
+    return;
+  }
+  const draft = S.profileDraft;
+  if (!draft) return;
+  if (!isCurrentAuthenticatedSession(draft.generation) || !draft.owner ||
+      draft.owner !== String(S.user?.uid || S.user?.id || "")) {
+    S.profileDraft = null;
+    root().querySelector(".profile-edit-button").textContent = "编辑资料";
+    return;
+  }
+  form.querySelector(".profile-card-consent input").checked = false;
+  for (const edit of draft.edits) {
+    const field = form.elements.namedItem(edit.name);
+    if (!field || field.disabled) continue;
+    const initial = profileFieldBaseline(field);
+    if (edit.value.trim() === initial) continue;
+    field.value = edit.value;
+    if (edit.pending) field.dataset.unconfirmed = edit.pending;
+    // Another device may have changed the same field. Surface the live value
+    // and don't submit until the owner explicitly chooses which one to use.
+    if (initial !== edit.base && !field.hasAttribute("data-draft-base")) {
+      showProfileConflict(field, edit.base, initial);
+    }
+  }
+  captureProfileDraft(form);
+  const note = form.querySelector(".profile-resumed");
+  note.hidden = !S.profileDraft;
+  note.textContent = form.querySelector("[data-unconfirmed]") ? "上次保存结果待核对，不会重复提交。" :
+    form.querySelector(".profile-conflict") ? "资料有更新，请选择要保留的版本。" : "已恢复本页尚未保存的修改。";
+  syncProfileEditor(form);
+}
+
+function loadProfileHistory(field) {
+  const type = field.name === "nickname" ? "昵称" : "属性";
+  if (field.dataset.historyRead || field.value.trim() === profileFieldBaseline(field)) return;
+  const generation = S.sessionGeneration;
+  const hint = field.closest(".field").querySelector("[data-last-change]");
+  if (!hint) return;
+  // Ask for the time, never send a draft or infer a free allowance from it.
+  field.dataset.historyRead = "true";
+  void api("/api/profile/reset-num?type=" + encodeURIComponent(type), { cache: "no-store", timeout: 8000 })
+    .then(({ ok, data }) => {
+      if (!isCurrentAuthenticatedSession(generation) || !field.isConnected || !field.dataset.historyRead ||
+          !ok || !data?.ok || data.type !== type || !Number.isSafeInteger(data.last_changed)) return;
+      const date = new Date(data.last_changed * 1000);
+      if (Number.isFinite(date.getTime())) hint.textContent = "上次修改：" + date.toLocaleDateString("zh-CN") + "。";
+    }).catch(() => {});
+}
+
 function syncProfileEditor(form) {
+  for (const field of form.querySelectorAll("[name=nickname], [name=property]")) {
+    field.closest(".field")?.classList.toggle("is-edited", field.value.trim() !== profileFieldBaseline(field));
+  }
   const signature = form.elements.namedItem("signature");
   const count = form.querySelector("#profile-signature-count");
   count.textContent = `${signature.value.length} / ${signature.maxLength}`;
   const save = form.querySelector('button[type="submit"]');
-  if (save && form.dataset.pending !== "true") save.disabled = !profileHasChanges(form);
+  if (save && form.dataset.pending !== "true") {
+    const pending = [...form.querySelectorAll("[data-unconfirmed]")].some((field) =>
+      field.value.trim() === field.dataset.unconfirmed
+    );
+    const cards = [...form.querySelectorAll(".field.is-edited [name]")].map((field) =>
+      field.name === "nickname" ? "改名卡" : "属性卡"
+    );
+    const consent = form.querySelector(".profile-card-consent");
+    const check = consent.querySelector("input");
+    consent.hidden = pending || !cards.length;
+    check.required = !consent.hidden;
+    if (consent.hidden) check.checked = false;
+    consent.querySelector("span").textContent = cards.length ? "我已了解，本次修改可能消耗" + cards.join("和") + "。" : "";
+    save.formNoValidate = pending;
+    save.disabled = !profileHasChanges(form) || (check.required && !check.checked) ||
+      Boolean(form.querySelector(".profile-conflict"));
+    save.textContent = pending ? "核对修改" : "保存修改";
+  }
 }
 
 function clearProfileSaveError(form) {
@@ -25511,6 +26069,7 @@ async function loadMoreProfileMoments(button) {
 }
 
 function closeProfileDialog() {
+  stopProfileIntro();
   finishScreenLayer("profile");
   S.profileSeq += 1;
   if (S.profileController) S.profileController.abort();
@@ -25554,7 +26113,8 @@ function profileToolsHtml(uid, name, isSelf) {
       <div class="action-popover">
         <p>用户编号 <bdi>${esc(uid)}</bdi></p>
         ${navigator.clipboard?.writeText ? `<button type="button" data-action="profile-copy-id" data-uid="${esc(uid)}">复制编号</button>` : ""}
-        ${isSelf ? "" : `<button type="button" class="profile-report" data-action="profile-report" data-uid="${esc(uid)}">举报用户</button>`}
+        ${isSelf ? "" : blockMenuItem(uid, name)}
+        ${isSelf ? "" : `<button type="button" class="profile-report" data-action="profile-report" aria-haspopup="dialog" data-uid="${esc(uid)}" data-name="${esc(name)}">举报用户</button>`}
       </div>
     </details>`;
 }
@@ -25572,6 +26132,7 @@ function profileFactsHtml(user) {
     gender,
     age && age !== "0" && (/^\d+$/.test(age) ? `${age} 岁` : age),
     property && `属性 ${property}`,
+    field(user.public_mbti),
   ].filter(Boolean);
   const place = [field(user.city) || field(user.region), field(user.distance)].filter(Boolean);
   if (!traits.length && !place.length) return "";
@@ -25579,6 +26140,68 @@ function profileFactsHtml(user) {
     ${traits.length ? `<span>${esc(traits.join(" · "))}</span>` : ""}
     ${place.length ? `<span>${uiIcon("location")}${esc(place.join(" · "))}</span>` : ""}
   </p>`;
+}
+
+function profileShowcaseHtml(user) {
+  const labels = Array.isArray(user.public_tags) ? user.public_tags.slice(0, 12) : [];
+  const tags = labels.length ? `<ul class="profile-public-tags" aria-label="个人标签">${labels
+    .map((tag) => `<li>${esc(tag)}</li>`).join("")}</ul>` : "";
+  const intro = user.public_intro;
+  const src = mediaUrl(intro?.src);
+  if (!src.startsWith(MEDIA_BASE + "/audio/") || !Number.isInteger(intro?.duration) ||
+      intro.duration < 5 || intro.duration > 60) return tags;
+  return tags + `<div class="profile-public-intro">
+    <button type="button" class="btn secondary small" data-action="play-profile-intro"
+      data-src="${esc(src)}">听语音介绍 · ${intro.duration} 秒</button>
+    <audio controls preload="none" aria-label="语音介绍" hidden></audio>
+    <span class="field-help" role="status"></span>
+  </div>`;
+}
+
+async function playProfileIntro(button) {
+  const host = button.closest(".profile-public-intro");
+  const audio = host?.querySelector("audio");
+  const hint = host?.querySelector('[role="status"]');
+  if (!audio || !hint || !button.dataset.src || button.hidden) return;
+  const failed = () => {
+    if (!audio.isConnected || !audio.hasAttribute("src")) return;
+    button.hidden = false;
+    audio.hidden = true;
+    audio.removeAttribute("src");
+    hint.textContent = "暂时无法播放，请稍后重试";
+    button.focus({ preventScroll: true });
+  };
+  hint.textContent = "";
+  button.hidden = true;
+  audio.hidden = false;
+  audio.onerror = failed;
+  audio.src = button.dataset.src;
+  audio.focus({ preventScroll: true });
+  try {
+    await audio.play();
+  } catch (error) {
+    if (error?.name !== "AbortError" && error?.name !== "NotAllowedError") failed();
+  }
+}
+
+function stopProfileIntro() {
+  const audio = $("profile-dialog")?.querySelector(".profile-public-intro audio[src]");
+  if (!audio) return;
+  audio.onerror = null;
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+}
+
+function publicAlbumHtml(photos) {
+  if (!Array.isArray(photos)) return "";
+  const urls = photos.slice(0, 9).map((photo) => mediaUrl(photo)).filter(Boolean);
+  if (!urls.length) return "";
+  return `<div role="group" aria-label="公开相册" class="profile-public-album ui-scrollbar ui-scrollbar--compact">${urls.map((url, i) =>
+    `<button type="button" data-action="profile-album-view" aria-label="查看相册照片 ${i + 1}" aria-haspopup="dialog">
+      <img src="${esc(url)}" loading="lazy" alt="" referrerpolicy="no-referrer" />
+    </button>`
+  ).join("")}</div>`;
 }
 
 async function openProfile(uid, { chatOrigin = "", momentExcerpt = "" } = {}) {
@@ -25602,6 +26225,7 @@ async function openProfile(uid, { chatOrigin = "", momentExcerpt = "" } = {}) {
   $("profile-actions").replaceChildren();
   body.scrollTop = 0;
   dialog.classList.remove("profile-scrolled");
+  stopProfileIntro();
   body.innerHTML = loadingState("正在读取用户资料…");
   pushScreenLayer("profile", closeProfileDialog);
   if (typeof dialog.showModal === "function") {
@@ -25692,6 +26316,8 @@ async function openProfile(uid, { chatOrigin = "", momentExcerpt = "" } = {}) {
       </div>
       ${facts || (!intro && user.nickname ? `<p class="profile-facts">用户编号 ${esc(profileUid)}</p>` : "")}
       ${intro ? `<p class="profile-intro">${esc(intro)}</p>` : ""}
+      ${profileShowcaseHtml(user)}
+      ${publicAlbumHtml(user.public_photos)}
     </section>
     <section class="profile-activity">
       <button type="button" class="profile-moments-button" data-action="profile-moments-toggle" data-uid="${esc(
@@ -27650,10 +28276,17 @@ function updatePresence(active) {
 
 function resetMessageSession(restoredUser = null) {
   leaveChatVoice({ reset: true });
+  S.profileDraft = null;
+  S.profileSavingForm = null;
+  S.portraitUploading = false;
+  S.profileRevision = 0;
   restoreChatReeditDrafts(restoredUser);
   document.body.classList.remove("visit-hint-seen");
   S.previewAllConversations = false;
   S.friendAppliedPeers.clear();
+  S.friendRemarks = new Map();
+  S.friendRemarkRequest = null;
+  S.friendRemarksFresh = false;
   S.friendSummary = null;
   S.socialNotices = {};
   S.socialNoticesCheckedAt = 0;
@@ -27662,6 +28295,7 @@ function resetMessageSession(restoredUser = null) {
   S.applicationTab = "incoming";
   S.friendDecisions.clear();
   resetScreenLayers();
+  clearMomentAttachments();
   S.momentDraft = null;
   S.momentPublishing = false;
   S.withdrawalState = "";
@@ -27996,24 +28630,95 @@ function syncMomentComposeCounter(textarea) {
   counter.classList.toggle("is-near-limit", length >= 1800);
 }
 
+function clearMomentAttachments() {
+  S.momentAttachments?.dispose();
+  S.momentAttachments = null;
+  S.momentPreparing = false;
+  S.momentNeedsCheck = false;
+}
+
+function syncAttachmentControls(form) {
+  const media = S.momentAttachments;
+  const hasFiles = Boolean(media?.count);
+  const publicPost = form.elements.namedItem("visibility_scope")?.value === "公开";
+  const busy = S.momentPublishing || S.momentPreparing;
+  const check = S.momentNeedsCheck;
+  const blocked = S.user?.is_realname === false;
+  for (const button of form.querySelectorAll("[data-pick-moment]")) {
+    button.disabled = busy || check || !publicPost || blocked ||
+      (hasFiles && (media.kind !== button.dataset.pickMoment || media.kind === "video" || media.count === 9));
+  }
+  const order = form.querySelector('[data-action="order-moment-photos"]');
+  order.hidden = !hasFiles || media.kind !== "image" || media.count < 2;
+  order.disabled = busy || check;
+  form.querySelector("[data-pick-moment=video]").hidden = !order.hidden;
+  const note = form.querySelector("[data-moment-media-note]");
+  note.textContent = check ? "发布结果待确认，请先核对我的动态。" :
+    S.momentPreparing ? "正在准备预览…" :
+    hasFiles && !publicPost ? "非公开动态只支持文字。请移除附件，或自行改为公开。" :
+    hasFiles ? "附件链接可单独转发，请勿上传私密内容。" :
+    !publicPost ? "非公开动态仅支持文字。" :
+    blocked ? "在 App 完成实名后可添加照片或视频。" : "";
+  note.classList.toggle("is-warning", check || (hasFiles && !publicPost));
+  form.querySelector('[data-action="check-moment-publish"]').hidden = !check;
+  const submit = form.querySelector('button[type="submit"]');
+  submit.textContent = S.momentPublishing ? "发布中…" : hasFiles ? "公开发布" : "发布";
+  submit.disabled = busy || check || !S.momentDraft?.text?.trim() || (hasFiles && (!publicPost || blocked || media.needsCheck));
+}
+
+async function selectMomentAttachments(input) {
+  const form = input.form;
+  const files = [...input.files];
+  input.value = "";
+  const kind = input.dataset.momentMedia;
+  if (!files.length || !form.isConnected || !S.authenticated || S.momentPreparing || S.momentPublishing ||
+      S.momentNeedsCheck || form.elements.namedItem("visibility_scope")?.value !== "公开") return;
+  if (S.momentAttachments?.count && S.momentAttachments.kind !== kind) return;
+  const generation = S.sessionGeneration;
+  S.momentDraft = formValues(form);
+  S.momentPreparing = true;
+  hydrateMomentComposer();
+  try {
+    const tools = await import("/static/moment-attachments.js?v=313b9b7671cae64b");
+    if (!isCurrentAuthenticatedSession(generation)) return;
+    const media = S.momentAttachments || (S.momentAttachments = tools.createAttachments(kind));
+    await media.add(files);
+  } catch (error) {
+    if (isCurrentAuthenticatedSession(generation)) {
+      if (!S.momentAttachments?.count) clearMomentAttachments();
+      toast(error instanceof TypeError ? "预览加载失败，请刷新后重试" : error.message, "error");
+    }
+  } finally {
+    if (isCurrentAuthenticatedSession(generation)) {
+      S.momentPreparing = false;
+      hydrateMomentComposer();
+    }
+  }
+}
+
 function syncMomentComposeTitle() {
   const label = root().querySelector("[data-compose-title]");
   if (!label) return;
   const draft = S.momentDraft;
-  const hasDraft = Boolean(draft?.text?.trim() || draft?.topic?.trim() ||
+  const hasDraft = Boolean(S.momentAttachments?.count || draft?.text?.trim() || draft?.topic?.trim() ||
     (draft?.visibility_scope && draft.visibility_scope !== "公开") || (draft?.comment_mode && draft.comment_mode !== "open"));
-  label.textContent = S.momentPublishing ? "发布中…" : hasDraft ? "继续编辑" : "发布动态";
+  label.textContent = S.momentPublishing ? "发布中…" : S.momentNeedsCheck ? "核对发布" : hasDraft ? "继续编辑" : "发布动态";
   const form = label.closest("details")?.querySelector("form");
   if (!form) return;
   const clear = form.querySelector('[data-action="clear-moment-draft"]');
-  clear.hidden = !hasDraft || S.momentPublishing;
+  clear.hidden = !hasDraft || S.momentPublishing || S.momentPreparing;
   disarmInlineAction(clear);
-  form.querySelector('button[type="submit"]').disabled = S.momentPublishing || !draft?.text?.trim();
+  syncAttachmentControls(form);
 }
 
 function rememberMomentDraft(event) {
   const form = event.target?.form;
-  if (form?.dataset?.form !== "moment-publish" || !S.authenticated || S.momentPublishing) return;
+  if (form?.dataset?.form !== "moment-publish" || !S.authenticated || S.momentPublishing ||
+      S.momentNeedsCheck || S.momentPreparing) return;
+  if (event.target.dataset.momentMedia) {
+    if (event.type === "change") void selectMomentAttachments(event.target);
+    return;
+  }
   // Keep text and its visibility together, in this signed-in tab's memory only.
   S.momentDraft = formValues(form);
   syncMomentComposeTitle();
@@ -28024,8 +28729,7 @@ function hydrateMomentComposer() {
   const form = root().querySelector('form[data-form="moment-publish"]');
   if (!form) return;
   const draft = S.momentDraft;
-  const pending = S.momentPublishing;
-  syncMomentComposeTitle();
+  const pending = S.momentPublishing || S.momentPreparing;
   if (draft) {
     for (const name of ["text", "visibility_scope", "comment_mode", "topic"]) {
       const field = form.elements.namedItem(name);
@@ -28035,10 +28739,16 @@ function hydrateMomentComposer() {
     form.reset();
   }
   form.setAttribute("aria-busy", String(pending));
-  form.querySelectorAll("input, textarea, select").forEach((field) => {
-    field.disabled = pending;
+  const grid = form.querySelector(".moment-compose-preview-grid");
+  grid.hidden = !S.momentAttachments?.count;
+  if (grid.hidden) {
+    grid.querySelectorAll("video").forEach((video) => video.pause());
+    grid.replaceChildren();
+  } else S.momentAttachments.render(grid);
+  form.querySelectorAll("input, textarea, select, [data-action=remove-moment-attachment]").forEach((field) => {
+    field.disabled = pending || S.momentNeedsCheck;
   });
-  form.querySelector('button[type="submit"]').textContent = pending ? "发布中…" : "发布";
+  syncMomentComposeTitle();
   syncMomentComposeCounter(form.elements.namedItem("text"));
 }
 
@@ -28279,7 +28989,7 @@ async function handleAction(action, button, activation = null) {
     return;
   }
   if (action === "logout") {
-    const draft = S.imComposerDrafts.size || S.imVoicePreview || S.momentDraft?.text?.trim();
+    const draft = S.imComposerDrafts.size || S.imVoicePreview || S.momentDraft?.text?.trim() || S.momentAttachments?.count;
     if (confirmInlineAction(button, draft ? "清除草稿并退出" : "确认退出登录")) return logout();
     return;
   }
@@ -28418,6 +29128,14 @@ async function handleAction(action, button, activation = null) {
     await startMomentVideoPlayback(video);
     return;
   }
+  if (action === "play-profile-intro") return playProfileIntro(button);
+  if (action === "profile-album-view") {
+    const gallery = button.closest(".profile-public-album");
+    if (!gallery?.isConnected) return;
+    const photos = [...gallery.querySelectorAll("button")];
+    openMediaGalleryViewer(photos.map((tile) => tile.querySelector("img").src), photos.indexOf(button), "公开相册");
+    return;
+  }
   if (action === "profile-photo") {
     const image = button.closest(".profile-portrait")?.querySelector("img[data-avatar-image]");
     if (image?.naturalWidth) openMediaGalleryViewer([image.currentSrc || image.src], 0, "用户头像");
@@ -28463,8 +29181,46 @@ async function handleAction(action, button, activation = null) {
     button.textContent = collapsed ? "展开全文" : "收起全文";
     return;
   }
+  if (action === "add-moment-attachment") {
+    if (!button.disabled) button.form?.querySelector('[data-moment-media="' + button.dataset.pickMoment + '"]')?.click();
+    return;
+  }
+  if (action === "order-moment-photos") {
+    const media = S.momentAttachments;
+    if (media?.kind !== "image" || media.count < 2) return;
+    const ui = accountToolContext();
+    const previews = media.previews;
+    const tools = await accountTools();
+    const editable = () => ui.current() && button.isConnected && media === S.momentAttachments &&
+      !S.momentPreparing && !S.momentPublishing && !S.momentNeedsCheck;
+    if (!editable()) return;
+    tools.sortPhotos(button, previews, ui, (indices) => {
+      if (!editable()) return;
+      media.reorder(indices, previews);
+      hydrateMomentComposer();
+    });
+    return;
+  }
+  if (action === "remove-moment-attachment") {
+    if (S.momentPreparing || S.momentPublishing || S.momentNeedsCheck || !button.isConnected) return;
+    const form = button.form;
+    const kind = S.momentAttachments?.kind;
+    S.momentAttachments?.remove(Number(button.dataset.index));
+    if (!S.momentAttachments?.count) clearMomentAttachments();
+    hydrateMomentComposer();
+    const next = form.querySelector('[data-pick-moment="' + kind + '"]:enabled') ||
+      form.querySelector("[data-action=remove-moment-attachment]") || form.elements.namedItem("visibility_scope");
+    next?.focus({ preventScroll: true });
+    return;
+  }
+  if (action === "check-moment-publish") {
+    button.closest("details")?.removeAttribute("open");
+    clearMomentCache();
+    return visitCommunity({ personal: true });
+  }
   if (action === "clear-moment-draft") {
-    if (S.momentPublishing || !confirmInlineAction(button, "确认清空")) return;
+    if (S.momentPreparing || S.momentPublishing || !confirmInlineAction(button, "确认清空")) return;
+    clearMomentAttachments();
     S.momentDraft = null;
     hydrateMomentComposer();
     button.form?.elements.namedItem("text")?.focus();
@@ -28617,39 +29373,10 @@ async function handleAction(action, button, activation = null) {
     }
     return;
   }
-  if (action === "moment-report" || action === "profile-report") {
-    const post = action === "moment-report";
-    const target = post ? momentCardForButton(button) : $("profile-dialog-body");
-    const id = String((post ? button.dataset.id : button.dataset.uid) || "").trim();
-    if (!target || !id) return;
-    const type = post ? "post" : "user";
+  if (["moment-report", "profile-report", "relationship-report", "chat-report", "application-report"].includes(action)) {
     const menu = button.closest("details");
     if (menu) menu.open = false;
-    const selector = `form[data-form="content-report"][data-target-type="${type}"]`;
-    if (!target.querySelector(selector)) {
-      const anchor = post ? target.querySelector("[data-comment-panel]") : target.querySelector(".profile-activity");
-      anchor.insertAdjacentHTML("beforebegin", `<form class="content-report" data-form="content-report"
-          data-target-type="${type}" data-target-id="${esc(id)}">
-        <label>举报${post ? "动态" : "用户"} · 编号 ${esc(id)}
-          <textarea name="reason" maxlength="120" rows="2" required placeholder="请说明具体原因，最多 120 字"></textarea>
-        </label>
-        <div class="button-row"><button type="button" class="btn secondary small" data-action="cancel-report">取消</button>
-        <button type="submit" class="btn danger small">提交举报</button></div>
-        <span role="status" class="report-feedback"></span>
-      </form>`);
-    }
-    const form = target.querySelector(selector);
-    form.querySelector("textarea")?.focus();
-    form.scrollIntoView({ block: "nearest" });
-    return;
-  }
-  if (action === "cancel-report") {
-    const form = button.form;
-    const target = form.closest("[data-post-card]")?.querySelector(".moment-menu summary") ||
-      $("profile-tools")?.querySelector("summary");
-    form.remove();
-    target?.focus({ preventScroll: true });
-    return;
+    return openSafetyReport(button);
   }
   if (action === "moment-comment-reply") {
     activateMomentReplyTarget(button);
@@ -28765,8 +29492,8 @@ async function handleAction(action, button, activation = null) {
     quoteChatMessage(button.dataset.messageId, button.dataset.messageRandom);
     return;
   }
-  if (action === "voice-to-text") {
-    await convertChatVoiceToText(button.dataset.messageId, button.dataset.messageRandom);
+  if (action === "voice-to-text" || action === "install-voice-pack") {
+    await convertChatVoiceToText(button, action === "install-voice-pack");
     return;
   }
   if (action === "voice-speed") {
@@ -29261,20 +29988,8 @@ async function handleAction(action, button, activation = null) {
     }
     return;
   }
-  if (action === "unblock-user") {
-    if (!confirmInlineAction(button, "确认移出")) return;
-    const uid = String(button.dataset.uid || "");
-    const { data } = await api("/api/social/blacklist-del", {
-      method: "POST",
-      body: JSON.stringify({ myid: S.user?.uid || S.user?.id || "", yourid: uid }),
-    });
-    if (toastEnv(data, "已移出黑名单")) {
-      S.blockedPrivateMessagePeers.delete(uid);
-      clearRelationshipCache("black");
-      await refreshMessagePolicy();
-      await removeRelationshipRow(button, "black");
-    }
-    return;
+  if (action === "manage-user-block" || action === "unblock-user") {
+    return manageUserBlock(button, action === "unblock-user");
   }
   if (action === "add-friend") {
     const uid = String(button.dataset.uid || "").trim();
@@ -29307,12 +30022,10 @@ async function handleAction(action, button, activation = null) {
   }
   if (action === "lookup-friend-number") {
     const number = friendLookupNumber($("friend-filter")?.value);
-    if (number) return openRelationshipTool(button, false, number);
+    if (number) return openRelationshipTool(button, number);
     return;
   }
-  if (action === "relationship-find" || action === "relationship-report") {
-    return openRelationshipTool(button, action === "relationship-report");
-  }
+  if (action === "relationship-find") return openRelationshipTool(button);
   if (action === "relationship-close") {
     $("relationship-dialog").close("cancel");
     return;
@@ -29444,15 +30157,84 @@ async function handleAction(action, button, activation = null) {
     syncProfileSignature();
     return;
   }
+  if (action === "change-portrait") return choosePortrait(button);
+  if (action === "edit-friend-remark") {
+    const peer = button.dataset.uid;
+    const ui = accountToolContext();
+    await (await accountTools()).editContactName(button, peer, button.dataset.name, ui, (remark) => {
+      if (!ui.current()) return;
+      S.friendRemarkRequest?.confirmed.set(peer, remark);
+      S.friendRemarksFresh = true;
+      if ((S.friendRemarks.get(peer) || "") === remark) return;
+      if (remark) S.friendRemarks.set(peer, remark);
+      else S.friendRemarks.delete(peer);
+      syncFriendRemarkLabels();
+      clearRelationshipCache("friends");
+      clearViewCacheKey("msg");
+    });
+    return;
+  }
+  if (action === "choose-profile-region") {
+    const form = button.form;
+    const ui = accountToolContext();
+    await (await accountTools()).chooseRegion(button, form.elements.city, ui, () => loadProfileRegions(form));
+    return;
+  }
+  if (action === "view-likes") {
+    const ui = accountToolContext();
+    await (await accountTools()).viewLikes(button, ui, (person) => userCard(person, {
+      directory: true, chat: false,
+      detailMetaHtml: person.kind === "超级喜欢" ? '<span class="likes-kind">超级喜欢</span>' : "",
+    }));
+    return;
+  }
+  if (action === "personal-plan") {
+    const ui = accountToolContext();
+    await (await accountTools()).openPersonalPlan(button, ui);
+    return;
+  }
+  if (action === "account-showcase") {
+    const ui = accountToolContext();
+    await (await accountTools()).editShowcase(button, button.dataset.tool, ui);
+    return;
+  }
+  if (action === "account-privacy") {
+    const ui = accountToolContext();
+    await (await accountTools()).editPrivacy(button, ui);
+    return;
+  }
+  if (action === "use-live-profile" || action === "keep-profile-draft") {
+    const form = button.form;
+    const field = button.closest(".field").querySelector("[name]");
+    if (action === "use-live-profile") {
+      field.value = profileFieldBaseline(field);
+      delete field.dataset.unconfirmed;
+    }
+    delete field.dataset.draftBase;
+    button.closest(".profile-conflict").remove();
+    form.querySelector(".profile-card-consent input").checked = false;
+    if (!form.querySelector(".profile-conflict")) form.querySelector(".profile-resumed").hidden = true;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.focus({ preventScroll: true });
+    return;
+  }
   if (action === "cancel-profile-editor") {
     const editor = $("profile-editor");
     const form = editor?.querySelector("form");
     if (form && profileHasChanges(form) && !confirmInlineAction(button, "放弃修改")) return;
     form?.reset();
-    if (form) clearProfileSaveError(form);
+    if (form) {
+      S.profileDraft = null;
+      form.querySelector(".profile-resumed").hidden = true;
+      form.querySelectorAll(".profile-conflict").forEach((notice) => notice.remove());
+      form.querySelectorAll("[data-draft-base]").forEach((field) => delete field.dataset.draftBase);
+      clearProfileSaveError(form);
+      syncProfileEditor(form);
+    }
     if (editor) editor.hidden = true;
     const trigger = root().querySelector(".profile-edit-button");
     trigger?.setAttribute("aria-expanded", "false");
+    if (trigger) trigger.textContent = "编辑资料";
     trigger?.focus();
     return;
   }
@@ -29460,10 +30242,14 @@ async function handleAction(action, button, activation = null) {
     const editor = $("profile-editor");
     if (editor) {
       editor.hidden = false;
+      button.textContent = "编辑资料";
       syncProfileEditor(editor.querySelector("form"));
+      loadProfileRegions(editor.querySelector("form"));
       button.setAttribute("aria-expanded", "true");
       editor.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
-      $("profile-nickname")?.focus({ preventScroll: true });
+      // A touch user may be here for their location or age. Don't open
+      // the keyboard (or move the viewport a second time) on disclosure.
+      if (activation?.detail === 0) $("profile-nickname")?.focus({ preventScroll: true });
     }
     return;
   }
@@ -29882,7 +30668,11 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     return search ? visitCommunity({ search }) : clearCommunitySearch();
   }
   if (kind === "moment-publish") {
-    if (S.momentPublishing || !S.authenticated) return;
+    if (S.momentPublishing || S.momentPreparing || S.momentNeedsCheck || !S.authenticated) return;
+    const media = S.momentAttachments?.count ? S.momentAttachments : null;
+    if (media && (values.visibility_scope !== "公开" || S.user?.is_realname === false || media.needsCheck)) {
+      throw new Error("请确认发布权限和可见范围");
+    }
     const text = String(values.text || "").trim();
     if (!text) throw new Error("请输入动态内容");
     if (!values.visibility_scope) throw new Error("请确认动态的可见范围");
@@ -29894,7 +30684,11 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     S.momentPublishing = true;
     hydrateMomentComposer();
     try {
-      const { data, ok, status } = await api("/api/moments/publish", {
+      const { data, ok, status } = media
+        ? await api("/api/moments/publish-media", {
+            method: "POST", timeout: 145000, body: media.payload(values),
+          })
+        : await api("/api/moments/publish", {
         method: "POST",
         body: JSON.stringify({
           text,
@@ -29907,7 +30701,13 @@ async function handleProductForm(form, submitter, submittedValues = null) {
         timeout: 20000,
       });
       if (!isCurrentAuthenticatedSession(generation)) return;
-      if (status >= 500 || data?.outcome === "unknown" || (ok && typeof data?.ok !== "boolean")) {
+      if (media && data?.outcome === "not_submitted") {
+        toast(data.error || "未发布动态，请检查后再试", "error");
+        return;
+      }
+      if (status >= 500 || status === 202 || data?.outcome === "unknown" || (ok && typeof data?.ok !== "boolean") ||
+          (media && ok && data?.ok && data.outcome !== "review")) {
+        if (media) S.momentNeedsCheck = true;
         toast(unconfirmed, "info", 5000);
         return;
       }
@@ -29915,7 +30715,9 @@ async function handleProductForm(form, submitter, submittedValues = null) {
         toastEnv({ ...data, ok: false }, "动态发布失败");
         return;
       }
-      toastEnv(data, "动态已发布");
+      if (media) toast("动态已提交，等待审核", "info");
+      else toastEnv(data, "动态已发布");
+      clearMomentAttachments();
       S.momentDraft = null;
       form.reset();
       form.closest("details")?.removeAttribute("open");
@@ -29923,6 +30725,7 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     } catch (error) {
       if (!isCurrentAuthenticatedSession(generation) || error?.name === "AbortError") return;
       if (!(error instanceof ApiRequestError)) throw error;
+      if (media) S.momentNeedsCheck = true;
       toast(unconfirmed, "info", 5000);
       return;
     } finally {
@@ -30053,116 +30856,141 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     }
     return;
   }
-  if (kind === "content-report") {
-    const reason = String(values.reason || "").trim();
-    const itemid = String(form.dataset.targetId || "");
-    const type = form.dataset.targetType;
-    const feedback = form.querySelector(".report-feedback");
-    if (!itemid || !["post", "user"].includes(type) || !reason) {
-      feedback.textContent = "请填写举报原因";
-      return;
-    }
-    feedback.textContent = "正在提交…";
-    try {
-      requireApiSuccess(await api("/api/social/report", {
-        method: "POST", body: JSON.stringify({ type, itemid, reason }),
-      }), "举报未提交，请检查后重试");
-      if (form.isConnected) form.innerHTML = '<span role="status">举报已提交</span>';
-    } catch (error) {
-      feedback.textContent = localizedSystemText(error?.message, "未能确认提交结果，请稍后核对。");
-    }
-    return;
-  }
-  if (kind === "social-report") {
-    const generation = S.sessionGeneration;
-    const itemid = String(values.itemid || "").trim();
-    const reason = String(values.reason || "").trim();
-    if (!itemid || !reason) throw new Error("请填写用户编号和举报原因");
-    const { data } = await api("/api/social/report", {
-      method: "POST",
-      body: JSON.stringify({ type: "user", itemid, reason }),
-    });
-    if (generation !== S.sessionGeneration) return;
-    if (toastEnv(data, "举报已提交") && !form.hidden && $("relationship-dialog").open) {
-      form.reset();
-      $("relationship-dialog").close("reported");
-    }
-    return;
-  }
+  if (kind === "social-report") return REPORT_EDITORS.get(form)?.submit(values);
   if (kind === "wallet-withdraw") return reviewWithdrawal(form, values);
   if (kind === "profile-details") {
-    // Compare with the form the user actually saw. Other requests can refresh
-    // S.user between edits, and earlier fields may already have been saved.
-    const requested = [
-      ["nickname", "昵称设置"],
-      ["signature", "个性签名设置"],
-      ["city", "城市设置"],
-      ["gender", "性别设置"],
-    ].map(([field, type]) => ({
-      field, type,
-      value: field === "gender" ? normalizedProfileGender(values[field]) : String(values[field] || "").trim(),
-    })).filter(({ field, value }) => value !== profileFieldBaseline(form.elements.namedItem(field)));
-    if (!String(values.nickname || "").trim()) throw new Error("请输入昵称");
+    if (form.querySelector(".profile-conflict")) return;
+    // Only send fields the user changed. Each field has its own provider
+    // decision (including name/property-card limits and review).
+    const fields = [
+      ["nickname", "昵称设置"], ["signature", "签名设置"], ["city", "地区设置"],
+      ["gender", "性别设置"], ["age", "年龄设置"], ["property", "属性设置"],
+    ];
+    const requested = fields
+      .filter(([field]) => Object.prototype.hasOwnProperty.call(values, field))
+      .map(([field, type]) => ({ field, type, value: String(values[field] || "").trim() }))
+      .filter(({ field, value }) => value !== profileFieldBaseline(form.elements.namedItem(field)));
+    const generation = S.sessionGeneration;
+    const current = () => isCurrentAuthenticatedSession(generation);
+    let saved = 0;
+    clearProfileSaveError(form);
+    function report(item, detail, pending = false) {
+      const field = form.elements.namedItem(item.field);
+      const feedback = form.querySelector(".profile-save-feedback");
+      const prefix = saved ? `已保存 ${saved} 项资料；` : "";
+      const label = item.type.replace("设置", "");
+      field.after(feedback);
+      field.setAttribute("aria-errormessage", feedback.id);
+      field.setAttribute("aria-invalid", "true");
+      feedback.textContent = prefix + (pending ? "" : label + "未保存。") + detail;
+      if (pending) {
+        field.dataset.unconfirmed = item.value;
+        form.querySelector('[type="submit"]').textContent = "核对修改";
+      }
+      requestAnimationFrame(() => {
+        if (form.isConnected && S.route === "me" && current()) field.focus();
+      });
+    }
     if (!requested.length) {
       toast("资料没有变化", "info");
       return;
     }
-    let saved = 0;
-    const generation = S.sessionGeneration;
-    clearProfileSaveError(form);
-    try {
-      for (const item of requested) {
-        if (!isCurrentAuthenticatedSession(generation)) return;
-        const { data, ok } = await api("/api/profile/reset", {
-          method: "POST",
-          body: JSON.stringify({
-            type: item.type,
-            value: item.value,
-            operation_id: newProfileOperationId(item.field),
-          }),
-        });
-        if (!ok || data?.ok !== true) {
-          const info = errorInfo(data, `${item.type}失败`);
-          throw new Error([info.title, info.detail].filter(Boolean).join(" · "));
-        }
-        if (!isCurrentAuthenticatedSession(generation)) return;
-        applyUser({ ...(S.user || {}), [item.field]: item.value, ...data.user });
-        const field = form.elements.namedItem(item.field);
-        if (field?.tagName === "SELECT") {
-          for (const option of field.options) option.defaultSelected = option.value === item.value;
-        } else if (field) {
-          field.defaultValue = item.value;
-        }
-        saved += 1;
+    // Read back only the uncertain operation, even when another field has
+    // become invalid since the first click.
+    const unconfirmed = requested.filter((item) =>
+      form.elements.namedItem(item.field).dataset.unconfirmed === item.value
+    );
+    const readBack = unconfirmed.length > 0;
+    if (!readBack) for (const item of requested) {
+      const field = form.elements.namedItem(item.field);
+      if (!item.value) return report(item, "内容不能为空");
+      const normalized = canonicalProfileValue(form, item.field, item.value);
+      if (item.field === "city" && !normalized) return report(item, "请从列表选择地区，例如“浙江-杭州”");
+      item.value = normalized;
+      if (normalized !== field.value.trim()) field.value = normalized;
+      if (field.maxLength > 0 && item.value.length > field.maxLength) {
+        return report(item, `最多 ${field.maxLength} 个字`);
       }
-    } catch (error) {
-      clearMomentCache();
-      if (!isCurrentAuthenticatedSession(generation) || error instanceof AuthExpiredError) return;
-      const failed = requested[saved];
-      const field = form.elements.namedItem(failed.field);
-      field?.setAttribute("aria-invalid", "true");
-      const detail = localizedSystemText(error?.message, "请检查后重试");
-      const prefix = saved ? `已保存 ${saved} 项资料；` : "";
-      const message = `${prefix}${failed.type.replace("设置", "")}未保存。${detail}`;
-      const feedback = form.querySelector(".profile-save-feedback");
-      field?.after(feedback);
-      field?.setAttribute("aria-errormessage", feedback.id);
-      feedback.textContent = message;
-      if (saved) {
-        clearViewCacheKey("me");
-        const heading = form.closest("#mine-tab-panel")?.querySelector("[data-profile-heading]");
-        if (heading) heading.innerHTML = profileHeadingHtml(S.user, true);
-        syncProfileSignature();
-      }
-      requestAnimationFrame(() => {
-        if (form.isConnected && S.route === "me") field?.focus();
-      });
+    }
+    const consent = form.querySelector(".profile-card-consent input");
+    // Only this explicit save can use the confirmation. Navigation clears
+    // the checkbox, but must not split an already confirmed batch in two.
+    const cardConfirmed = consent.checked;
+    if (!readBack && requested.some((item) => ["nickname", "property"].includes(item.field)) && !cardConfirmed) {
+      consent.focus();
       return;
+    }
+    for (const item of readBack ? unconfirmed : requested) {
+      if (!current()) return;
+      const field = form.elements.namedItem(item.field);
+      let data, ok, status;
+      try {
+        ({ data, ok, status } = readBack
+          ? await api("/api/profile/me", { cache: "no-store", timeout: 20000 })
+          : await api("/api/profile/reset", {
+              method: "POST", timeout: 35000,
+              body: JSON.stringify({
+                type: item.type,
+                value: item.value,
+                previous: profileFieldBaseline(field),
+                ...(["nickname", "property"].includes(item.field) ? { card_confirmed: cardConfirmed } : {}),
+                operation_id: newProfileOperationId(item.field),
+              }),
+            }));
+      } catch (error) {
+        if (!current() || error instanceof AuthExpiredError) return;
+        return report(item, "尚未收到结果，请先核对修改。", true);
+      }
+      if (!current()) return;
+      const observed = data?.user?.[item.field] == null ? undefined :
+        canonicalProfileValue(form, item.field, data.user[item.field]);
+      if (readBack && (!ok || !data?.ok || String(observed ?? "") !== item.value)) {
+        return report(item, "暂未查到本次修改，请稍后再核对。", true);
+      }
+      if (!ok || data?.ok !== true) {
+        if (status === 409 && data?.code === "PROFILE_EDIT_CONFLICT" &&
+            typeof data.user?.[item.field] === "string") {
+          const base = profileFieldBaseline(field);
+          const latest = data.user[item.field];
+          setProfileBaseline(field, latest);
+          field.value = item.value;
+          showProfileConflict(field, base, latest);
+          consent.checked = false;
+          updateProfileSummary({ [item.field]: latest });
+          const note = form.querySelector(".profile-resumed");
+          note.hidden = false;
+          note.textContent = (saved ? "已保存 " + saved + " 项。" : "") + "资料有更新，请选择要保留的版本。";
+          requestAnimationFrame(() => {
+            if (form.isConnected && current()) field.closest(".field").scrollIntoView({ block: "nearest" });
+          });
+          return;
+        }
+        const pending = status === 202 || data?.pending || (status >= 500 && data?.outcome !== "not_submitted");
+        const info = errorInfo(data, "请检查后重试");
+        const message = data?.error || [info.title, info.detail].filter(Boolean).join(" · ");
+        return report(item, localizedSystemText(message, "请稍后重试"), pending);
+      }
+      const effective = String(observed ?? item.value);
+      delete field.dataset.unconfirmed;
+      form.querySelector('[type="submit"]').textContent = "保存修改";
+      setProfileBaseline(field, effective);
+      updateProfileSummary({ [item.field]: effective });
+      saved += 1;
     }
     clearMomentCache();
     clearViewCacheKey("me");
-    toast("基本资料已保存");
-    if (S.route === "me" && form.isConnected) go("me", { force: true });
+    if (readBack && saved < requested.length) {
+      toast("已核对，其他改动请点保存修改", "info");
+      return;
+    }
+    toast(readBack ? "已核对，资料已更新" : "基本资料已保存");
+    if (S.route === "me" && form.isConnected) {
+      $("profile-editor").hidden = true;
+      const trigger = root().querySelector(".profile-edit-button");
+      trigger?.setAttribute("aria-expanded", "false");
+      trigger?.focus({ preventScroll: true });
+      root().querySelector("[data-profile-heading]")?.scrollIntoView({ block: "nearest" });
+    }
     return;
   }
   if (kind === "referral-set") {
@@ -30290,13 +31118,12 @@ function scheduleDeferredFeatureLoad() {
 
 function startSmsCountdown(button, seconds = 60) {
   clearInterval(S.smsTimer);
-  let remain = seconds;
+  const until = Date.now() + seconds * 1000;
   button.dataset.locked = "true";
   button.disabled = true;
   const original = "获取验证码";
-  button.textContent = `${remain} 秒后重试`;
-  S.smsTimer = setInterval(() => {
-    remain -= 1;
+  const renderCountdown = () => {
+    const remain = Math.ceil((until - Date.now()) / 1000);
     if (remain <= 0) {
       clearInterval(S.smsTimer);
       S.smsTimer = null;
@@ -30306,7 +31133,45 @@ function startSmsCountdown(button, seconds = 60) {
       return;
     }
     button.textContent = `${remain} 秒后重试`;
-  }, 1000);
+  };
+  renderCountdown();
+  S.smsTimer = setInterval(renderCountdown, 1000);
+}
+
+function showPassword(visible = false) {
+  const field = $("password");
+  const button = $("toggle-password");
+  if (!field || !button || (field.type === "text") === visible) return;
+  const start = field.selectionStart;
+  const end = field.selectionEnd;
+  field.type = visible ? "text" : "password";
+  field.setSelectionRange(start, end);
+  button.textContent = visible ? "隐藏" : "显示";
+  button.setAttribute("aria-label", visible ? "隐藏密码" : "显示密码");
+}
+
+// Keep the keyboard and selection when tapping the visibility control. Tab
+// navigation still reaches the button normally.
+$("toggle-password").addEventListener("mousedown", (event) => {
+  if (event.button === 0 && document.activeElement === $("password")) event.preventDefault();
+});
+$("toggle-password").addEventListener("click", () => {
+  if (S.loginMode === "password" && S.loginStage === "credentials" && !$("password").readOnly) {
+    showPassword($("password").type === "password");
+  }
+});
+
+// Normalize only a number, not arbitrary text from an SMS. Don't truncate
+// an overlong paste to a different valid number or change country prefixes.
+function tidyLoginDigits(field) {
+  const value = field.value;
+  const ascii = value.replace(/[０-９]/g, (digit) => String(digit.charCodeAt(0) - 0xff10));
+  if (!/^\s*[0-9]+(?:[\s\-－]+[0-9]+)*\s*$/.test(ascii)) return;
+  const digits = ascii.replace(/[\s\-－]+/g, "");
+  if (digits === value) return;
+  const caret = ascii.slice(0, field.selectionStart ?? ascii.length).replace(/[\s\-－]+/g, "").length;
+  field.value = digits;
+  field.setSelectionRange(caret, caret);
 }
 
 $("login-tabs").addEventListener("click", (event) => {
@@ -30315,9 +31180,12 @@ $("login-tabs").addEventListener("click", (event) => {
 });
 
 $("login-form").addEventListener("input", (event) => {
+  if (!event.isComposing && ["phone", "sms-code"].includes(event.target.id)) tidyLoginDigits(event.target);
   if (event.target.id === $("login-field-error")?.dataset.field) clearLoginFieldError();
   if (event.target.id === "phone") {
     loginSecurityFlight = null;
+    $("sms-code").value = "";
+    $("sms-delivery").textContent = "";
     if (S.turnstileRequired) resetTurnstileChallenge({ hide: true });
   }
 });
@@ -30332,6 +31200,7 @@ $("phone").addEventListener("keydown", (event) => {
 });
 
 $("phone").addEventListener("blur", () => {
+  if (S.loginMode === "sms" && !$("sms-accept").checked) return;
   void refreshLoginSecurity($("phone").value).catch(() => {
     /* Login submission performs the same check and will show a useful error. */
   });
@@ -30339,6 +31208,7 @@ $("phone").addEventListener("blur", () => {
 
 $("send-sms").addEventListener("click", (event) => {
   const button = event.currentTarget;
+  if (button.disabled || S.loginMode !== "sms" || S.loginStage === "invite") return;
   void withLoginPending(button, async () => {
     clearLoginFieldError();
     if (S.inviteLoginAvailable === false) {
@@ -30346,18 +31216,41 @@ $("send-sms").addEventListener("click", (event) => {
     }
     const phone = $("phone").value.trim();
     if (!/^\d{6,18}$/.test(phone)) return loginFieldError("phone", "请输入有效手机号");
+    if (!$("sms-accept").checked) return loginFieldError("sms-accept", "请先同意用户协议和隐私政策");
     const security = await refreshLoginSecurity(phone);
     if (security.required && !security.token) throw new Error("请先完成人机验证");
-    const { data } = await api("/api/auth/sms-send", {
-      method: "POST",
-      body: JSON.stringify({ phone, turnstile_token: security.token || "" }),
-      authOptional: true,
-    });
-    if (toastEnv(data, "验证码已发送")) {
-      startSmsCountdown(button);
-      $("sms-code").readOnly = false;
-      $("sms-code").focus();
+    $("sms-delivery").textContent = "";
+    const label = button.textContent;
+    button.textContent = "发送中…";
+    $("login-progress").textContent = "正在请求验证码";
+    let result;
+    try {
+      result = await api("/api/auth/sms-send", {
+        method: "POST",
+        body: JSON.stringify({ phone, accept_terms: true, turnstile_token: security.token || "" }),
+        authOptional: true, timeout: 20000,
+      });
+    } catch (error) {
+      if (error?.name === "AbortError" || error instanceof AuthExpiredError) throw error;
+      // A timeout after the SMS request was written is not a retry signal.
+      result = { status: 202, data: { pending: true } };
+    } finally {
+      button.textContent = label;
+      $("login-progress").textContent = "";
+      if (security.required) resetTurnstileChallenge();
     }
+    if (result.status === 429) {
+      startSmsCountdown(button, Math.min(600, Math.max(60, Math.ceil((result.retryAfterMs || 0) / 1000))));
+    }
+    const pending = (result.status === 202 && result.data?.pending === true) ||
+      (result.ok && result.data?.ok === true && result.data.sent !== true);
+    if (!pending && (!result.ok || !result.data?.ok)) {
+      throw new Error(errorInfo(result.data, "暂时无法发送验证码").title);
+    }
+    startSmsCountdown(button);
+    $("sms-delivery").textContent = pending ? "发送结果待确认，收到验证码后可直接填写。" : "验证码已发送，请查看短信。";
+    $("sms-code").readOnly = false;
+    $("sms-code").focus();
   });
 });
 
@@ -30406,6 +31299,7 @@ async function completeBrowserLogin(data) {
 function clearPendingCredentialInputs() {
   $("password").value = "";
   $("sms-code").value = "";
+  $("sms-delivery").textContent = "";
   $("invite-code").value = "";
 }
 
@@ -30448,6 +31342,12 @@ async function requestPasswordLogin(phone, password, turnstileToken) {
   }
 }
 
+function confirmedPhoneSession(result) {
+  const user = result.data?.user;
+  return result.status === 200 && result.ok && result.data?.ok === true && user?.logged_in === true &&
+    /^[1-9][0-9]{0,19}$/.test(String(user.uid || ""));
+}
+
 async function submitLoginCredentials() {
   if (S.inviteLoginAvailable === false) {
     throw new Error("当前启动方式不支持邀请码验证，请启动完整 Web 服务");
@@ -30458,22 +31358,42 @@ async function submitLoginCredentials() {
   clearLoginFieldError();
   $("login-message").textContent = "";
   if (!/^\d{6,18}$/.test(phone)) return loginFieldError("phone", "请输入有效手机号");
-  if (S.loginMode === "sms" && !code) return loginFieldError("sms-code", "请输入短信验证码");
+  if (S.loginMode === "sms" && !/^\d{4,8}$/.test(code)) return loginFieldError("sms-code", "请输入 4 至 8 位短信验证码");
+  if (S.loginMode === "sms" && !$("sms-accept").checked) return loginFieldError("sms-accept", "请先同意用户协议和隐私政策");
   if (S.loginMode === "password" && !password) return loginFieldError("password", "请输入密码");
   const security = await refreshLoginSecurity(phone);
   if (security.required && !security.token) throw new Error("请先完成人机验证");
   const turnstileToken = security.token || "";
   let result;
   if (S.loginMode === "sms") {
-    result = await api("/api/auth/sms-login", {
-      method: "POST",
-      body: JSON.stringify({ phone, code, turnstile_token: turnstileToken }),
-      authOptional: true,
-    });
+    const label = $("login-submit").textContent;
+    const progress = $("login-progress");
+    const generation = S.sessionGeneration;
+    progress.textContent = $("login-submit").textContent = "正在验证…";
+    const slow = setTimeout(() => {
+      if (generation === S.sessionGeneration && S.loginStage === "credentials") {
+        progress.textContent = $("login-submit").textContent = "等待账号服务…";
+      }
+    }, 4000);
+    try {
+      result = await api("/api/auth/sms-login", {
+        method: "POST",
+        body: JSON.stringify({ phone, code, accept_terms: true, turnstile_token: turnstileToken }),
+        authOptional: true, timeout: 45000,
+      });
+    } catch (error) {
+      resetTurnstileChallenge();
+      if (error?.kind === "timeout") throw new Error("验证超时，请刷新页面核对登录状态");
+      throw error;
+    } finally {
+      clearTimeout(slow);
+      progress.textContent = "";
+      if (generation === S.sessionGeneration && S.loginStage === "credentials") $("login-submit").textContent = label;
+    }
   } else {
     result = await requestPasswordLogin(phone, password, turnstileToken);
   }
-  if (!result.data.ok) {
+  if (!result.ok || !result.data?.ok) {
     const info = errorInfo(result.data, "登录失败");
     $("login-message").textContent = info.title;
     resetTurnstileChallenge();
@@ -30483,10 +31403,17 @@ async function submitLoginCredentials() {
   if (result.data.requires_invite) {
     $("password").value = "";
     $("sms-code").value = "";
+    $("sms-delivery").textContent = "";
     $("login-message").textContent = "";
     setLoginStage("invite");
     return;
   }
+  if (S.loginMode === "sms" && !confirmedPhoneSession(result)) {
+    $("login-message").textContent = "暂未确认登录状态，请刷新后核对";
+    resetTurnstileChallenge();
+    return;
+  }
+  clearPendingCredentialInputs();
   await completeBrowserLogin(result.data);
 }
 
@@ -30499,13 +31426,13 @@ async function submitLoginInvite() {
     body: JSON.stringify({ invite_code: inviteCode }),
     authOptional: true,
   });
-  if (!result.data.ok) {
+  if (!result.ok || result.data?.ok !== true) {
     const info = errorInfo(result.data, "邀请码验证失败");
     $("login-message").textContent = info.title;
     if (
-      result.data.pending_cleared ||
+      result.data?.pending_cleared ||
       [401, 409].includes(result.status) ||
-      (result.status === 503 && !result.data.retryable)
+      (result.status === 503 && !result.data?.retryable)
     ) {
       clearPendingCredentialInputs();
       setLoginStage("credentials");
@@ -30516,6 +31443,12 @@ async function submitLoginInvite() {
     }
     return;
   }
+  if (S.loginMode === "sms" && !confirmedPhoneSession(result)) {
+    clearPendingCredentialInputs();
+    $("login-message").textContent = "暂未确认登录状态，请刷新后核对";
+    return;
+  }
+  clearPendingCredentialInputs();
   await completeBrowserLogin(result.data);
 }
 
@@ -31042,7 +31975,7 @@ document.addEventListener("click", (event) => {
   document.querySelectorAll(".action-disclosure[open]").forEach((menu) => {
     if (!menu.contains(event.target) || actionButton) menu.open = false;
   });
-  const insideMomentCompose = event.target.closest && event.target.closest("details.moment-compose");
+  const insideMomentCompose = event.target.closest && event.target.closest("details.moment-compose, #photo-order-dialog");
   const insideToast = event.target.closest && event.target.closest("#toast");
   if (!insideToast) {
     closeOpenMomentPopovers({
@@ -31089,7 +32022,7 @@ document.addEventListener("click", (event) => {
     return;
   }
   event.preventDefault();
-  if (actionButton.dataset.action === "toggle-chat-audio") {
+  if (actionButton.matches('[data-action="toggle-chat-audio"], [data-action="voice-to-text"], [data-action="install-voice-pack"]')) {
     // Progress and cancellation belong to the selected voice, not to a DOM row.
     if (!actionButton.disabled) void handleAction(actionButton.dataset.action, actionButton, event).catch(reportAsyncError);
     return;
@@ -31121,7 +32054,10 @@ document.addEventListener("click", (event) => {
       "relationship-close",
       "moment-toggle-content",
       "profile-photo",
+      "profile-album-view",
       "clear-moment-draft",
+      "add-moment-attachment",
+      "remove-moment-attachment",
       "moment-toggle-comments",
       "moment-like",
       "moment-comment-like",
@@ -31146,6 +32082,11 @@ document.addEventListener("input", (event) => {
   }
   if (event.target.form?.dataset?.form !== "profile-details") return;
   if (event.target.hasAttribute("aria-invalid")) clearProfileSaveError(event.target.form);
+  if (["nickname", "property"].includes(event.target.name)) {
+    event.target.form.querySelector(".profile-card-consent input").checked = false;
+    loadProfileHistory(event.target);
+  }
+  captureProfileDraft(event.target.form);
   syncProfileEditor(event.target.form);
   disarmInlineAction(event.target.form.querySelector('[data-action="cancel-profile-editor"]'));
 });
@@ -31159,9 +32100,21 @@ document.addEventListener("submit", (event) => {
   if (form.dataset.form === "social-user" && submitter?.value === "unfollow") {
     if (!confirmInlineAction(submitter, "确认取关")) return;
   }
+  if (form.dataset.form === "profile-details") {
+    if (S.profileSavingForm || form.dataset.pending === "true") return;
+    const submittedValues = formValues(form);
+    S.profileSavingForm = form;
+    void withFormPending(form, submitter, () => handleProductForm(form, submitter, submittedValues)).finally(() => {
+      if (S.profileSavingForm !== form) return;
+      S.profileSavingForm = null;
+      captureProfileDraft(form);
+      if (!S.profileDraft) form.querySelector(".profile-card-consent input").checked = false;
+    });
+    return;
+  }
   if (form.dataset.form === "social-user" || form.dataset.form === "social-report" ||
-      form.dataset.form === "agent-connection" || form.dataset.form === "profile-details" ||
-      form.dataset.form === "moment-comment" || form.dataset.form === "content-report") {
+      form.dataset.form === "agent-connection" ||
+      form.dataset.form === "moment-comment") {
     const submittedValues = formValues(form);
     void withFormPending(form, submitter, () =>
       handleProductForm(form, submitter, submittedValues)
@@ -31189,6 +32142,11 @@ document.addEventListener("keydown", (event) => {
   const form = event.target.form;
   const kind = form?.dataset.form;
   if (kind !== "moment-comment" && !(kind === "moment-publish" && (event.ctrlKey || event.metaKey))) return;
+  if (kind === "moment-publish" && S.momentAttachments?.count) {
+    event.preventDefault();
+    form.querySelector('button[type="submit"]:enabled')?.focus();
+    return;
+  }
   event.preventDefault();
   const submit = form.querySelector('button[type="submit"]');
   if (submit && !submit.disabled && !event.repeat) form.requestSubmit(submit);
@@ -31208,6 +32166,9 @@ document.addEventListener(
   "toggle",
   (event) => {
     const target = event.target;
+    if (!target?.open && target?.matches?.("details.moment-compose")) {
+      target.querySelectorAll("video").forEach((video) => video.pause());
+    }
     if (!target?.open || !target.matches?.("details.moment-menu, details.moment-compose")) return;
     closeOpenMomentPopovers({ except: target, includeCompose: true });
     if (target.matches("details.moment-menu")) return positionMomentMenu(target);
@@ -31249,6 +32210,12 @@ document.addEventListener("keydown", (event) => {
 document.addEventListener(
   "error",
   (event) => {
+    if (event.target?.matches?.(".profile-public-album img")) {
+      const gallery = event.target.closest(".profile-public-album");
+      event.target.closest("button")?.remove();
+      if (gallery && !gallery.childElementCount) gallery.remove();
+      return;
+    }
     if (event.target?.matches?.(".message-search-tile img")) {
       event.target.parentElement?.querySelector(":scope > .ui-icon")?.remove();
       event.target.remove();
@@ -31606,6 +32573,7 @@ window.addEventListener("storage", (event) => {
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    showPassword(false);
     cancelOpeningConversation();
     pauseVoicePreview();
     finishVoiceRecording(null, true);
@@ -31631,6 +32599,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 window.addEventListener("blur", () => {
+  showPassword(false);
   pauseVoicePreview();
   finishVoiceRecording(null, true);
   closeFlashViewer();
@@ -31672,6 +32641,7 @@ window.addEventListener("pageshow", (event) => {
 
 window.addEventListener("pagehide", (event) => {
   leaveChatVoice({ reset: !event.persisted });
+  showPassword(false);
   clearWithdrawalDetails();
   clearVoicePreview();
   rememberVisiblePresenceTab(false);

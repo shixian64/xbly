@@ -61,10 +61,14 @@ class LocalProfileAuthorityTests(unittest.TestCase):
                 "nickname": "保留",
                 "phone": "[REDACTED]",
                 "uniqueLoginToken_local": "secret",
+                "friendsremark": "52:旧同桌;123:旧同事;",
+                "friend_remarks": {"52": "同桌"},
                 "client_ip": "203.0.113.10",
                 "device-id": "device-secret",
                 "nested": {
                     "accessToken": "token-secret",
+                    "friendsTag": "52:同学",
+                    "friend-remark": "同学",
                     "signature": "保留签名",
                 },
             }

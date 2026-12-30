@@ -456,6 +456,14 @@ _PROFILE_SECRET_KEYS = {
     "pushid",
     "pushregid",
     "registrationid",
+    "friendsremark",
+    "friendsremarks",
+    "friendremark",
+    "friendremarks",
+    "friendstag",
+    "friendstags",
+    "friendtag",
+    "friendtags",
 }
 
 
@@ -4284,6 +4292,9 @@ return 1
                     )
         method_upper = method.upper()
         excluded_post_paths = {
+            "/api/social/report",
+            "/api/report",
+            "/api/moments/publish-media",
             "/api/auth/login",
             "/api/auth/sms-login",
             "/api/auth/sms-send",
@@ -4309,6 +4320,9 @@ return 1
         should_record_event = (
             method_upper == "POST"
             and path.startswith("/api/")
+            # Do not archive editing drafts, feedback, private settings or
+            # photo/recording URLs as ordinary product activity.
+            and not path.startswith(("/api/profile/", "/api/planner/"))
             and path not in excluded_post_paths
         ) or (method_upper == "GET" and path in meaningful_get_paths)
         if should_record_event:

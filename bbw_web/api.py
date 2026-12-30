@@ -43,6 +43,7 @@ from bbw_prod.message_delivery import MESSAGE_SEND_PATHS, confirmed_send_peer
 from bbw_prod.telemetry import request_telemetry_scope, snapshot_request_metrics
 from bbw_web.experience_metrics import ExperienceWindow
 from bbw_web import bff_server as legacy
+from bbw_web import moment_publish, personal_plan, profile_showcase, sms_auth, social_report
 from bbw_web.conversation_state import (
     SYSTEM_CUSTOMER_SERVICE_UID,
     apply_read_watermarks,
@@ -192,21 +193,39 @@ def _native_profile_avatar_reset(
     return field in {"", "avatar", "头像", "头像设置"}
 
 
+_UPLOADS = {
+    **profile_showcase.UPLOADS, moment_publish.PATH: moment_publish.UPLOAD,
+    **dict.fromkeys(social_report.PATHS, social_report.UPLOAD),
+}
+_OWNER_WRITES = profile_showcase.WRITES | {moment_publish.PATH} | personal_plan.WRITES | social_report.PATHS
+
+
 @contextmanager
 def _decision_slot(persistence: Any, identity: Any, path: str, data: Mapping[str, Any]) -> Iterator[bool]:
     """Do not dispatch two competing decisions from different tabs or devices."""
     if identity is None or path not in {
         "/api/social/agree-friend", "/api/social/reject-friend", "/api/tasks/receive",
+        *_OWNER_WRITES,
     }:
         yield True
         return
-    if path == "/api/tasks/receive":
+    if path.startswith("/api/profile/"):
+        # Some APK privacy writes toggle a bit. A concurrent write from
+        # another tab/device could otherwise immediately undo the change.
+        key = "profile"
+    elif path == moment_publish.PATH:
+        key = "moment:media"
+    elif path in social_report.PATHS:
+        key = "report"
+    elif path in personal_plan.WRITES:
+        key = "personal-plan"
+    elif path == "/api/tasks/receive":
         key = "reward:" + str(data.get("id") or data.get("task_id") or "").strip()[:128]
     else:
         key = "application:" + str(data.get("uid") or "").strip()[:128]
     lock = persistence.redis.lock(
         f"{persistence.settings.redis_prefix}:decision:{identity.user_id}:{key}",
-        timeout=90, thread_local=False,
+        timeout=180 if path in _UPLOADS else 90, thread_local=False,
     )
     if not lock.acquire(blocking=False):
         yield False
@@ -321,6 +340,8 @@ class RequestBodyLimitMiddleware:
         limit = max_json if self._is_json_content_type(content_type) else max_request
         if scope.get("path") in {"/admin", "/admin/"}:
             limit = min(limit, max_json)
+        if scope.get("path") in _UPLOADS:
+            limit = min(limit, _UPLOADS[scope["path"]][1])
         if scope.get("path") in {"/api/im/flash/send", "/api/im/image/send"}:
             limit = min(
                 limit,
@@ -424,6 +445,7 @@ class CapturingHandler(legacy.Handler):
         social_notices: Optional[SocialNotices] = None,
         moment_view_task_enabled: Optional[bool] = None,
         moment_rewards: Optional[MomentRewards] = None,
+        plan_clock: Optional[personal_plan.FocusClock] = None,
         sent_messages_today: Optional[Callable[[], int]] = None,
     ) -> None:
         # BaseHTTPRequestHandler.__init__ immediately starts reading a socket;
@@ -464,6 +486,7 @@ class CapturingHandler(legacy.Handler):
         self._request_social_notices = social_notices
         self._request_moment_view_task_enabled = moment_view_task_enabled
         self._request_moment_rewards = moment_rewards
+        self._request_plan_clock = plan_clock
         self._request_sent_messages_today = sent_messages_today
         self.request_version = "HTTP/1.1"
         self.close_connection = True
@@ -1160,7 +1183,18 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
     pending_sid = request.cookies.get(pending_cookie_name)
 
     path = request.url.path
-    request_json = _json_object(raw_body)
+    request_json = {} if path in _UPLOADS else _json_object(raw_body)
+
+    if request.method == "POST" and path in sms_auth.SMS_ROUTES:
+        if path == "/api/auth/sms-send":
+            request_error = _auth_json_request_error(request)
+            if request_error is not None:
+                return request_error
+        error = sms_auth.input_error(path, request_json)
+        if error:
+            return JSONResponse({"ok": False, "error": error}, status_code=400)
+        # An SMS sign-up is never evidence that a password was verified.
+        request_json.pop("password", None)
 
     if request.method == "POST" and path in {"/api/auth/login", "/api/auth/sms-login"}:
         request_error = _auth_json_request_error(request)
@@ -1220,6 +1254,8 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
     identity = persistence.require_identity(str(sid or "")) if sid else None
     if sid and identity is None and legacy.STORE is not None:
         legacy.STORE.drop(sid)
+    if request.method == "POST" and path in _OWNER_WRITES and identity is None:
+        return JSONResponse({"ok": False, "error": "请先登录"}, status_code=401)
 
     if path.startswith("/api/") and path != "/api/health":
         limiter_identity = (
@@ -1278,6 +1314,10 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
             )
 
         content_type = str(request.headers.get("Content-Type") or "").lower()
+        if (request.method == "POST" and path in social_report.PATHS
+                and not persistence.rate_limit(f"report:{limiter_identity}", limit=5, window_seconds=60)):
+            return JSONResponse({"ok": False, "error": "举报过于频繁，请稍后再试"},
+                                status_code=429, headers={"Retry-After": "60"})
         is_upload = content_type.startswith("multipart/form-data") or "upload" in path
         if is_upload and not persistence.rate_limit(
             f"upload:{limiter_identity}", limit=10, window_seconds=60
@@ -1430,7 +1470,7 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 {
                     "ok": False,
                     "code": "APK_TEXT_MOMENT_ONLY",
-                    "error": "当前原 APK 发布接口仅支持文字动态，未发送所选本地媒体",
+                    "error": "文字接口不接受网页私有媒体，请重新选择照片或视频",
                     "retryable": False,
                 },
                 status_code=409,
@@ -1984,6 +2024,11 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                 if identity is not None
                 else None
             ),
+            plan_clock=(
+                personal_plan.FocusClock(persistence, identity)
+                if identity is not None and path in (personal_plan.READS | personal_plan.WRITES)
+                and getattr(persistence, "redis", None) is not None else None
+            ),
             moment_rewards=(
                 MomentRewards(persistence, identity, lambda: persistence.require_identity(str(sid or "")))
                 if identity is not None and (
@@ -2266,12 +2311,12 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
             )
     new_sid = _cookie_value(response_headers, cookie_name)
 
+    # Blacklist changes already commit the full owner snapshot under the
+    # account guard. A second target-only write here could undo a later edit.
     message_policy_paths = {
         "/api/social/friends",
         "/api/social/agree-friend",
         "/api/social/delete-friend",
-        "/api/social/blacklist-add",
-        "/api/social/blacklist-del",
         "/api/match/online",
         "/api/match/local",
         "/api/match/voice/start",
@@ -2299,8 +2344,6 @@ def _legacy_dispatch_sync(request: Request, raw_body: bytes) -> Response:
                     "/api/social/friends",
                     "/api/social/agree-friend",
                     "/api/social/delete-friend",
-                    "/api/social/blacklist-add",
-                    "/api/social/blacklist-del",
                 }
                 and status < 400
                 and response_data.get("ok") is True

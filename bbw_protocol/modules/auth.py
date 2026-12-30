@@ -6,7 +6,16 @@ import json
 from typing import Any, Dict, Optional
 
 from .. import sign
+from ..receipts import receipt_issue
 from ..client import APPLET, SMS_URL, ApiResult, ProtocolClient
+
+
+def _accepted_envelope(data: Any, *, verification: bool = False) -> bool:
+    return (
+        isinstance(data, dict)
+        and str(data.get("code")) == "200"
+        and not receipt_issue(data, otp=verification)
+    )
 
 
 class AuthAPI:
@@ -78,14 +87,32 @@ class AuthAPI:
         phonebrand: Optional[str] = None,
         pushregid: Optional[str] = None,
     ) -> ApiResult:
-        """SigninOneKeyLogin1 — known weak path (may not need SMS)."""
+        """Provider session exchange. Browser sign-in must first verify the SMS code."""
         dev = self._device_fields(phonebrand, pushregid, version_code)
         body = {
             "userAccount": phone,
             "uniquelogintoken": sign.unique_login_token("0"),
             **dev,
         }
-        r = self.c.request(self.c.url("SigninOneKeyLogin1"), body, uid="0", token="0")
+        r = self.c.request(
+            self.c.url("SigninOneKeyLogin1"), body, uid="0", token="0",
+            _allow_reauth=False, follow_redirects=False,
+        )
+        if r.status != 200 or not r.ok:
+            return r
+        if not _accepted_envelope(r.data):
+            return ApiResult(False, 502, "", kind="error", code="SMS_SESSION_INVALID")
+        record = r.data.get("json_obj", r.data)
+        uid = str(record.get("id") or "") if isinstance(record, dict) else ""
+        if (not uid.isascii() or not uid.isdecimal() or not uid.strip("0") or len(uid) > 20
+                or not isinstance(record.get("token"), str)
+                or record["token"].strip().lower() in {"", "0", "null", "false", "none"}
+                or any(str(part[k]).strip() != uid for part in (record, r.data)
+                       for k in ("id", "uid", "userID", "userId", "userid", "user_id") if part.get(k) not in (None, ""))
+                or any(str(part.get(k) or "").strip().isdecimal() and str(part[k]).strip() != phone
+                       for part in (record, r.data) for k in ("phone", "phoneNumber", "userAccount")
+                       if part.get(k) not in ("0", 0))):
+            return ApiResult(False, 502, "", kind="error", code="SMS_SESSION_INVALID")
         self._apply_login_result(r, phone=phone)
         return r
 
@@ -97,15 +124,30 @@ class AuthAPI:
         return self.c.request(self.c.url("SigninOneKeyLogin"), body, uid="0", token="0")
 
     def send_sms(self, phone: str) -> ApiResult:
-        return self.c.request(SMS_URL, {"phoneNumber": phone}, uid="0", token="0")
+        return self.c.request(
+            SMS_URL, {"phoneNumber": phone}, uid="0", token="0",
+            _allow_reauth=False, follow_redirects=False,
+        )
 
     def sms_verify(self, phone: str, code: str) -> ApiResult:
-        return self.c.call("smsVerify0", phone=phone, code=code)
+        return self.c.request(
+            self.c.url("smsVerify0"), {"phone": phone, "code": code},
+            uid="0", token="0", _allow_reauth=False, follow_redirects=False,
+        )
 
     def sms_login(self, phone: str, code: str) -> ApiResult:
+        """v162 registration and SMS login use the same verified-phone flow."""
         v = self.sms_verify(phone, code)
-        if not v.ok and v.code not in ("200",):
-            return v
+        # Never accept the generic transport parser's "ok" as proof of
+        # ownership. Both the provider envelope and its HTTP status must match.
+        data = v.data if isinstance(v.data, dict) else {}
+        if v.status != 200 or not v.ok or not _accepted_envelope(data, verification=True):
+            status = v.status
+            if status == 200 and not str(data.get("code") or "").isdigit():
+                status = 502
+            if status == 200 and str(data.get("code")) in {"429", "500", "502", "503", "504"}:
+                status = int(data["code"])
+            return ApiResult(False, status, "", kind="error", code="SMS_VERIFICATION_FAILED")
         return self.login_onekey(phone)
 
     def find_password(self, phone: str, new_password: str) -> ApiResult:

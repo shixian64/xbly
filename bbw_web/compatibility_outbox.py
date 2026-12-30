@@ -632,13 +632,15 @@ def _prepare_social_call(
         return CompatibilityCall(
             "social",
             "add_blacklist",
-            kwargs=_provider_params(body, target_uid=target_uid),
+            kwargs={"yourid": target_uid},
+            replay_safe=False,
         )
     if operation == "compatibility.social.blacklist-del":
         return CompatibilityCall(
             "social",
             "delete_blacklist",
-            kwargs=_provider_params(body, target_uid=target_uid),
+            kwargs={"yourid": target_uid},
+            replay_safe=False,
         )
     if operation == "compatibility.social.visit":
         return CompatibilityCall(

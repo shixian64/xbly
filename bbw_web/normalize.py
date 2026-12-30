@@ -291,6 +291,14 @@ def _public_avatar_fallback(item: Dict[str, Any], primary: str = "") -> str:
     if thumbnail and thumbnail != primary_source:
         return thumbnail
 
+    for candidate in public_album_photos(item):
+        if candidate and candidate != primary_source:
+            return candidate
+    return ""
+
+
+def public_album_photos(item: Dict[str, Any]) -> List[str]:
+    """Never turn an anonymous, unreviewed or ambiguous album into a public photo."""
     album_value = _first(
         item,
         [
@@ -310,35 +318,45 @@ def _public_avatar_fallback(item: Dict[str, Any], primary: str = "") -> str:
         ],
         "",
     )
-    anonymity = _first(item, ["album_anonymity", "albumAnonymity"], None)
-    if anonymity is None:
-        nested_album = _as_dict(album_value)
-        if nested_album:
-            anonymity = _first(
-                nested_album,
-                [
-                    "album_anonymity",
-                    "albumAnonymity",
-                    "anonymity",
-                    "is_private",
-                    "private",
-                ],
-                None,
-            )
-    if anonymity is None or str(anonymity).strip() == "":
-        return ""
-    public_album = str(anonymity).strip().lower() in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
-    if not public_album:
-        return ""
-    for candidate in _media_list(album_value):
-        if candidate and candidate != primary_source:
-            return candidate
-    return ""
+    if not album_value:
+        return []
+    owner = str(_first(item, ["uid", "userId", "userID", "user_id", "userid", "id"], ""))
+    allowed = {"0", "false", "no", "off"}
+    flags = ("album_anonymity", "albumAnonymity")
+    status_keys = ("album_status", "albumStatus", "album_review_status")
+    if isinstance(album_value, str) and album_value.lstrip()[:1] in ("{", "["):
+        try:
+            album_value = json.loads(album_value)
+        except (ValueError, RecursionError):
+            return []
+    # An album's own restriction must win over any parent default.
+    if not any(k in row for row in (item, album_value) if isinstance(row, dict) for k in flags) and not (
+        isinstance(album_value, dict) and any(k in album_value for k in ("anonymity", "is_private", "private"))
+    ):
+        return []
+
+    def visible(value: Any, depth: int = 0) -> bool:
+        if depth > 5:
+            return False
+        if isinstance(value, dict):
+            private = flags if not depth else (*flags, "anonymity", "private", "is_private")
+            statuses = status_keys if not depth else (*status_keys, "status", "review_status")
+            if any(str(value[k]).strip().lower() not in allowed for k in private if k in value):
+                return False
+            if any(str(value[k]).strip().lower() not in {"已通过", "通过", "approved"} for k in statuses if k in value):
+                return False
+            if not depth:
+                return True
+            if any(str(value[k]) != owner for k in ("uid", "userId", "userID", "user_id", "userid") if k in value):
+                return False
+            return all(visible(v, depth + 1) for v in value.values())
+        if isinstance(value, (list, tuple)):
+            return len(value) <= 20 and all(visible(v, depth + 1) for v in value)
+        return not isinstance(value, str) or value.lstrip()[:1] not in ("{", "[")
+
+    if not visible(item) or not visible(album_value, 1):
+        return []
+    return _media_list(album_value)[:9]
 
 
 def _num(v: Any, default: int = 0) -> int:
@@ -422,6 +440,18 @@ normalize_generic_value = normalize_value
 # Entity normalizers
 # ---------------------------------------------------------------------------
 
+def _single_contact_label(value: Any) -> str:
+    # Some UserInfoList rows carry the owner's entire v162 contact map
+    # ("peer:remark;peer:remark"), not a label describing this public card.
+    if not isinstance(value, str) or len(value) > 120:
+        return ""
+    text = value.strip()
+    if (text.lower() in {"null", "undefined"} or text.startswith(("{", "["))
+            or re.search(r"[:;\x00-\x1f\ud800-\udfff]", text)):
+        return ""
+    return text
+
+
 def normalize_user(item: Any) -> Optional[Dict[str, Any]]:
     if item is None:
         return None
@@ -451,7 +481,7 @@ def normalize_user(item: Any) -> Optional[Dict[str, Any]]:
     uid = str(
         _first(
             item,
-            ["uid", "userId", "user_id", "userid", "myid", "ID", "Uuid", "id"],
+            ["uid", "userId", "userID", "user_id", "userid", "myid", "ID", "Uuid", "id"],
             "",
         )
     )
@@ -534,8 +564,8 @@ def normalize_user(item: Any) -> Optional[Dict[str, Any]]:
         ),
         "visit_time": visit_time,
         "custom_time": str(_first(item, ["custom_time", "customTime"], "")),
-        "friend_remark": str(_first(item, ["friendsremark", "friend_remark", "remark"], "")),
-        "friend_tag": str(_first(item, ["friendstag", "friend_tag"], "")),
+        "friend_remark": _single_contact_label(_first(item, ["friendsremark", "friend_remark", "remark"], "")),
+        "friend_tag": _single_contact_label(_first(item, ["friendstag", "friend_tag"], "")),
         "letters": letter,
         "letter": letter,
         "apply_id": apply_id,

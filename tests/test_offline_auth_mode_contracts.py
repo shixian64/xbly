@@ -361,7 +361,7 @@ class ProviderOnlyAuthenticationDispatchTests(unittest.TestCase):
             with self.subTest(upstream=upstream):
                 request, _, persistence = _login_request()
                 request.scope.update(path="/api/auth/sms-login", raw_path=b"/api/auth/sms-login")
-                body = json.dumps({"phone": "13800138000", "code": "test-code"}).encode()
+                body = json.dumps({"phone": "13800138000", "code": "123456", "accept_terms": True}).encode()
                 store = Mock()
                 store.get.return_value = None
                 user = store.create.return_value
@@ -409,6 +409,8 @@ class ProviderOnlyAuthenticationDispatchTests(unittest.TestCase):
         for path in ("/api/auth/login", "/api/auth/sms-login", "/api/auth/sms-send"):
             with self.subTest(path=path):
                 request, raw_body, persistence = _login_request()
+                if path != "/api/auth/login":
+                    raw_body = json.dumps({"phone": "13800138000", "code": "123456", "accept_terms": True}).encode()
                 request.scope.update(path=path, raw_path=path.encode())
                 persistence.precheck_login_credentials = Mock(side_effect=RuntimeError("private-internal-error"))
                 with patch.object(web_api, "CapturingHandler") as handler:
@@ -446,6 +448,188 @@ class ProviderOnlyAuthenticationDispatchTests(unittest.TestCase):
                     self.assertTrue(first)
                     self.assertTrue(second)
                     self.assertFalse(third)
+
+
+class VerifiedPhoneRegistrationTests(unittest.TestCase):
+    """Only synthetic, non-routable provider responses are used."""
+
+    def _dispatch(self, *, body, path="/api/auth/sms-login", invite=False):
+        from bbw_protocol.client import ApiResult
+        request, _, db = _login_request()
+        request.scope.update(path=path, raw_path=path.encode())
+        db.precheck_login_credentials = Mock(return_value=SimpleNamespace(
+            normalized_phone="13800138000", requires_invite=invite,
+        ))
+        db.complete_login = Mock(return_value=SimpleNamespace())
+        db.begin_pending_login = Mock(return_value=300)
+        fresh = Mock(web_sid="a" * 64)
+        fresh.lock = threading.RLock()
+        fresh.public.return_value = {"user": {"uid": "42", "logged_in": True}}
+        fresh.app.session = SimpleNamespace(uid="42", logged_in=True)
+        fresh.app.auth.sms_login.return_value = ApiResult(True, 200, "")
+        store = Mock()
+        store.create.return_value = fresh
+        store.get.side_effect = lambda sid: fresh if sid == fresh.web_sid else None
+        store.send_sms.return_value = ApiResult(False, 200, "", kind="empty")
+        with patch.object(bff_server, "STORE", store), patch.object(bff_server, "RATE_LIMIT_BUCKETS", {}):
+            result = web_api._legacy_dispatch_sync(request, json.dumps(body).encode())
+        return result, store, db
+
+    def test_same_phone_flow_obeys_web_invite_gate_and_does_not_store_a_password(self):
+        for invite in (True, False):
+            with self.subTest(invite=invite):
+                response, store, db = self._dispatch(invite=invite, body={
+                    "phone": "13800138000", "code": "012345", "accept_terms": True,
+                    "password": "not-a-password", "uid": "ignored",
+                })
+                payload = json.loads(response.body)
+                self.assertNotIn(b"012345", response.body)
+                self.assertNotIn(b"not-a-password", response.body)
+                store.create.return_value.app.auth.sms_login.assert_called_once_with("13800138000", "012345")
+                store.login_password.assert_not_called()
+                if invite:
+                    self.assertEqual(response.status_code, 202)
+                    self.assertTrue(payload["requires_invite"])
+                    self.assertFalse(payload["authenticated"])
+                    self.assertNotIn("user", payload)
+                    self.assertEqual(db.begin_pending_login.call_args.kwargs["mode"], "sms")
+                    self.assertEqual(db.begin_pending_login.call_args.kwargs["password"], "")
+                    self.assertEqual(db.begin_pending_login.call_args.kwargs["upstream_uid"], "42")
+                    db.complete_login.assert_not_called()
+                else:
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(payload["user"]["uid"], "42")
+                    db.begin_pending_login.assert_not_called()
+                    self.assertFalse(db.complete_login.call_args.kwargs["password_verified"])
+                    self.assertEqual(db.complete_login.call_args.kwargs["password"], "")
+
+    def test_validation_precedes_sms_and_code_exchange(self):
+        valid = {"phone": "13800138000", "code": "001234", "accept_terms": True}
+        for patch_body in ({"accept_terms": "true"}, {"phone": "123"}, {"code": "invalid"}, {"code": 123456}):
+            result, store, db = self._dispatch(body={**valid, **patch_body})
+            self.assertEqual(result.status_code, 400)
+            store.create.assert_not_called()
+            db.precheck_login_credentials.assert_not_called()
+        result, store, _ = self._dispatch(body={"phone": valid["phone"]}, path="/api/auth/sms-send")
+        self.assertEqual(result.status_code, 400)
+        store.send_sms.assert_not_called()
+
+    def test_empty_send_is_pending_not_resent_or_advertised_as_confirmed(self):
+        result, store, _ = self._dispatch(
+            body={"phone": "13800138000", "accept_terms": True}, path="/api/auth/sms-send"
+        )
+        self.assertEqual(result.status_code, 202)
+        self.assertTrue(json.loads(result.body)["pending"])
+        self.assertFalse(json.loads(result.body)["ok"])
+        store.send_sms.assert_called_once()
+        self.assertNotIn(b"13800138000", result.body)
+        store.create.assert_not_called()
+
+    def test_send_sms_does_not_claim_delivery_on_conflicts_or_gateway_failure(self):
+        from bbw_protocol.client import _parse_result
+        from bbw_web.sms_auth import send_response
+        for status, raw, expected in (
+            (200, '{"code":200,"message":"短信发送失败"}', 400),
+            (200, '{"code":200,"data":{"success":false}}', 400),
+            (200, '{"code":200,"data":false}', 400),
+            (200, '{"code":200,"ok":"false"}', 400),
+            (200, '{"code":200,"message":"不成功"}', 400),
+            (200, '{"code":200,"json":"false"}', 400),
+            (200, '{"code":200,"result":false}', 400),
+            (200, '{"code":200,"status":"pending"}', 202),
+            (200, '{"code":200,"data":{"data":{"success":false}}}', 400),
+            (200, '{"code":200,"message":"发送成功","info":"发送失败"}', 400),
+            (200, '{"code":200,"message":"发送成功","data":true}', 200),
+            (200, '{"code":503}', 202), (504, 'timeout', 202),
+            (200, '{"code":429}', 429), (200, '发送成功', 200),
+        ):
+            data, actual = send_response(_parse_result(status, raw, {}))
+            self.assertEqual(actual, expected)
+            self.assertEqual(bool(data.get("sent")), expected == 200)
+
+    def test_provider_sms_requires_explicit_verification_not_transport_success(self):
+        from bbw_protocol.client import _parse_result
+        from bbw_protocol.modules.auth import AuthAPI
+        for status, raw in ((200, "{}"), (200, "true"), (200, "200"), (200, "<html>"),
+                            (200, ""), (200, '{"code":403}'), (200, '{"code":200,"ok":false}'),
+                            (200, '{"code":200,"success":0}'), (200, '{"code":200,"ok":"false"}'),
+                            (200, '{"code":200,"message":"验证码已过期"}'),
+                            (200, '{"code":200,"message":"验证码不正确"}'), (200, '{"code":200,"data":0}'),
+                            (200, '{"code":200,"data":{"data":{"ok":false}}}'),
+                            (200, '{"code":200,"message":"ok","msg":"验证失败"}'),
+                            (200, '{"code":200,"verified":false}'), (200, '{"code":200,"data":false}'),
+                            (200, '{"code":200,"data":{"success":false}}'),
+                            (200, '{"code":200,"result":false}'),
+                            (200, '{"code":200,"json":"false"}'),
+                            (200, '{"code":200,"data":"验证失败"}'),
+                            (200, '{"code":200,"reason":"incorrect"}'),
+                            (200, '{"code":200,"status":"pending"}'),
+                            (200, '{"code":200,"result":{"verified":false}}'),
+                            (200, '{"code":200,"data":{"message":"正在审核"}}'),
+                            (200, '{"code":200,"error":"Rejected"}'), (502, '{"code":"200"}')):
+            with self.subTest(status=status, raw=raw):
+                auth = AuthAPI(Mock())
+                with patch.object(auth, "sms_verify", return_value=_parse_result(status, raw, {})), \
+                     patch.object(auth, "login_onekey") as exchange:
+                    self.assertFalse(auth.sms_login("13800138000", "012345").ok)
+                    exchange.assert_not_called()
+
+    def test_provider_verifies_code_and_creates_only_one_session(self):
+        import httpx
+        from urllib.parse import parse_qs
+        from bbw_protocol.client import ProtocolClient
+        from bbw_protocol.modules.auth import AuthAPI
+        client = ProtocolClient()
+        client._http.close()
+        self.addCleanup(client.close)
+        frames = []
+
+        def provider(request):
+            fields = parse_qs(request.content.decode())
+            frames.append(fields)
+            if len(frames) == 1:
+                self.assertEqual(fields, {"phone": ["13800138000"], "code": ["012345"]})
+                return httpx.Response(200, json={"code": "200", "message": "验证成功。"})
+            self.assertEqual(fields["userAccount"], frames[0]["phone"])
+            self.assertNotIn("userPassword", fields)
+            return httpx.Response(200, json={
+                "code": "200", "json": json.dumps({"id": "42", "token": "test-only", "nickname": "小溪", "verified": 0}),
+            })
+
+        client._http = httpx.Client(transport=httpx.MockTransport(provider))
+        result = AuthAPI(client).sms_login("13800138000", "012345")
+        self.assertTrue(result.ok)
+        self.assertEqual(client.session.uid, "42")
+        self.assertTrue(client.session.logged_in)
+        self.assertFalse(client.session.password)
+        self.assertEqual(len(frames), 2)
+
+    def test_contradictory_or_incomplete_session_is_not_applied(self):
+        from bbw_protocol.client import _parse_result
+        from bbw_protocol.modules.auth import AuthAPI
+        from bbw_protocol.session import Session
+
+        for response in (
+            {"code": 200, "ok": "false", "id": "42", "token": "sample"},
+            {"code": 200, "id": "42", "token": ""},
+            {"code": 200, "id": "0", "token": "sample"},
+            {"code": 200, "id": "42", "token": "null"},
+            {"code": 200, "id": "42", "uid": "24", "token": "sample"},
+            {"code": 200, "uid": "24", "json": json.dumps({"id": "42", "token": "sample"})},
+            {"code": 200, "id": "24", "json": json.dumps({"id": "42", "token": "sample"})},
+            {"code": 200, "phone": "13000000000", "json": json.dumps({"id": "42", "token": "sample"})},
+            {"code": 200, "json": json.dumps({"id": "42", "userAccount": "13000000000", "token": "sample"})},
+            {"code": 200, "id": "42", "phone": "13000000000", "token": "sample"},
+            {"code": 200, "json": json.dumps({"ok": False, "id": "42", "token": "sample"})},
+            {"code": 200, "json": "[]"}, {"code": 200, "json": "not json"},
+        ):
+            client = Mock(session=Session())
+            client.request.side_effect = [
+                _parse_result(200, '{"code":"200"}', {}), _parse_result(200, json.dumps(response), {}),
+            ]
+            result = AuthAPI(client).sms_login("13800138000", "012345")
+            self.assertFalse(result.ok)
+            self.assertFalse(client.session.logged_in)
 
 
 if __name__ == "__main__":

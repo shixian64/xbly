@@ -245,6 +245,7 @@ class WebUser:
     match_pool_online_list_enabled: bool = False
     nearby_custom_city_enabled: bool = False
     moment_view_task_enabled: bool = False
+    private_remarks: Optional[tuple[str, dict[str, str]]] = field(default=None, repr=False)
     friend_message_peers: set[str] = field(default_factory=set, repr=False)
     match_message_peers: set[str] = field(default_factory=set, repr=False)
     match_history: list[Dict[str, Any]] = field(default_factory=list, repr=False)

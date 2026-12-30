@@ -39,8 +39,10 @@ class ClientLayoutTests(unittest.TestCase):
 
     def open_page(
         self, width=375, height=667, *, route="msg", mobile=True, login=False,
-        fail=None, hold_list=None, hold_older=None, intercept=None, init_script=None,
+        fail=None, hold_list=None, hold_older=None, intercept=None, init_script=None, account_port=None,
     ):
+        origin = f"http://127.0.0.1:{int(account_port)}" if account_port else "https://xbly.test"
+        host = urlsplit(origin).netloc
         context = self.browser.new_context(
             viewport={"width": width, "height": height}, is_mobile=mobile,
             has_touch=mobile, locale="zh-CN", service_workers="block",
@@ -57,13 +59,24 @@ class ClientLayoutTests(unittest.TestCase):
         def respond(request):
             url = urlsplit(request.request.url)
             path = url.path
-            if url.netloc != "xbly.test":
+            if url.scheme == "blob" and path.startswith(origin + "/"):
+                # WebKit exposes local previews to routing, unlike Chromium.
+                return request.continue_()
+            if url.netloc != host:
                 return request.abort()
             if path in (
-                "/", "/static/theme.css", "/static/app.css", "/static/message-delivery.js", "/static/voice-playback.js", "/static/app.js",
+                "/", "/static/theme.css", "/static/app.css", "/static/message-delivery.js", "/static/app.js",
+                "/static/account-tools.js", "/static/profile-showcase.js", "/static/moment-attachments.js",
+                "/static/personal-plan.js", "/static/report-editor.js", "/static/voice-playback.js", "/static/voice-local.js",
                 "/static/favicon.svg", "/static/avatar-default.svg", "/static/riverside.svg", "/static/profile-bay.svg",
             ):
                 filename = "index.html" if path == "/" else path.rsplit("/", 1)[1]
+                if account_port and path == "/":
+                    from bbw_web.api import HTML_CSP
+                    # This fixture is plain loopback HTTP. WebKit would otherwise try
+                    # TLS on the test socket. Keep the production script/media rules.
+                    csp = HTML_CSP.removesuffix("; upgrade-insecure-requests")
+                    return request.fulfill(path=STATIC / filename, headers={"Content-Security-Policy": csp})
                 return request.fulfill(path=STATIC / filename)
             if not path.startswith("/api/"):
                 return request.fulfill(status=404, body="")
@@ -101,7 +114,7 @@ class ClientLayoutTests(unittest.TestCase):
             return request.fulfill(json=payload)
 
         context.route("**/*", respond)
-        page.goto("https://xbly.test/#/" + route)
+        page.goto(origin + "/#/" + route)
         return page
 
     def wait_for_held(self, page, requests, count=1):
@@ -1139,7 +1152,7 @@ class ClientLayoutTests(unittest.TestCase):
         }""", [event(100), event(105)])
         self.assertEqual(result, [[100, event(100)["timestamp"]], [100, event(100)["timestamp"]], 100])
 
-    def test_sync_same_text_history_still_updates_the_rendered_card_clock(self):
+    def test_sync_same_text_history_advances_the_sort_clock_without_showing_it(self):
         newer = []
 
         def handle(request, url, event, summary):
@@ -1150,8 +1163,8 @@ class ClientLayoutTests(unittest.TestCase):
         p, event, _ = self.open_sync_fixture(handle)
         newer.append({**event(199), "text": "同步消息 100"})
         p.evaluate("() => loadConversationMessages('88002', {force:true})")
-        self.assertEqual(p.locator(".conversation-card time").first.evaluate("el => Date.parse(el.dateTime)"),
-                         newer[0]["timestamp"])
+        self.assertFalse(p.locator(".conversation-card time").count())
+        self.assertEqual(p.evaluate("conversationPreviewTimestamp(activeConversation())"), newer[0]["timestamp"])
         self.assertEqual(p.evaluate("activeConversation().preview_message_id"), newer[0]["id"])
 
     def test_sync_summary_recall_removes_a_loaded_body_even_when_history_is_stale(self):
@@ -1578,6 +1591,99 @@ class ClientLayoutTests(unittest.TestCase):
             self.assertEqual(paths.count(path), 1, paths)
         self.assertNotIn("/api/archive/messages/batch", paths)
 
+    def test_match_likes_are_read_only_do_not_auto_visit_and_page_separately(self):
+        reads, details, decisions = [], [], []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/likes":
+                values = parse_qs(url.query)
+                direction = values["direction"][0]
+                index = int(values["page"][0])
+                reads.append((direction, index))
+                row = {"id": "88002", "nickname": "听海", "kind": "喜欢"}
+                if direction == "sent":
+                    rows = []
+                elif not index:
+                    rows = [row]
+                else:
+                    rows = [row, {"id": "88015", "nickname": "云朵", "kind": "超级喜欢"}]
+                r.fulfill(json={"ok": True, "direction": direction, "page": index, "items": rows,
+                                "next_page": index + 1 if rows else None})
+                return True
+            if url.path == "/api/profile/user":
+                details.append(url.query)
+            # Login startup clears the previously disabled voice queue once.
+            if (r.request.method == "POST" and url.path != "/api/match/voice/cancel"
+                    and any(word in url.path for word in ("follow", "match", "like"))):
+                decisions.append(url.path)
+            return False
+
+        page = self.open_page(320, 568, route="match", intercept=intercept)
+        entry = page.get_by_role("button", name="喜欢记录")
+        entry.wait_for()
+        self.assertEqual(reads, [])
+        entry.tap()
+        sheet = page.locator("#likes-dialog")
+        sheet.get_by_text("听海", exact=True).wait_for()
+        self.assertFalse(sheet.locator('[data-action="open-chat"]').count())
+        more = sheet.get_by_role("button", name="加载更多")
+        more.tap()
+        sheet.get_by_text("超级喜欢", exact=True).wait_for()
+        self.assertEqual(sheet.locator(".user-card").count(), 2)
+        more.tap()
+        more.wait_for(state="hidden")
+        self.assertEqual(sheet.locator(".user-card").count(), 2)
+        self.assertFalse(details)
+        sheet.get_by_role("button", name="我喜欢的").tap()
+        sheet.get_by_text("还没有喜欢的人").wait_for()
+        self.assertFalse(sheet.locator(".user-card").count())
+        sheet.get_by_role("button", name="喜欢我的").tap()
+        sheet.get_by_text("听海", exact=True).wait_for()
+        self.assertEqual(reads, [("received", 0), ("received", 1), ("received", 2), ("sent", 0), ("received", 0)])
+        self.assertFalse(details)
+        page.add_style_tag(content="html {font-size: 200% !important}")
+        self.assertLessEqual(sheet.evaluate("el=>el.scrollWidth-el.clientWidth"), 1)
+        page.add_style_tag(content="html {font-size: 100% !important}")
+        sheet.locator('[data-action="open-profile"]').tap()
+        page.locator("#profile-dialog .profile-hero-title").wait_for()
+        page.go_back()
+        page.locator("#profile-dialog").wait_for(state="hidden")
+        sheet.get_by_text("听海", exact=True).wait_for()
+        self.assertEqual(len(details), 1)
+        page.go_back()
+        sheet.wait_for(state="detached")
+        self.assertFalse(decisions)
+
+    def test_match_likes_can_switch_away_from_a_stalled_list_and_recover_without_replaying(self):
+        held = []
+        sent = []
+
+        def intercept(r, url):
+            if url.path != "/api/profile/likes":
+                return False
+            if "received" in url.query:
+                held.append(r)
+            elif not sent:
+                sent.append(r)
+                r.fulfill(status=503, json={"ok": False, "error": "暂时无法读取喜欢记录"})
+            else:
+                sent.append(r)
+                r.fulfill(json={"ok": True, "direction": "sent", "page": 0, "items": [], "hidden": True})
+            return True
+
+        page = self.open_page(1220, 770, route="match", mobile=False, intercept=intercept)
+        page.get_by_role("button", name="喜欢记录").click()
+        sheet = page.locator("#likes-dialog")
+        self.wait_for_held(page, held)
+        sheet.get_by_role("button", name="我喜欢的").click()
+        sheet.get_by_text("暂时无法读取喜欢记录").wait_for()
+        self.assertNotIn("还没有", sheet.inner_text())
+        sheet.get_by_role("button", name="刷新").click()
+        sheet.get_by_text("部分记录当前不可见").wait_for()
+        self.assertEqual(len(held), 1)
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(all(r.request.method == "GET" for r in sent + held))
+
     def test_match_history_is_optional_and_double_submission_cannot_spend_twice(self):
         held = []
         attempts = []
@@ -1919,7 +2025,7 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertTrue(page.locator(".match-page").evaluate("""page=>{
           const buttons = [...page.querySelectorAll('.match-submit, .match-filter-form .btn, .match-section-head button')];
           const styles = buttons.map(b=>getComputedStyle(b));
-          return buttons.length === 6 && new Set(styles.map(s=>s.borderRadius)).size === 1 &&
+          return buttons.length === 7 && new Set(styles.map(s=>s.borderRadius)).size === 1 &&
             buttons.every((b,i)=>b.offsetHeight >= 44 && styles[i].backgroundColor !== 'rgba(0, 0, 0, 0)') &&
             buttons.filter(b=>b.matches('.btn')).every(b=>getComputedStyle(b).borderStyle === 'solid' &&
               getComputedStyle(b).borderColor !== 'rgba(0, 0, 0, 0)');
@@ -3468,6 +3574,266 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.evaluate("lookups.length"), 2)
         self.assertEqual(page.evaluate("S.imAudioSourceRefreshes.size"), 0)
 
+    def test_voice_chat_existing_and_sdk_text_survive_rerender_cancel_and_recall(self):
+        page = self.open_voice_chat()
+        requested = []
+        page.on("request", lambda r: requested.append(r.url))
+        page.evaluate("""() => {
+          S.imMode = "sdk";
+          window.converted = [];
+          S.chat = {
+            convertVoiceToText(input) {
+              converted.push(input.message);
+              if (input.message.ID === "voice-3")
+                return new Promise(resolve => window.finishConversion = resolve);
+              return Promise.resolve({code:0, data:{result:"<strong>傍晚见</strong>"}});
+            }
+          };
+          for (const item of S.imMessages.filter(row => row.kind === 'audio')) {
+            item.source = "tim";
+            item.rawMessage = { ID:item.id, type:"TIMSoundElem" };
+          }
+          const raw = {localCustomData: JSON.stringify({voice_to_text_view_status:1}),
+                       media:{voice_text:"已经有文字"}, voiceText:{unexpected:true}};
+          hydrateVoiceTranscript(voice(), raw, {});
+          refreshChatLog();
+        }""")
+        rows = page.locator(".chat-audio")
+        toggle = rows.first.locator(".chat-voice-text")
+        self.assertEqual(toggle.inner_text(), "展开")
+        toggle.tap()
+        self.assertEqual(rows.first.locator(".chat-voice-transcript").inner_text(), "已经有文字")
+        self.assertFalse(page.evaluate("converted.length"))
+        toggle.tap()
+        page.evaluate("refreshChatLog()")
+        self.assertFalse(rows.first.locator(".chat-voice-transcript").count())
+        second = rows.nth(1)
+        second.locator(".chat-audio-button").tap()
+        second.locator(".chat-voice-text").tap()
+        self.assertTrue(page.evaluate("converted.length === 1 && converted[0] === voice(2).rawMessage"))
+        self.assertEqual(second.locator(".chat-voice-transcript").inner_text(), "<strong>傍晚见</strong>")
+        self.assertFalse(second.locator(".chat-voice-transcript strong").count())
+        self.assertTrue(page.evaluate("messageSearchEntryText(voice(2)).includes('傍晚见')"))
+        self.assertFalse(page.evaluate("JSON.stringify(localStorage).includes('傍晚见')"))
+        page.evaluate("refreshChatLog()")
+        self.assertFalse(page.evaluate("transport().paused"))
+        self.assertEqual(second.locator(".chat-voice-text").inner_text(), "收起")
+        third = rows.nth(2).locator(".chat-voice-text")
+        third.tap()
+        self.assertEqual(third.inner_text(), "取消")
+        page.evaluate("refreshChatMessageEntry(voice(3))")
+        third.tap()
+        page.evaluate("finishConversion({data:{result:'迟到的结果'}})")
+        self.assertEqual(third.inner_text(), "转文字")
+        self.assertFalse(page.locator(".chat-voice-transcript").filter(has_text="迟到").count())
+        page.evaluate("redactRevokedContent(voice(2));refreshChatLog()")
+        self.assertFalse(page.locator("#im-log").filter(has_text="傍晚见").count())
+        self.assertNotIn("傍晚见", page.evaluate("messageSearchEntryText(voice(2))"))
+        self.assertFalse(any("voice-local.js" in url or "/sample/" in url for url in requested))
+
+    def voice_offline_harness(self, page):
+        fixture = Path(__file__).parent / "fixtures" / "voice-offline.js"
+        page.evaluate(fixture.read_text(encoding="utf-8"))
+        audio = []
+
+        def recording(route):
+            audio.append((route.request.method, urlsplit(route.request.url).path))
+            route.fulfill(body=b"test recording", content_type="audio/wav")
+
+        page.route("**/sample/voice-*.wav", recording)
+        page.evaluate("""() => {
+          S.imMode = "sdk";
+          S.chat = {
+            async convertVoiceToText() { offline.sdk++; throw Error("not enabled"); },
+          };
+          for (const item of S.imMessages.filter(row => row.kind === 'audio')) {
+            item.rawMessage = {ID:item.id, type:"TIMSoundElem"};
+          }
+          voice(2).source = "tim";
+          voice(3).source = "tim";
+          voice(3).provider = "jd-chat";
+        }""")
+        return audio
+
+    def test_voice_chat_local_pack_requires_consent_then_only_reads_the_selected_track(self):
+        page = self.open_voice_chat()
+        audio = self.voice_offline_harness(page)
+        row = page.locator(".chat-audio").first
+        button = row.locator(".chat-voice-text")
+        button.tap()
+        install = row.locator("[data-action=install-voice-pack]")
+        install.wait_for()
+        self.assertEqual(page.evaluate("[offline.installs, offline.sdk, offline.mic]"), [0, 0, 0])
+        self.assertEqual(audio, [])
+        install.tap()
+        row.locator(".chat-voice-transcript").filter(has_text="今天有阳光").wait_for()
+        self.assertEqual(audio, [("GET", "/sample/voice-1.wav")])
+        self.assertEqual(page.evaluate("[offline.installs, offline.starts, offline.stops, offline.closed]"), [1, 1, 1, 1])
+        self.assertEqual(page.evaluate("offline.policies"), ["microphone 'none'; camera 'none'"])
+        self.assertEqual(page.evaluate("[offline.sdk, offline.mic, offline.speaker]"), [0, 0, 0])
+        self.assertFalse(page.locator("iframe[title=本机语音识别], audio[data-voice-transport]").count())
+        self.assertTrue(row.locator(".chat-audio-unplayed").count())
+        self.assertFalse(page.evaluate("JSON.stringify([localStorage,sessionStorage]).includes('今天有阳光')"))
+        button.tap()
+        page.evaluate("refreshChatLog()")
+        button.tap()
+        self.assertEqual(row.locator(".chat-voice-transcript").inner_text(), "今天有阳光")
+        self.assertEqual(len(audio), 1)
+        page.evaluate("""() => {
+          S.imMessages = S.imMessages.map(entry => ({...entry, peer:"88099"}));
+          S.activePeer = "88099";
+          refreshChatLog();
+        }""")
+        self.assertEqual(button.inner_text(), "转文字")
+        self.assertNotIn("今天有阳光", page.locator("#im-log").inner_text())
+
+    def test_voice_chat_local_fallback_after_sdk_rejection_cancel_and_cleanup_on_leave(self):
+        page = self.open_voice_chat()
+        audio = self.voice_offline_harness(page)
+        page.evaluate("offline.pack = 'available'; offline.hold = true")
+        rows = page.locator(".chat-audio")
+        button = rows.nth(1).locator(".chat-voice-text")
+        button.tap()
+        page.wait_for_function("offline.starts === 1")
+        self.assertEqual(page.evaluate("offline.sdk"), 1)
+        self.assertEqual(button.inner_text(), "取消")
+        page.evaluate("refreshChatLog()")
+        button.tap()
+        page.wait_for_function("offline.stops === 1 && offline.closed === 1")
+        self.assertEqual(button.inner_text(), "转文字")
+        self.assertFalse(rows.nth(1).locator(".chat-voice-transcript").count())
+        rows.nth(2).locator(".chat-voice-text").tap()
+        page.wait_for_function("offline.starts === 2")
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted:true}))")
+        page.wait_for_function("offline.stops === 2 && offline.closed === 2")
+        self.assertEqual(audio, [("GET", "/sample/voice-2.wav"), ("GET", "/sample/voice-3.wav")])
+        self.assertEqual(page.evaluate("[offline.sdk,offline.mic,offline.speaker,offline.aborts]"), [1, 0, 0, 2])
+        self.assertEqual(page.evaluate("S.imVoiceTranscriptLoading.size"), 0)
+        self.assertFalse(page.locator("iframe[title=本机语音识别]").count())
+        self.assertFalse(rows.locator(".chat-voice-transcript").count())
+
+    def test_voice_chat_without_offline_support_does_not_read_audio_or_fall_back_to_microphone(self):
+        page = self.open_voice_chat()
+        audio = self.voice_offline_harness(page)
+        row = page.locator(".chat-audio").first
+        button = row.locator(".chat-voice-text")
+        for settings in ({"pack": "unavailable"}, {"pack": "available", "insecure": True}):
+            page.evaluate("options => Object.assign(offline, options)", settings)
+            button.tap()
+            row.locator(".chat-voice-transcript").filter(has_text="暂不支持中文离线转写").wait_for()
+            self.assertEqual(button.inner_text(), "收起")
+            button.tap()
+            self.assertFalse(row.locator(".chat-voice-transcript").count())
+            self.assertEqual(button.inner_text(), "转文字")
+        self.assertEqual(audio, [])
+        self.assertEqual(page.evaluate("[offline.sdk, offline.installs, offline.mic, offline.starts]"), [0, 0, 0, 0])
+        self.assertFalse(page.locator("iframe[title=本机语音识别]").count())
+        page.evaluate("offline.insecure = false; offline.duration = 181")
+        button.tap()
+        row.locator(".chat-voice-transcript").filter(has_text="3 分钟").wait_for()
+        self.assertEqual(page.evaluate("[offline.starts,offline.closed]"), [0, 1])
+        self.assertTrue(row.locator(".chat-audio-unplayed").count())
+
+    def test_voice_chat_local_compat_only_uses_selected_archive_when_reading_fails(self):
+        for problem in ("denied", "codec", "no-url"):
+            with self.subTest(problem=problem):
+                page = self.open_voice_chat()
+                self.voice_offline_harness(page)
+                self.prepare_archive_voice(page)
+                requests = []
+                direct = []
+
+                def serve(route):
+                    requests.append(route.request.post_data_json)
+                    route.fulfill(body=b"valid", content_type="audio/mpeg")
+
+                def original(route):
+                    direct.append(route.request.method)
+                    route.fulfill(status=403 if problem == "denied" else 200, body=b"bad", content_type="audio/aac")
+
+                page.route("**/sample/unplayable.aac", original)
+                page.route("**/api/media/voice/playback", serve)
+                page.evaluate("""problem => {
+                  offline.pack = 'available';
+                  if (problem === 'no-url') voice().media.url = '';
+                  const decode = AudioContext.prototype.decodeAudioData;
+                  AudioContext.prototype.decodeAudioData = async function(bytes) {
+                    if (bytes.byteLength !== 5) throw Error("invalid format");
+                    return decode.call(this, bytes);
+                  };
+                  refreshChatLog();
+                }""", problem)
+                row = page.locator(".chat-audio").first
+                row.locator(".chat-voice-text").tap()
+                row.locator(".chat-voice-transcript").filter(has_text="今天有阳光").wait_for(timeout=5500)
+                self.assertEqual(direct, [] if problem == "no-url" else ["GET"])
+                self.assertEqual(requests, [{
+                    "account": "88001", "peer": "88002", "message_id": "9024eb0e-4951-45b9-a363-52913b5ea161",
+                }])
+                self.assertEqual(page.evaluate("[offline.sdk,offline.starts,offline.mic,offline.speaker,offline.closed]"),
+                                 [0, 1, 0, 0, 1])
+                self.assertTrue(row.locator(".chat-audio-unplayed").count())
+                page.close()
+
+    def test_voice_chat_local_transcription_reuses_private_blob_without_fetching_blob_url(self):
+        page = self.open_voice_chat()
+        audio = self.voice_offline_harness(page)
+        self.prepare_archive_voice(page)
+        reads = []
+
+        def serve(route):
+            reads.append(route.request.method)
+            route.fulfill(body=b"test-voice", content_type="audio/mpeg")
+
+        page.route("**/api/media/voice/playback", serve)
+        page.evaluate("""() => {
+          offline.pack = 'available';
+          // The page's connect-src allows HTTPS but not fetching blob: URLs.
+          const fetchOriginal = window.fetch;
+          window.blocked = 0;
+          window.fetch = function(target, options) {
+            if (String(target).startsWith("blob:")) {
+              blocked++;
+              throw new TypeError("connect-src");
+            }
+            return fetchOriginal.call(this, target, options);
+          };
+        }""")
+        row = page.locator(".chat-audio").first
+        row.locator(".chat-audio-button").tap()
+        page.evaluate("advance('error', {error: {code: 4}})")
+        page.wait_for_function("transport()?.src.startsWith('blob:')")
+        row.locator(".chat-voice-text").tap()
+        row.locator(".chat-voice-transcript").filter(has_text="今天有阳光").wait_for()
+        self.assertEqual(reads, ["POST"])
+        self.assertEqual(audio, [])
+        self.assertEqual(page.evaluate("[blocked, offline.sdk, offline.mic, offline.starts, transport().paused]"),
+                         [0, 0, 0, 1, False])
+        page.evaluate("voicePlayer.leave()")
+        self.assertTrue(page.evaluate("!voicePlayer.source && !transport()"))
+
+    def test_voice_chat_local_browser_did_not_return_text_is_not_saved_or_resent(self):
+        page = self.open_voice_chat()
+        audio = self.voice_offline_harness(page)
+        page.evaluate("""() => {
+          offline.pack = 'available';
+          SpeechRecognition.prototype.stop = function() {
+            this.onspeechstart();
+            this.onend();
+          };
+        }""")
+        row = page.locator(".chat-audio").first
+        row.locator(".chat-voice-text").tap()
+        row.locator(".chat-voice-transcript").filter(has_text="浏览器未返回文字").wait_for()
+        page.evaluate("refreshChatLog()")
+        self.assertEqual(row.locator(".chat-voice-text").inner_text(), "收起")
+        self.assertTrue(row.locator(".chat-audio-unplayed").count())
+        row.locator(".chat-voice-text").tap()
+        self.assertFalse(row.locator(".chat-voice-transcript").count())
+        self.assertEqual(row.locator(".chat-voice-text").inner_text(), "转文字")
+        self.assertEqual(audio, [("GET", "/sample/voice-1.wav")])
+        self.assertEqual(page.evaluate("[offline.sdk,offline.starts,offline.mic,offline.closed]"), [0, 1, 0, 1])
+
     def test_voice_chat_touch_targets_scrubbing_and_large_text_fit_the_phone(self):
         for width, size in ((320, 32), (390, 16)):
             with self.subTest(width=width, size=size):
@@ -3480,7 +3846,7 @@ class ClientLayoutTests(unittest.TestCase):
                   const targets = [...bar.querySelectorAll('input,button')];
                   const fits = el => el.scrollWidth <= el.clientWidth + 1;
                   return document.body.scrollWidth <= innerWidth && fits(bar) && fits(bar.querySelector('.chat-audio-time'))
-                    && targets.length === 2 && targets.every(control => {
+                    && targets.length === 3 && targets.every(control => {
                       const box = control.getBoundingClientRect();
                       return box.width >= 44 && box.height >= 44 && box.left >= 0 && box.right <= innerWidth;
                     });
@@ -3650,6 +4016,204 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator("#profile-dialog-body").get_by_text("返回的用户资料不匹配", exact=False).wait_for()
         self.assertEqual(len(visits), 1)
         self.assertFalse(page.evaluate("S.conversationProfilesByUid.has('88003')"))
+
+    def test_moment_clip_local_selection_requires_explicit_check_if_codec_cannot_preview(self):
+        import shutil
+        import subprocess
+        import tempfile
+        if not shutil.which("ffmpeg"):
+            self.skipTest("video fixture needs ffmpeg")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "example.mp4"
+            subprocess.run([
+                "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
+                "-i", "color=c=skyblue:s=160x256:r=10:d=2", "-threads", "1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path),
+            ], check=True, timeout=10)
+            video = {"name": "private-original.mp4", "mimeType": "video/mp4", "buffer": path.read_bytes()}
+        requests = []
+
+        def intercept(r, url):
+            if url.path.startswith("/api/moments/publish"):
+                requests.append((url.path, r.request.post_data_buffer))
+                r.fulfill(json={"ok": True, "outcome": "review", "submitted": True})
+                return True
+            return False
+
+        page = self.open_page(390, 844, route="moments", intercept=intercept)
+        page.locator("details.moment-compose > summary").tap()
+        form = page.locator('form[data-form="moment-publish"]')
+        form.locator("textarea").fill("新视频")
+        with page.expect_file_chooser() as chooser:
+            form.get_by_role("button", name="视频", exact=True).tap()
+        chooser.value.set_files(video)
+        submit = form.get_by_role("button", name="公开发布")
+        submit.wait_for(timeout=15000)
+        self.assertTrue(form.locator("[data-pick-moment=image]").is_disabled())
+        check = form.get_by_role("checkbox", name="我已核对视频")
+        if check.is_visible():
+            self.assertTrue(submit.is_disabled())
+            self.assertIn("private-original.mp4", form.inner_text())
+            check.tap()
+        else:
+            player = form.locator(".moment-compose-preview-item video")
+            self.assertTrue(player.is_visible())
+            self.assertTrue(player.get_attribute("src").startswith("blob:"))
+            self.assertFalse(player.evaluate("el => el.autoplay"))
+        self.assertTrue(submit.is_enabled())
+        self.assertFalse(requests)
+        submit.tap()
+        form.wait_for(state="hidden")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0][0], "/api/moments/publish-media")
+        self.assertNotIn(b"private-original", requests[0][1])
+        self.assertIn(b"video", requests[0][1])
+        self.assertIsNone(page.evaluate("S.momentAttachments"))
+
+    def test_moment_photos_public_only_local_preview_and_single_review_submission(self):
+        sent = []
+
+        def intercept(r, url):
+            if not url.path.startswith("/api/moments/publish"):
+                return False
+            sent.append(r)
+            return True
+
+        page = self.open_page(320, 568, route="moments", intercept=intercept, init_script="""
+            window.revokedDraftUrls = [];
+            const revoke = URL.revokeObjectURL.bind(URL);
+            URL.revokeObjectURL = url => { window.revokedDraftUrls.push(url); revoke(url); };
+        """)
+        summary = page.locator("details.moment-compose > summary")
+        summary.tap()
+        form = page.locator('form[data-form="moment-publish"]')
+        text = form.locator("textarea")
+        text.fill("阳光落在水面上")
+        visibility = form.locator("[name=visibility_scope]")
+        photo = form.get_by_role("button", name="照片", exact=True)
+        video = form.get_by_role("button", name="视频", exact=True)
+        submit = form.locator("button[type=submit]")
+        with page.expect_file_chooser() as chooser:
+            photo.tap()
+        chooser.value.set_files(self.portrait_fixture())
+        preview = form.locator(".moment-compose-preview-item img")
+        preview.wait_for()
+        local_url = preview.get_attribute("src")
+        self.assertTrue(local_url.startswith("blob:"))
+        self.assertTrue(video.is_disabled())
+        self.assertEqual(submit.inner_text(), "公开发布")
+        self.assertFalse(sent)
+        form.locator("[name=comment_mode]").select_option("private")
+        visibility.select_option(label="仅好友可见")
+        self.assertTrue(submit.is_disabled())
+        self.assertIn("移除附件", form.locator("[data-moment-media-note]").inner_text())
+        self.assertTrue(photo.is_disabled())
+        self.assertFalse(sent)
+        page.evaluate("go('me')")
+        page.locator(".profile-summary-card").wait_for()
+        page.evaluate("() => { clearMomentCache(); go('moments'); }")
+        summary.wait_for()
+        if not form.is_visible():
+            summary.tap()
+        preview.wait_for()
+        self.assertEqual(preview.get_attribute("src"), local_url)
+        self.assertEqual(visibility.input_value(), "仅好友可见")
+        self.assertTrue(submit.is_disabled())
+        self.assertFalse(page.evaluate("""url => JSON.stringify([localStorage, sessionStorage]).includes(url)""", local_url))
+        visibility.select_option(label="公开")
+        for percent in (100, 160, 200):
+            page.evaluate("size => document.documentElement.style.fontSize = size + '%'", percent)
+            self.assertTrue(form.evaluate("el => el.scrollWidth <= el.clientWidth + 1"), percent)
+        page.evaluate("document.documentElement.style.fontSize = ''")
+        text.press("Control+Enter")
+        self.assertFalse(sent)
+        submit.evaluate("button => {button.click(); button.click()}")
+        self.wait_for_held(page, sent)
+        self.assertTrue(submit.is_disabled())
+        self.assertTrue(form.locator("[data-action=remove-moment-attachment]").is_disabled())
+        self.assertEqual(len(sent), 1)
+        request = sent[0].request
+        self.assertEqual(urlsplit(request.url).path, "/api/moments/publish-media")
+        payload = request.post_data_buffer
+        self.assertNotIn(b"private-name", payload)
+        self.assertNotIn(b"media_asset_ids", payload)
+        for field in [b"confirm_public", b"yes", b"private", b"image", "阳光落在水面上".encode()]:
+            self.assertIn(field, payload)
+        sent[0].fulfill(json={"ok": True, "outcome": "review", "submitted": True})
+        form.wait_for(state="hidden")
+        self.assertTrue(page.evaluate("url => window.revokedDraftUrls.includes(url)", local_url))
+        self.assertIsNone(page.evaluate("S.momentAttachments"))
+        self.assertIsNone(page.evaluate("S.momentDraft"))
+        summary.tap()
+        self.assertEqual(text.input_value(), "")
+        self.assertEqual(preview.count(), 0)
+
+    def test_moment_ambiguous_media_submission_is_read_only_until_draft_discarded(self):
+        attempts = []
+
+        def intercept(r, url):
+            if url.path != "/api/moments/publish-media":
+                return False
+            attempts.append(url.path)
+            if len(attempts) == 1:
+                r.fulfill(status=503, json={"ok": False, "outcome": "not_submitted", "error": "没有发布动态"})
+            else:
+                r.fulfill(status=202, json={"ok": False, "outcome": "unknown"})
+            return True
+
+        page = self.open_page(1280, 760, route="moments", mobile=False, intercept=intercept)
+        summary = page.locator("details.moment-compose > summary")
+        summary.click()
+        form = page.locator('form[data-form="moment-publish"]')
+        form.locator("textarea").fill("明天见")
+        files = form.locator('[data-moment-media="image"]')
+        files.set_input_files(self.portrait_fixture())
+        submit = form.get_by_role("button", name="公开发布")
+        submit.click()
+        page.wait_for_function("() => !S.momentPublishing")
+        self.assertTrue(submit.is_enabled())
+        submit.click()
+        check = form.get_by_role("button", name="查看我的动态")
+        check.wait_for()
+        self.assertTrue(submit.is_disabled())
+        self.assertTrue(form.locator("textarea").is_disabled())
+        form.evaluate("el => el.requestSubmit()")
+        check.click()
+        page.locator("#community-title").get_by_text("我的动态").or_(page.get_by_text("我的动态", exact=True)).first.wait_for()
+        self.assertEqual(len(attempts), 2)
+        if not form.is_visible():
+            summary.click()
+        self.assertTrue(submit.is_disabled())
+        clear = form.locator("[data-action=clear-moment-draft]")
+        clear.click()
+        clear.click()
+        self.assertTrue(form.locator("textarea").is_enabled())
+        self.assertIsNone(page.evaluate("S.momentAttachments"))
+        self.assertFalse(page.evaluate("S.momentNeedsCheck"))
+
+    def test_moment_attachment_removal_unblocks_text_and_logout_discards_preview(self):
+        page = self.open_page(360, 640, route="moments")
+        page.locator("details.moment-compose > summary").tap()
+        form = page.locator('form[data-form="moment-publish"]')
+        form.locator("textarea").fill("保留文字")
+        files = form.locator('[data-moment-media="image"]')
+        files.set_input_files(self.portrait_fixture())
+        remove = form.get_by_role("button", name="移除照片 1")
+        remove.wait_for()
+        scope = form.locator("[name=visibility_scope]")
+        scope.select_option(label="仅自己可见")
+        remove.tap()
+        self.assertEqual(form.locator("textarea").input_value(), "保留文字")
+        self.assertTrue(form.get_by_role("button", name="发布", exact=True).is_enabled())
+        self.assertTrue(form.locator("[data-pick-moment=image]").is_disabled())
+        self.assertFalse(page.evaluate("Boolean(S.momentAttachments)"))
+        scope.select_option(label="公开")
+        files.set_input_files(self.portrait_fixture())
+        remove.wait_for()
+        self.assertEqual(page.evaluate("S.momentAttachments.count"), 1)
+        page.evaluate("() => logout({ notifyServer: false })")
+        self.assertIsNone(page.evaluate("S.momentAttachments"))
+        self.assertIsNone(page.evaluate("S.momentDraft"))
 
     def test_moment_draft_keeps_visibility_and_late_publish_cannot_take_over_navigation(self):
         held = []
@@ -4016,6 +4580,352 @@ class ClientLayoutTests(unittest.TestCase):
         page.wait_for_function("() => reportedReads.length === 1")
         self.assertEqual(page.evaluate("reportedReads"), [56])
         page.evaluate("observerTab.close()")
+
+    def test_phone_registration_over_http_keeps_an_invite_failure_separate_from_the_sms_exchange(self):
+        from apk_browser_flow import BrowserAccount
+        from bbw_web import bff_server
+
+        server = BrowserAccount()
+        self.addCleanup(server.doCleanups)
+        server.setUp(invite=True)
+        self.addCleanup(self.assertEqual, server.errors, [])
+        p = self.open_page(390, 844, account_port=server.port, intercept=server.intercept)
+        p.get_by_role("tab", name="短信登录 / 注册").tap()
+        p.locator("#phone").fill("13800138000")
+        p.locator("#sms-accept").check()
+        p.locator("#sms-code").fill("012345")
+        p.locator("#login-submit").tap()
+        gate = p.locator("#invite-code")
+        gate.wait_for()
+        db = server.state.persistence
+        db.begin_pending_login.assert_called_once()
+        self.assertEqual(db.begin_pending_login.call_args.kwargs["mode"], "sms")
+        self.assertFalse(db.begin_pending_login.call_args.kwargs["password"])
+        gate.fill("MOCKWRONG")
+        p.locator("#login-submit").tap()
+        p.get_by_text("邀请码暂不可用", exact=False).wait_for()
+        self.assertFalse(p.evaluate("S.authenticated"))
+        self.assertTrue(server.user.pending_until)
+        session = bff_server.COOKIE_NAME
+        before = {cookie["name"] for cookie in p.context.cookies()}
+        self.assertNotIn(session, before)
+        self.assertIn(session + "_pending_login", before)
+        gate.fill("MOCKVALID")
+        p.locator("#login-submit").tap()
+        p.locator("#bottom-nav [data-route=me]").wait_for()
+        self.assertTrue(p.evaluate("S.authenticated && S.route === 'msg'"))
+        after = {cookie["name"] for cookie in p.context.cookies()}
+        self.assertIn(session, after)
+        self.assertNotIn(session + "_pending_login", after)
+        self.assertFalse(server.user.pending_until)
+        self.assertEqual(server.calls.count("/api/auth/invite"), 2)
+        self.assertEqual(server.calls.count("/api/auth/sms-login"), 1)
+        self.assertEqual(server.calls.count("/api/auth/sms-send"), 0)
+        self.assertEqual(len(server.requests), 2)
+        self.assertEqual(p.evaluate("S.user.uid"), "88001")
+        self.assertEqual(db.finish_pending_login.call_count, 2)
+        db.complete_login.assert_not_called()
+
+    def test_phone_registration_to_profile_and_avatar_over_actual_http(self):
+        from apk_browser_flow import BrowserAccount
+
+        server = BrowserAccount()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        self.addCleanup(self.assertEqual, server.errors, [])
+        p = self.open_page(375, 740, account_port=server.port, intercept=server.intercept)
+        p.get_by_role("tab", name="短信登录 / 注册").tap()
+        p.locator("#phone").fill("13800138000")
+        p.locator("#sms-accept").check()
+        p.locator("#send-sms").tap()
+        p.get_by_text("验证码已发送", exact=False).wait_for()
+        p.locator("#sms-code").fill("012345")
+        p.locator("#login-submit").tap()
+        p.locator("#bottom-nav [data-route=me]").wait_for()
+        self.assertTrue(p.evaluate("S.authenticated && S.route === 'msg'"))
+        self.assertEqual(p.evaluate("S.user.uid"), "88001")
+        self.assertFalse(server.state.persistence.complete_login.call_args.kwargs["password_verified"])
+        p.locator("#bottom-nav [data-route=me]").tap()
+        p.locator(".profile-edit-button").tap()
+        p.locator("#profile-signature").fill("下次见")
+        p.locator('[data-form="profile-details"] [type="submit"]').tap()
+        p.locator("#profile-editor").wait_for(state="hidden")
+        p.locator("#profile-signature-text").filter(has_text="下次见").wait_for()
+        sheet = self.choose_portrait(p)
+        sheet.get_by_role("button", name="保存头像").click()
+        sheet.wait_for(state="detached")
+        # A fresh tab must recover the identity from its own HTTP cookie, not
+        # the first page's state, dialog, or optimistic rendering.
+        other = p.context.new_page()
+        errors = []
+        other.on("pageerror", lambda error: errors.append(str(error)))
+        self.addCleanup(self.assertEqual, errors, [])
+        other.set_default_timeout(6000)
+        other.goto(p.url)
+        other.locator("#profile-signature-text").filter(has_text="下次见").wait_for()
+        self.assertIn("example.jpg", other.evaluate("S.user.avatar"))
+        self.assertEqual(other.evaluate("S.user.uid"), "88001")
+        self.assertEqual(server.profile["signature"], "下次见")
+        for path in ("auth/sms-send", "auth/sms-login", "profile/reset", "profile/avatar"):
+            self.assertEqual(server.calls.count("/api/" + path), 1)
+        self.assertGreaterEqual(server.calls.count("/api/profile/me"), 2)
+        self.assertFalse(server.replies)
+        server.store.login_password.assert_not_called()
+
+    def test_phone_registration_requires_a_send_receipt_and_never_repeats_the_request(self):
+        for acknowledged in (False, True):
+            sent = []
+
+            def intercept(r, url):
+                if url.path == "/api/features":
+                    r.fulfill(json={"ok": True, "capabilities": {"invite_login": True}})
+                elif url.path == "/api/auth/sms-send":
+                    sent.append(r.request.post_data_json)
+                    r.fulfill(json={"ok": True, **({"sent": True} if acknowledged else {})})
+                else:
+                    return False
+                return True
+
+            page = self.open_page(320, 590, login=True, intercept=intercept)
+            page.get_by_role("tab", name="短信登录 / 注册").tap()
+            page.locator("#phone").fill("13800138000")
+            page.locator("#sms-accept").check()
+            page.locator("#send-sms").tap()
+            label = "验证码已发送" if acknowledged else "发送结果待确认"
+            page.locator("#sms-delivery").filter(has_text=label).wait_for()
+            self.assertTrue(page.locator("#send-sms").is_disabled())
+            self.assertTrue(page.locator("#sms-code").is_editable())
+            self.assertEqual(len(sent), 1)
+            self.assertNotIn("code", sent[0])
+            self.assertNotIn("password", sent[0])
+            page.close()
+
+    def test_phone_registration_rejects_replayed_posts_and_incomplete_invite_receipts(self):
+        posts = []
+
+        def intercept(r, url):
+            if url.path == "/api/features":
+                r.fulfill(json={"ok": True, "capabilities": {"invite_login": True}})
+                return True
+            if not url.path.startswith("/api/auth/") or r.request.method != "POST":
+                return False
+            posts.append(url.path)
+            if url.path == "/api/auth/sms-send":
+                # Playwright's route.fulfill rejects synthetic 307s in WebKit.
+                # Model a failed fetch and check the actual Request redirect policy.
+                r.abort("failed")
+            elif url.path == "/api/auth/sms-login":
+                r.fulfill(status=202, json={"ok": True, "requires_invite": True})
+            else:
+                r.fulfill(json={"ok": True, "user": {"uid": "0", "logged_in": True}})
+            return True
+
+        page = self.open_page(375, 740, login=True, intercept=intercept, init_script="""
+          window.loginRedirectModes = [];
+          const sendRequest = window.fetch.bind(window);
+          window.fetch = (url, init) => {
+            if (String(url).startsWith("/api/auth/") && init?.method === "POST")
+              loginRedirectModes.push(new Request(url, init).redirect);
+            return sendRequest(url, init);
+          };
+        """)
+        page.locator('[data-mode="sms"]').tap()
+        page.locator("#phone").fill("13800138000")
+        page.locator("#sms-accept").check()
+        button = page.locator("#send-sms")
+        code = page.locator("#sms-code")
+        offset = """() => Math.abs(document.querySelector('#send-sms').getBoundingClientRect().top -
+          document.querySelector('#sms-code').getBoundingClientRect().top)"""
+        self.assertLessEqual(page.evaluate(offset), 1)
+        button.tap()
+        page.get_by_text("发送结果待确认", exact=False).wait_for()
+        self.assertEqual(posts, ["/api/auth/sms-send"])
+        self.assertLessEqual(page.evaluate(offset), 1)
+        code.fill("012345")
+        page.locator("#login-submit").tap()
+        page.locator("#invite-code").fill("EXAMPLE")
+        page.locator("#login-submit").tap()
+        page.get_by_text("暂未确认登录状态", exact=False).wait_for()
+        self.assertFalse(page.evaluate("S.authenticated"))
+        self.assertEqual(page.locator("#invite-code").input_value(), "")
+        self.assertEqual(posts, ["/api/auth/sms-send", "/api/auth/sms-login", "/api/auth/invite"])
+        self.assertEqual(page.evaluate("window.loginRedirectModes"), ["error"] * 3)
+
+    def test_phone_registration_is_explicit_and_keeps_invite_as_a_separate_step(self):
+        writes = []
+        held = []
+
+        def intercept(r, url):
+            if url.path == "/api/features":
+                r.fulfill(json={"ok": True, "capabilities": {"invite_login": True}})
+                return True
+            if url.path.startswith("/api/auth/") and r.request.method == "POST":
+                writes.append((url.path, r.request.post_data_json))
+                if url.path == "/api/auth/sms-send":
+                    r.fulfill(status=202, json={"ok": False, "pending": True})
+                elif url.path == "/api/auth/sms-login":
+                    held.append(r)
+                elif url.path == "/api/auth/invite":
+                    r.fulfill(json={"ok": True, "user": {"uid": "88001", "logged_in": True}})
+                else:
+                    r.fulfill(status=400, json={"ok": False})
+                return True
+            return False
+
+        page = self.open_page(375, 740, login=True, intercept=intercept)
+        page.get_by_role("tab", name="短信登录 / 注册").tap()
+        page.locator("#phone").fill("13800138000")
+        page.locator("#send-sms").tap()
+        page.locator('#sms-accept[aria-invalid="true"]').wait_for()
+        self.assertEqual(writes, [])
+        self.assertEqual(page.locator("#sms-agreement a").count(), 2)
+        page.locator("#sms-accept").check()
+        page.locator("#send-sms").tap()
+        page.get_by_text("发送结果待确认", exact=False).wait_for()
+        self.assertTrue(page.locator("#send-sms").is_disabled())
+        page.locator("#sms-code").fill("012345")
+        page.locator("#login-submit").tap()
+        self.wait_for_held(page, held)
+        self.assertTrue(page.locator("#sms-accept").is_disabled())
+        page.evaluate("document.querySelector('#login-form').requestSubmit()")
+        held[0].fulfill(status=202, json={"ok": True, "requires_invite": True})
+        page.locator("#invite-code").wait_for()
+        self.assertFalse(page.evaluate("S.authenticated"))
+        self.assertEqual(page.locator("#sms-code").input_value(), "")
+        page.locator("#invite-code").fill("EXAMPLE")
+        page.locator("#login-submit").tap()
+        page.wait_for_function("S.authenticated && S.route === 'msg'")
+        self.assertEqual([w[0] for w in writes], [
+            "/api/auth/sms-send", "/api/auth/sms-login", "/api/auth/invite",
+        ])
+        self.assertEqual(writes[1][1], {
+            "accept_terms": True, "phone": "13800138000", "code": "012345", "turnstile_token": "",
+        })
+        self.assertEqual(writes[2][1], {"invite_code": "EXAMPLE"})
+
+    def test_phone_registration_existing_user_uses_verified_session_and_clears_stale_code(self):
+        writes = []
+
+        def intercept(r, url):
+            if url.path == "/api/features":
+                r.fulfill(json={"ok": True, "capabilities": {"invite_login": True}})
+                return True
+            if url.path.startswith("/api/auth/") and r.request.method == "POST":
+                writes.append(url.path)
+                r.fulfill(json={"ok": True, "user": {"uid": "88001", "logged_in": True}})
+                return True
+            return False
+
+        page = self.open_page(1220, 840, login=True, mobile=False, intercept=intercept)
+        page.locator('[data-mode="sms"]').click()
+        page.locator("#phone").fill("13800138000")
+        page.locator("#sms-code").fill("012345")
+        page.locator("#phone").fill("13800138001")
+        self.assertEqual(page.locator("#sms-code").input_value(), "")
+        page.locator("#sms-code").fill("1234")
+        page.locator("#sms-accept").check()
+        page.locator("#login-submit").click()
+        page.wait_for_function("S.authenticated && S.route === 'msg'")
+        self.assertEqual(writes, ["/api/auth/sms-login"])
+        self.assertEqual(page.locator("#sms-code").input_value(), "")
+
+    def test_phone_registration_normalizes_only_digits_and_waits_for_one_explicit_request(self):
+        checks, sends, logins = [], [], []
+
+        def intercept(r, url):
+            if url.path == "/api/features":
+                r.fulfill(json={"ok": True, "capabilities": {"invite_login": True}})
+            elif url.path == "/api/auth/security":
+                checks.append(url.path)
+                r.fulfill(json={"ok": True, "enabled": False})
+            elif url.path == "/api/auth/sms-send":
+                sends.append(r)
+            elif url.path == "/api/auth/sms-login":
+                logins.append(r)
+            else:
+                return False
+            return True
+
+        page = self.open_page(320, 568, login=True, intercept=intercept)
+        page.locator('[data-mode="sms"]').tap()
+        phone, code = page.locator("#phone"), page.locator("#sms-code")
+        send, submit = page.locator("#send-sms"), page.locator("#login-submit")
+        phone.fill("１３８ ００１３-８０００")
+        self.assertEqual(phone.input_value(), "13800138000")
+        code.focus()
+        self.assertEqual(checks, [])
+        page.locator("#sms-accept").check()
+        for invalid in ("+86 13800138000", "1234567890123456789"):
+            phone.fill(invalid)
+            send.tap()
+            page.locator("#phone[aria-invalid=true]").wait_for()
+            self.assertEqual(phone.input_value(), invalid)
+        self.assertEqual(sends, [])
+        phone.fill("１３８ ００１３-８０００")
+        send.tap()
+        self.wait_for_held(page, sends)
+        self.assertEqual(send.inner_text(), "发送中…")
+        self.assertTrue(send.is_disabled())
+        self.assertEqual(sends[0].request.post_data_json["phone"], "13800138000")
+        page.evaluate("document.querySelector('#login-form').requestSubmit()")
+        sends[0].fulfill(json={"ok": True, "sent": True})
+        page.locator("#sms-delivery").filter(has_text="验证码已发送").wait_for()
+        for invalid in ("验证码 012345", "012345678"):
+            code.fill(invalid)
+            submit.tap()
+            page.locator("#sms-code[aria-invalid=true]").wait_for()
+        self.assertEqual(logins, [])
+        code.fill("０１２-３４５")
+        self.assertEqual(code.input_value(), "012345")
+        page.clock.install()
+        submit.tap()
+        self.wait_for_held(page, logins)
+        self.assertEqual(submit.inner_text(), "正在验证…")
+        page.clock.fast_forward(4500)
+        self.assertEqual(submit.inner_text(), "等待账号服务…")
+        self.assertEqual(logins[0].request.post_data_json["code"], "012345")
+        logins[0].fulfill(json={"ok": True, "user": {"uid": "88001", "logged_in": True}})
+        page.wait_for_function("S.authenticated && S.route === 'msg'")
+        self.assertEqual((len(sends), len(logins)), (1, 1))
+        self.assertEqual(page.locator("#login-progress").text_content(), "")
+
+    def test_password_visibility_remasks_on_background_mode_change_and_submit(self):
+        attempts = []
+
+        def intercept(r, url):
+            if url.path == "/api/features":
+                r.fulfill(json={"ok": True, "capabilities": {"invite_login": True}})
+            elif url.path == "/api/auth/login":
+                attempts.append(r)
+            else:
+                return False
+            return True
+
+        page = self.open_page(320, 568, login=True, intercept=intercept)
+        password = page.locator("#password")
+        toggle = page.get_by_role("button", name="显示密码")
+        page.locator("#phone").fill("18800000000")
+        password.fill("offline-test")
+        password.evaluate("e => e.setSelectionRange(2, 5)")
+        toggle.tap()
+        self.assertEqual(password.get_attribute("type"), "text")
+        self.assertEqual(password.evaluate("e => [e.selectionStart,e.selectionEnd]"), [2, 5])
+        page.evaluate("window.dispatchEvent(new Event('blur'))")
+        self.assertEqual(password.get_attribute("type"), "password")
+        toggle.tap()
+        page.locator('[data-mode="sms"]').tap()
+        self.assertEqual(password.get_attribute("type"), "password")
+        page.locator('[data-mode="password"]').tap()
+        password.fill("offline-test")
+        toggle.tap()
+        page.locator("#login-submit").tap()
+        self.wait_for_held(page, attempts)
+        self.assertEqual(password.get_attribute("type"), "password")
+        self.assertTrue(toggle.is_disabled())
+        attempts[0].fulfill(status=202, json={"ok": True, "requires_invite": True})
+        page.locator("#invite-code").wait_for()
+        self.assertEqual(password.input_value(), "")
+        self.assertEqual(len(attempts), 1)
 
     def test_touch_login_and_keyboard_navigation(self):
         page = self.open_page(320, 568, login=True)
@@ -6063,9 +6973,9 @@ class ClientLayoutTests(unittest.TestCase):
         page.evaluate("() => pollJdLiveMessages({ force: true })")
         self.assertTrue(banner.is_hidden())
 
-    def open_voice_fixture(self):
+    @staticmethod
+    def install_voice_doubles(page):
         # Browser-only doubles: no microphone, audio playback or network upload.
-        page = self.open_page(375, 700)
         page.evaluate("""async () => {
           window.testVoice = {requests:0,stops:0,calls:[],players:[]};
           const v = window.testVoice;
@@ -6099,6 +7009,10 @@ class ClientLayoutTests(unittest.TestCase):
             clearVoicePreview();
           };
         }""")
+
+    def open_voice_fixture(self):
+        page = self.open_page(375, 700)
+        self.install_voice_doubles(page)
         page.locator(".conversation-card").first.tap()
         page.locator("#im-log").get_by_text("一条测试消息 14", exact=True).wait_for()
         return page, page.locator("#im-text")
@@ -6459,6 +7373,1487 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertNotIn("sample-only", page.evaluate("JSON.stringify(history.state) || ''"))
         self.assertEqual(len(requests), 1)
 
+    @staticmethod
+    def portrait_fixture():
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+        stream = BytesIO()
+        image = Image.new("RGB", (280, 124), "#d6edff")
+        ImageDraw.Draw(image).ellipse((77, 17, 142, 82), fill="#ffddcc")
+        image.save(stream, "PNG")
+        return {"name": "private-name.png", "mimeType": "image/png", "buffer": stream.getvalue()}
+
+    def choose_portrait(self, page):
+        with page.expect_file_chooser() as chooser:
+            page.get_by_role("button", name="更换头像").click()
+        chooser.value.set_files(self.portrait_fixture())
+        sheet = page.locator("#portrait-dialog")
+        sheet.locator("[data-confirm]:enabled").wait_for()
+        return sheet
+
+    def test_profile_portrait_crop_preview_cancel_then_save_only_the_edited_jpeg(self):
+        uploads = []
+
+        def intercept(r, url):
+            if url.path != "/api/profile/avatar":
+                return False
+            uploads.append(r.request.post_data_buffer)
+            r.fulfill(json={"ok": True, "user": {"avatar": "https://oss.banghua.xin/images/test.jpg?changed=1"}})
+            return True
+
+        # WebKit omits the binary part from intercepted request.post_data_buffer.
+        # Observe the actual File in the browser before Playwright serializes the request.
+        page = self.open_page(375, 740, route="me", intercept=intercept, init_script="""
+            const realFetch = window.fetch;
+            window.fetch = function(input, options) {
+                if (String(input).endsWith('/api/profile/avatar')) {
+                    window.sentPortrait = options.body.get("file");
+                }
+                return realFetch.apply(this, arguments);
+            }
+        """)
+        page.route("https://oss.banghua.xin/images/test.jpg*", lambda r: r.fulfill(
+            content_type="image/png", body=self.portrait_fixture()["buffer"]
+        ))
+        page.locator(".profile-edit-button").tap()
+        self.assertNotEqual(page.evaluate("document.activeElement.id"), "profile-nickname")
+        page.locator("#profile-nickname").fill("未保存的草稿")
+        sheet = self.choose_portrait(page)
+        self.assertTrue(sheet.evaluate("el => el.scrollWidth <= el.clientWidth"))
+        canvas = sheet.locator("canvas")
+        before = canvas.evaluate("el => el.toDataURL()")
+        sheet.locator("[data-rotate]").click()
+        sheet.locator("#portrait-zoom").press("ArrowRight")
+        canvas.press("ArrowUp")
+        self.assertNotEqual(before, canvas.evaluate("el => el.toDataURL()"))
+        sheet.locator("[data-reset]").click()
+        self.assertEqual(before, canvas.evaluate("el => el.toDataURL()"))
+        sheet.get_by_role("button", name="取消").click()
+        sheet.wait_for(state="detached")
+        self.assertEqual(uploads, [])
+        self.assertEqual(page.evaluate("document.activeElement.dataset.action"), "change-portrait")
+        sheet = self.choose_portrait(page)
+        sheet.get_by_role("button", name="保存头像").click()
+        sheet.wait_for(state="detached")
+        self.assertEqual(len(uploads), 1)
+        self.assertIn(b'filename="portrait.jpg"', uploads[0])
+        self.assertIn(b"image/jpeg", uploads[0])
+        self.assertEqual(page.evaluate("""async () => Array.from(new Uint8Array(
+            await window.sentPortrait.slice(0, 3).arrayBuffer()))"""), [255, 216, 255])
+        self.assertNotIn(b"private-name", uploads[0])
+        self.assertEqual(page.locator("#profile-nickname").input_value(), "未保存的草稿")
+        self.assertIn("changed=1", page.evaluate("S.user.avatar"))
+        self.assertTrue(page.locator(".portrait-action img").evaluate("el => el.src.includes('changed=1')"))
+
+    def test_portrait_pinch_and_reselection_preserve_the_last_decodable_crop(self):
+        p = self.open_page(320, 568, route="me")
+        sheet = self.choose_portrait(p)
+        canvas = sheet.locator("canvas")
+        original = canvas.evaluate("el => el.toDataURL()")
+        # Exercise the same pointer handler in engines without a test API for
+        # hardware multi-touch. Synthetic pointers have no OS capture token.
+        canvas.evaluate("""el => {
+          const rect = el.getBoundingClientRect();
+          el.setPointerCapture = () => {};
+          const emit = (kind, id, dx) => el.dispatchEvent(new PointerEvent(kind, {
+            pointerType: "touch", pointerId: id, isPrimary: id === 7, button: 0,
+            clientX: rect.x + rect.width / 2 + dx, clientY: rect.y + rect.height / 2
+          }));
+          emit('pointerdown', 7, -30);
+          emit('pointerdown', 8, 30);
+          emit('pointermove', 8, 90);
+          emit('pointercancel', 8, 90);
+          emit('pointermove', 7, -24);
+          emit('pointerup', 7, -24);
+          emit('pointermove', 8, 120);
+        }""")
+        crop = canvas.evaluate("el => el.toDataURL()")
+        self.assertNotEqual(crop, original)
+        self.assertEqual(sheet.locator(".crop-percentage").inner_text(), "200%")
+        self.assertEqual(sheet.locator("#portrait-zoom").input_value(), "2")
+        sheet.locator("[type=file]").set_input_files({
+            "name": "damaged.png", "mimeType": "image/png", "buffer": b"broken"
+        })
+        sheet.get_by_text("已保留原图", exact=False).wait_for()
+        self.assertTrue(canvas.is_visible())
+        self.assertTrue(sheet.get_by_role("button", name="保存头像").is_enabled())
+        self.assertEqual(canvas.evaluate("el => el.toDataURL()"), crop)
+        sheet.get_by_role("button", name="还原").tap()
+        self.assertEqual(sheet.locator(".crop-percentage").inner_text(), "100%")
+        self.assertEqual(canvas.evaluate("el => el.toDataURL()"), original)
+        self.assertTrue(sheet.evaluate("el => el.scrollWidth <= el.clientWidth"))
+
+    def test_portrait_back_keeps_the_write_single_and_a_late_profile_cannot_restore_an_old_avatar(self):
+        uploads, reads = [], []
+        old = {"uid": "88001", "nickname": "小川", "avatar": "", "portrait": ""}
+        image_url = "https://oss.banghua.xin/images/approved.jpg?version=2"
+
+        def intercept(r, url):
+            if url.path == "/api/profile/avatar":
+                uploads.append(r)
+            elif url.path == "/api/profile/me":
+                if uploads:
+                    reads.append(r)
+                else:
+                    r.fulfill(json={"ok": True, "user": old})
+            else:
+                return False
+            return True
+
+        p = self.open_page(390, 844, route="me", intercept=intercept)
+        p.route(image_url, lambda r: r.fulfill(content_type="image/png", body=self.portrait_fixture()["buffer"]))
+        sheet = self.choose_portrait(p)
+        sheet.get_by_role("button", name="保存头像").tap()
+        self.wait_for_held(p, uploads)
+        p.go_back()
+        sheet.wait_for(state="detached")
+        button = p.locator(".portrait-action")
+        self.assertTrue(button.is_disabled())
+        self.assertEqual(button.inner_text(), "保存中")
+        p.evaluate("go('settings')")
+        p.evaluate("void go('me')")
+        self.wait_for_held(p, reads)
+        uploads[0].fulfill(json={"ok": True, "user": {"avatar": image_url}})
+        p.wait_for_function("!S.portraitUploading && S.user.avatar?.includes('approved.jpg')")
+        reads[0].fulfill(json={"ok": True, "user": old})
+        p.get_by_role("button", name="更换头像").wait_for()
+        self.assertTrue(button.is_enabled())
+        self.assertEqual(button.locator("img").get_attribute("src"), image_url)
+        self.assertEqual(p.evaluate("S.user.portrait"), image_url)
+        self.assertEqual(len(uploads), 1)
+
+    def test_profile_avatar_timeout_provides_a_read_not_a_second_upload(self):
+        calls = []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/avatar":
+                calls.append("write")
+                r.fulfill(status=202, json={"ok": False, "pending": True, "error": "头像已提交审核"})
+            elif url.path == "/api/profile/me":
+                calls.append("read")
+                r.fulfill(json={"ok": True, "user": {"uid": "88001", "nickname": "夏至"}})
+            else:
+                return False
+            return True
+
+        page = self.open_page(320, 568, route="me", intercept=intercept)
+        sheet = self.choose_portrait(page)
+        sheet.get_by_role("button", name="保存头像").tap()
+        sheet.get_by_text("头像已提交审核").wait_for()
+        self.assertEqual(sheet.locator("[data-pick]:visible").count(), 0)
+        sheet.get_by_role("button", name="刷新资料").tap()
+        sheet.wait_for(state="detached")
+        self.assertEqual(calls, ["read", "write", "read"])
+
+    def test_profile_account_fields_use_the_v162_values_and_normalize_for_readback(self):
+        posts = []
+        me = {"uid": "88001", "nickname": "夏至", "age": "20", "property": "双",
+              "is_realname": False, "gender": "女", "city": "浙江-杭州"}
+
+        def intercept(r, url):
+            if url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": me})
+            elif url.path == "/api/profile/regions":
+                r.fulfill(json={"ok": True, "regions": {"浙江": ["杭州"], "江苏": ["苏州"]}})
+            elif url.path == "/api/profile/reset":
+                values = r.request.post_data_json
+                posts.append((values["type"], values["value"]))
+                if values["type"] == "地区设置":
+                    me["city"] = "苏州"
+                    r.fulfill(status=202, json={"ok": False, "pending": True, "error": "暂未确认"})
+                else:
+                    r.fulfill(json={"ok": True})
+            else:
+                return False
+            return True
+
+        page = self.open_page(1280, 800, route="me", mobile=False, intercept=intercept)
+        page.locator(".profile-edit-button").click()
+        form = page.locator("#profile-editor")
+        form.locator("#profile-region-list option").first.wait_for(state="attached")
+        form.locator("#profile-signature").fill("夏天快到了")
+        form.locator("#profile-city").fill("没有这个地区")
+        submit = form.locator('[type="submit"]')
+        submit.click()
+        form.locator('#profile-city[aria-invalid="true"]').wait_for()
+        self.assertFalse(posts)
+        form.locator("#profile-city").fill("苏州")
+        form.locator("#profile-age").select_option("28")
+        form.locator("#profile-property").select_option("Z")
+        form.locator("#profile-gender").select_option("男")
+        consent = form.get_by_role("checkbox", name="我已了解，本次修改可能消耗属性卡。")
+        self.assertTrue(submit.is_disabled())
+        consent.check()
+        submit.click()
+        form.get_by_role("button", name="核对修改").wait_for()
+        self.assertTrue(consent.is_hidden())
+        self.assertEqual(posts, [("签名设置", "夏天快到了"), ("地区设置", "江苏-苏州")])
+        submit.click()
+        form.get_by_role("button", name="保存修改").wait_for()
+        self.assertEqual(posts, [("签名设置", "夏天快到了"), ("地区设置", "江苏-苏州")])
+        self.assertTrue(form.is_visible())
+        self.assertTrue(submit.is_disabled())
+        consent.check()
+        submit.click()
+        form.wait_for(state="hidden")
+        self.assertEqual(posts, [("签名设置", "夏天快到了"), ("地区设置", "江苏-苏州"),
+                                 ("性别设置", "男"), ("年龄设置", "28"), ("属性设置", "Z")])
+        self.assertIn("江苏-苏州", page.locator(".profile-head").inner_text())
+        page.locator(".profile-edit-button").click()
+        self.assertTrue(submit.is_disabled())
+
+    def test_profile_verified_gender_disabled_and_privacy_controls_never_guess(self):
+        settings = {"allowlocation": "0", "allowgroup": "1", "allowfriend": "1", "hide_online": "0"}
+        writes = []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": {"uid": "88001", "nickname": "夏至",
+                                                     "is_realname": True, "gender": "女"}})
+            elif url.path == "/api/profile/privacy":
+                if r.request.method == "GET":
+                    r.fulfill(json={"ok": True, "settings": settings, "partial": True, "locked": ["hide_online"]})
+                else:
+                    body = r.request.post_data_json
+                    writes.append(body)
+                    if body["field"] == "allowgroup":
+                        r.fulfill(status=409, json={"ok": False, "error": "请刷新后核对"})
+                    else:
+                        settings[body["field"]] = body["value"]
+                        r.fulfill(json={"ok": True, **body})
+            else:
+                return False
+            return True
+
+        page = self.open_page(360, 640, route="me", intercept=intercept)
+        page.locator(".profile-edit-button").tap()
+        self.assertTrue(page.locator("#profile-gender").is_disabled())
+        page.locator('[data-action="account-privacy"]').tap()
+        sheet = page.locator("#privacy-dialog")
+        distance = sheet.get_by_role("switch", name="隐藏距离")
+        self.assertTrue(distance.is_checked())
+        self.assertTrue(sheet.get_by_role("switch", name="隐藏在线状态").is_disabled())
+        self.assertEqual(sheet.get_by_role("switch", name="隐藏我的粉丝").count(), 0)
+        distance.tap()
+        sheet.get_by_text("隐藏距离已更新").wait_for()
+        self.assertFalse(distance.is_checked())
+        self.assertTrue(sheet.get_by_role("button", name="刷新设置").is_visible())
+        group = sheet.get_by_role("switch", name="允许查看群组")
+        group.tap()
+        sheet.get_by_text("请刷新后核对").wait_for()
+        self.assertTrue(group.is_checked())
+        self.assertTrue(group.is_disabled())
+        self.assertTrue(sheet.get_by_text("待核对", exact=True).is_visible())
+        distance.tap()
+        sheet.get_by_text("隐藏距离已更新").wait_for()
+        self.assertTrue(group.is_disabled())
+        sheet.get_by_role("button", name="刷新设置").tap()
+        sheet.locator('input[name="allowgroup"]:enabled').wait_for()
+        self.assertEqual(writes, [{"field": "allowlocation", "previous": "0", "value": "1"},
+                                  {"field": "allowgroup", "previous": "1", "value": "0"},
+                                  {"field": "allowlocation", "previous": "1", "value": "0"}])
+        page.go_back()
+        sheet.wait_for(state="detached")
+        self.assertTrue(page.locator("#profile-editor").is_visible())
+
+    def test_profile_album_crop_is_local_and_application_can_only_be_submitted_once(self):
+        writes = []
+
+        def intercept(r, url):
+            if url.path != "/api/profile/album":
+                return False
+            if r.request.method == "GET":
+                r.fulfill(json={"ok": True, "can_apply": True, "photos": [], "revision": ""})
+            else:
+                writes.append(r.request.post_data_buffer)
+                r.fulfill(json={"ok": True, "submitted": True})
+            return True
+
+        page = self.open_page(320, 568, route="me", intercept=intercept)
+        page.locator(".profile-edit-button").tap()
+        page.get_by_role("button", name="个人相册").tap()
+        dialog = page.locator("#showcase-dialog")
+        with page.expect_file_chooser() as chooser:
+            dialog.get_by_role("button", name="选择照片").tap()
+        chooser.value.set_files(self.portrait_fixture())
+        dialog.get_by_text("裁剪", exact=True).tap()
+        dialog.get_by_role("button", name="旋转").tap()
+        dialog.get_by_role("button", name="完成裁剪").tap()
+        self.assertTrue(dialog.evaluate("el => el.scrollWidth <= el.clientWidth"))
+        self.assertFalse(writes)
+        submit = dialog.get_by_role("button", name="提交审核")
+        submit.evaluate("el => {el.click(); el.click()}")
+        dialog.get_by_text("已提交，等待审核").wait_for()
+        self.assertEqual(len(writes), 1)
+        self.assertIn(b'filename="photo.jpg"', writes[0])
+        self.assertNotIn(b"private-name", writes[0])
+        self.assertEqual(dialog.locator(".showcase-tile").count(), 0)
+        dialog.get_by_role("button", name="完成").tap()
+        dialog.wait_for(state="detached")
+
+    def test_profile_album_removal_is_explicit_and_refreshes_after_an_unclear_outcome(self):
+        calls = []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/album":
+                calls.append("album")
+                r.fulfill(json={"ok": True, "photos": ["/static/riverside.svg"], "can_remove": True,
+                                "status": "已通过", "revision": "current-review"})
+            elif url.path == "/api/profile/album/remove":
+                calls.append(r.request.post_data_json)
+                r.fulfill(status=202, json={"ok": False, "pending": True, "error": "请稍后核对"})
+            else:
+                return False
+            return True
+
+        page = self.open_page(1280, 760, mobile=False, route="me", intercept=intercept)
+        page.locator(".profile-edit-button").click()
+        page.locator('[data-tool="album"]').click()
+        sheet = page.locator("#showcase-dialog")
+        sheet.get_by_role("button", name="移除个人相册").click()
+        sheet.get_by_role("button", name="取消").click()
+        self.assertEqual(calls, ["album"])
+        sheet.get_by_role("button", name="移除个人相册").click()
+        sheet.get_by_role("button", name="确认移除").click()
+        sheet.get_by_text("请稍后核对").wait_for()
+        self.assertEqual(sheet.get_by_text("确认移除").count(), 0)
+        sheet.get_by_role("button", name="重新加载").click()
+        sheet.get_by_text("已通过").wait_for()
+        self.assertEqual(calls, ["album", {"revision": "current-review", "confirm": True}, "album"])
+
+    def test_profile_voice_intro_requires_opt_in_preview_and_releases_the_microphone(self):
+        writes = []
+
+        def intercept(r, url):
+            if url.path != "/api/profile/intro":
+                return False
+            if r.request.method == "POST":
+                writes.append(url.path)
+                r.fulfill(json={"ok": True, "submitted": True})
+            else:
+                r.fulfill(json={"ok": True, "can_apply": True, "audio": "", "revision": ""})
+            return True
+
+        page = self.open_page(375, 740, route="me", intercept=intercept)
+        self.install_voice_doubles(page)
+        page.evaluate("""() => {
+            const clock = performance.now.bind(performance);
+            window.testOffset = 0;
+            Object.defineProperty(performance, "now", {value: () => clock() + window.testOffset});
+        }""")
+        page.locator(".profile-edit-button").tap()
+        trigger = page.locator('[data-tool="intro"]')
+        trigger.tap()
+        dialog = page.locator("#showcase-dialog")
+        record = dialog.get_by_role("button", name="开始录音")
+        stop = dialog.get_by_role("button", name="完成录音")
+        send = dialog.get_by_role("button", name="提交审核")
+        record.wait_for()
+        self.assertEqual(page.evaluate("testVoice.requests"), 0)
+        record.tap()
+        stop.tap()
+        dialog.get_by_text("录音不足 5 秒", exact=False).wait_for()
+        self.assertTrue(send.is_disabled())
+        record.tap()
+        page.evaluate("testOffset += 6000")
+        stop.tap()
+        dialog.locator("audio:visible").wait_for()
+        dialog.get_by_role("button", name="删除录音").tap()
+        self.assertTrue(send.is_disabled())
+        record.tap()
+        stop.wait_for()
+        dialog.locator("[data-close]").tap()
+        dialog.wait_for(state="detached")
+        page.wait_for_function("testVoice.stops === 3")
+        self.assertFalse(writes)
+        trigger.tap()
+        record.tap()
+        page.evaluate("testOffset += 6000")
+        stop.tap()
+        dialog.locator("audio:visible").wait_for()
+        send.tap()
+        dialog.get_by_text("已提交，等待审核").wait_for()
+        self.assertEqual(writes, ["/api/profile/intro"])
+        self.assertEqual(page.evaluate("testVoice.calls.length"), 0)
+        self.assertEqual(page.evaluate("testVoice.stops"), 4)
+
+    def test_profile_tags_show_real_status_and_require_selection_before_upload(self):
+        writes = []
+
+        def intercept(r, url):
+            if url.path != "/api/profile/tags":
+                return False
+            if r.request.method == "GET":
+                r.fulfill(json={"ok": True, "items": [
+                    {"tag": "摄影", "status": "已通过", "can_apply": False},
+                    {"tag": "绘画", "status": "已拒绝", "can_apply": True, "description": "请提交绘画作品"},
+                ]})
+            else:
+                writes.append(r.request.post_data_buffer)
+                r.fulfill(status=202, json={"ok": False, "pending": True, "error": "审核中"})
+            return True
+
+        page = self.open_page(375, 688, route="me", intercept=intercept)
+        page.locator(".profile-edit-button").tap()
+        page.locator('[data-tool="tags"]').tap()
+        sheet = page.locator("#showcase-dialog")
+        sheet.get_by_text("已通过").wait_for()
+        self.assertEqual(sheet.locator(".showcase-tag button").count(), 1)
+        sheet.get_by_role("button", name="重新申请").tap()
+        sheet.get_by_text("请提交绘画作品").wait_for()
+        self.assertTrue(sheet.get_by_role("button", name="提交审核").is_disabled())
+        with page.expect_file_chooser() as chooser:
+            sheet.get_by_role("button", name="选择图片").tap()
+        chooser.value.set_files(self.portrait_fixture())
+        sheet.get_by_role("button", name="提交审核").tap()
+        sheet.get_by_text("审核中").wait_for()
+        self.assertEqual(len(writes), 1)
+        self.assertIn("绘画".encode(), writes[0])
+        self.assertEqual(sheet.get_by_role("button", name="提交审核").count(), 0)
+
+    def test_profile_settings_feedback_sends_only_the_typed_content(self):
+        sent = []
+
+        def intercept(r, url):
+            if url.path != "/api/profile/feedback":
+                return False
+            sent.append(r.request.post_data_json)
+            r.fulfill(json={"ok": True})
+            return True
+
+        page = self.open_page(375, 667, route="settings", intercept=intercept)
+        page.locator('[data-tool="feedback"]').tap()
+        dialog = page.locator("#showcase-dialog")
+        send = dialog.get_by_role("button", name="提交反馈")
+        self.assertTrue(send.is_disabled())
+        dialog.get_by_role("textbox", name="反馈内容").fill("希望增加字体设置")
+        send.tap()
+        dialog.get_by_text("感谢反馈，意见已送达").wait_for()
+        self.assertEqual(sent, [{"content": "希望增加字体设置"}])
+
+    def test_profile_privacy_loading_does_not_trap_the_user(self):
+        held = []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/privacy":
+                held.append(r)
+                return True
+            return False
+
+        page = self.open_page(375, 667, route="me", intercept=intercept)
+        page.locator('[data-action="account-privacy"]').tap()
+        self.wait_for_held(page, held)
+        sheet = page.locator("#privacy-dialog")
+        sheet.get_by_role("button", name="完成").tap()
+        sheet.wait_for(state="detached")
+        self.assertEqual(len(held), 1)
+        self.assertEqual(held[0].request.method, "GET")
+        self.assertTrue(page.locator(".profile-edit-button").is_visible())
+
+    def test_profile_failed_upload_before_review_retains_the_selected_crop(self):
+        writes = []
+
+        def intercept(r, url):
+            if url.path != "/api/profile/album":
+                return False
+            if r.request.method == "GET":
+                r.fulfill(json={"ok": True, "can_apply": True, "photos": [], "revision": ""})
+            else:
+                writes.append(r.request.method)
+                if len(writes) == 1:
+                    r.fulfill(status=503, json={
+                        "ok": False, "code": "PROFILE_UPLOAD_FAILED", "error": "上传未完成，未提交审核",
+                    })
+                else:
+                    r.fulfill(json={"ok": True, "submitted": True})
+            return True
+
+        page = self.open_page(375, 640, route="me", intercept=intercept)
+        page.locator(".profile-edit-button").tap()
+        page.get_by_role("button", name="个人相册").tap()
+        dialog = page.locator("#showcase-dialog")
+        with page.expect_file_chooser() as chooser:
+            dialog.get_by_role("button", name="选择照片").tap()
+        chooser.value.set_files(self.portrait_fixture())
+        submit = dialog.get_by_role("button", name="提交审核")
+        submit.tap()
+        dialog.get_by_text("上传未完成，未提交审核").wait_for()
+        self.assertEqual(dialog.locator(".showcase-tile").count(), 1)
+        self.assertEqual(writes, ["POST"])
+        submit.tap()
+        dialog.get_by_text("已提交，等待审核").wait_for()
+        self.assertEqual(writes, ["POST", "POST"])
+
+    def test_profile_history_does_not_contain_draft_and_consent_tracks_edited_fields(self):
+        history, saved = [], []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": {"uid": "88001", "nickname": "春夏", "property": "双"}})
+            elif url.path == "/api/profile/reset-num":
+                history.append((r.request.method, parse_qs(url.query)))
+                r.fulfill(json={"ok": True, "type": parse_qs(url.query)["type"][0], "last_changed": 1660000000})
+            elif url.path == "/api/profile/reset":
+                saved.append(r.request.post_data_json["type"])
+                r.fulfill(json={"ok": True})
+            else:
+                return False
+            return True
+
+        page = self.open_page(320, 568, route="me", intercept=intercept)
+        page.locator(".profile-edit-button").tap()
+        form = page.locator("#profile-editor")
+        self.assertFalse(history)
+        name = form.locator("#profile-nickname")
+        check = form.locator(".profile-card-consent input")
+        submit = form.locator("[type=submit]")
+        name.fill("清晨微风")
+        form.locator(".profile-rename-hint").get_by_text("上次修改：", exact=False).wait_for()
+        check.check()
+        name.fill("日出")
+        self.assertFalse(check.is_checked())
+        self.assertTrue(submit.is_disabled())
+        form.locator("#profile-property").select_option("Z")
+        form.get_by_text("我已了解，本次修改可能消耗改名卡和属性卡。").wait_for()
+        self.assertEqual(history, [("GET", {"type": ["昵称"]}), ("GET", {"type": ["属性"]})])
+        self.assertFalse(saved)
+        name.fill("春夏")
+        self.assertIn("消耗属性卡", form.locator(".profile-card-consent").inner_text())
+        self.assertNotIn("改名卡", form.locator(".profile-card-consent").inner_text())
+        self.assertTrue(form.evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
+        check.check()
+        submit.tap()
+        form.wait_for(state="hidden")
+        self.assertEqual(saved, ["属性设置"])
+
+    def test_personal_plan_changes_are_explicit_and_keep_the_current_draft(self):
+        calls = []
+        items = []
+        categories = ["无分类", "学习"]
+
+        def intercept(r, url):
+            if not url.path.startswith("/api/planner/"):
+                return False
+            op = url.path.removeprefix("/api/planner/")
+            data = {"ok": True}
+            if op == "day":
+                data.update(date="20261230", today="20261230", items=items, timer_available=False)
+            elif op == "categories":
+                data.update(categories=categories)
+            elif r.request.method == "POST":
+                values = r.request.post_data_json
+                calls.append((op, values))
+                if op == "create":
+                    items.append({
+                        **values, "id": "91", "revision": "first", "personal": True,
+                        "editable": True, "description": "", "done": False,
+                    })
+                elif op == "category":
+                    categories.append(values["category"])
+                elif op == "complete":
+                    items[0].update(done=values["done"], revision="second")
+                elif op == "update":
+                    items[0].update(values, revision="third")
+                elif op == "delete":
+                    items.clear()
+            r.fulfill(json=data)
+            return True
+
+        page = self.open_page(320, 568, route="me", intercept=intercept)
+        page.locator('[data-action="personal-plan"]').tap()
+        sheet = page.locator("#plan-dialog")
+
+        def tap(name):
+            sheet.get_by_role("button", name=name, exact=True).tap()
+
+        tap("新建计划")
+        sheet.get_by_label("计划标题").fill("读一本书")
+        tap("新建分类")
+        sheet.get_by_label("新分类名称").fill("阅读")
+        tap("保存分类")
+        sheet.get_by_text("已选用新分类", exact=False).wait_for()
+        self.assertEqual(sheet.get_by_label("计划标题").input_value(), "读一本书")
+        self.assertEqual(calls, [("category", {"category": "阅读"})])
+        tap("创建计划")
+        sheet.get_by_text("读一本书", exact=True).wait_for()
+        self.assertEqual(calls[-1], ("create", {"date": "20261230", "category": "阅读", "title": "读一本书"}))
+        self.assertFalse(sheet.get_by_role("button", name="专注").count())
+        tap("标为完成")
+        sheet.get_by_text("已完成 1 / 1").wait_for()
+        self.assertEqual(calls[-1], ("complete", {"id": "91", "date": "20261230", "revision": "first", "done": True}))
+        tap("编辑")
+        sheet.get_by_label("计划描述").fill("为明天写下笔记")
+        tap("删除计划")
+        tap("保留计划")
+        self.assertEqual(sheet.get_by_label("计划描述").input_value(), "为明天写下笔记")
+        self.assertEqual(len(calls), 3)
+        tap("保存修改")
+        sheet.get_by_text("为明天写下笔记").wait_for()
+        self.assertEqual(calls[-1][1]["revision"], "second")
+        tap("编辑")
+        tap("删除计划")
+        tap("确认删除")
+        sheet.get_by_text("这一天还没有计划").wait_for()
+        self.assertEqual(calls[-1], ("delete", {"id": "91", "date": "20261230", "revision": "third", "confirm": True}))
+        self.assertEqual(len(calls), 5)
+        tap("关闭")
+        sheet.wait_for(state="detached")
+
+    def test_personal_plan_focus_uses_only_server_time_and_does_not_retry_an_uncertain_save(self):
+        posts = []
+        focus = {}
+        item = {"id": "42", "revision": "current", "title": "练习素描",
+                "editable": True, "personal": True, "done": False}
+        day = "20261230"
+
+        def intercept(r, url):
+            if not url.path.startswith("/api/planner/"):
+                return False
+            op = url.path.removeprefix("/api/planner/")
+            status = 200
+            data = {"ok": True}
+            if op == "day":
+                data.update(date=day, today=day, items=[item], timer_available=True, focus=focus or None)
+            elif op == "statistics":
+                data.update(date=day, sessions=[{"title": "练习素描", "seconds": 300}], totals=None)
+            else:
+                posts.append((op, r.request.post_data_json))
+                if op == "focus/start":
+                    focus.update(date=day, id="42", elapsed=0, target=300, run="abcdef")
+                elif op == "focus/finish":
+                    status = 202
+                    data.update(ok=False, pending=True, error="待核对")
+                    focus.clear()
+            r.fulfill(status=status, json=data)
+            return True
+
+        page = self.open_page(1280, 820, mobile=False, route="me", intercept=intercept)
+        entry = page.locator('[data-action="personal-plan"]')
+        entry.click()
+        sheet = page.locator("#plan-dialog")
+
+        def click(name):
+            sheet.get_by_role("button", name=name, exact=True).click()
+
+        click("专注")
+        sheet.get_by_label("专注时长").select_option("5")
+        self.assertEqual(posts, [])
+        click("开始专注")
+        end = sheet.get_by_role("button", name="结束并保存")
+        end.wait_for()
+        self.assertTrue(end.is_disabled())
+        click("放弃计时")
+        click("取消")
+        click("关闭")
+        sheet.wait_for(state="detached")
+        self.assertEqual(posts, [("focus/start", {"id": "42", "date": day, "revision": "current", "minutes": 5})])
+        focus.update(elapsed=300)
+        entry.click()
+        sheet.get_by_text("专注时间已到").wait_for()
+        click("结束并保存")
+        self.assertEqual(len(posts), 1)
+        sheet.get_by_role("button", name="确认保存").evaluate("el => {el.click(); el.click()}")
+        sheet.get_by_text("待核对").wait_for()
+        click("核对专注记录")
+        sheet.get_by_text("累计统计暂不可用").wait_for()
+        sheet.get_by_text("5 分 0 秒").wait_for()
+        click("返回计划")
+        sheet.get_by_text("已完成 0 / 1").wait_for()
+        self.assertEqual(posts[-1], ("focus/finish", {"run": "abcdef", "confirm": True}))
+        self.assertEqual(len(posts), 2)
+
+    def test_personal_plan_day_navigation_distinguishes_empty_and_failed_at_large_type(self):
+        reads = []
+
+        def intercept(r, url):
+            if url.path != "/api/planner/day":
+                return False
+            reads.append(url.query)
+            if len(reads) == 1:
+                r.fulfill(status=503, json={"ok": False, "error": "计划服务暂不可用"})
+            else:
+                day = url.query.removeprefix("date=") or "20261230"
+                items = [] if day == "20261129" else [{
+                    "id": "50", "title": "记录学习笔记" * 8, "description": "example" * 25,
+                    "personal": False, "supervised": True, "category": "阅读",
+                }]
+                r.fulfill(json={"ok": True, "date": day, "today": "20261230", "items": items})
+            return True
+
+        page = self.open_page(320, 568, route="me", intercept=intercept)
+        entry = page.locator('[data-action="personal-plan"]')
+        entry.wait_for()
+        self.assertEqual(reads, [])
+        entry.tap()
+        sheet = page.locator("#plan-dialog")
+        sheet.get_by_text("计划服务暂不可用").wait_for()
+        self.assertNotIn("没有计划", sheet.inner_text())
+        sheet.get_by_role("button", name="刷新").tap()
+        sheet.get_by_text("监督计划", exact=False).wait_for()
+        self.assertEqual(sheet.locator(".plan-item button").count(), 0)
+        page.add_style_tag(content="html { font-size: 200% !important; }")
+        self.assertLessEqual(sheet.evaluate("el => el.scrollWidth - el.clientWidth"), 1)
+        page.add_style_tag(content="html { font-size: 100% !important; }")
+        picker = sheet.get_by_label("计划日期")
+        text_only = picker.evaluate("el => el.type === 'text'")
+        picker.fill("2026-11-29")
+        if text_only:
+            sheet.get_by_role("button", name="跳转").tap()
+        sheet.get_by_text("这一天还没有计划").wait_for()
+        self.assertEqual(reads[-1], "date=20261129")
+        sheet.get_by_role("button", name="今天").tap()
+        sheet.get_by_text("监督计划", exact=False).wait_for()
+        self.assertEqual(reads[-1], "")
+
+    def test_profile_region_picker_joins_the_initial_request_and_only_edits_on_confirmation(self):
+        held = []
+        writes = []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/regions":
+                held.append(r)
+                return True
+            if url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": {
+                    "uid": "88001", "logged_in": True, "nickname": "青岚", "city": "浙江-杭州",
+                }})
+                return True
+            if url.path.startswith("/api/profile/") and r.request.method == "POST":
+                writes.append(url.path)
+            return False
+
+        page = self.open_page(320, 568, route="me", intercept=intercept)
+        page.locator(".profile-edit-button").tap()
+        choose = page.get_by_role("button", name="选择地区")
+        choose.tap()
+        sheet = page.locator("#region-dialog")
+        sheet.get_by_text("正在读取地区…").wait_for()
+        self.wait_for_held(page, held)
+        self.assertEqual(len(held), 1)
+        held[0].fulfill(json={"ok": True, "regions": {
+            "浙江": ["杭州", "绍兴"], "北京": ["北京"], "江苏": ["南京", "苏州"],
+        }})
+        province = sheet.locator("[data-province]")
+        city = sheet.locator("[data-city]")
+        self.assertEqual(province.input_value(), "浙江")
+        self.assertEqual(city.input_value(), "杭州")
+        province.select_option("北京")
+        self.assertEqual(city.input_value(), "北京")
+        sheet.get_by_role("button", name="取消").tap()
+        sheet.wait_for(state="detached")
+        self.assertEqual(page.locator("#profile-city").input_value(), "浙江-杭州")
+        choose.tap()
+        province.select_option("江苏")
+        confirm = sheet.get_by_role("button", name="使用此地区")
+        self.assertTrue(confirm.is_disabled())
+        city.select_option("苏州")
+        page.add_style_tag(content="html { font-size: 200% !important; }")
+        self.assertLessEqual(sheet.evaluate("el => el.scrollWidth - el.clientWidth"), 1)
+        confirm.tap()
+        sheet.wait_for(state="detached")
+        self.assertEqual(page.locator("#profile-city").input_value(), "江苏-苏州")
+        self.assertTrue(page.get_by_role("button", name="保存修改").is_enabled())
+        self.assertEqual(len(held), 1)
+        self.assertFalse(writes)
+
+    def test_contact_remark_search_save_clear_and_large_type_stay_on_the_list(self):
+        visits, writes = [], []
+        note = {"88002": "同桌"}
+
+        def intercept(r, url):
+            if url.path == "/api/social/friends":
+                r.fulfill(json={"ok": True, "items": [
+                    {"user_id": "88002", "nickname": NAME, "city": "杭州"},
+                    {"id": "88003", "nickname": "小川", "city": "苏州"},
+                ]})
+                return True
+            if url.path in ("/api/profile/user", "/api/social/visit"):
+                visits.append(url.path)
+            if url.path != "/api/profile/remarks":
+                return False
+            if r.request.method == "POST":
+                data = r.request.post_data_json
+                writes.append(data)
+                note[data["peer"]] = data["remark"]
+                r.fulfill(json={"ok": True, "peer": data["peer"], "remark": data["remark"]})
+            elif url.query:
+                peer = parse_qs(url.query)["peer"][0]
+                r.fulfill(json={"ok": True, "peer": peer, "remark": note.get(peer, "")})
+            else:
+                r.fulfill(json={"ok": True, "friend_remarks": note})
+            return True
+
+        p = self.open_page(320, 590, route="social?tab=friends", intercept=intercept)
+        edit = p.locator('[data-action=edit-friend-remark][data-uid="88002"]')
+        edit.get_by_text("同桌", exact=True).wait_for()
+        p.locator("[data-contact-caption]").filter(has_text="昵称：" + NAME).wait_for()
+        edit.tap()
+        sheet = p.get_by_role("dialog", name="好友备注")
+        field = sheet.get_by_role("textbox", name="备注名")
+        self.assertEqual(field.input_value(), "同桌")
+        field.fill("同:学")
+        sheet.get_by_role("button", name="保存").tap()
+        sheet.get_by_role("status").filter(has_text="英文冒号").wait_for()
+        self.assertFalse(writes)
+        field.fill("周末骑行")
+        p.evaluate("document.documentElement.style.fontSize = '160%'")
+        self.assertTrue(sheet.evaluate("e => e.scrollWidth <= e.clientWidth + 1"))
+        sheet.get_by_role("button", name="保存").tap()
+        sheet.wait_for(state="hidden")
+        self.assertEqual(writes, [{"peer": "88002", "previous": "同桌", "remark": "周末骑行",
+                                    "confirm_clear": False}])
+        edit.get_by_text("周末骑行", exact=True).wait_for()
+        self.assertTrue(p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"))
+        p.evaluate("document.documentElement.style.fontSize = ''")
+        search = p.locator("#friend-filter")
+        for q in ("周末", NAME):
+            search.fill(q)
+            p.locator(".contact-total").filter(has_text="找到 1 位").wait_for()
+            self.assertEqual(p.locator("[data-friend-row]:visible").count(), 1)
+        search.fill("")
+        edit.tap()
+        sheet.get_by_role("button", name="清除备注").tap()
+        sheet.get_by_role("button", name="保留").tap()
+        self.assertEqual(field.input_value(), "周末骑行")
+        field.fill("")
+        sheet.get_by_role("button", name="保存").tap()
+        self.assertEqual(len(writes), 1)
+        sheet.get_by_role("button", name="确认清除").tap()
+        sheet.wait_for(state="hidden")
+        edit.get_by_text(NAME, exact=True).wait_for()
+        self.assertEqual(writes[1], {"peer": "88002", "previous": "周末骑行", "remark": "", "confirm_clear": True})
+        self.assertEqual(visits, [])
+        self.assertEqual(p.locator("[data-contact-caption]").first.text_content(), "杭州")
+        search.fill("骑行")
+        p.locator("#friend-search-empty").wait_for()
+
+    def test_contact_remark_old_list_and_uncertain_write_never_retry_or_replace_chat_identity(self):
+        pending, writes, reads = [], [], []
+
+        def intercept(r, url):
+            if url.path == "/api/social/friends":
+                r.fulfill(json={"ok": True, "items": [
+                    {"id": "88002", "nickname": NAME}, {"id": "88003", "nickname": "桥"},
+                ]})
+                return True
+            if url.path == "/api/im/message-policy":
+                r.fulfill(json={"ok": True, "allowed_peers": ["88002"], "friend_remarks": {"88002": "旧备注"}})
+                return True
+            if url.path != "/api/profile/remarks":
+                return False
+            if r.request.method == "POST":
+                writes.append(r.request.post_data_json)
+                r.fulfill(status=202, json={"ok": False, "pending": True, "error": "暂时无法确认保存结果"})
+            elif url.query:
+                reads.append(url.query)
+                r.fulfill(json={"ok": True, "peer": "88002", "remark": "旧备注" if not writes else "新备注"})
+            else:
+                pending.append(r)
+            return True
+
+        p = self.open_page(390, 800, route="social?tab=friends", intercept=intercept)
+        edit = p.locator('[data-action=edit-friend-remark][data-uid="88002"]')
+        edit.tap()
+        sheet = p.locator("#remark-dialog")
+        field = sheet.get_by_role("textbox", name="备注名")
+        field.fill("新备注")
+        sheet.get_by_role("button", name="保存").tap()
+        retry = sheet.get_by_role("button", name="重新读取")
+        retry.wait_for()
+        self.assertTrue(sheet.get_by_role("button", name="保存").is_hidden())
+        self.assertEqual(len(writes), 1)
+        retry.tap()
+        p.wait_for_function("document.querySelector('#remark-dialog input')?.value === '新备注'")
+        sheet.get_by_role("button", name="取消").tap()
+        self.assertEqual(reads, ["peer=88002"] * 2)
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(pending)
+        pending[-1].fulfill(json={"ok": True, "friend_remarks": {"88002": "旧备注", "88003": "同班"}})
+        p.locator("[data-action=edit-friend-remark]").filter(has_text="同班").wait_for()
+        edit.get_by_text("新备注", exact=True).wait_for()
+        p.locator('#bottom-nav [data-route="msg"]').tap()
+        card = p.locator('.conversation-card[data-uid="88002"]')
+        card.get_by_text("新备注", exact=True).wait_for()
+        self.assertEqual(card.get_attribute("data-name"), NAME)
+        self.assertIn("新备注", card.get_attribute("aria-label"))
+        card.tap()
+        p.locator(".chat-head h2").filter(has_text="新备注").wait_for()
+        self.assertEqual(p.evaluate("S.activePeerName"), NAME)
+        self.assertNotIn("新备注", p.evaluate("JSON.stringify([S.conversations, localStorage, sessionStorage])"))
+        self.assertEqual(p.evaluate("() => {resetMessageSession(); return S.friendRemarks.size;}"), 0)
+
+    def test_message_policy_remark_does_not_require_a_profile_or_address_book_read(self):
+        reads = []
+
+        def intercept(r, url):
+            if url.path == "/api/im/message-policy":
+                r.fulfill(json={"ok": True, "allowed_peers": ["88002"], "blocked_peers": [], "match_peers": [],
+                                "friend_remarks": {"88002": "同桌 <写作>"}})
+                return True
+            if url.path in ("/api/social/friends", "/api/profile/remarks"):
+                reads.append(url.path)
+            return False
+
+        p = self.open_page(1280, 760, mobile=False, intercept=intercept)
+        card = p.locator('.conversation-card[data-uid="88002"]')
+        card.get_by_text("同桌 <写作>", exact=True).wait_for()
+        self.assertIn("同桌 <写作>", card.get_attribute("aria-label"))
+        self.assertEqual(card.get_attribute("data-name"), NAME)
+        card.click()
+        p.locator(".chat-head h2").filter(has_text="同桌 <写作>").wait_for()
+        self.assertFalse(reads)
+        self.assertEqual(p.evaluate("S.activePeerName"), NAME)
+
+    def test_profile_navigation_keeps_only_my_edits_and_rechecks_live_values_and_consent(self):
+        user = {"uid": "88001", "nickname": "初夏", "signature": "春天", "age": "27"}
+        writes = []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": user})
+            elif url.path == "/api/profile/reset":
+                writes.append(r.request.post_data_json)
+                r.fulfill(json={"ok": True})
+            else:
+                return False
+            return True
+
+        p = self.open_page(320, 620, route="me", intercept=intercept)
+        edit = p.locator(".profile-edit-button")
+        edit.tap()
+        form = p.locator(".profile-details-editor")
+        check = form.locator(".profile-card-consent input")
+        name = form.locator("#profile-nickname")
+        name.fill("夏末微风")
+        form.locator("#profile-signature").fill("沿着海岸散步")
+        check.check()
+        p.evaluate("go('settings')")
+        user.update(nickname="九月", age="28", signature="在路上")
+        p.evaluate("go('me')")
+        p.get_by_role("button", name="继续编辑").tap()
+        self.assertEqual(name.input_value(), "夏末微风")
+        self.assertEqual(form.locator("#profile-age").input_value(), "28")
+        self.assertFalse(check.is_checked())
+        self.assertFalse(p.evaluate("""() => [localStorage, sessionStorage, history.state].some(
+            value => JSON.stringify(value).includes('沿着海岸散步'))"""))
+        check.check()
+        save = form.locator("[type=submit]")
+        self.assertTrue(save.is_disabled())
+        form.locator(".profile-conflict").filter(has_text="九月").get_by_text("使用最新").tap()
+        self.assertEqual(name.input_value(), "九月")
+        self.assertFalse(check.is_checked())
+        p.evaluate("go('me', {force:true})")
+        p.get_by_role("button", name="继续编辑").tap()
+        self.assertEqual(form.locator(".profile-conflict").count(), 1)
+        form.locator(".profile-conflict").get_by_text("保留草稿").tap()
+        self.assertEqual(form.locator("#profile-signature").input_value(), "沿着海岸散步")
+        self.assertFalse(writes)
+        save.tap()
+        p.locator("#profile-editor").wait_for(state="hidden")
+        self.assertEqual([(w["type"], w["value"]) for w in writes], [("签名设置", "沿着海岸散步")])
+        self.assertIsNone(p.evaluate("S.profileDraft"))
+        edit.tap()
+        name.fill("仅供取消")
+        p.locator("[data-action=cancel-profile-editor]").tap()
+        p.get_by_role("button", name="放弃修改").tap()
+        self.assertIsNone(p.evaluate("S.profileDraft"))
+        edit.tap()
+        name.fill("不能跨账号")
+        p.evaluate("resetMessageSession()")
+        self.assertIsNone(p.evaluate("S.profileDraft"))
+
+    def test_profile_pending_after_navigation_can_only_read_back_even_with_an_invalid_name(self):
+        user = {"uid": "88001", "nickname": "五月", "signature": "你好"}
+        writes, held = [], []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": user})
+            elif url.path == "/api/profile/reset":
+                writes.append(r.request.post_data_json)
+                held.append(r)
+            else:
+                return False
+            return True
+
+        p = self.open_page(390, 780, route="me", intercept=intercept)
+        p.locator(".profile-edit-button").tap()
+        form = p.locator(".profile-details-editor")
+        form.locator("#profile-signature").fill("等待核对")
+        form.locator("[type=submit]").tap()
+        self.wait_for_held(p, held)
+        p.evaluate("go('settings')")
+        p.evaluate("go('me')")
+        p.get_by_role("button", name="继续编辑").tap()
+        self.assertTrue(form.locator("[type=submit]").is_disabled())
+        held[0].fulfill(status=202, json={"ok": False, "pending": True, "error": "结果待核对"})
+        form.get_by_role("button", name="核对修改").wait_for()
+        p.evaluate("go('me', {force:true})")
+        p.get_by_role("button", name="继续编辑").tap()
+        form.locator("#profile-nickname").fill("")
+        user["signature"] = "等待核对"
+        form.get_by_role("button", name="核对修改").tap()
+        form.get_by_role("button", name="保存修改").wait_for()
+        self.assertEqual(form.locator("#profile-nickname").input_value(), "")
+        self.assertEqual(p.evaluate("S.profileDraft.edits.map(e => e.name)"), ["nickname"])
+        self.assertEqual(len(writes), 1)
+
+    def test_chat_block_is_explicit_and_an_older_policy_cannot_reopen_the_editor(self):
+        visited, writes, held, waiting = [], [], [], []
+        blocked = set()
+
+        def intercept(r, url):
+            if url.path == "/api/im/message-policy":
+                if waiting:
+                    waiting.pop()
+                    held.append(r)
+                else:
+                    r.fulfill(json={"ok": True, "allowed_peers": ["88002"], "blocked_peers": sorted(blocked)})
+            elif url.path == "/api/social/blacklist":
+                self.assertEqual(parse_qs(url.query), {"peer": ["88002"]})
+                r.fulfill(json={"ok": True, "peer": "88002", "blocked": "88002" in blocked})
+            elif url.path == "/api/social/blacklist-add":
+                writes.append(r.request.post_data_json)
+                blocked.add("88002")
+                r.fulfill(json={"ok": True, "peer": "88002", "blocked": True})
+            elif url.path in {"/api/profile/user", "/api/social/visit"}:
+                visited.append(url.path)
+                r.fulfill(json={"ok": True})
+            else:
+                return False
+            return True
+
+        p = self.open_page(390, 760, intercept=intercept)
+        p.locator(".conversation-card").first.tap()
+        p.locator("#im-text").fill("未发送")
+        p.locator(".chat-details summary").tap()
+        add = p.locator(".chat-details [data-action=manage-user-block]")
+        add.tap()
+        sheet = p.locator("#block-dialog")
+        submit = sheet.get_by_role("button", name="加入黑名单")
+        submit.wait_for()
+        self.assertEqual(writes, [])
+        self.assertIn("88002", sheet.inner_text())
+        self.assertIn("双方将无法私聊", sheet.inner_text())
+        sheet.get_by_role("button", name="取消").tap()
+        sheet.wait_for(state="detached")
+        self.assertEqual(p.locator("#im-text").input_value(), "未发送")
+        waiting.append(True)
+        p.evaluate("void refreshMessagePolicy()")
+        self.wait_for_held(p, held)
+        p.locator(".chat-details summary").tap()
+        add.tap()
+        submit.tap()
+        sheet.wait_for(state="detached")
+        p.locator(".chat-readonly-notice").filter(has_text="当前无法与对方私聊").wait_for()
+        held[0].fulfill(json={"ok": True, "allowed_peers": ["88002"], "blocked_peers": []})
+        p.wait_for_timeout(160)
+        self.assertFalse(p.evaluate("canStartPrivateChat('88002')"))
+        self.assertTrue(p.locator("#im-text").is_hidden())
+        self.assertEqual(writes, [{"peer": "88002"}])
+        self.assertFalse(visited)
+        self.assertEqual(p.evaluate("['1','88001','0','other'].map(id => blockMenuItem(id,'名'))"), [""] * 4)
+
+    def test_blacklist_open_and_removal_keep_an_incoming_block_until_a_complete_policy(self):
+        outgoing = {"88002", "88004"}
+        writes, policies = [], []
+
+        def intercept(r, url):
+            if url.path == "/api/im/message-policy":
+                policies.append(True)
+                peers = sorted(outgoing | {"88002", "88003"})
+                r.fulfill(json={"ok": True, "allowed_peers": ["88002", "88004"], "blocked_peers": peers})
+            elif url.path == "/api/social/blacklist" and url.query:
+                r.fulfill(json={"ok": True, "peer": "88002", "blocked": "88002" in outgoing})
+            elif url.path == "/api/social/blacklist":
+                r.fulfill(json={"ok": True, "items": [{"id": i, "nickname": "小夏" + i} for i in sorted(outgoing)]})
+            elif url.path == "/api/social/blacklist-del":
+                writes.append(r.request.post_data_json)
+                outgoing.remove("88002")
+                r.fulfill(json={"ok": True, "blocked": False, "peer": "88002"})
+            else:
+                return False
+            return True
+
+        p = self.open_page(360, 760, intercept=intercept)
+        p.wait_for_function("S.messagePolicyReady")
+        p.evaluate("go('social')")
+        p.locator("[data-action=social-tab][data-tab=black]").first.tap()
+        remove = p.locator('[data-action=unblock-user][data-uid="88002"]')
+        remove.wait_for()
+        self.assertTrue(p.evaluate("S.blockedPrivateMessagePeers.has('88003')"))
+        remove.tap()
+        sheet = p.locator("#block-dialog")
+        self.assertFalse(writes)
+        sheet.get_by_role("button", name="移出黑名单").tap()
+        remove.wait_for(state="detached")
+        p.wait_for_function("!S.messagePolicyRefreshPromise")
+        self.assertEqual(p.evaluate("[...S.blockedPrivateMessagePeers].sort()"), ["88002", "88003", "88004"])
+        self.assertFalse(p.evaluate("canStartPrivateChat('88002')"))
+        self.assertGreaterEqual(len(policies), 2)
+        self.assertEqual(writes, [{"peer": "88002"}])
+
+    def test_profile_blacklist_failure_is_read_only_and_late_close_stays_on_profile(self):
+        visits, writes, reads = [], [], []
+
+        def intercept(r, url):
+            if url.path == "/api/social/visit":
+                visits.append(True)
+                r.fulfill(json={"ok": True})
+            elif url.path == "/api/social/blacklist":
+                reads.append(url.query)
+                if len(reads) == 1:
+                    r.fulfill(status=503, json={"ok": False})
+                else:
+                    r.fulfill(json={"ok": True, "peer": "88002", "blocked": bool(writes)})
+            elif url.path == "/api/social/blacklist-add":
+                writes.append(r.request.post_data_json)
+                r.fulfill(status=202, json={"ok": False, "pending": True, "error": "结果待核对"})
+            elif url.path == "/api/im/message-policy":
+                r.fulfill(json={"ok": True, "allowed_peers": ["88002"],
+                                "blocked_peers": ["88002"] if writes else []})
+            else:
+                return False
+            return True
+
+        p = self.open_page(1024, 720, mobile=False, intercept=intercept)
+        p.locator(".conversation-card").first.click()
+        p.locator(".chat-details summary").click()
+        p.locator(".chat-profile").click()
+        profile = p.locator("#profile-dialog")
+        profile.locator(".profile-options summary").click()
+        profile.locator("[data-action=manage-user-block]").click()
+        sheet = p.locator("#block-dialog")
+        retry = sheet.get_by_role("button", name="重新核对")
+        retry.wait_for()
+        self.assertTrue(sheet.get_by_role("button", name="加入黑名单").is_hidden())
+        retry.click()
+        sheet.get_by_role("button", name="加入黑名单").click()
+        retry.wait_for()
+        self.assertEqual(writes, [{"peer": "88002"}])
+        self.assertFalse(p.evaluate("canStartPrivateChat('88002')"))
+        retry.click()
+        sheet.wait_for(state="detached")
+        self.assertTrue(profile.is_visible())
+        self.assertEqual(reads, ["peer=88002"] * 3)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(len(visits), 1)
+        self.assertTrue(profile.locator("[data-action=open-chat]").is_hidden())
+        p.go_back()
+        profile.wait_for(state="hidden")
+
+    def test_chat_report_uploads_only_the_chosen_evidence_and_never_visits_or_resends(self):
+        reports, visits = [], []
+
+        def intercept(r, url):
+            if url.path == "/api/social/report":
+                reports.append(r.request.headers["content-type"])
+                r.fulfill(status=202, json={"ok": False, "pending": True})
+            elif url.path in {"/api/social/visit", "/api/profile/user"}:
+                visits.append(url.path)
+                r.fulfill(json={"ok": True})
+            else:
+                return False
+            return True
+
+        p = self.open_page(320, 568, intercept=intercept, init_script="""
+            window.reportInputs = [];
+            const request = window.fetch;
+            window.fetch = (url, opts) => {
+              if (url === '/api/social/report') {
+                window.reportInputs.push([...opts.body].map(([key, value]) =>
+                  [key, value instanceof File ? value.name : value]));
+              }
+              return request(url, opts);
+            };
+        """)
+        p.locator(".conversation-card").first.tap()
+        p.locator("#im-text").fill("不应随举报上传的私信")
+        p.locator(".chat-details summary").tap()
+        p.get_by_role("button", name="举报对话").tap()
+        form = p.locator("[data-form=social-report]")
+        save = form.locator("[type=submit]")
+        save.tap()
+        form.get_by_text("请说明需要核实的情况").wait_for()
+        self.assertFalse(reports)
+        form.locator("#report-category").select_option("垃圾广告")
+        form.locator("#report-file").set_input_files([self.portrait_fixture()] * 2)
+        first = form.get_by_role("button", name="查看第 1 张图片")
+        first.tap()
+        viewer = p.locator("#report-preview-dialog")
+        image = viewer.locator("img")
+        image.wait_for()
+        self.assertTrue(image.evaluate("e => e.complete && e.naturalWidth > 0 && e.src.startsWith('blob:')"))
+        viewer.get_by_role("button", name="放大").tap()
+        self.assertTrue(viewer.locator(".report-viewport").evaluate("e => e.scrollWidth > e.clientWidth"))
+        self.assertTrue(viewer.evaluate("e => e.scrollWidth <= e.clientWidth + 1"))
+        viewer.get_by_role("button", name="适应宽度").tap()
+        self.assertTrue(viewer.locator(".report-viewport").evaluate("e => e.scrollWidth <= e.clientWidth + 1"))
+        p.go_back()
+        viewer.wait_for(state="detached")
+        self.assertTrue(first.evaluate("el => el === document.activeElement"))
+        self.assertEqual(form.locator("#report-category").input_value(), "垃圾广告")
+        form.get_by_role("button", name="移除第 2 张图片").tap()
+        self.assertEqual(form.locator(".report-photos canvas").count(), 1)
+        self.assertFalse(reports)
+        self.assertTrue(p.locator("#relationship-dialog").evaluate("d => d.scrollWidth <= d.clientWidth + 1"))
+        save.tap()
+        form.get_by_text("暂未确认举报结果，请勿重复提交").wait_for()
+        self.assertFalse(save.count())
+        self.assertEqual(len(reports), 1)
+        self.assertIn("multipart/form-data", reports[0])
+        self.assertEqual(p.evaluate("window.reportInputs"), [[
+            ["type", "user"], ["itemid", "88002"], ["category", "垃圾广告"],
+            ["reason", ""], ["scene", "聊天"], ["file", "evidence"],
+        ]])
+        p.go_back()
+        form.wait_for(state="hidden")
+        self.assertEqual(p.locator("#im-text").input_value(), "不应随举报上传的私信")
+        self.assertEqual(visits, [])
+        self.assertEqual(len(reports), 1)
+
+    def test_report_lookup_never_reuses_files_between_targets_and_keeps_text_after_refusal(self):
+        writes = []
+
+        def intercept(r, url):
+            if url.path != "/api/social/report":
+                return False
+            writes.append(r.request.post_data_json)
+            r.fulfill(status=422, json={"ok": False, "outcome": "not_submitted", "error": "请核对举报内容"})
+            return True
+
+        p = self.open_page(390, 800, route="social?tab=visitors", intercept=intercept)
+        p.locator(".relationship-tools summary").tap()
+        p.locator("[data-action=relationship-report]").tap()
+        form = p.locator("[data-form=social-report]")
+        form.locator("#report-id").fill("88002")
+        form.locator("#report-scene").select_option("头像")
+        form.locator("#report-file").set_input_files(self.portrait_fixture())
+        form.locator("canvas").wait_for()
+        form.locator("#report-id").fill("88004")
+        self.assertFalse(form.locator("canvas").count())
+        form.locator("#report-scene").select_option("好友申请")
+        form.locator("#report-category").select_option("其它")
+        form.locator("[type=submit]").tap()
+        self.assertFalse(writes)
+        form.locator("#report-reason").fill("请核实该申请")
+        form.locator("[type=submit]").tap()
+        form.get_by_text("请核对举报内容").wait_for()
+        self.assertEqual(form.locator("#report-reason").input_value(), "请核实该申请")
+        self.assertEqual(writes, [{"type": "user", "itemid": "88004", "category": "其它",
+                                   "scene": "好友申请", "reason": "请核实该申请"}])
+        p.locator("[data-action=relationship-close]").tap()
+        form.locator("textarea").wait_for(state="detached")
+        self.assertFalse(p.evaluate("JSON.stringify([localStorage, sessionStorage, history.state]).includes('请核实该申请')"))
+
+    def test_post_report_binds_the_post_not_the_author_and_returns_to_the_menu(self):
+        writes = []
+
+        def intercept(r, url):
+            if url.path == "/api/moments/posts":
+                r.fulfill(json={"ok": True, "items": [
+                    {"id": "202", "author_id": "88002", "nickname": NAME, "content": "江南细雨"}
+                ]})
+            elif url.path == "/api/social/report":
+                writes.append(r.request.post_data_json)
+                r.fulfill(json={"ok": True, "outcome": "submitted"})
+            else:
+                return False
+            return True
+
+        p = self.open_page(1220, 820, mobile=False, route="moments", intercept=intercept)
+        more = p.locator("#moment-feed .moment-menu summary").first
+        more.click()
+        p.locator("[data-action=moment-report]").first.click()
+        form = p.locator("[data-form=social-report]")
+        form.get_by_text("动态编号 202").wait_for()
+        self.assertTrue(form.locator(".report-evidence").is_hidden())
+        form.locator("#report-category").select_option("造谣传谣")
+        form.locator("[type=submit]").click()
+        form.wait_for(state="hidden")
+        p.wait_for_function("document.activeElement === document.querySelector('#moment-feed .moment-menu summary')")
+        self.assertEqual(writes, [{"type": "post", "itemid": "202", "category": "造谣传谣",
+                                   "scene": "", "reason": ""}])
+
+    def test_photo_order_is_local_until_confirmed_and_controls_the_album_and_public_post(self):
+        from io import BytesIO
+        from PIL import Image
+
+        photos = []
+        for color in ("red", "green", "blue"):
+            stream = BytesIO()
+            Image.new("RGB", (112, 84), color).save(stream, "PNG")
+            photos.append({"name": color + ".png", "mimeType": "image/png", "buffer": stream.getvalue()})
+
+        for album in (True, False):
+            with self.subTest(album=album):
+                writes = []
+
+                def intercept(r, url):
+                    if url.path == "/api/profile/album" and r.request.method == "GET":
+                        r.fulfill(json={"ok": True, "can_apply": True, "photos": [], "revision": ""})
+                    elif url.path in {"/api/profile/album", "/api/moments/publish-media"}:
+                        writes.append(url.path)
+                        r.fulfill(json={"ok": True, "submitted": True})
+                    else:
+                        return False
+                    return True
+
+                p = self.open_page(320, 568, route="me" if album else "moments", intercept=intercept, init_script="""
+                    window.uploadPixels = [];
+                    const send = window.fetch;
+                    window.fetch = async (url, options) => {
+                      if (options.method === 'POST' && ['/api/profile/album','/api/moments/publish-media'].includes(url)) {
+                        for (const f of options.body.getAll('file')) {
+                          const el = new Image();
+                          el.src = URL.createObjectURL(f);
+                          await el.decode();
+                          const ctx = document.createElement('canvas').getContext('2d');
+                          ctx.drawImage(el, 0, 0);
+                          const rgb = [...ctx.getImageData(1, 1, 1, 1).data.slice(0, 3)];
+                          uploadPixels.push(rgb.indexOf(Math.max(...rgb)));
+                          URL.revokeObjectURL(el.src);
+                        }
+                      }
+                      return send(url, options);
+                    };
+                """)
+                if album:
+                    p.locator(".profile-edit-button").tap()
+                    p.get_by_role("button", name="个人相册").tap()
+                    surface = p.locator("#showcase-dialog")
+                    picker = surface.locator("input[type=file]")
+                else:
+                    p.locator("details.moment-compose > summary").tap()
+                    surface = p.locator("[data-form=moment-publish]")
+                    surface.locator("textarea").fill("三月的颜色")
+                    picker = surface.locator("[data-moment-media=image]")
+                picker.set_input_files(photos)
+                order = surface.get_by_role("button", name="调整顺序")
+                order.wait_for()
+                urls = surface.locator("img").evaluate_all("images => images.map(i => i.src)")
+                self.assertEqual(len(urls), 3)
+                self.assertFalse(writes)
+                order.tap()
+                sheet = p.locator("#photo-order-dialog")
+                tiles = sheet.locator(".photo-order-grid button")
+                tiles.first.tap()
+                self.assertEqual(tiles.first.get_attribute("aria-pressed"), "true")
+                self.assertTrue(sheet.get_by_text("完成排序").is_disabled())
+                tiles.last.tap()
+                self.assertTrue(sheet.evaluate("el => el.scrollWidth <= el.clientWidth"))
+                p.go_back()
+                sheet.wait_for(state="detached")
+                self.assertTrue(surface.is_visible())
+                self.assertEqual(surface.locator("img").evaluate_all("images => images.map(i => i.src)"), urls)
+                order.tap()
+                tiles.nth(1).tap()
+                tiles.first.tap()
+                sheet.get_by_text("还原顺序").tap()
+                tiles.first.tap()
+                tiles.last.tap()
+                sheet.get_by_text("完成排序").tap()
+                sheet.wait_for(state="detached")
+                self.assertTrue(surface.is_visible())
+                self.assertEqual(surface.locator("img").evaluate_all("images => images.map(i => i.src)"), urls[::-1])
+                self.assertEqual(writes, [])
+                surface.get_by_role("button", name="提交审核" if album else "公开发布").tap()
+                self.wait_for_held(p, writes)
+                self.assertEqual(p.evaluate("window.uploadPixels"), [2, 1, 0])
+                self.assertEqual(writes, ["/api/profile/album" if album else "/api/moments/publish-media"])
+                p.close()
+
+    def test_profile_edit_stale_consent_and_preflight_failure_are_not_saved_or_discarded(self):
+        writes = []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": {"uid": "88001", "nickname": "春天", "property": "双"}})
+            elif url.path == "/api/profile/reset":
+                data = r.request.post_data_json
+                writes.append({key: value for key, value in data.items() if key != "operation_id"})
+                if len(writes) == 1:
+                    r.fulfill(status=409, json={"ok": False, "code": "PROFILE_EDIT_CONFLICT",
+                                                "user": {"nickname": "在海边"}, "outcome": "not_submitted"})
+                elif len(writes) == 2:
+                    r.fulfill(status=503, json={"ok": False, "outcome": "not_submitted",
+                                                "error": "暂时无法核对原资料，本项没有提交"})
+                else:
+                    r.fulfill(json={"ok": True, "user": {"nickname": "夏天"}})
+            else:
+                return False
+            return True
+
+        p = self.open_page(375, 720, route="me", intercept=intercept)
+        p.locator(".profile-edit-button").tap()
+        form = p.locator(".profile-details-editor")
+        name = form.locator("#profile-nickname")
+        name.fill("夏天")
+        check = form.locator(".profile-card-consent input")
+        check.check()
+        save = form.locator("[type=submit]")
+        save.tap()
+        form.locator(".profile-conflict").filter(has_text="在海边").wait_for()
+        self.assertEqual(name.input_value(), "夏天")
+        self.assertEqual(p.locator(".profile-head h2").inner_text(), "在海边")
+        self.assertTrue(save.is_disabled())
+        self.assertFalse(check.is_checked())
+        form.get_by_text("保留草稿").tap()
+        self.assertTrue(save.is_disabled())
+        check.check()
+        save.tap()
+        form.locator(".profile-save-feedback").filter(has_text="没有提交").wait_for()
+        self.assertEqual(save.inner_text(), "保存修改")
+        self.assertEqual(name.input_value(), "夏天")
+        save.tap()
+        form.wait_for(state="hidden")
+        self.assertEqual(writes, [
+            {"type": "昵称设置", "value": "夏天", "previous": value, "card_confirmed": True}
+            for value in ("春天", "在海边", "在海边")
+        ])
+
+    def test_confirmed_profile_batch_survives_navigation_but_never_authorizes_a_later_save(self):
+        writes, held = [], []
+        user = {"uid": "88001", "nickname": "初夏", "property": "双"}
+
+        def intercept(r, url):
+            if url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": user})
+            elif url.path == "/api/profile/reset":
+                data = r.request.post_data_json
+                writes.append((data["type"], data["value"], data["card_confirmed"]))
+                if len(writes) == 1:
+                    held.append(r)
+                else:
+                    user["property"] = "Z"
+                    r.fulfill(json={"ok": True, "user": {"property": "Z"}})
+            else:
+                return False
+            return True
+
+        page = self.open_page(375, 760, route="me", intercept=intercept)
+        page.locator(".profile-edit-button").tap()
+        form = page.locator(".profile-details-editor")
+        check = form.locator(".profile-card-consent input")
+        form.locator("#profile-nickname").fill("初秋")
+        form.locator("#profile-property").select_option("Z")
+        check.check()
+        form.locator("[type=submit]").tap()
+        self.wait_for_held(page, held)
+        page.evaluate("go('settings')")
+        page.evaluate("go('me')")
+        page.get_by_role("button", name="继续编辑").tap()
+        self.assertTrue(check.is_disabled())
+        self.assertFalse(check.is_checked())
+        user["nickname"] = "初秋"
+        held[0].fulfill(json={"ok": True, "user": {"nickname": "初秋"}})
+        form.wait_for(state="hidden")
+        self.assertEqual(writes, [("昵称设置", "初秋", True), ("属性设置", "Z", True)])
+        page.locator(".profile-edit-button").tap()
+        form.locator("#profile-property").select_option("双")
+        self.assertFalse(check.is_checked())
+        self.assertTrue(form.locator("[type=submit]").is_disabled())
+
     def test_profile_editor_adapts_to_large_type_and_counts_the_current_draft(self):
         def intercept(route, url):
             if url.path != "/api/me":
@@ -6473,14 +8868,14 @@ class ClientLayoutTests(unittest.TestCase):
         form = page.locator(".profile-details-editor")
         submit = form.get_by_role("button", name="保存修改")
         counter = form.locator("#profile-signature-count")
-        self.assertEqual(counter.text_content(), "3 / 280")
+        self.assertEqual(counter.text_content(), "3 / 30")
         self.assertTrue(submit.is_disabled())
         # Read both positions in one frame, even while the editor is scrolling into view.
         row_offset = """form => form.querySelector('#profile-gender').getBoundingClientRect().y -
             form.querySelector('#profile-city').getBoundingClientRect().y"""
         self.assertAlmostEqual(form.evaluate(row_offset), 0, delta=2)
         form.locator("textarea").fill("今天要去散步")
-        self.assertEqual(counter.text_content(), "6 / 280")
+        self.assertEqual(counter.text_content(), "6 / 30")
         self.assertTrue(submit.is_enabled())
         page.evaluate("document.documentElement.style.fontSize = '200%'")
         self.assertGreater(form.evaluate(row_offset), 0)
@@ -6491,7 +8886,7 @@ class ClientLayoutTests(unittest.TestCase):
         form.get_by_role("button", name="取消", exact=True).click()
         form.get_by_role("button", name="放弃修改", exact=True).click()
         page.locator(".profile-edit-button").click()
-        self.assertEqual(counter.text_content(), "3 / 280")
+        self.assertEqual(counter.text_content(), "3 / 30")
         self.assertTrue(submit.is_disabled())
 
     def test_profile_partial_failure_only_resubmits_the_unsaved_field(self):
@@ -6519,6 +8914,8 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertTrue(submit.is_disabled())
         form.locator("#profile-nickname").fill("新昵称")
         form.locator("#profile-city").fill("苏州")
+        self.assertTrue(submit.is_disabled())
+        form.get_by_role("checkbox", name="我已了解，本次修改可能消耗改名卡。").check()
         submit.click()
         form.locator('#profile-city[aria-invalid="true"]').wait_for()
         self.assertIn("已保存 1 项", form.inner_text())
@@ -6527,12 +8924,12 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(form.locator("#profile-city").get_attribute("aria-errormessage"), message.get_attribute("id"))
         self.assertEqual(form.locator("#profile-city").input_value(), "苏州")
         self.assertEqual(page.locator(".profile-head h2").inner_text(), "新昵称")
-        self.assertEqual(requests, ["昵称设置", "城市设置"])
+        self.assertEqual(requests, ["昵称设置", "地区设置"])
         # Another view can refresh the user object before a retry.
         page.evaluate("S.user.nickname = '旧昵称'")
         submit.click()
         page.locator("#profile-editor").wait_for(state="hidden")
-        self.assertEqual(requests, ["昵称设置", "城市设置", "城市设置"])
+        self.assertEqual(requests, ["昵称设置", "地区设置", "地区设置"])
         self.assertIn("苏州", page.locator(".profile-head").inner_text())
 
     def test_comment_pagination_preserves_reply_and_prevents_unintended_public_comment(self):
@@ -7045,6 +9442,86 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(visits, [{"uid": "88003"}])
         self.assertEqual(requests, [{"uid": "88003", "leave_word": "那张车票是去哪里的？"}])
 
+    def test_public_profile_intro_only_loads_after_a_click_and_stops_on_back(self):
+        def intercept(r, url):
+            if url.path != "/api/profile/user":
+                return False
+            r.fulfill(json={"ok": True, "items": [{
+                "uid": "88002", "nickname": "小荷", "public_mbti": "ISFP",
+                "public_tags": ["旅行", "摄影", "写作", "<b>爱好</b>", "example" * 4],
+                "public_intro": {"src": "https://oss.banghua.xin/audio/fixture.mp3", "duration": 18},
+            }]})
+            return True
+
+        page = self.open_page(320, 568, intercept=intercept)
+        page.evaluate("""() => {
+          window.testVoice = {plays:0, stops:0};
+          Object.defineProperty(HTMLMediaElement.prototype, "src", {set(value) { this.setAttribute("src", ""); }});
+          HTMLMediaElement.prototype.play = function() {
+            window.testVoice.plays++;
+            if (window.testVoice.plays === 1) return Promise.reject(new Error("offline"));
+            return Promise.resolve();
+          };
+          HTMLMediaElement.prototype.pause = function() {
+            if (this.closest(".profile-public-intro")) window.testVoice.stops++;
+          };
+        }""")
+        page.locator(".conversation-card").first.tap()
+        page.locator(".chat-details summary").tap()
+        page.locator(".chat-profile").tap()
+        profile = page.locator("#profile-dialog")
+        profile.get_by_text("ISFP", exact=True).wait_for()
+        self.assertEqual(profile.locator(".profile-public-tags li").count(), 5)
+        self.assertFalse(profile.locator(".profile-public-tags b").count())
+        audio = profile.locator(".profile-public-intro audio")
+        self.assertIsNone(audio.get_attribute("src"))
+        self.assertTrue(profile.evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
+        start = profile.get_by_role("button", name="听语音介绍 · 18 秒")
+        start.tap()
+        profile.get_by_text("暂时无法播放", exact=False).wait_for()
+        start.tap()
+        audio.wait_for()
+        self.assertEqual(page.evaluate("window.testVoice.plays"), 2)
+        page.go_back()
+        profile.wait_for(state="hidden")
+        self.assertEqual(page.evaluate("window.testVoice.stops"), 1)
+        self.assertIsNone(audio.get_attribute("src"))
+
+    def test_public_album_preview_returns_to_the_same_profile_without_duplicate_visit(self):
+        requests = []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/user":
+                requests.append(url.path)
+                r.fulfill(json={"ok": True, "items": [{
+                    "uid": "88002", "nickname": "小荷",
+                    "public_photos": ["https://xbly.test/static/riverside.svg?item=" + str(i) for i in range(9)],
+                }]})
+                return True
+            if url.path == "/api/social/visit":
+                requests.append(url.path)
+            return False
+
+        page = self.open_page(320, 568, intercept=intercept)
+        page.locator(".conversation-card").first.tap()
+        page.locator(".chat-details summary").tap()
+        page.locator(".chat-profile").tap()
+        profile = page.locator("#profile-dialog")
+        gallery = profile.get_by_role("group", name="公开相册")
+        gallery.wait_for()
+        self.assertEqual(gallery.locator("button").count(), 9)
+        self.assertTrue(profile.evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
+        gallery.get_by_role("button", name="查看相册照片 2").tap()
+        viewer = page.locator("#chat-media-viewer")
+        viewer.wait_for()
+        self.assertEqual(page.evaluate("activeMediaGallery.index"), 1)
+        page.keyboard.press("ArrowRight")
+        self.assertEqual(page.evaluate("activeMediaGallery.index"), 2)
+        page.go_back()
+        viewer.wait_for(state="hidden")
+        self.assertTrue(profile.is_visible())
+        self.assertEqual(requests, ["/api/profile/user", "/api/social/visit"])
+
     def test_profile_photo_requires_a_loaded_image_and_menu_targets_the_visible_person(self):
         profile = {"uid": "88002", "nickname": NAME, "avatar": "https://xbly.test/missing.svg"}
 
@@ -7081,9 +9558,12 @@ class ClientLayoutTests(unittest.TestCase):
         page.wait_for_function("window.copied === '88002'")
         more.click()
         report.click()
-        form = page.locator("#profile-dialog form[data-form=content-report]")
+        form = page.locator("#relationship-dialog[open] form[data-form=social-report]")
         self.assertEqual(form.get_attribute("data-target-id"), "88002")
-        form.locator("[data-action=cancel-report]").click()
+        self.assertTrue(page.locator("#profile-dialog").is_visible())
+        page.locator("#relationship-dialog [data-action=relationship-close]").click()
+        form.wait_for(state="hidden")
+        page.wait_for_function("document.activeElement === document.querySelector('.profile-options summary')")
         self.assertTrue(more.evaluate("el => el === document.activeElement"))
         page.go_back()
         page.locator("#profile-dialog").wait_for(state="hidden")
@@ -7489,6 +9969,51 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertTrue(page.locator("[data-empty-contacts] [data-route=moments]").is_hidden())
         self.assertEqual(primary.get_attribute("data-route"), "nearby")
         self.assertEqual(set(methods), {"GET"})
+
+    def test_incoming_report_does_not_visit_accept_or_reject_and_uses_the_peer_not_application_id(self):
+        records = [
+            {"id": "13", "apply_id": "93", "direction": "outgoing", "status": "pending"},
+            {"id": "11", "apply_id": "91", "direction": "incoming", "status": "pending",
+             "nickname": "小川", "leave_words": "原留言不要自动附加"},
+            {"id": "12", "apply_id": "92", "direction": "incoming", "status": "accepted"},
+        ]
+        writes = []
+
+        def intercept(r, url):
+            if url.path == "/api/social/friend-apply":
+                r.fulfill(json={"ok": True, "items": records, "pending_incoming_count": 1})
+            elif url.path.startswith("/api/social/") and r.request.method == "POST":
+                writes.append((url.path, r.request.post_data_json))
+                r.fulfill(json={"ok": True, "outcome": "submitted"})
+            else:
+                return False
+            return True
+
+        p = self.open_page(320, 568, route="social?tab=apply", intercept=intercept)
+        report = p.locator('[data-action="application-report"]')
+        report.wait_for()
+        self.assertEqual(report.count(), 1)
+        for font in (16, 24):
+            p.evaluate("size => document.documentElement.style.fontSize = size + 'px'", font)
+            self.assertTrue(report.evaluate("""el => {
+              const group = el.closest('.card-actions');
+              const buttons = Array.from(group.querySelectorAll('button'));
+              return group.scrollWidth <= group.clientWidth + 1 && buttons.length === 4 &&
+                buttons.every(b => b.scrollWidth <= b.clientWidth + 1 && b.offsetHeight >= 44);
+            }"""))
+        report.tap()
+        form = p.locator('[data-form="social-report"]')
+        form.get_by_text("小川", exact=True).wait_for()
+        self.assertFalse(writes)
+        self.assertTrue(form.locator(".report-evidence").is_visible())
+        self.assertTrue(form.locator("#report-scene").is_hidden())
+        form.locator("#report-category").select_option("垃圾广告")
+        form.locator("[type=submit]").tap()
+        form.wait_for(state="hidden")
+        self.assertTrue(p.locator('[data-action="agree-friend"]').is_enabled())
+        self.assertTrue(p.locator('[data-action="reject-friend"]').is_enabled())
+        self.assertEqual(writes, [("/api/social/report", {"type": "user", "itemid": "11", "scene": "好友申请",
+                                                          "category": "垃圾广告", "reason": ""})])
 
     def test_application_review_decline_cancel_and_accept_are_distinct(self):
         pending = [
@@ -8041,7 +10566,7 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator("[data-action=relationship-report]").tap()
         page.locator("#report-id").fill("88002")
         page.locator("#report-reason").fill("仅供测试")
-        page.locator('[data-form=social-report] button').tap()
+        page.locator('[data-form=social-report] [type=submit]').tap()
         self.wait_for_held(page, held)
         page.locator("[data-action=relationship-close]").tap()
         page.wait_for_function("!pendingLayerReturns.length && !screenLayers.length")
@@ -8272,7 +10797,7 @@ class ClientLayoutTests(unittest.TestCase):
         page.evaluate("() => applyUser(null)")
         self.assertTrue(page.locator("#side-avatar").is_hidden())
 
-    def test_conversation_list_aligns_presence_with_names_and_keeps_times_above_counts(self):
+    def test_conversation_list_aligns_presence_above_counts_without_showing_timestamps(self):
         def intercept(request, url):
             if url.path != "/api/im/conversations":
                 return False
@@ -8295,21 +10820,19 @@ class ClientLayoutTests(unittest.TestCase):
                 page.evaluate("""() => rememberPeerPresence([
                   {uid:'88002',status:'online'}, {uid:'88099',status:'offline'}
                 ])""")
-                self.assertEqual(page.locator(".conversation-card time[datetime]").count(), 2)
-                self.assertEqual(page.locator(".conversation-title-line .presence-badge").count(), 2)
+                self.assertFalse(page.locator(".conversation-card time, .conversation-title-line .presence-badge").count())
+                self.assertEqual(page.locator(".conversation-meta .presence-badge").count(), 2)
                 rows = page.locator(".conversation-card")
                 self.assertEqual(rows.count(), 2)
                 self.assertEqual(rows.first.get_attribute("data-uid"), "88002")
-                self.assertRegex(first.locator("time").inner_text(), r"^\d{2}:\d{2}$")
-                self.assertLess(first.locator("time").bounding_box()["y"], original["y"])
                 for row in rows.all():
                     name = row.locator(".conversation-title-line strong").bounding_box()
-                    dot = row.locator(".conversation-title-line .presence-badge").bounding_box()
-                    stamp = row.locator(".conversation-meta time").bounding_box()
+                    dot = row.locator(".conversation-meta .presence-badge").bounding_box()
                     self.assertGreater(dot["x"], name["x"] + name["width"])
                     self.assertAlmostEqual(dot["y"] + dot["height"] / 2, name["y"] + name["height"] / 2, delta=2)
-                    self.assertLess(dot["x"] + dot["width"], stamp["x"])
-                    self.assertAlmostEqual(stamp["x"] + stamp["width"], right, delta=1)
+                    self.assertAlmostEqual(dot["x"] + dot["width"] / 2, right - 10, delta=1)
+                first_dot = first.locator(".presence-badge").bounding_box()
+                self.assertLess(first_dot["y"] + first_dot["height"], original["y"])
                 self.assertEqual(badge.bounding_box(), original)
                 page.evaluate("() => rememberPeerPresence([{uid:'88002',hide_online:true}])")
                 self.assertTrue(first.locator(".presence-badge").is_hidden())
@@ -8320,7 +10843,7 @@ class ClientLayoutTests(unittest.TestCase):
         row = page.locator(".conversation-card").first
         row.wait_for()
         page.evaluate("() => rememberPeerPresence([{uid:'88002',status:'online'}])")
-        dot = row.locator(".conversation-title-line [data-presence-uid]")
+        dot = row.locator(".conversation-meta [data-presence-uid]")
         dot.wait_for()
         self.assertEqual(dot.inner_text(), "")
         self.assertEqual(dot.get_attribute("aria-label"), "在线状态：在线")
@@ -8336,7 +10859,7 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(chat_dot.evaluate("b => getComputedStyle(b).backgroundColor"), "rgba(0, 0, 0, 0)")
         self.assertEqual(chat_dot.evaluate("b => getComputedStyle(b).borderTopStyle"), "solid")
         page.locator(".chat-details summary").tap()
-        self.assertEqual(page.locator(".chat-details button").all_inner_texts(), ["查看资料\n可能留下访客记录", "导出聊天记录"])
+        self.assertEqual(page.locator(".chat-details button").all_inner_texts(), ["查看资料\n可能留下访客记录", "导出聊天记录", "加入黑名单", "举报对话"])
         page.locator(".chat-details summary").tap()
         page.evaluate("S.directImCredentialsEnabled = true")
         page.locator(".chat-more-toggle").tap()

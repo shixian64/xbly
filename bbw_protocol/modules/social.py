@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
+import time
 from typing import Any, Optional
 
-from ..client import ApiResult, ProtocolClient
+from ..client import ApiResult, MultipartBytes, ProtocolClient
 
 
 DYNAMIC_TAB_PLATENAMES = {
@@ -73,6 +75,13 @@ class SocialAPI:
             type=type_,
         )
 
+    def set_friend_remark(self, peer: str, remark: str) -> ApiResult:
+        return self.c.request(
+            self.c.url("setfriendsremark"),
+            {"myid": self.c.session.uid, "friendid": peer, "newRemark": remark},
+            timeout=8, _allow_reauth=False, follow_redirects=False,
+        )
+
     def legacy_friends(self) -> ApiResult:
         """Call the legacy v154 friend-list endpoint (``i=99999``)."""
         return self.c.request(
@@ -118,6 +127,15 @@ class SocialAPI:
         return self.c.call("Deletefriend0", params)
 
     # ---- profile visits ----
+    def album_likes(self, kind: str, page: str = "0") -> ApiResult:
+        """Read my two v162 interest lists, without looking up any other user."""
+        if kind not in {"我喜欢的", "喜欢我的"}:
+            raise ValueError("请选择喜欢记录的方向")
+        return self.c.request(
+            self.c.url("ILikeAndLikeMe"), {"pageindex": page, "type": kind},
+            timeout=8, _allow_reauth=False, follow_redirects=False,
+        )
+
     def visits(self, type_: str, page: str = "0", *, timeout: Optional[float] = None) -> ApiResult:
         """Read either "谁看过我" or "我看过谁" from the shared APK action."""
         if type_ not in ("谁看过我", "我看过谁"):
@@ -157,16 +175,27 @@ class SocialAPI:
 
     # ---- blacklist ----
     def my_blacklist(self) -> ApiResult:
-        return self.c.call("getMyBlackList", uid=self.c.session.uid)
+        return self.c.call("getMyBlackList", uid=self.c.session.uid, timeout=8, deadline=time.monotonic() + 9)
 
     def blacklist_me(self) -> ApiResult:
         return self.c.call("getBlackListMe", uid=self.c.session.uid)
 
-    def add_blacklist(self, **params: Any) -> ApiResult:
-        return self.c.call("addblacklist", params)
+    def _set_blacklist(self, yourid: str, *, blocked: bool) -> ApiResult:
+        owner, peer = str(self.c.session.uid or ""), str(yourid)
+        if (not re.fullmatch(r"[1-9][0-9]{0,127}", owner)
+                or not re.fullmatch(r"[1-9][0-9]{0,127}", peer) or peer in {owner, "1"}):
+            raise ValueError("invalid blacklist user")
+        return self.c.request(
+            self.c.url("addblacklist" if blocked else "deleteblacklist"),
+            {"myid": owner, "yourid": peer}, timeout=8,
+            _allow_reauth=False, follow_redirects=False,
+        )
 
-    def delete_blacklist(self, **params: Any) -> ApiResult:
-        return self.c.call("deleteblacklist", params)
+    def add_blacklist(self, *, yourid: str) -> ApiResult:
+        return self._set_blacklist(yourid, blocked=True)
+
+    def delete_blacklist(self, *, yourid: str) -> ApiResult:
+        return self._set_blacklist(yourid, blocked=False)
 
     # ---- like / post related common ----
     def posts(
@@ -337,6 +366,8 @@ class SocialAPI:
         comment_forbid: str = "0",
         hide_comment: str = "0",
         topics: str = "",
+        pictures: tuple[str, ...] = (),
+        video: Optional[tuple[str, str, int, int, int]] = None,
     ) -> ApiResult:
         params = {
             "authid": self.c.session.uid,
@@ -352,22 +383,37 @@ class SocialAPI:
         }
         if topics:
             params["topicLists"] = topics
-        return self.c.call("fabutiezi1", params)
+        if pictures:
+            params["postpicture"] = ",".join(pictures)
+        elif video:
+            path, cover, width, height, seconds = video
+            params.update(postvideo=path, cover=cover, width=str(width), height=str(height), duration=str(seconds))
+        # A successful upstream write may still time out locally. Never replay
+        # a submission by following a redirect or refreshing the login.
+        return self.c.request(
+            self.c.url("fabutiezi1"), params, _allow_reauth=False, follow_redirects=False,
+        )
 
     def guangchang_like(self, id_: str) -> ApiResult:
         return self.c.call("guangchanglike", id=id_)
 
-    def report(
-        self, type_: str, itemid: str, reason: str, myid: Optional[str] = None
-    ) -> ApiResult:
+    def report(self, type_: str, itemid: str, reason: str) -> ApiResult:
         return self.c.request(
             self.c.url("ReportViolation", i="888"),
-            {
-                "type": type_,
-                "myid": myid or self.c.session.uid,
-                "itemid": itemid,
-                "reason": reason,
-            },
+            {"type": type_, "myid": self.c.session.uid, "itemid": itemid, "reason": reason},
+            timeout=12, _allow_reauth=False, follow_redirects=False,
+        )
+
+    def report_with_evidence(
+        self, scene: str, itemid: str, reason: str, images: list[bytes],
+    ) -> ApiResult:
+        # v162 reportViolationWithImage numbers the multipart parts from zero.
+        return self.c.request(
+            self.c.url("ReportViolationWithMultiImage", i="888"),
+            multipart={"type": scene, "myid": self.c.session.uid, "itemid": itemid, "reason": reason},
+            files={f"postpicture{i}": MultipartBytes(f"evidence_{i}.jpg", jpeg)
+                   for i, jpeg in enumerate(images)},
+            timeout=25, _allow_reauth=False, follow_redirects=False,
         )
 
     def raw(self, action: str, **params: Any) -> ApiResult:

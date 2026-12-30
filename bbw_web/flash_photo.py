@@ -97,11 +97,18 @@ def parse_multipart(
     max_bytes: int = MAX_FLASH_MULTIPART_BYTES,
     max_parts: int = 8,
 ) -> Tuple[Dict[str, str], UploadPart]:
-    """Parse one bounded browser ``FormData`` payload without ``cgi``.
+    """Retain the strict single-file contract of all existing upload routes."""
+    fields, files = parse_multipart_files(
+        content_type, body, label=label, max_bytes=max_bytes, max_parts=max_parts, max_files=1,
+    )
+    return fields, files[0]
 
-    Only a single part named ``file`` is accepted.  Text fields are deliberately
-    tiny because the route needs only a peer id and a few compatibility aliases.
-    """
+
+def parse_multipart_files(
+    content_type: str, body: bytes, *, label: str, max_bytes: int, max_parts: int, max_files: int,
+    max_field_bytes: int = 1024,
+) -> Tuple[Dict[str, str], list[UploadPart]]:
+    """Parse bounded FormData. Repeated file parts are opt-in per route."""
 
     media_type = str(content_type or "").split(";", 1)[0].strip().lower()
     if media_type != "multipart/form-data":
@@ -126,7 +133,7 @@ def parse_multipart(
         raise FlashPhotoError("multipart 数据不完整")
 
     fields: Dict[str, str] = {}
-    upload: Optional[UploadPart] = None
+    uploads: list[UploadPart] = []
     part_count = 0
     for section in sections[1:-1]:
         part_count += 1
@@ -155,32 +162,34 @@ def parse_multipart(
             raise FlashPhotoError("multipart 字段缺少名称")
 
         if filename is not None:
-            if name != "file" or upload is not None:
-                raise FlashPhotoError(f"{label}上传只允许一个 file 字段")
+            if name != "file" or len(uploads) >= max_files:
+                if max_files == 1:
+                    raise FlashPhotoError(f"{label}上传只允许一个 file 字段")
+                raise FlashPhotoError(f"{label}最多允许 {max_files} 个 file 字段")
             safe_name = str(filename).replace("\\", "/").rsplit("/", 1)[-1].strip()
             if not safe_name or len(safe_name) > 255 or any(ord(ch) < 32 for ch in safe_name):
                 raise FlashPhotoError("文件名无效")
             if len(payload) > MAX_FLASH_IMAGE_BYTES:
                 raise FlashPhotoError(f"{label}文件过大", status=413)
-            upload = UploadPart(
+            uploads.append(UploadPart(
                 filename=safe_name,
                 content_type=str(headers.get_content_type() or "application/octet-stream").lower(),
                 data=payload,
-            )
+            ))
             continue
 
         if name in fields:
             raise FlashPhotoError(f"multipart 字段 {name} 重复")
-        if len(payload) > 1024:
+        if len(payload) > max_field_bytes:
             raise FlashPhotoError(f"multipart 字段 {name} 过长")
         try:
             fields[name] = payload.decode("utf-8").strip()
         except UnicodeDecodeError as exc:
             raise FlashPhotoError(f"multipart 字段 {name} 不是 UTF-8") from exc
 
-    if upload is None:
+    if not uploads:
         raise FlashPhotoError("请选择闪图图片" if label == "闪图" else f"请选择{label}")
-    return fields, upload
+    return fields, uploads
 
 
 def inspect_image(data: bytes) -> ImageInfo:
@@ -490,6 +499,24 @@ def upload_image(im_api: Any, data: bytes, *, opener: Any = None) -> Dict[str, A
         "size": info.size,
         "etag": str(headers.get("ETag") or headers.get("Etag") or "").strip('"'),
     }
+
+
+def upload_moment_video(im_api: Any, mp4: bytes, *, opener: Any = None) -> str:
+    """Accept only the service-prepared MP4; never a browser object key."""
+    if len(mp4) > MAX_FLASH_IMAGE_BYTES or mp4[4:8] != b"ftyp":
+        raise FlashPhotoError("视频文件无效")
+    key = f"video/{time.strftime('%Y%m')}/{uuid.uuid4().hex}.mp4"
+    _signed_oss_request(im_api, "PUT", key, data=mp4, content_type="video/mp4", opener=opener)
+    return key
+
+
+def upload_voice_intro(im_api: Any, mp3: bytes, *, opener: Any = None) -> str:
+    """Only an already sanitized, server-encoded profile recording is accepted."""
+    if not mp3 or len(mp3) > 1024 * 1024:
+        raise FlashPhotoError("语音文件大小无效")
+    key = f"audio/{time.strftime('%Y%m')}/{uuid.uuid4().hex}.mp3"
+    _signed_oss_request(im_api, "PUT", key, data=mp3, content_type="audio/mpeg", opener=opener)
+    return key
 
 
 def delete_image(im_api: Any, object_key: str, *, opener: Any = None) -> bool:
