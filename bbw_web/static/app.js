@@ -55,6 +55,7 @@ const MESSAGE_SUMMARY_BACKGROUND_MS = 60 * 1000;
 const MESSAGE_POLICY_SYNC_MS = 60 * 1000;
 const MESSAGE_PEER_SYNC_REALTIME_MS = 90 * 1000;
 const MESSAGE_PEER_SYNC_FALLBACK_MS = 12 * 1000;
+const MESSAGE_HISTORY_HINT_DELAY_MS = 10 * 1000;
 const MESSAGE_RESUME_COALESCE_MS = 2000;
 const SOCIAL_NOTICE_POLL_MS = 45 * 1000;
 const MESSAGE_PREVIEW_BUDGET = 4;
@@ -383,7 +384,8 @@ const S = {
   imHistoryProviderRetryAt: 0,
   imMessageLoadedPeers: new Set(),
   imMessageUnavailablePeers: new Set(),
-  imHistoryGapPeers: new Set(),
+  imHistoryGapPeers: new Map(),
+  imHistoryHintTimer: null,
   imHistoryRepairs: new Map(),
   imPeerReceiptTimes: new Map(),
   imArchiveLoadedPeers: new Set(),
@@ -1173,7 +1175,20 @@ function imConnectionStatusText() {
   return localizedUiText(S.imLastError || "消息服务尚未连接");
 }
 
+function noteHistoryGap(peer, failed = false) {
+  // Fence reads immediately. A cursor reset or stale receipt starts a
+  // check; neither is itself a failed attempt to load history.
+  let gap = S.imHistoryGapPeers.get(peer);
+  if (!gap) {
+    gap = { since: null, failures: 0 };
+    S.imHistoryGapPeers.set(peer, gap);
+  }
+  if (failed) gap.failures += 1;
+}
+
 function chatStatusBannerState() {
+  clearTimeout(S.imHistoryHintTimer);
+  S.imHistoryHintTimer = null;
   if (!S.authenticated || S.route !== "msg" || !S.activePeer) return null;
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
     return {
@@ -1190,33 +1205,27 @@ function chatStatusBannerState() {
     };
   }
   const activePeer = String(S.activePeer || "");
-  if (
-    activePeer &&
-    S.imHistoryGapPeers?.has?.(activePeer) &&
-    S.imMessages.some((entry) => entry.peer === activePeer)
-  ) {
-    const busy = S.imMessageLoadingPeers.has(activePeer);
-    return {
-      text: "部分消息尚未同步",
-      actionLabel: busy ? "同步中…" : "刷新记录",
-      busy,
-      warn: true,
-    };
+  const gap = S.imHistoryGapPeers.get(activePeer);
+  if (!gap || document.hidden || !S.imMessages.some((entry) => entry.peer === activePeer)) return null;
+  // Start the grace period when this chat is shown, not when an inactive
+  // tab lost its cursor. The timer only repaints; it never starts a request.
+  const now = Date.now();
+  gap.since ??= now;
+  const remaining = gap.since + MESSAGE_HISTORY_HINT_DELAY_MS - now;
+  if (remaining > 0) {
+    S.imHistoryHintTimer = setTimeout(updateImConnectionStatus, remaining);
+    return null;
   }
-  const active = activeConversation();
-  if (
-    S.imMessageLoadingPeers.has(activePeer) &&
-    !S.imMessageLoadedPeers.has(activePeer) &&
-    peerChatMessageEntries(S.activePeer).length > 0 &&
-    conversationUnreadCount(active) > 0
-  ) {
-    return {
-      text: "正在同步最新消息…",
-      actionLabel: "",
-      warn: false,
-    };
+  if (S.conversationAuthorityProvider === "jd-chat" && S.imHistoryProviderRetryAt > now) {
+    return { text: "同步暂缓，稍后自动重试", actionLabel: "", warn: false };
   }
-  return null;
+  if (gap.failures < 2) {
+    return { text: "正在同步消息…", actionLabel: "", warn: false };
+  }
+  if (S.imMessageLoadingPeers.has(activePeer)) {
+    return { text: "正在同步消息…", actionLabel: "重试中…", warn: false, busy: true };
+  }
+  return { text: "消息同步失败", actionLabel: "重试", warn: true };
 }
 
 function chatStatusBannerHtml() {
@@ -1236,16 +1245,26 @@ function updateImConnectionStatus() {
   const banner = document.querySelector("[data-chat-status-banner]");
   if (!banner) return;
   const state = chatStatusBannerState();
+  const label = banner.querySelector("span");
+  const button = banner.querySelector("button");
+  const resizing = banner.hidden !== !state || label?.textContent !== (state?.text || "") ||
+    button?.hidden !== !state?.actionLabel;
+  const log = resizing ? $("im-log") : null;
+  const pinned = log && chatLogShouldFollowBottom(log);
   banner.hidden = !state;
   banner.classList.toggle("is-warn", Boolean(state?.warn));
-  const label = banner.querySelector("span");
   if (label && label.textContent !== (state?.text || "")) label.textContent = state?.text || "";
-  const button = banner.querySelector("button");
   if (button) {
     button.hidden = !state?.actionLabel;
     button.dataset.locked = String(Boolean(state?.busy));
     if (button.dataset.pending !== "true") button.disabled = Boolean(state?.busy);
     if (state?.actionLabel && button.textContent !== state.actionLabel) button.textContent = state.actionLabel;
+  }
+  // A delayed banner shrinks the log without a message render. Keep the
+  // last bubble in view, but never pull a reader away from older messages.
+  if (pinned) {
+    log.scrollTop = log.scrollHeight;
+    CHAT_LOG_LAST_SCROLL_TOP.set(log, log.scrollTop);
   }
 }
 
@@ -5272,6 +5291,8 @@ function resetJdLiveMessages() {
   S.jdLiveGap = false;
   S.jdLiveEpochRotated = false;
   S.jdLivePolicyRefreshAt = 0;
+  clearTimeout(S.imHistoryHintTimer);
+  S.imHistoryHintTimer = null;
   S.imHistoryGapPeers?.clear?.();
   S.imHistoryRepairs?.clear?.();
 }
@@ -5500,6 +5521,14 @@ function applyJdLiveMessages(rows) {
   });
   batches.forEach((batch, peer) => {
     if (batch.conversation) updateConversationPreviewFromMessages(peer);
+    // The live tail caught the list. Check the missing interval once now
+    // rather than leaving the open chat fenced until the next fallback tick.
+    const repair = S.imHistoryRepairs?.get(peer);
+    if (repair?.recheckOnLive && S.activePeer === peer && S.route === "msg" && !document.hidden &&
+        !S.imMessageLoadingPeers.has(peer) && latestLoadedPeerMessageSequence(peer) >= repair.sequence) {
+      repair.recheckOnLive = false;
+      void loadConversationMessages(peer, { force: true, automatic: true });
+    }
     if (batch.newUnread && S.pendingChatScrollUnread && peer === S.activePeer && S.route === "msg") {
       const log = $("im-log");
       if (log && !chatLogShouldFollowBottom(log)) {
@@ -5697,7 +5726,7 @@ function pollJdLiveMessages({ force = false, allowHidden = false, drain = 3 } = 
         const peers = new Set(S.imMessageLoadedPeers);
         if (active) peers.add(active);
         for (const peer of peers) {
-          S.imHistoryGapPeers.add(peer);
+          noteHistoryGap(peer);
           // A cursor gap must not lower an outstanding read repair.
           S.imHistoryRepairs.set(peer, { sequence: S.imHistoryRepairs.get(peer)?.sequence || 0 });
         }
@@ -7140,7 +7169,9 @@ async function requestChatHistory(path, options) {
   const jd = S.conversationAuthorityProvider === "jd-chat";
   const remaining = S.imHistoryProviderRetryAt - Date.now();
   if (jd && remaining > 0) {
-    throw new ApiRequestError("聊天记录正在恢复", { retryAfterMs: remaining, retryable: true });
+    throw new ApiRequestError("聊天记录正在恢复", {
+      kind: "history-cooldown", retryAfterMs: remaining, retryable: true,
+    });
   }
   const result = await api(path, options);
   const seconds = Number(result?.data?.jd_history_retry_after);
@@ -14508,6 +14539,36 @@ function peerHistoryCoversSummary(peer, item) {
   return loadedAt > 0 && loadedAt >= Math.max(conversationTimestamp(item), conversationPreviewTimestamp(item));
 }
 
+function reconcileChatHistoryGap(peer, requestedRepair, providerPage) {
+  let repair = S.imHistoryRepairs.get(peer);
+  // A newer cursor gap or read conflict superseded this request. It is
+  // neither proof of recovery nor a failed attempt at the new position.
+  if (repair && repair !== requestedRepair) return;
+  if (repair && providerPage && (!repair.sequence || providerPage.some((entry) =>
+      isJdSequenceAuthoritativeMessage(entry) && conversationSequenceValue(entry.sequence) >= repair.sequence))) {
+    S.imHistoryRepairs.delete(peer);
+    repair = null;
+  }
+  const summary = S.conversations.find((item) => conversationPeer(item) === peer);
+  const sequence = (S.conversationAuthorityProvider === "jd-chat" || conversationUnreadCount(summary) > 0) &&
+    isJdConversationRevisionItem(summary) ? conversationDisplaySequence(summary) : 0;
+  const loaded = sequence || repair ? latestLoadedPeerMessageSequence(peer) : 0;
+  const behind = sequence > loaded;
+  if (!behind && !repair) {
+    S.imHistoryGapPeers.delete(peer);
+    return;
+  }
+  if (behind && !latestLoadedPeerMessageTimestamp(peer)) S.imMessageUnavailablePeers.add(peer);
+  if (behind && sequence > (repair?.sequence || 0) && S.conversationAuthorityProvider === "jd-chat") {
+    // Once we've seen a stale page, a live tail alone cannot prove that
+    // the intervening rows arrived. Require a fresh page at this position.
+    repair = { sequence };
+    S.imHistoryRepairs.set(peer, repair);
+  }
+  if (repair && loaded < repair.sequence) repair.recheckOnLive = true;
+  noteHistoryGap(peer, !S.imMessagePendingForcePeers?.has(peer));
+}
+
 function pendingSendHeaders(peer) {
   // A dropped POST response can leave us without the server's message ID.
   // Only send our own unresolved local keys, never text or attachment data.
@@ -14660,23 +14721,14 @@ async function loadConversationMessages(peer, { force = false, automatic = false
       if (liveLoaded) {
         S.imHistoryRetryAt?.delete(target);
         S.imMessageUnavailablePeers.delete(target);
-        // Neither an older in-flight request nor the locally buffered tail
-        // proves that the provider has filled a lost interval.
-        const repair = S.imHistoryRepairs.get(target);
-        const coversGap = repair && requestedRepair === repair && results[0].status === "fulfilled" &&
-          (!repair.sequence || results[0].value.some((entry) =>
-            isJdSequenceAuthoritativeMessage(entry) && conversationSequenceValue(entry.sequence) >= repair.sequence));
-        if (!repair || coversGap) {
-          S.imHistoryRepairs.delete(target);
-          S.imHistoryGapPeers.delete(target);
-        }
       } else {
         const retryAfter = Number(results[0]?.reason?.retryAfterMs || 0);
         const next = S.imHistoryProviderRetryAt > checkedAt
           ? S.imHistoryProviderRetryAt : checkedAt + MESSAGE_PEER_SYNC_FALLBACK_MS;
         S.imHistoryRetryAt?.set(target, Math.max(next, checkedAt + retryAfter));
         if (!wasLoaded) S.imMessageUnavailablePeers.add(target);
-        S.imHistoryGapPeers?.add?.(target);
+        const attempted = results[0]?.reason?.kind !== "history-cooldown";
+        noteHistoryGap(target, attempted && requestedRepair === S.imHistoryRepairs.get(target));
       }
       if (!fulfilled.length) return false;
       const incoming = mergePendingMessageRevocations(
@@ -14703,15 +14755,7 @@ async function loadConversationMessages(peer, { force = false, automatic = false
       );
       if (liveLoaded) {
         S.imMessageLoadedPeers.add(target);
-        // A 200 may be older than the card, even for sent or already-read
-        // messages. Never wait the full healthy interval on a stale replica.
-        const summary = S.conversations.find((item) => conversationPeer(item) === target);
-        if ((S.conversationAuthorityProvider === "jd-chat" || conversationUnreadCount(summary) > 0) &&
-            isJdConversationRevisionItem(summary) &&
-            conversationDisplaySequence(summary) > latestLoadedPeerMessageSequence(target)) {
-          S.imHistoryGapPeers.add(target);
-          if (!latestLoadedPeerMessageTimestamp(target)) S.imMessageUnavailablePeers.add(target);
-        }
+        reconcileChatHistoryGap(target, requestedRepair, results[0]?.value);
       }
       if (changed || liveLoaded) syncConversationCardFromHistory(target);
       if (S.activePeer === target) {
@@ -18028,7 +18072,7 @@ function scheduleConversationReadReport(peer, delay = 400, fallbackUnread = 1) {
     if (reported?.required) {
       const sequence = Math.max(reported.required, S.imHistoryRepairs.get(target)?.sequence || 0);
       S.imHistoryRepairs.set(target, { sequence, fromRead: true });
-      S.imHistoryGapPeers.add(target);
+      noteHistoryGap(target);
     }
     if (pending?.confirmedAt) S.readConversationPeers.set(target, pending.confirmedAt);
     else S.readConversationPeers.delete(target);
@@ -28510,9 +28554,7 @@ async function handleAction(action, button, activation = null) {
     const historyOk = !peer || (!S.imHistoryGapPeers?.has?.(peer) && !S.imMessageUnavailablePeers.has(peer));
     if (historyOk && (S.imConnected || S.jdLiveConnected)) {
       toast("聊天记录已同步");
-    } else if (!historyOk) {
-      toast("历史消息同步未成功，请稍后重试", "error", 3600);
-    } else if (S.imLastError) {
+    } else if (historyOk && S.imLastError) {
       toast(S.imLastError, "error", 3600);
     }
     return;
@@ -31318,6 +31360,7 @@ document.addEventListener("visibilitychange", () => {
       if (error?.name !== "AbortError") console.info("[agent-access]", error?.message || error);
     });
     startMessageSyncTimer();
+    updateImConnectionStatus();
     resumeVisibleMessages();
     acknowledgeVisibleChat();
     scanVisibleMomentCards();

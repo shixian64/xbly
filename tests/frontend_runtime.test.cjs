@@ -490,7 +490,7 @@ function jdLiveContext(call) {
     authenticated: true, sessionGeneration: 1, messagePolicyReady: true, messagePolicyGeneration: 1,
     jdLiveCursor: '', jdLivePollPromise: null, jdLiveNextPollAt: 0, jdLiveConnected: false,
     jdLiveGap: false, jdLiveGeneration: 0, user: { uid: '42' },
-    imHistoryGapPeers: new Set(), imHistoryRepairs: new Map(), imMessageLoadingPeers: new Set(),
+    imHistoryGapPeers: new Map(), imHistoryRepairs: new Map(), imMessageLoadingPeers: new Set(),
     imMessageLoadedPeers: new Set(), imMessagePendingForcePeers: new Set(),
     imPeerReceiptTimes: new Map(),
     imMessages: [], conversations: [], readConversationPeers: new Map(), activePeer: '9',
@@ -540,7 +540,7 @@ function jdLiveContext(call) {
   vm.createContext(context);
   vm.runInContext(['conversationDisplaySequence', 'compareConversationListOrder', 'conversationPreviewTimestamp',
     'conversationSequenceValue', 'conversationActivitySequence', 'isJdConversationRevisionItem', 'conversationPreviewSequence',
-    'conversationUnreadAuthoritative', 'resetJdLiveMessages', 'applyJdLiveMessages', 'applyJdLiveControls',
+    'conversationUnreadAuthoritative', 'noteHistoryGap', 'resetJdLiveMessages', 'applyJdLiveMessages', 'applyJdLiveControls',
     'cancelWithdrawnNotice', 'messageTimestampMs', 'chatMessageAwaitingDelivery', 'pollJdLiveMessages'].map(name => fn(app, name)).join('\n'), context);
   return { context, state, allowed, rendered, refreshes: () => refreshes };
 }
@@ -2932,7 +2932,7 @@ test("clicking into conversation after cold live replay: holds partial peer-only
     imMessageHistoryExhaustedPeers: new Set(),
     imMessageArchiveCursors: new Map(),
     imMessageUnavailablePeers: new Set(),
-    imHistoryGapPeers: new Set(),
+    imHistoryGapPeers: new Map(),
     imPendingRevocations: new Map(),
     readConversationSequences: new Map(),
     conversationReadReportTimers: new Map(),
@@ -3015,7 +3015,8 @@ test("clicking into conversation after cold live replay: holds partial peer-only
 
   vm.createContext(context);
   vm.runInContext(["requireApiSuccess", "requireChatPage", "isCompatibilityChatPage", "requestChatHistory", "chatLogHtml", "conversationSequenceValue", "chatHistoryPages",
-    "chatPageBounds", "seedChatHistoryPage", "pendingSendHeaders", "loadConversationMessages"].map((name) => fn(app, name)).join("\n"), context);
+    "chatPageBounds", "seedChatHistoryPage", "pendingSendHeaders", "noteHistoryGap", "reconcileChatHistoryGap",
+    "loadConversationMessages"].map((name) => fn(app, name)).join("\n"), context);
 
   const loadTask = context.loadConversationMessages("9", { force: true });
 

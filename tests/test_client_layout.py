@@ -980,6 +980,109 @@ class ClientLayoutTests(unittest.TestCase):
           S.imMessageLoadedPeers.has('88002'), S.imHistoryGapPeers.has('88002'),
           S.imHistoryRetryAt.get('88002') > Date.now(), S.unreadTotal
         ]"""), [False, True, True, 0])
+        self.assertTrue(p.locator("[data-chat-status-banner]").is_hidden())
+
+    def test_sync_gap_live_catchup_rechecks_once_without_reading_past_a_stale_page(self):
+        histories, reads = [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/messages":
+                histories.append(request)
+                return len(histories) > 2  # initial page and the first stale page end at 100
+            if url.path == "/api/im/read":
+                reads.append(request.request.post_data_json["read_sequence"])
+
+        p, event, summary = self.open_sync_fixture(handle)
+        p.evaluate("row => applyConversationSummaries([row])", summary(104, 4))
+        p.wait_for_function("S.imHistoryGapPeers.has('88002') && !S.imMessageLoadingPeers.size")
+        banner = p.locator("[data-chat-status-banner]")
+        self.assertTrue(banner.is_hidden())
+        # Only a live tail is available. Don't wait for the 12s fallback tick,
+        # but never assume the missing interval was delivered or read.
+        p.evaluate("row => applyJdLiveMessages([row])", event(104))
+        self.wait_for_held(p, histories, 3)
+        p.locator("#im-log").get_by_text("同步消息 104", exact=True).wait_for()
+        self.assertTrue(banner.is_hidden())
+        histories[-1].fulfill(json={"ok": True, "provider": "jd-chat", "items": [event(100)]})
+        p.wait_for_function("!S.imMessageLoadingPeers.size")
+        p.evaluate("row => { applyJdLiveMessages([row]); acknowledgeVisibleChat(); }", event(104))
+        self.assertEqual(len(histories), 3)
+        self.assertTrue(p.evaluate("S.imHistoryGapPeers.has('88002') && !S.conversationReadReportTimers.size"))
+        self.assertTrue(banner.is_hidden())
+        self.assertFalse(reads)
+        p.evaluate("() => { void loadConversationMessages('88002', {force:true}); }")
+        self.wait_for_held(p, histories, 4)
+        histories[-1].fulfill(json={"ok": True, "provider": "jd-chat",
+                                    "items": [event(i) for i in range(101, 105)]})
+        self.wait_for_held(p, reads)
+        self.assertEqual(reads, [104])
+        self.assertFalse(p.evaluate("S.imHistoryGapPeers.has('88002')"))
+        self.assertTrue(banner.is_hidden())
+
+    def test_sync_gap_cooldown_is_not_a_failed_retry_and_never_warns_another_peer(self):
+        histories = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/messages":
+                histories.append(url.path)
+                if len(histories) == 2:
+                    request.fulfill(status=503, json={"ok": False, "jd_history_retry_after": 45})
+                    return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        p.evaluate("""() => {
+          const log = document.getElementById('im-log');
+          cancelChatLogAutoScroll(log);
+          log.scrollTop = 215;
+        }""")
+        p.clock.install()
+        p.evaluate("""async () => {
+          for (let i=0; i<3; ++i) await loadConversationMessages('88002', {force:true});
+        }""")
+        banner = p.locator("[data-chat-status-banner]")
+        self.assertTrue(banner.is_hidden())
+        p.clock.fast_forward(11000)
+        self.assertTrue(banner.is_visible())
+        self.assertFalse(banner.evaluate("el => el.classList.contains('is-warn')"))
+        self.assertTrue(banner.locator("button").is_hidden())
+        self.assertEqual(len(histories), 2)
+        self.assertEqual(p.locator("#im-log").evaluate("log => log.scrollTop"), 215)
+        p.evaluate("S.activePeer='88099'; updateImConnectionStatus()")
+        self.assertTrue(banner.is_hidden())
+        p.clock.fast_forward(35000)
+        p.evaluate("S.activePeer='88002'; updateImConnectionStatus()")
+        self.assertFalse(banner.evaluate("el => el.classList.contains('is-warn')"))
+        p.evaluate("syncMessagesInBackground()")
+        self.assertEqual(len(histories), 3)
+        self.assertTrue(banner.is_hidden())
+
+    def test_sync_gap_recovered_by_live_and_history_cancels_the_delayed_hint(self):
+        histories, live = [], []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/messages":
+                histories.append(url.path)
+                if len(histories) == 3:
+                    request.fulfill(json={"ok": True, "provider": "jd-chat",
+                                          "items": [event(i) for i in range(101, 105)]})
+                    return True
+            if url.path == "/api/im/live":
+                live.append(url.path)
+                if len(live) > 1:
+                    request.fulfill(json={"ok": True, "provider": "jd-chat", "connected": True,
+                                          "cursor": "abc:5", "items": [event(104)]})
+                    return True
+
+        p, _, summary = self.open_sync_fixture(handle)
+        p.clock.install()
+        p.evaluate("row => applyConversationSummaries([row])", summary(104))
+        p.wait_for_function("S.imHistoryGapPeers.has('88002') && !S.imMessageLoadingPeers.size")
+        p.evaluate("pollJdLiveMessages({force:true})")
+        p.wait_for_function("!S.imMessageLoadingPeers.size && !S.imHistoryGapPeers.has('88002')")
+        p.locator("#im-log").get_by_text("同步消息 103", exact=True).wait_for()
+        p.clock.fast_forward(12000)
+        self.assertTrue(p.locator("[data-chat-status-banner]").is_hidden())
+        self.assertEqual(len(histories), 3)
 
     def test_sync_archive_cannot_ack_a_message_missing_from_the_provider_page(self):
         held, reads = [], []
@@ -1178,6 +1281,7 @@ class ClientLayoutTests(unittest.TestCase):
         }""", event(101))
         self.wait_for_held(p, histories)
         p.wait_for_function("!S.conversationRefreshPromise && S.imHistoryGapPeers.has('88002')")
+        self.assertTrue(p.locator("[data-chat-status-banner]").is_hidden())
         self.assertEqual((len(lists), reads), (2, [101]))
         # A higher unread list position invalidates the old local override.
         self.assertLessEqual(p.evaluate("S.readConversationSequences.get('88002') || 0"), 100)
@@ -5136,13 +5240,28 @@ class ClientLayoutTests(unittest.TestCase):
         # Sticky server gap=true must NOT show a false warning when HTTP history succeeded.
         self.assertTrue(banner.is_hidden())
 
-        # When live HTTP history fails while cached messages are on screen, show refresh banner.
+        # The receipt fence is immediate. A brief repair is silent; a slow
+        # one gets a neutral status before a repeated failure offers retry.
+        page.evaluate("stopMessageSyncTimer()")
+        page.clock.install()
         failed.add("/api/im/messages")
         page.evaluate("() => loadConversationMessages('88002', { force: true })")
-        banner.wait_for(state="visible")
-        self.assertIn("部分消息尚未同步", banner.inner_text())
+        self.assertTrue(page.evaluate("S.imHistoryGapPeers.has('88002')"))
+        self.assertTrue(banner.is_hidden())
+        page.clock.fast_forward(9000)
+        self.assertTrue(banner.is_hidden())
+        page.clock.fast_forward(1500)
+        self.assertIn("正在同步消息", banner.inner_text())
+        self.assertTrue(page.locator("#im-log").evaluate("log => log.scrollHeight - log.scrollTop - log.clientHeight <= 1"))
+        self.assertTrue(banner.locator("button").is_hidden())
+        self.assertFalse(banner.evaluate("el => el.classList.contains('is-warn')"))
+        page.evaluate("() => loadConversationMessages('88002', { force: true })")
+        self.assertIn("消息同步失败", banner.inner_text())
+        self.assertTrue(banner.evaluate("el => el.classList.contains('is-warn')"))
+        self.assertTrue(banner.get_by_role("button", name="重试", exact=True).is_enabled())
+        self.assertTrue(page.locator("#im-log").evaluate("log => log.scrollHeight - log.scrollTop - log.clientHeight <= 1"))
 
-        # Clicking "刷新记录" reconciles history and keeps the banner hidden even though
+        # Clicking "重试" reconciles history and keeps the banner hidden even though
         # /api/im/live continues returning gap=true.
         failed.clear()
         banner.locator('[data-action="reconnect-im"]').click()
