@@ -21,6 +21,7 @@ from bbw_web.media_native.references import (
 )
 from bbw_web.moments_native import SocialAuthorRef, SocialPrincipal
 from bbw_web.moments_native.policy import SqlAlchemySocialPermissionPolicy
+from bbw_web.voice_playback import VoiceRequest, play_archived_voice
 
 
 router = APIRouter(prefix="/api/media", tags=["media"])
@@ -408,6 +409,24 @@ def native_media_content(asset_id: uuid.UUID, request: Request) -> RedirectRespo
             "Pragma": "no-cache",
             "Referrer-Policy": "no-referrer",
             "X-Robots-Tag": "noindex, nofollow, noarchive",
+        },
+    )
+
+
+@router.post("/voice/playback", response_class=Response)
+def voice_playback(request: Request, selector: VoiceRequest) -> Response:
+    persistence = request.app.state.persistence
+    identity = persistence.require_identity(_sid(request))
+    if identity is None:
+        raise HTTPException(status_code=401, detail="请先登录")
+    data = play_archived_voice(persistence, identity, selector)
+    return Response(
+        content=data,
+        media_type="audio/mpeg",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "same-origin",
         },
     )
 

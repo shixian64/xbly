@@ -60,7 +60,7 @@ class ClientLayoutTests(unittest.TestCase):
             if url.netloc != "xbly.test":
                 return request.abort()
             if path in (
-                "/", "/static/theme.css", "/static/app.css", "/static/message-delivery.js", "/static/app.js",
+                "/", "/static/theme.css", "/static/app.css", "/static/message-delivery.js", "/static/voice-playback.js", "/static/app.js",
                 "/static/favicon.svg", "/static/avatar-default.svg", "/static/riverside.svg", "/static/profile-bay.svg",
             ):
                 filename = "index.html" if path == "/" else path.rsplit("/", 1)[1]
@@ -2749,6 +2749,363 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertTrue(page.evaluate("S.imMessages.some(m => m.id === 'confirmed-sticker' && m.delivery === 'sent')"))
         self.assertFalse(page.evaluate("[...S.archiveQueue.values()].some(e => e.payload.upstream_message_id === 'confirmed-sticker')"))
 
+    def open_voice_chat(self, *, width=390, media_mock=True, intercept=None):
+        fixture = Path(__file__).parent / "fixtures" / "voice-media.js"
+        page = self.open_page(
+            width, 780, mobile=width < 600, intercept=intercept,
+            init_script=fixture.read_text(encoding="utf-8") if media_mock else None,
+        )
+        page.locator(".conversation-card").first.click()
+        page.wait_for_function("S.imMessageLoadedPeers.has('88002')")
+        page.evaluate("""() => {
+          stopMessageSyncTimer();
+          S.imMessageHistoryExhaustedPeers.add("88002");
+          window.voice = (i = 1) => S.imMessages.find(entry => entry.id === "voice-" + i);
+          S.imMessages = [1, 2, 3].map(i => ({
+            kind: "audio", id: "voice-" + i, peer: "88002", type: i === 2 ? "mine" : "",
+            timestamp: Date.now() - 40000 + i * 1000, source: "jd_chat",
+            media: {duration: 18, url: "https://xbly.test/sample/voice-" + i + ".wav"},
+          }));
+          refreshChatLog({forceBottom: true});
+        }""")
+        return page
+
+    def test_voice_chat_real_audio_survives_log_and_row_replacement(self):
+        page = self.open_voice_chat(media_mock=False)
+        # Silent, local PCM. The Windows WebKit harness lacks a native audio
+        # decoder; on that port also check that codec failure is recoverable.
+        page.evaluate("""() => {
+          const silent = (seconds = 12) => {
+            const buffer = new ArrayBuffer(44 + seconds * 16000);
+            const view = new DataView(buffer);
+            const ascii = (o,s) => [...s].forEach((c,i)=>view.setUint8(o+i,c.charCodeAt(0)));
+            const u32 = (o,n) => view.setUint32(o,n,true), u16 = (o,n) => view.setUint16(o,n,true);
+            ascii(0,'RIFF');u32(4,buffer.byteLength-8);ascii(8,'WAVEfmt ');u32(16,16);u16(20,1);u16(22,1);
+            u32(24,8000);u32(28,16000);u16(32,2);u16(34,16);ascii(36,'data');u32(40,buffer.byteLength-44);
+            return URL.createObjectURL(new Blob([buffer],{type:"audio/wav"}));
+          };
+          voice().media.url = silent(18);
+          refreshChatLog();
+        }""")
+        row = page.locator(".chat-audio").first
+        button = row.locator(".chat-audio-button")
+        button.tap()
+        page.wait_for_function("""() => document.querySelector("[data-voice-transport]")?.currentTime > 0.15
+          || document.querySelector('.chat-audio[data-playback="failed"]')""")
+        if self.browser.browser_type.name == "webkit" and row.get_attribute("data-playback") == "failed":
+            self.assertIn("解码", row.locator(".chat-audio-note").inner_text())
+            self.assertEqual(button.get_attribute("title"), "重试播放")
+            self.assertEqual(row.locator(".chat-audio-unplayed").count(), 1)
+            return
+        page.evaluate("""() => {
+          window.original = document.querySelector('audio[data-voice-transport]');
+          window.at = original.currentTime;
+          window.initialRow = document.querySelector('.chat-audio');
+          refreshChatLog();
+          refreshChatMessageEntry(voice());
+        }""")
+        page.wait_for_function("original.currentTime > at + 0.15")
+        self.assertTrue(page.evaluate("""!initialRow.isConnected && original.isConnected && !original.paused &&
+          original === document.querySelector('audio[data-voice-transport]')"""))
+        self.assertEqual(row.locator(".chat-audio-unplayed").count(), 0)
+        button.tap()
+        self.assertTrue(page.evaluate("original.paused"))
+        slider = row.locator("input[type=range]")
+        slider.press("PageUp")
+        self.assertGreater(page.evaluate("original.currentTime"), 4.9)
+        button.tap()
+        page.wait_for_function("original.currentTime > 5.6 && !original.paused")
+        self.assertEqual(row.get_attribute("data-playback"), "playing")
+
+    def test_voice_chat_drag_and_seek_before_play_then_pause_and_resume(self):
+        page = self.open_voice_chat(width=1280)
+        row = page.locator(".chat-audio").first
+        button = row.locator(".chat-audio-button")
+        slider = row.locator("input[type=range]")
+        self.assertEqual(slider.get_attribute("aria-label"), "语音播放进度")
+        slider.press("ArrowRight")
+        self.assertEqual(float(slider.input_value()), 1)
+        self.assertEqual(page.evaluate("voiceEvents"), [])
+        self.assertFalse(page.locator("[data-voice-transport]").count())
+        self.assertEqual(row.locator(".chat-audio-unplayed").count(), 1)
+        button.click()
+        self.assertEqual(page.evaluate("transport().currentTime"), 1)
+        box = slider.bounding_box()
+        page.mouse.move(box["x"] + 14, box["y"] + 15)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] * 0.7, box["y"] + 15, steps=7)
+        page.mouse.up()
+        self.assertTrue(11 < page.evaluate("transport().currentTime") < 15)
+        self.assertFalse(page.locator(".is-actions-open").count())
+        self.assertTrue(page.evaluate("""toggleChatMessageActions(document.querySelector('.chat-audio')
+            .closest('.chat-message-row'))"""))
+        page.locator(".is-actions-open [data-action=voice-speed]").click()
+        self.assertEqual(page.evaluate("transport().playbackRate"), 1.5)
+        page.evaluate("""() => {
+          advance('timeupdate', {currentTime: 14.5});
+          refreshChatLog();
+          advance('pause', {paused: true});
+          refreshChatMessageEntry(voice());
+        }""")
+        self.assertEqual(button.get_attribute("title"), "继续播放")
+        self.assertEqual(row.locator("[data-audio-duration]").inner_text(), "0:14 / 0:18")
+        slider.press("ArrowLeft")
+        self.assertEqual(page.evaluate("transport().currentTime"), 13.5)
+        self.assertTrue(page.evaluate("transport().paused"))
+        button.click()
+        self.assertEqual(page.evaluate("voiceEvents"), ["play:voice-1", "play:voice-1"])
+        self.assertFalse(page.evaluate("transport().paused"))
+        page.evaluate("advance('ended', {ended:true, paused:true, currentTime:18}); refreshChatLog()")
+        self.assertEqual(float(slider.input_value()), 0)
+        self.assertEqual(button.get_attribute("title"), "重新播放")
+        button.click()
+        self.assertEqual(page.evaluate("transport().currentTime"), 0)
+
+    def test_voice_chat_racing_plays_keep_only_current_message_and_stop_on_recall(self):
+        page = self.open_voice_chat()
+        buttons = page.locator(".chat-audio-button")
+        page.evaluate("window.deferPlayback = true")
+        buttons.first.tap()
+        page.evaluate("window.oldVoice = transport()")
+        self.assertEqual(buttons.first.get_attribute("title"), "取消加载")
+        self.assertTrue(buttons.first.locator(".chat-audio-unplayed").count())
+        page.evaluate("window.deferPlayback = false")
+        buttons.nth(1).tap()
+        page.evaluate("""() => {
+          settlePlayback();
+          advance("error", {error: {code: 3}}, oldVoice);
+          advance("timeupdate", {currentTime: 7.25});
+          S.imMessages.unshift({...voice(), id:"older", timestamp:voice().timestamp - 9999});
+          refreshChatLog();
+        }""")
+        self.assertEqual(page.evaluate("voiceEvents"), ["play:voice-1", "pause:voice-1", "play:voice-2"])
+        self.assertTrue(page.evaluate("oldVoice.paused && !oldVoice.isConnected && !transport().paused"))
+        self.assertEqual(page.locator("audio[data-voice-transport]").count(), 1)
+        page.locator(".chat-audio[data-audio-message-id=voice-3] .chat-audio-button").tap()
+        page.locator(".chat-audio[data-audio-message-id=voice-2] .chat-audio-button").tap()
+        self.assertEqual(page.evaluate("transport().currentTime"), 7.25)
+        page.evaluate("redactRevokedContent(voice(2)); refreshChatLog()")
+        self.assertFalse(page.locator("[data-voice-transport]").count())
+        self.assertEqual(page.evaluate("voiceEvents.at(-1)"), "pause:voice-2")
+
+    def test_voice_chat_failure_retry_buffering_timeout_and_no_unrequested_restart(self):
+        page = self.open_voice_chat()
+        row = page.locator(".chat-audio").first
+        button = row.locator(".chat-audio-button")
+        page.clock.install()
+        page.evaluate("window.forbidOnce = true")
+        button.click()
+        self.assertIn("浏览器已暂停", row.locator(".chat-audio-note").inner_text())
+        self.assertTrue(button.locator(".chat-audio-unplayed").count())
+        button.click()
+        page.evaluate("""() => {
+          advance('timeupdate', {currentTime: 6.25});
+          advance('waiting', {readyState: 1});
+        }""")
+        page.clock.fast_forward(700)
+        self.assertEqual(row.get_attribute("data-playback"), "loading")
+        page.evaluate("advance('playing', {readyState: 4}); advance('error', {error:{code:2}})")
+        self.assertEqual(row.get_attribute("data-playback"), "failed")
+        self.assertIn("加载失败", row.locator(".chat-audio-note").inner_text())
+        page.evaluate("refreshChatLog()")
+        self.assertEqual(button.get_attribute("title"), "重试播放")
+        button.click()
+        self.assertEqual(page.evaluate("transport().currentTime"), 6.25)
+        self.assertEqual(row.get_attribute("data-playback"), "playing")
+        self.assertFalse(row.locator(".chat-audio-note").is_visible())
+        self.assertEqual(page.evaluate("voiceEvents.filter(x => x.startsWith('play:')).length"), 3)
+        page.evaluate("advance('stalled', {readyState: 1})")
+        page.clock.fast_forward(20000)
+        self.assertIn("超时", row.locator(".chat-audio-note").inner_text())
+        self.assertFalse(page.locator("[data-voice-transport]").count())
+        page.evaluate("window.deferPlayback = true")
+        button.click()
+        button.click()
+        page.evaluate("settlePlayback()")
+        page.clock.fast_forward(21000)
+        self.assertEqual(row.get_attribute("data-playback"), "paused")
+        self.assertTrue(page.evaluate("transport().paused"))
+        self.assertEqual(page.evaluate("voiceEvents.filter(x => x.startsWith('play:')).length"), 4)
+
+    def test_voice_chat_late_native_grant_is_ignored_after_cancel_or_leaving(self):
+        grants = []
+
+        def intercept(request, url):
+            if url.path == "/api/im/media/attachments/token-1/access":
+                grants.append(request)
+                return True
+            return False
+
+        page = self.open_voice_chat(intercept=intercept)
+        page.evaluate("""() => {
+          voice().media = {attachmentId: "token-1", duration: 18};
+          refreshChatLog();
+        }""")
+        button = page.locator(".chat-audio-button").first
+        self.assertFalse(grants)
+        button.tap()
+        self.wait_for_held(page, grants)
+        button.tap()
+        grants[0].fulfill(json={"ok": True, "url": "https://xbly.test/sample/cancelled.wav"})
+        button.tap()
+        self.wait_for_held(page, grants, 2)
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}))")
+        grants[1].fulfill(json={"ok": True, "url": "https://xbly.test/sample/late.wav"})
+        page.wait_for_timeout(120)
+        self.assertEqual(page.evaluate("voiceEvents"), [])
+        self.assertFalse(page.locator("[data-voice-transport]").count())
+
+    def test_voice_chat_expired_sdk_url_renews_once_without_changing_message_or_position(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          const entry = voice();
+          Object.assign(entry, {source: "tim", provider: "tim", messageRandom: "802"});
+          entry.media.url = "https://imrich.qcloud.com/file?authkey=stale";
+          window.lookups = [];
+          S.imMode = "sdk";
+          S.imConnected = true;
+          const signed = (peer, value) => ({
+            ID: "voice-1", from: peer, to: "88001", type:"TIMSoundElem",
+            payload: {second: 18, url: "https://imrich.qcloud.com/file?authKey=" + value},
+          });
+          S.chat = {
+            findMessage(id) { lookups.push(id); return signed("88099", "wrong-peer"); },
+            async getMessageListHopping({conversationID}) {
+              lookups.push(conversationID);
+              return { data: {messageList: [signed("88002", "fresh")]} };
+            },
+            async getMessageList() { lookups.push("unexpected"); return {data:{isCompleted:true}}; },
+          };
+          refreshChatLog();
+        }""")
+        row = page.locator(".chat-audio").first
+        row.locator(".chat-audio-button").click()
+        self.assertEqual(page.evaluate("lookups"), [])
+        page.evaluate("""() => {
+          advance('timeupdate', {currentTime: 5.5});
+          advance('error', {error: {code: 2}});
+        }""")
+        page.wait_for_function("transport()?.src.endsWith('authKey=fresh')")
+        self.assertEqual(page.evaluate("voiceEvents"), ["play:voice-1", "pause:voice-1", "play:voice-1"])
+        self.assertEqual(page.evaluate("lookups"), ["voice-1", "C2C88002"])
+        self.assertEqual(page.evaluate("transport().currentTime"), 5.5)
+        self.assertTrue(page.evaluate("voice().media.url === transport().src"))
+        page.evaluate("advance('error', {error: {code: 4}})")
+        self.assertEqual(row.get_attribute("data-playback"), "failed")
+        self.assertEqual(page.evaluate("lookups.length"), 2)
+        self.assertEqual(page.evaluate("S.imAudioSourceRefreshes.size"), 0)
+
+    def test_voice_chat_touch_targets_scrubbing_and_large_text_fit_the_phone(self):
+        for width, size in ((320, 32), (390, 16)):
+            with self.subTest(width=width, size=size):
+                page = self.open_voice_chat(width=width)
+                page.evaluate("size => document.documentElement.style.fontSize = size + 'px'", size)
+                row = page.locator(".chat-audio").first
+                slider = row.locator(".chat-audio-progress")
+                self.assertTrue(row.evaluate("""row => {
+                  const bar = row.querySelector('.chat-audio-bar');
+                  const targets = [...bar.querySelectorAll('input,button')];
+                  const fits = el => el.scrollWidth <= el.clientWidth + 1;
+                  return document.body.scrollWidth <= innerWidth && fits(bar) && fits(bar.querySelector('.chat-audio-time'))
+                    && targets.length === 2 && targets.every(control => {
+                      const box = control.getBoundingClientRect();
+                      return box.width >= 44 && box.height >= 44 && box.left >= 0 && box.right <= innerWidth;
+                    });
+                }"""))
+                track = slider.bounding_box()
+                slider.tap(position={"x": int(track["width"] * 0.62), "y": 12})
+                self.assertTrue(10 < float(slider.input_value()) < 13)
+                self.assertFalse(page.evaluate("voiceEvents.length"))
+                row.locator(".chat-audio-button").tap()
+                if self.browser.browser_type.name == "chromium":
+                    session = page.context.new_cdp_session(page)
+                    try:
+                        for kind, fraction in [("touchStart", 0.62), ("touchMove", 0.42),
+                                               ("touchMove", 0.22), ("touchEnd", 0)]:
+                            session.send("Input.dispatchTouchEvent", {
+                                "type": kind,
+                                "touchPoints": [] if kind == "touchEnd" else [{
+                                    "x": round(track["x"] + track["width"] * fraction),
+                                    "y": round(track["y"] + 12),
+                                }],
+                            })
+                    finally:
+                        session.detach()
+                else:
+                    slider.tap(position={"x": int(track["width"] * 0.22), "y": 12})
+                self.assertTrue(1 < page.evaluate("transport().currentTime") < 5)
+                self.assertEqual(row.get_attribute("data-playback"), "playing")
+                self.assertFalse(page.locator(".is-actions-open").count())
+                self.assertEqual(page.evaluate("voiceEvents"), ["play:voice-1"])
+                page.close()
+
+    @staticmethod
+    def prepare_archive_voice(page):
+        page.evaluate("""() => {
+          const item = voice();
+          item.msgKey = "9024eb0e-4951-45b9-a363-52913b5ea161";
+          item.media.url = "https://xbly.test/sample/unplayable.aac";
+          item.media.duration = 8;
+          refreshChatLog();
+        }""")
+
+    def test_voice_chat_archive_recovery_is_once_per_play_and_releases_private_blob(self):
+        page = self.open_voice_chat()
+        requests = []
+
+        def serve(route):
+            requests.append(route.request.post_data_json)
+            route.fulfill(status=200, body=b"test-only", content_type="audio/mpeg")
+
+        page.route("**/api/media/voice/playback", serve)
+        self.prepare_archive_voice(page)
+        page.evaluate("""() => {
+          const revoke = URL.revokeObjectURL.bind(URL);
+          window.released = [];
+          URL.revokeObjectURL = url => { released.push(url); revoke(url); };
+        }""")
+        first = page.locator(".chat-audio").first
+        first.locator(".chat-audio-button").tap()
+        self.assertEqual(requests, [])
+        page.evaluate("""() => {
+          advance('timeupdate', {currentTime: 3.15});
+          advance('error', {error: {code: 4}});
+        }""")
+        page.wait_for_function("transport()?.src.startsWith('blob:')")
+        source = page.evaluate("transport().src")
+        self.assertAlmostEqual(page.evaluate("transport().currentTime"), 3.15)
+        self.assertEqual(requests, [{
+            "account": "88001", "peer": "88002", "message_id": "9024eb0e-4951-45b9-a363-52913b5ea161",
+        }])
+        page.evaluate("refreshChatLog()")
+        self.assertFalse(page.evaluate("transport().paused"))
+        self.assertFalse(page.evaluate("JSON.stringify(localStorage).includes(transport().src)"))
+        page.evaluate("advance('error', {error: {code: 3}})")
+        self.assertIn(source, page.evaluate("released"))
+        self.assertEqual(first.get_attribute("data-playback"), "failed")
+        self.assertEqual(len(requests), 1)
+
+    def test_voice_chat_stuck_source_uses_one_compat_read_cancel_cannot_start_it(self):
+        page = self.open_voice_chat()
+        held = []
+        page.route("**/api/media/voice/playback", lambda route: held.append(route))
+        self.prepare_archive_voice(page)
+        page.clock.install()
+        page.evaluate("window.deferPlayback = true")
+        first = page.locator(".chat-audio-button").first
+        first.click()
+        page.clock.fast_forward(6500)
+        self.wait_for_held(page, held)
+        self.assertTrue(first.locator(".chat-audio-unplayed").count())
+        first.click()
+        held[0].fulfill(body=b"late", content_type="audio/mpeg")
+        page.evaluate("settlePlayback()")
+        page.clock.fast_forward(24000)
+        self.assertEqual(page.evaluate("voiceEvents"), ["play:voice-1", "pause:voice-1"])
+        self.assertEqual(len(held), 1)
+        self.assertFalse(page.locator("audio[data-voice-transport]").count())
+        self.assertTrue(first.locator(".chat-audio-unplayed").count())
+
     def test_chat_history_media_waits_for_play_intent(self):
         media_requests = []
         page = self.open_page()
@@ -2774,7 +3131,9 @@ class ClientLayoutTests(unittest.TestCase):
           }));
           refreshChatLog({forceBottom: true});
         }""")
-        self.assertEqual(page.locator("#im-log :is(audio,video)[preload=none]").count(), 16)
+        self.assertEqual(page.locator("#im-log video[preload=none]").count(), 8)
+        self.assertEqual(page.locator("#im-log .chat-audio").count(), 8)
+        self.assertFalse(page.locator("audio[data-voice-transport], #im-log audio").count())
         page.wait_for_timeout(250)
         self.assertEqual(media_requests, [])
         self.assertEqual(page.evaluate("playRequests"), [])

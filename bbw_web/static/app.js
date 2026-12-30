@@ -3467,6 +3467,8 @@ const UI_ICONS = {
   link: '<path d="M10 7l2-2a5 5 0 0 1 7 7l-2 2m-3 3-2 2a5 5 0 0 1-7-7l2-2m2 5 6-6"/>',
   document: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zm0 0v5h5M9 12h6m-6 4h4"/>',
   play: '<path d="m7 5 11 7-11 7z" fill="currentColor"/>',
+  pause: '<path stroke-width="3.5" d="M8 5.5v13m8-13v13"/>',
+  voiceRetry: '<path d="M4 10a8 8 0 1 1 1 6M4 4v6h6"/>',
   write: '<path d="M11 4H7a4 4 0 0 0-4 4v9a4 4 0 0 0 4 4h9a4 4 0 0 0 4-4v-4M16.7 3.2a2.7 2.7 0 0 1 3.8 3.9l-7.3 7.3L8 16l1.4-5.4Z"/>',
   topic: '<path d="M10 3 6.5 21M17.5 3 14 21M4 8.5h17m-18 7h17" stroke-width="2.4"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/>',
@@ -6906,6 +6908,7 @@ async function activateRoute(id, { force = false } = {}) {
   }
   if (target !== "msg" && S.messageSearchOpen) closeMessageSearch();
   if (target !== "msg" && S.route === "msg") {
+    leaveChatVoice();
     cancelOpeningConversation();
     resetVoiceComposer();
     clearConversationBatchDeleteConfirmation();
@@ -12117,6 +12120,111 @@ function rememberAudioPlayed(id) {
   }
 }
 
+// Only message identity and timing belong to the DOM. A URL is resolved
+// from the current authenticated message, never from the contents of a button.
+let voicePlayer = null;
+
+function voicePlaybackKey(entry) {
+  const peer = String(entry?.peer || "");
+  const token = timMessageRandom(entry);
+  const id = token && token !== "0" ? "random:" + token : entry.id ? "id:" + entry.id :
+    "sequence:" + (entry.sequence || timMessageSequence(entry) || entry.timestamp);
+  return JSON.stringify([messageSyncAccountId(), peer, entry.type === "mine", id]);
+}
+
+function voiceEntry(key) {
+  if (!key || !S.authenticated || S.route !== "msg") return null;
+  return S.imMessages.find((entry) => entry.kind === "audio" && !entry.revoked &&
+    String(entry.peer) === S.activePeer && voicePlaybackKey(entry) === key);
+}
+
+function voiceRow(key) {
+  return $("im-log")?.querySelector('.chat-audio[data-voice-key="' + CSS.escape(key) + '"]');
+}
+
+function voiceInfo(entry) {
+  const source = mediaUrl(entry.media?.url);
+  const duration = Number(entry.media?.duration);
+  const archiveId = !nativeMediaAttachmentId(entry) && isJdSequenceAuthoritativeMessage(entry)
+    ? [entry.msgKey, entry.id].find((id) => JD_UUID_MESSAGE_KEY_RE.test(String(id || ""))) : "";
+  return {
+    archiveId, account: messageSyncAccountId(),
+    key: voicePlaybackKey(entry),
+    peer: String(entry.peer), id: String(entry.id || ""), mine: entry.type === "mine",
+    messageRandom: timMessageRandom(entry),
+    messageSequence: String(entry.sequence || timMessageSequence(entry) || ""),
+    timestamp: Number(entry.timestamp || 0), generation: S.sessionGeneration,
+    duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
+    attachment: nativeMediaAttachmentId(entry), source,
+    needsRefresh: isUnauthenticatedTencentRichMediaUrl(source),
+  };
+}
+
+function voiceControlInfo(target) {
+  const entry = voiceEntry(target.closest(".chat-audio")?.dataset.voiceKey);
+  return entry && voiceInfo(entry);
+}
+
+function mayRenewVoice(info, source) {
+  return Boolean(info.archiveId || info.attachment || (isTencentRichMediaUrl(source || info.source) && canRefreshChatAudioSourceFromSdk()));
+}
+
+async function archivedVoiceAudio(info, signal) {
+  // The server can use only this account's verified archive copy. No URL
+  // or conversation content is sent. The Blob lives only until player release.
+  const response = await fetch("/api/media/voice/playback", {
+    method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal,
+    headers: { Accept: "audio/mpeg", "Content-Type": "application/json" },
+    body: JSON.stringify({ account: info.account, peer: info.peer, message_id: info.archiveId }),
+  });
+  if (!response.ok || !/^audio\/mpeg(?:;|$)/i.test(response.headers.get("Content-Type") || "")) {
+    throw new Error("暂无兼容语音");
+  }
+  const data = await response.blob();
+  if (!data.size || data.size > 1_500_000) throw new Error("语音数据无法读取");
+  return data;
+}
+
+function resolveVoiceSource(info, renew = false, signal) {
+  if (info.archiveId && (renew || !info.source)) return archivedVoiceAudio(info, signal);
+  if (info.attachment && (!info.source || info.needsRefresh || renew)) {
+    return requestNativeMediaAccess(info.attachment).then((grant) => grant.url);
+  }
+  if (info.needsRefresh || (renew && isTencentRichMediaUrl(info.source) && canRefreshChatAudioSourceFromSdk())) {
+    return refreshChatAudioSource(info).then((entry) => mediaUrl(entry.media?.url));
+  }
+  return info.source;
+}
+
+function chatVoicePlayer() {
+  if (!voicePlayer) {
+    voicePlayer = createChatVoicePlayer({
+      isCurrent: (info) => isCurrentAuthenticatedSession(info.generation) &&
+        S.route === "msg" && S.activePeer === info.peer,
+      resolveSource: resolveVoiceSource,
+      mayRenew: mayRenewVoice,
+      beforePlay(audio) {
+        pauseVoicePreview();
+        pauseOtherPlayingMedia(audio);
+      },
+      heard(info) { rememberAudioPlayed(info.key); },
+      draw: syncChatAudioPlaybackUi,
+    });
+  }
+  return voicePlayer;
+}
+
+function reconcileChatVoice() {
+  const selected = voicePlayer?.current;
+  if (selected && !voiceEntry(selected.key)) voicePlayer.forget(selected.key);
+  else voicePlayer?.reconcile();
+}
+
+function leaveChatVoice({ reset = false } = {}) {
+  if (reset) voicePlayer?.reset();
+  else voicePlayer?.leave();
+}
+
 function voiceTranscriptStorage() {
   try {
     const value = JSON.parse(localStorage.getItem(VOICE_TRANSCRIPT_STORAGE_KEY) || "{}");
@@ -12999,9 +13107,48 @@ function chatMessageQuoteHtml(entry) {
   )}</strong><span>${esc(messageQuoteDisplayText(quote))}</span></button>`;
 }
 
-function voiceBubbleWidth(duration) {
-  const seconds = Math.max(1, Math.min(60, Math.round(Number(duration) || 1)));
-  return Math.round((9.5 + (seconds / 60) * 8.5) * 10) / 10;
+function voiceTime(value) {
+  return formatMediaDuration(Math.floor(Math.max(0, value || 0)));
+}
+
+function voicePlaybackLabels(phase, time) {
+  const playing = phase === "playing";
+  const loading = phase === "loading";
+  const label = loading ? "取消加载" : playing ? "暂停语音" : phase === "failed" ? "重试播放" :
+    phase === "ended" ? "重新播放" : time > 0 ? "继续播放" : "播放语音";
+  const status = loading ? "加载中" : phase === "failed" ? "重试" :
+    playing && voicePlayer.speed !== 1 ? voicePlayer.speed + "×" : "";
+  return { label, status };
+}
+
+function chatVoiceHtml(entry) {
+  const info = voiceInfo(entry);
+  const state = voicePlayer?.state(info);
+  const duration = state?.duration || info.duration;
+  const time = state?.time || 0;
+  const phase = state?.phase || "idle";
+  const { label, status } = voicePlaybackLabels(phase, time);
+  const heard = entry.type === "mine" || state?.heard || isAudioPlayed(info.key);
+  const canPlay = info.source || info.attachment || info.archiveId;
+  const pct = duration ? Math.min(100, time * 100 / duration) : 0;
+  const note = canPlay ? state?.note || "" : "语音暂不可用";
+  return `<div class="chat-audio" data-playback="${phase}" data-voice-key="${esc(info.key)}" data-audio-message-id="${esc(entry.id)}">
+    <div class="chat-audio-bar">
+      <button type="button" class="chat-audio-button" data-action="toggle-chat-audio"
+        aria-label="${label}，${duration ? esc(voiceTime(duration)) : "未知时长"}" title="${label}" ${canPlay ? "" : "disabled"}>
+        <span class="chat-play">${uiIcon("play")}</span><span class="chat-pause">${uiIcon("pause")}</span>
+        <span class="chat-retry">${uiIcon("voiceRetry")}</span>
+        ${heard ? "" : '<span class="chat-audio-unplayed" role="img" aria-label="未听"></span>'}
+      </button>
+      <div class="chat-audio-track">
+        <input type="range" class="chat-audio-progress" aria-label="语音播放进度" min="0" max="${duration || 1}" step="0.05" value="${time}"
+          aria-valuetext="${voiceTime(time)}，共 ${voiceTime(duration)}" style="--voice-progress:${pct}%" ${duration && canPlay ? "" : "disabled"} />
+        <div class="chat-audio-time" aria-hidden="true"><span data-audio-status>${status}</span><span data-audio-duration>${voiceTime(time)} / ${duration ? voiceTime(duration) : "–:–"}</span></div>
+      </div>
+    </div>
+    <div class="chat-audio-note" role="status" ${note ? "" : "hidden"}>${esc(note)}</div>
+    ${chatVoiceTranscriptHtml(entry)}
+  </div>`;
 }
 
 function chatVoiceTranscriptHtml(entry) {
@@ -13060,35 +13207,7 @@ function chatMessageBodyHtml(entry) {
       thumbnail
     )}" /><span class="chat-media-fallback" data-media-fallback hidden>图片加载失败，点击重试</span></button>`;
   }
-  if (entry.kind === "audio") {
-    const played = entry.type === "mine" || isAudioPlayed(entry.id);
-    if (!media.url) {
-      return `${nativeMediaLoadButton(
-        entry,
-        `语音消息 · ${Math.max(1, Math.round(Number(media.duration) || 1))} 秒`,
-        "audio"
-      ) || `<span class="chat-message-text">语音暂不可用</span>`}${chatVoiceTranscriptHtml(entry)}`;
-    }
-    const duration = Math.max(1, Math.round(Number(media.duration) || 1));
-    const sourceNeedsRefresh = isUnauthenticatedTencentRichMediaUrl(media.url);
-    return `<div class="chat-audio${played ? " is-played" : ""}" data-playback-wrap style="--chat-audio-width:${voiceBubbleWidth(
-      duration
-    )}rem"><button type="button" class="chat-audio-button" data-action="toggle-chat-audio" aria-label="播放语音，${esc(
-      duration
-    )} 秒" aria-pressed="false"><span class="chat-audio-status" data-audio-status>播放语音</span><span class="chat-audio-duration" data-audio-duration>${esc(
-      duration
-    )} 秒</span>${played ? "" : '<span class="chat-audio-unplayed">未听</span>'}<span class="chat-audio-progress" aria-hidden="true"><span data-audio-progress></span></span></button><audio preload="none" data-audio-message-id="${esc(
-      entry.id
-    )}" data-audio-message-random="${esc(
-      entry.messageRandom || timMessageRandom(entry)
-    )}" data-audio-message-sequence="${esc(
-      entry.sequence || timMessageSequence(entry)
-    )}" data-audio-message-time="${esc(entry.timestamp)}" data-audio-peer="${esc(entry.peer)}" data-audio-source-needs-refresh="${sourceNeedsRefresh ? "1" : "0"}" data-media-playback data-media-source="${esc(
-      media.url
-    )}" data-native-attachment-id="${esc(nativeMediaAttachmentId(entry))}"${sourceNeedsRefresh ? "" : ` src="${esc(media.url)}"`}></audio><div class="chat-playback-fallback" data-playback-fallback hidden><span>语音加载失败</span><button type="button" data-action="retry-chat-playback">重试</button></div>${chatVoiceTranscriptHtml(
-      entry
-    )}</div>`;
-  }
+  if (entry.kind === "audio") return chatVoiceHtml(entry);
   if (entry.kind === "video") {
     if (!media.url) return nativeMediaLoadButton(entry, "视频", "video") || `<span class="chat-message-text">视频暂不可用</span>`;
     return `<div class="chat-video" data-playback-wrap><video controls controlslist="nodownload noremoteplayback" preload="none" playsinline referrerpolicy="no-referrer" data-media-playback data-media-source="${esc(
@@ -13245,6 +13364,10 @@ function chatMessageRowHtml(entry, previous = null) {
         )}" title="${esc(state.label)}"></span>`
       : "";
   const contextualActionsHtml = `${
+    entry.kind === "audio" && !entry.revoked && (entry.media?.url || nativeMediaAttachmentId(entry))
+      ? `<button type="button" class="chat-message-action" data-action="voice-speed">倍速 ${voicePlayer?.speed || 1}×</button>`
+      : ""
+  }${
     voiceTranscriptAction
       ? `<button type="button" class="chat-message-action voice-text" data-action="voice-to-text" data-message-id="${esc(
           entry.id
@@ -13693,6 +13816,7 @@ function renderChatMessageIncrementally(log, entry, previousEntry = null) {
     if (following) following.classList.toggle("same-time-group", sameChatTimeGroup(renderedChatMessageOrderEntry(following), entry));
     restoreReusableChatMedia(nextRow, reusableMedia);
     registerChatMessageNode(log, nextRow);
+    if (entry.kind === "audio" || entry.revoked) reconcileChatVoice();
     return true;
   }
 
@@ -13717,6 +13841,7 @@ function renderChatLog(log, html = chatLogHtml(), captured = captureReusableChat
   log.innerHTML = html;
   restoreReusableChatMedia(log, captured);
   rebuildChatMessageNodeIndex(log);
+  reconcileChatVoice();
   const origin = S.messageSearchReturn;
   if (origin?.identity && origin.target === S.activePeer) {
     highlightSearchTargetMessage(origin.identity, { scroll: origin.followMatch, behavior: "auto" });
@@ -16172,6 +16297,7 @@ async function openPrivateConversation(
   if (!seedMessages.length) leaveMessageSearchContext();
   const hadActivePeer = Boolean(S.activePeer);
   if (uid !== S.activePeer) {
+    leaveChatVoice();
     closeChatComposerPanelForKeyboard();
     setChatComposerDraft($("im-text")?.value ?? S.imComposerDraft);
     resetVoiceComposer();
@@ -16657,6 +16783,7 @@ function closeActiveConversationForRemoval() {
   if (!S.activePeer) return;
   const previousPeer = String(S.activePeer || "");
   S.pendingChatScrollUnread.delete(previousPeer);
+  leaveChatVoice();
   resetVoiceComposer();
   closeFlashViewer();
   closeChatMediaViewer();
@@ -17558,6 +17685,7 @@ function refreshMessageConversationRegion({
   if (refreshPane) {
     pane.innerHTML = chatPaneHtml();
     restoreReusableChatMedia(pane.querySelector("#im-log"), reusableChatMedia);
+    reconcileChatVoice();
     const nextInput = $("im-text");
     syncChatComposerInput(nextInput);
     if (nextInput && preserveComposer && previousSelectionStart !== null) {
@@ -19905,6 +20033,7 @@ async function listenToVoicePreview() {
       preview.audio.addEventListener(name, () => syncVoicePreviewButton(preview));
     }
   }
+  voicePlayer?.pause();
   document.querySelectorAll("audio, video").forEach((media) => media.pause());
   try {
     await preview.audio.play();
@@ -20006,6 +20135,7 @@ async function startVoiceRecording(pointer = {}) {
     timer: null,
     error: "",
   };
+  voicePlayer?.pause();
   S.imRecordingState = state;
   updateVoiceRecordingUi();
   let stream;
@@ -20135,32 +20265,18 @@ function finishVoiceRecording(pointer, cancel = false) {
   }
 }
 
-function chatAudioIdentity(audio) {
-  return {
-    id: String(audio?.dataset?.audioMessageId || "").trim(),
-    messageRandom: String(audio?.dataset?.audioMessageRandom || "").trim(),
-    messageSequence: String(audio?.dataset?.audioMessageSequence || "").trim(),
-    timestamp: Number(audio?.dataset?.audioMessageTime || 0),
-    source: String(audio?.dataset?.mediaSource || "").trim(),
-    peer: String(audio?.dataset?.audioPeer || S.activePeer || "").trim(),
-  };
-}
-
-function chatAudioRefreshKey(identity) {
-  return [identity.peer, identity.messageRandom, identity.messageSequence, identity.id].join("|");
-}
-
 function chatAudioEntryMatchesIdentity(entry, identity) {
-  if (!entry || entry.kind !== "audio" || String(entry.peer || "") !== identity.peer) return false;
+  if (!entry || entry.kind !== "audio" || entry.revoked || String(entry.peer || "") !== identity.peer ||
+      (entry.type === "mine") !== identity.mine) return false;
   if (identity.id && String(entry.id || "") === identity.id) return true;
   if (
-    identity.messageRandom &&
-    String(entry.messageRandom || timMessageRandom(entry) || "") === identity.messageRandom
+    identity.messageRandom && identity.messageRandom !== "0" &&
+    timMessageRandom(entry) === identity.messageRandom
   ) {
     return true;
   }
   return Boolean(
-    identity.messageSequence &&
+    identity.messageSequence && identity.messageSequence !== "0" &&
       String(entry.sequence || timMessageSequence(entry) || "") === identity.messageSequence
   );
 }
@@ -20182,6 +20298,8 @@ async function findSdkAudioMessage(identity) {
   const deadline = Date.now() + CHAT_AUDIO_REFRESH_MAX_MS;
   const matchingMessage = (message) => {
     if (!message) return null;
+    const peer = timMessagePeer(message, me);
+    if ((peer && peer !== identity.peer) || (message.conversationID && message.conversationID !== conversationID)) return null;
     const entry = timMessageEntry(message, identity.peer, me);
     return chatAudioEntryMatchesIdentity(entry, identity) && chatAudioEntryHasRefreshedSource(entry, identity)
       ? { message, entry }
@@ -20250,12 +20368,7 @@ async function findSdkAudioMessage(identity) {
 }
 
 function updateRefreshedChatAudioEntry(identity, sdkMessage, sdkEntry) {
-  const current = findChatMessageByIdentity(
-    identity.id,
-    identity.messageRandom,
-    identity.messageSequence,
-    identity.peer
-  );
+  const current = voiceEntry(identity.key);
   if (!current) throw new Error("这条语音已不在当前聊天记录中");
   const refreshedUrl = mediaUrl(sdkEntry?.media?.url);
   if (!chatAudioEntryHasRefreshedSource(sdkEntry, identity)) {
@@ -20263,64 +20376,14 @@ function updateRefreshedChatAudioEntry(identity, sdkMessage, sdkEntry) {
   }
   const next = {
     ...current,
-    ...sdkEntry,
-    id: sdkEntry.id || current.id,
-    msgKey: sdkEntry.msgKey || current.msgKey || "",
-    sequence: sdkEntry.sequence || current.sequence || "",
-    messageRandom: sdkEntry.messageRandom || current.messageRandom || "",
-    peer: identity.peer,
-    media: { ...(current.media || {}), ...(sdkEntry.media || {}), url: refreshedUrl },
+    media: { ...current.media, url: refreshedUrl },
     rawMessage: sdkMessage,
-    voiceText: sdkEntry.voiceText || current.voiceText || "",
-    voiceTextStatus:
-      sdkEntry.voiceText || Number(sdkEntry.voiceTextStatus)
-        ? Number(sdkEntry.voiceTextStatus || 0)
-        : Number(current.voiceTextStatus || 0),
   };
   const index = S.imMessages.indexOf(current);
   if (index < 0) throw new Error("这条语音已不在当前聊天记录中");
   S.imMessages[index] = next;
   archiveMessageBestEffort(next, next.type === "mine" ? "outgoing" : "incoming");
   return next;
-}
-
-function applyRefreshedChatAudioSource(audio, entry) {
-  if (!audio?.isConnected) return;
-  const source = mediaUrl(entry?.media?.url);
-  if (!source) return;
-  clearChatMediaRetryState(audio.dataset.mediaSource);
-  audio.dataset.audioMessageId = String(entry.id || audio.dataset.audioMessageId || "");
-  audio.dataset.audioMessageRandom = String(
-    entry.messageRandom || timMessageRandom(entry) || audio.dataset.audioMessageRandom || ""
-  );
-  audio.dataset.audioMessageSequence = String(
-    entry.sequence || timMessageSequence(entry) || audio.dataset.audioMessageSequence || ""
-  );
-  audio.dataset.audioMessageTime = String(entry.timestamp || audio.dataset.audioMessageTime || "");
-  audio.dataset.audioPeer = String(entry.peer || audio.dataset.audioPeer || "");
-  audio.dataset.audioSourceNeedsRefresh = "0";
-  audio.dataset.audioSourceRefreshAttempted = source;
-  audio.dataset.mediaSource = source;
-  audio.dataset.mediaRetryCount = "0";
-  audio.dataset.mediaFailed = "0";
-  audio.dataset.mediaRetryPending = "1";
-  audio.hidden = false;
-  setChatPlaybackFallback(audio, "", false);
-  audio.src = source;
-  try {
-    audio.load();
-  } finally {
-    audio.dataset.mediaRetryPending = "0";
-  }
-}
-
-function setChatAudioRefreshFailure(audio, error) {
-  if (!audio?.isConnected) return;
-  const detail = localizedSystemText(error?.message || error, "语音播放地址刷新失败，请稍后重试");
-  audio.dataset.mediaRetryPending = "0";
-  audio.dataset.mediaFailed = "1";
-  audio.hidden = true;
-  setChatPlaybackFallback(audio, detail || "语音播放地址刷新失败，请稍后重试", true);
 }
 
 function canRefreshChatAudioSourceFromSdk() {
@@ -20334,20 +20397,12 @@ function canRefreshChatAudioSourceFromSdk() {
   }
 }
 
-async function refreshChatAudioSource(audio, { resumePlayback = false } = {}) {
-  const identity = chatAudioIdentity(audio);
+async function refreshChatAudioSource(identity) {
   if (!identity.peer || (!identity.id && !identity.messageRandom && !identity.messageSequence)) {
-    const error = new Error("无法定位这条语音消息");
-    setChatAudioRefreshFailure(audio, error);
-    throw error;
+    throw new Error("无法定位这条语音消息");
   }
-  if (!canRefreshChatAudioSourceFromSdk()) {
-    const error = new Error("语音播放地址已失效，请等待实时消息连接后重试");
-    setChatAudioRefreshFailure(audio, error);
-    throw error;
-  }
-
-  const key = chatAudioRefreshKey(identity);
+  if (!canRefreshChatAudioSourceFromSdk()) throw new Error("语音播放地址已失效，请等待实时消息连接后重试");
+  const key = identity.key;
   let pending = S.imAudioSourceRefreshes.get(key);
   if (!pending) {
     const generation = S.sessionGeneration;
@@ -20371,91 +20426,78 @@ async function refreshChatAudioSource(audio, { resumePlayback = false } = {}) {
     S.imAudioSourceRefreshes.set(key, pending);
   }
 
-  let entry;
-  try {
-    entry = await pending;
-    applyRefreshedChatAudioSource(audio, entry);
-  } catch (error) {
-    setChatAudioRefreshFailure(audio, error);
-    throw error;
-  }
-  if (resumePlayback && audio.isConnected) {
-    audio.dataset.playbackRequested = "1";
-    try {
-      await audio.play();
-      syncChatAudioPlaybackUi(audio);
-    } catch (error) {
-      audio.dataset.playbackRequested = "0";
-      if (error?.name === "NotAllowedError") {
-        throw new Error("语音地址已刷新，请再次点击播放");
-      }
-      throw error;
-    }
-  }
-  return entry;
+  return pending;
 }
 
-async function recoverChatAudioPlayback(audio, { resumePlayback = true, manual = true } = {}) {
-  const source = String(audio?.dataset?.mediaSource || "").trim();
-  const mustRefresh =
-    audio?.dataset?.audioSourceNeedsRefresh === "1" || isUnauthenticatedTencentRichMediaUrl(source);
-  const shouldRefresh = mustRefresh || isTencentRichMediaUrl(source);
-  if (!shouldRefresh || (!mustRefresh && !canRefreshChatAudioSourceFromSdk())) {
-    reloadChatPlayback(audio, { manual });
-    return false;
+function syncChatAudioPlaybackUi(state) {
+  const wrap = voiceRow(state.key);
+  if (!wrap) return;
+  const { phase, duration, time, note } = state;
+  const { label, status } = voicePlaybackLabels(phase, time);
+  wrap.dataset.playback = phase;
+  const button = wrap.querySelector(".chat-audio-button");
+  button.title = label;
+  button.setAttribute("aria-label", label + (duration ? "，" + voiceTime(duration) : ""));
+  if (state.heard) wrap.querySelector(".chat-audio-unplayed")?.remove();
+  const progress = wrap.querySelector(".chat-audio-progress");
+  if (duration > 0) {
+    progress.disabled = false;
+    if (Number(progress.max) !== duration) progress.max = String(duration);
+    if (progress.valueAsNumber !== time) progress.valueAsNumber = time;
+    progress.setAttribute("aria-valuetext", voiceTime(time) + "，共 " + voiceTime(duration));
+    progress.style.setProperty("--voice-progress", Math.min(100, time / duration * 100) + "%");
   }
-  try {
-    await refreshChatAudioSource(audio, { resumePlayback });
-    return true;
-  } catch (error) {
-    if (error instanceof AuthExpiredError || mustRefresh) throw error;
-    reloadChatPlayback(audio, { manual });
-    return false;
-  }
+  const elapsed = voiceTime(time);
+  const total = duration ? voiceTime(duration) : "–:–";
+  const durationLabel = wrap.querySelector("[data-audio-duration]");
+  const clock = elapsed + " / " + total;
+  if (durationLabel.textContent !== clock) durationLabel.textContent = clock;
+  const stateLabel = wrap.querySelector("[data-audio-status]");
+  if (stateLabel.textContent !== status) stateLabel.textContent = status;
+  const notice = wrap.querySelector(".chat-audio-note");
+  if (notice.textContent !== note) notice.textContent = note;
+  notice.hidden = !note;
 }
 
-function syncChatAudioPlaybackUi(audio) {
-  const wrap = audio?.closest?.(".chat-audio");
-  const button = wrap?.querySelector("[data-audio-control], .chat-audio-button");
-  if (!wrap || !button) return;
-  const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
-  const current = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
-  const ratio = duration > 0 ? Math.max(0, Math.min(1, current / duration)) : 0;
-  const playing = !audio.paused && !audio.ended;
-  const completed = Boolean(audio.ended || (duration > 0 && ratio >= 0.999));
-  wrap.classList.toggle("is-playing", playing);
-  wrap.classList.toggle("is-complete", completed);
-  button.setAttribute("aria-pressed", playing ? "true" : "false");
-  const status = button.querySelector("[data-audio-status]");
-  if (status) status.textContent = playing ? "暂停语音" : completed ? "重新播放" : current > 0 ? "继续播放" : "播放语音";
-  const durationLabel = button.querySelector("[data-audio-duration]");
-  if (durationLabel && duration > 0) durationLabel.textContent = `${Math.max(1, Math.round(duration))} 秒`;
-  const progress = button.querySelector("[data-audio-progress]");
-  if (progress) progress.style.transform = `scaleX(${ratio})`;
+function toggleChatAudioPlayback(button) {
+  const info = voiceControlInfo(button);
+  if (!info) return;
+  if (S.imRecordingState) return toast("请先结束录音", "info");
+  chatVoicePlayer().toggle(info);
 }
 
-async function toggleChatAudioPlayback(button) {
-  const audio = button?.closest("[data-playback-wrap]")?.querySelector("audio[data-audio-message-id]");
-  if (!audio) throw new Error("语音播放控件不可用");
-  const source = String(audio.dataset.mediaSource || "").trim();
-  if (
-    audio.dataset.mediaFailed === "1" ||
-    audio.dataset.audioSourceNeedsRefresh === "1" ||
-    isUnauthenticatedTencentRichMediaUrl(source)
-  ) {
-    await recoverChatAudioPlayback(audio, { resumePlayback: true, manual: true });
-    return;
-  }
-  if (!audio.paused) {
-    audio.dataset.playbackRequested = "0";
-    audio.pause();
-    syncChatAudioPlaybackUi(audio);
-    return;
-  }
-  audio.dataset.playbackRequested = "1";
-  await audio.play();
-  syncChatAudioPlaybackUi(audio);
+function seekChatVoice(event, preview) {
+  const field = event.target;
+  if (!field?.matches?.(".chat-audio-progress")) return;
+  const info = voiceControlInfo(field);
+  if (info) chatVoicePlayer().seek(info, field.valueAsNumber, preview);
 }
+
+// Mobile WebKit can report input + pointerup without change on a range.
+// Commit the last preview once, including drags interrupted by scrolling.
+const pendingVoiceSeeks = new WeakSet();
+document.addEventListener("input", (event) => {
+  if (!event.target?.matches?.(".chat-audio-progress")) return;
+  pendingVoiceSeeks.add(event.target);
+  seekChatVoice(event, true);
+});
+function commitVoiceSeek(event) {
+  if (pendingVoiceSeeks.delete(event.target)) seekChatVoice(event, false);
+}
+for (const type of ["change", "pointerup", "pointercancel", "touchend", "lostpointercapture", "focusout"]) {
+  document.addEventListener(type, commitVoiceSeek, true);
+}
+document.addEventListener("keydown", (event) => {
+  const slider = event.target;
+  if (!slider?.matches?.(".chat-audio-progress") || event.altKey || event.ctrlKey || event.metaKey) return;
+  const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1, PageUp: 5, PageDown: -5 }[event.key];
+  if (!step && event.key !== "Home" && event.key !== "End") return;
+  event.preventDefault();
+  pendingVoiceSeeks.delete(slider);
+  slider.valueAsNumber = step ? slider.valueAsNumber + step : event.key === "Home" ? 0 : Number(slider.max);
+  seekChatVoice(event, false);
+});
+
 
 let activeMediaGallery = null;
 const mediaGalleryPreloadCache = new Map();
@@ -20932,10 +20974,6 @@ function handleChatPlaybackLoaded(media) {
   if (isMomentVideo(media)) {
     setMomentVideoStartVisible(media, false);
     setMomentVideoState(media, media.dataset.mediaMode === "compat" ? "compat-ready" : "original-ready");
-  }
-  if (media.matches?.("audio[data-audio-message-id]")) {
-    media.dataset.audioSourceNeedsRefresh = "0";
-    media.dataset.audioSourceRefreshAttempted = "";
   }
   scheduleChatLogBottomMaintenance(media);
 }
@@ -21535,34 +21573,6 @@ function handleChatPlaybackError(media) {
     setChatPlaybackFallback(media, "", false);
     return;
   }
-  if (media.matches?.("audio[data-audio-message-id]")) {
-    const mustRefresh =
-      media.dataset.audioSourceNeedsRefresh === "1" || isUnauthenticatedTencentRichMediaUrl(source);
-    const shouldRefresh = mustRefresh || isTencentRichMediaUrl(source);
-    if (
-      shouldRefresh &&
-      media.dataset.playbackRequested === "1" &&
-      media.dataset.audioSourceRefreshAttempted !== source &&
-      canRefreshChatAudioSourceFromSdk()
-    ) {
-      media.dataset.audioSourceRefreshAttempted = source;
-      media.dataset.mediaRetryPending = "1";
-      media.hidden = true;
-      setChatPlaybackFallback(media, "正在刷新语音播放地址…", true);
-      void refreshChatAudioSource(media, {
-        resumePlayback: media.dataset.playbackRequested === "1",
-      }).catch((error) => {
-        if (!mustRefresh && !(error instanceof AuthExpiredError) && media.isConnected) {
-          reloadChatPlayback(media);
-        }
-      });
-      return;
-    }
-    if (mustRefresh) {
-      setChatAudioRefreshFailure(media, new Error("语音播放地址已失效，请等待实时消息连接后重试"));
-      return;
-    }
-  }
   const mediaErrorCode = Number(media.error?.code || 0);
   if (
     isMomentVideo(media) &&
@@ -21779,6 +21789,10 @@ async function requestNativeMediaAccess(attachmentId) {
 async function openNativeMedia(messageId, attachmentId, kind) {
   const entry = nativeMediaMessageEntry(messageId, attachmentId);
   if (!entry) throw new Error("未找到对应媒体消息");
+  if (kind === "audio") {
+    if (!entry.revoked && entry.kind === "audio") chatVoicePlayer().toggle(voiceInfo(entry));
+    return;
+  }
   const attachment = nativeMediaAttachmentId(entry) || String(attachmentId || "").trim();
   const grant = await requestNativeMediaAccess(attachment);
   const nextMedia = {
@@ -21802,17 +21816,6 @@ async function openNativeMedia(messageId, attachmentId, kind) {
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
-    return updated;
-  }
-  if (kind === "audio") {
-    const audio = [...document.querySelectorAll("audio[data-audio-message-id]")].find(
-      (item) => String(item.dataset.audioMessageId || "") === String(updated?.id || entry.id)
-    );
-    if (audio) {
-      audio.src = grant.url;
-      audio.dataset.mediaSource = grant.url;
-      await audio.play();
-    }
     return updated;
   }
   openChatMediaViewer(kind === "video" ? "video" : "image", grant.url);
@@ -27350,6 +27353,7 @@ function updatePresence(active) {
 }
 
 function resetMessageSession(restoredUser = null) {
+  leaveChatVoice({ reset: true });
   restoreChatReeditDrafts(restoredUser);
   document.body.classList.remove("visit-hint-seen");
   S.previewAllConversations = false;
@@ -28468,6 +28472,15 @@ async function handleAction(action, button, activation = null) {
     await convertChatVoiceToText(button.dataset.messageId, button.dataset.messageRandom);
     return;
   }
+  if (action === "voice-speed") {
+    const speed = chatVoicePlayer().cycleSpeed();
+    document.querySelectorAll('#im-log [data-action="voice-speed"]').forEach((control) => {
+      control.textContent = "倍速 " + speed + "×";
+    });
+    voicePlayer.reconcile();
+    toast("语音速度 " + speed + "×", "info");
+    return;
+  }
   if (action === "cancel-chat-quote") {
     clearChatMessageQuote();
     refreshChatComposerQuote({ focus: true });
@@ -28686,7 +28699,7 @@ async function handleAction(action, button, activation = null) {
     return;
   }
   if (action === "toggle-chat-audio") {
-    await toggleChatAudioPlayback(button);
+    toggleChatAudioPlayback(button);
     return;
   }
   if (action === "prev-viewer-media") {
@@ -28718,10 +28731,6 @@ async function handleAction(action, button, activation = null) {
         media.dataset.nativeAttachmentId,
         media.matches("audio") ? "audio" : "video"
       );
-      return;
-    }
-    if (media.matches?.("audio[data-audio-message-id]")) {
-      await recoverChatAudioPlayback(media, { resumePlayback: true, manual: true });
       return;
     }
     if (isMomentVideo(media) && !S.momentVideoCompatEnabled) {
@@ -30503,40 +30512,11 @@ document.addEventListener("paste", (event) => {
   });
 });
 
-document.addEventListener(
-  "play",
-  (event) => {
-    const audio = event.target.closest && event.target.closest("audio[data-audio-message-id]");
-    if (!audio) return;
-    document.querySelectorAll("audio[data-audio-message-id]").forEach((other) => {
-      if (other !== audio && !other.paused) other.pause();
-    });
-    const id = audio.dataset.audioMessageId;
-    rememberAudioPlayed(id);
-    const wrap = audio.closest(".chat-audio");
-    wrap?.classList.add("is-played");
-    wrap?.querySelector(".chat-audio-unplayed")?.remove();
-    syncChatAudioPlaybackUi(audio);
-  },
-  true
-);
-
-for (const eventName of ["pause", "ended", "timeupdate", "durationchange"]) {
-  document.addEventListener(
-    eventName,
-    (event) => {
-      const audio = event.target.closest && event.target.closest("audio[data-audio-message-id]");
-      if (audio) syncChatAudioPlaybackUi(audio);
-    },
-    true
-  );
-}
-
 // A tap synthesizes a mousedown before click. Don't blur the mobile editor and
 // collapse its keyboard just to open a menu or quote the selected message.
 document.addEventListener("mousedown", (event) => {
   if (event.button !== 0 || document.activeElement?.id !== "im-text" || !usesCoarsePointer()) return;
-  if (event.target.closest?.('.chat-message-actions.contextual, [data-action="cancel-chat-quote"], [data-action="dismiss-message-notice"]') ||
+  if (event.target.closest?.('.chat-message-actions.contextual, .chat-audio button, [data-action="cancel-chat-quote"], [data-action="dismiss-message-notice"]') ||
       chatMessageActionTarget(event.target)) {
     event.preventDefault();
   }
@@ -30794,6 +30774,11 @@ document.addEventListener("click", (event) => {
     return;
   }
   event.preventDefault();
+  if (actionButton.dataset.action === "toggle-chat-audio") {
+    // Progress and cancellation belong to the selected voice, not to a DOM row.
+    if (!actionButton.disabled) void handleAction(actionButton.dataset.action, actionButton, event).catch(reportAsyncError);
+    return;
+  }
   if (actionButton.dataset.action === "select-conversation" || actionButton.closest(".message-search-view, .chat-search-nav")) {
     // Navigation is latest-tap-wins, not a form submission. Leave every
     // row available while a shared policy request is in flight.
@@ -31081,7 +31066,8 @@ function scheduleOffscreenMediaPause() {
 document.addEventListener(
   "play",
   (event) => {
-    if (event.target && event.target.matches && event.target.matches("video, audio")) {
+    if (event.target?.matches?.("video, audio") && !event.target.paused) {
+      if (!event.target.dataset.voiceTransport) voicePlayer?.pause();
       pauseOtherPlayingMedia(event.target);
     }
     if (event.target && event.target.matches && event.target.matches('video[data-video-frame-required="true"]')) {
@@ -31369,6 +31355,7 @@ window.addEventListener("pageshow", (event) => {
 });
 
 window.addEventListener("pagehide", (event) => {
+  leaveChatVoice({ reset: !event.persisted });
   clearWithdrawalDetails();
   clearVoicePreview();
   rememberVisiblePresenceTab(false);
