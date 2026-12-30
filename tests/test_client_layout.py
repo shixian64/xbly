@@ -66,6 +66,7 @@ class ClientLayoutTests(unittest.TestCase):
                 return request.abort()
             if path in (
                 "/", "/static/theme.css", "/static/app.css", "/static/message-delivery.js", "/static/app.js",
+                "/static/logout-guard.js",
                 "/static/account-tools.js", "/static/profile-showcase.js", "/static/moment-attachments.js",
                 "/static/personal-plan.js", "/static/report-editor.js", "/static/voice-playback.js", "/static/voice-local.js",
                 "/static/favicon.svg", "/static/avatar-default.svg", "/static/riverside.svg", "/static/profile-bay.svg",
@@ -4603,6 +4604,46 @@ class ClientLayoutTests(unittest.TestCase):
         page.wait_for_function("() => reportedReads.length === 1")
         self.assertEqual(page.evaluate("reportedReads"), [56])
         page.evaluate("observerTab.close()")
+
+    def test_logout_failure_survives_reload_and_waits_for_explicit_confirmation(self):
+        attempts, reads = [], []
+
+        def intercept(route, url):
+            if url.path == "/api/me":
+                reads.append(url.path)
+            if url.path != "/api/auth/logout":
+                return False
+            attempts.append(url.path)
+            if len(attempts) == 1:
+                route.fulfill(status=503, json={"ok": False})
+            elif len(attempts) == 2:
+                route.abort()
+            else:
+                route.fulfill(status=401, json={"ok": False})
+            return True
+
+        page = self.open_page(route="settings", intercept=intercept)
+        button = page.locator('[data-action="logout"]')
+        button.click()
+        button.click()
+        retry = page.locator("#logout-retry:enabled")
+        retry.wait_for()
+        self.assertFalse(page.locator("#screen-app").is_visible())
+        self.assertIn("尚未确认退出", page.locator("#login-message").inner_text())
+        self.assertIsNone(page.evaluate("S.user"))
+        reads.clear()
+        page.reload()
+        retry.wait_for()
+        self.assertEqual(reads, [])
+        self.assertEqual(len(attempts), 1)
+        retry.click()
+        retry.wait_for()
+        self.assertIn("尚未确认退出", page.locator("#login-message").inner_text())
+        retry.click()
+        page.locator("#logout-retry").wait_for(state="hidden")
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(page.locator("#login-message").inner_text(), "")
+        self.assertFalse(page.locator("#login-credentials-step").evaluate("el => el.inert"))
 
     def test_sms_cooldown_uses_its_own_retry_after_limit(self):
         requests = []

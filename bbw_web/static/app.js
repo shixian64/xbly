@@ -2395,7 +2395,7 @@ function loginFieldError(id, message) {
 
 function withLoginPending(button, task) {
   const form = $("login-form");
-  if (!form || form.dataset.pending === "true") return Promise.resolve();
+  if (!form || form.dataset.pending === "true" || logoutGuard.pending() || logoutGuard.busy()) return Promise.resolve();
   form.dataset.pending = "true";
   form.setAttribute("aria-busy", "true");
   // Keep the identity and method together while security and login requests are in flight.
@@ -28417,77 +28417,81 @@ function resetMessageSession(restoredUser = null) {
   S.conversationListCollapsed = false;
 }
 
+const logoutGuard = window.createLogoutGuard("user", "/api/auth/logout", () => {
+  void logout({ notifyServer: false });
+});
+
 async function logout({ notifyServer = true } = {}) {
-  try {
-    if (VOICE_MATCH_ENABLED) await cleanupVoiceMatch({ cancelQueue: true, disconnect: true });
-    else await cleanupDisabledVoiceMatchQueue();
-    if (notifyServer) {
-      await api("/api/auth/logout", { method: "POST", body: "{}", timeout: 7000, authOptional: true });
-    }
-  } catch (error) {
-    if (notifyServer) {
-      toast(`服务端退出未确认：${error.message || error}`, "error", 3600);
-    }
-  } finally {
-    if (S.routeController) S.routeController.abort();
-    S.routeController = null;
-    if (S.profileController) S.profileController.abort();
-    S.profileController = null;
-    if (S.nearbyController) S.nearbyController.abort();
-    S.nearbyController = null;
-    S.authenticated = false;
-    S.sessionGeneration += 1;
-    stopMatchStatusPolling();
-    setAiAgentAccess(false, null, { redirect: false });
-    rememberVisiblePresenceTab(false);
-    S.user = null;
-    finishVoiceRecording(null, true);
-    closeFlashViewer();
-    closeChatMediaViewer();
-    stopPresenceTimer();
-    stopMessageSyncTimer();
-    closeMessageSyncChannel();
-    clearTimeout(S.authenticatedServicesTimer);
-    S.authenticatedServicesTimer = null;
-    S.messagePolicyRefreshPromise = null;
-    clearPeerMediaReconcile();
-    clearMessageArchiveDeliveryState();
-    persistPendingFlashAcknowledgements();
-    clearFlashAckDeliveryState();
-    await cleanupIM();
-    await clearSensitiveBrowserStorage();
-    revokeAllChatObjectUrls();
-    S.routeSeq += 1;
-    S.profileSeq += 1;
-    S.route = DEFAULT_ROUTE;
-    S.matchTab = "match";
-    S.nearbyTab = "online";
-    S.nearbyFilters = {
-      online: { gender: "不限", property: "不限", age: "不限", city: "" },
-      nearby: { gender: "不限", property: "不限", age: "不限", city: "" },
-    };
-    S.nearbyLoadSeq += 1;
-    S.nearbyController?.abort();
-    S.nearbyController = null;
-    S.nearbyCustomCityEnabled = false;
-    S.localPasswordChangeEnabled = false;
-    S.momentsFeedSeq = 0;
-    resetMomentViewSession();
-    S.socialTab = "friends";
-    S.visitorTab = "seen_me";
-    clearAllViewCaches();
-    S.meStats = null;
-    S.meStatsAt = 0;
-    resetMessageSession();
-    S.serverHeartbeat = false;
-    disconnectMomentViewTracking();
-    closeProfileDialog();
-    scrubAuthenticatedDom();
-    applyUser(null);
-    showLogin(true, true);
-    history.replaceState(null, "", `#/${DEFAULT_ROUTE}`);
-  }
+  if (notifyServer && logoutGuard.busy()) return;
+  const confirmation = notifyServer ? logoutGuard.submit() : null;
+  cancelBootSessionRecovery();
+  showLogin(true, true);
+  logoutGuard.render();
+  const voice = VOICE_MATCH_ENABLED
+    ? cleanupVoiceMatch({ cancelQueue: notifyServer, disconnect: true })
+    : notifyServer ? cleanupDisabledVoiceMatchQueue() : null;
+  if (S.routeController) S.routeController.abort();
+  S.routeController = null;
+  if (S.profileController) S.profileController.abort();
+  S.profileController = null;
+  if (S.nearbyController) S.nearbyController.abort();
+  S.nearbyController = null;
+  S.authenticated = false;
+  S.sessionGeneration += 1;
+  stopMatchStatusPolling();
+  setAiAgentAccess(false, null, { redirect: false });
+  rememberVisiblePresenceTab(false);
+  S.user = null;
+  finishVoiceRecording(null, true);
+  closeFlashViewer();
+  closeChatMediaViewer();
+  stopPresenceTimer();
+  stopMessageSyncTimer();
+  closeMessageSyncChannel();
+  clearTimeout(S.authenticatedServicesTimer);
+  S.authenticatedServicesTimer = null;
+  S.messagePolicyRefreshPromise = null;
+  clearPeerMediaReconcile();
+  clearMessageArchiveDeliveryState();
+  persistPendingFlashAcknowledgements();
+  clearFlashAckDeliveryState();
+  const cleanup = Promise.allSettled([voice, cleanupIM(), clearSensitiveBrowserStorage()]);
+  revokeAllChatObjectUrls();
+  S.routeSeq += 1;
+  S.profileSeq += 1;
+  S.route = DEFAULT_ROUTE;
+  S.matchTab = "match";
+  S.nearbyTab = "online";
+  S.nearbyFilters = {
+    online: { gender: "不限", property: "不限", age: "不限", city: "" },
+    nearby: { gender: "不限", property: "不限", age: "不限", city: "" },
+  };
+  S.nearbyLoadSeq += 1;
+  S.nearbyController?.abort();
+  S.nearbyController = null;
+  S.nearbyCustomCityEnabled = false;
+  S.localPasswordChangeEnabled = false;
+  S.momentsFeedSeq = 0;
+  resetMomentViewSession();
+  S.socialTab = "friends";
+  S.visitorTab = "seen_me";
+  clearAllViewCaches();
+  S.meStats = null;
+  S.meStatsAt = 0;
+  resetMessageSession();
+  S.serverHeartbeat = false;
+  disconnectMomentViewTracking();
+  closeProfileDialog();
+  scrubAuthenticatedDom();
+  applyUser(null);
+  history.replaceState(null, "", `#/${DEFAULT_ROUTE}`);
+  if (!confirmation) return cleanup;
+  await confirmation;
+  logoutGuard.render();
+  if (!logoutGuard.pending()) scheduleDeferredFeatureLoad();
 }
+
+$("logout-retry").addEventListener("click", () => { void logout(); });
 
 // A public badge can include comments hidden from this viewer. Count only
 // returned rows, and prefer the server's paging contract when available.
@@ -32926,7 +32930,14 @@ $("session-recovery-retry")?.addEventListener("click", () => {
   initLocalPerformanceMetrics();
   setLoginMode("password");
   buildNav();
+  if (logoutGuard.pending()) {
+    showLogin(true, true);
+    logoutGuard.render();
+    return;
+  }
+  const bootGeneration = S.sessionGeneration;
   const { status, data, recovery } = await restoreSessionAtBoot();
+  if (bootGeneration !== S.sessionGeneration || logoutGuard.pending()) return;
   if (status === 200 && data.ok && data.user?.logged_in) {
     await completeRestoredSession(data);
     return;

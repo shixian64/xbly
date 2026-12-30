@@ -9,9 +9,10 @@
   <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/theme.css?v=be0bce2af26656a4" />
   <link rel="stylesheet" href="/static/app.css?v=eb7c2c9b765c0eaa" />
+  <script defer src="/static/logout-guard.js?v=9e2207fcfda6a250"></script>
   <script defer src="/static/message-delivery.js?v=cec06f89ca641a0e"></script>
   <script defer src="/static/voice-playback.js?v=ab107c628ee0aa70"></script>
-  <script defer src="/static/app.js?v=88236d3d4b2bcdd0"></script>
+  <script defer src="/static/app.js?v=17fca5e5dee8aecc"></script>
 </head>
 <body>
   <div id="toast" class="toast hide" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -91,6 +92,7 @@
           <button type="submit" class="btn primary full login-submit" id="login-submit">登录</button>
         </div>
         <p id="login-message" class="form-message" role="alert"></p>
+        <button type="button" class="btn secondary full" id="logout-retry" hidden>重试退出</button>
         <button type="button" class="btn secondary login-recovery-retry hide" id="session-recovery-retry">重新检查登录状态</button>
       </form>
       <span id="login-progress" class="sr-only" role="status" aria-atomic="true"></span>

@@ -4164,15 +4164,23 @@ async function copyText(value, successMessage, form = null) {
   else if (!form) toast(successMessage, "success");
 }
 
-async function logoutAdmin(message = "") {
-  try {
-    await adminApi(ADMIN_ENDPOINTS.logout, { method: "POST", body: "{}", authOptional: true, timeout: 7000 });
-  } catch {
-    /* Local cleanup must continue even if the server cannot confirm logout. */
-  }
+const logoutGuard = window.createLogoutGuard("admin", ADMIN_ENDPOINTS.logout, () => {
   resetAdminState();
-  showLogin(message);
+  showLogin();
+  logoutGuard.render();
+});
+
+async function logoutAdmin(message = "") {
+  if (logoutGuard.busy()) return;
+  const confirmation = logoutGuard.submit();
+  resetAdminState();
+  showLogin();
+  logoutGuard.render();
+  await confirmation;
+  logoutGuard.render(message);
 }
+
+$("admin-logout-retry").addEventListener("click", () => { void logoutAdmin(); });
 
 function requestServerSensitiveLockOnHide() {
   if (!ADMIN_STATE.authenticated || !credentialsUnlocked()) return;
@@ -4293,7 +4301,7 @@ async function restoreVisiblePage() {
 
 $("admin-login-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  if ($("admin-login-screen").hidden) return;
+  if ($("admin-login-screen").hidden || logoutGuard.pending() || logoutGuard.busy()) return;
   const button = $("admin-login-submit");
   void withPending(button, async () => {
     try {
@@ -5281,9 +5289,16 @@ window.addEventListener("online", () => {
 
 (async function bootAdmin() {
   resetAdminState();
+  if (logoutGuard.pending()) {
+    showLogin();
+    logoutGuard.render();
+    return;
+  }
+  const generation = ADMIN_STATE.authGeneration;
   ADMIN_STATE.pageHidden = document.hidden;
   try {
     const authenticated = await loadAdminMe({ optional: true });
+    if (generation !== ADMIN_STATE.authGeneration || logoutGuard.pending()) return;
     if (authenticated) {
       ADMIN_STATE.pageHidden = false;
       showApplication();
@@ -5293,6 +5308,7 @@ window.addEventListener("online", () => {
       return;
     }
   } catch (error) {
+    if (generation !== ADMIN_STATE.authGeneration || logoutGuard.pending()) return;
     $("admin-login-message").textContent = error?.message || "管理服务暂时不可用";
   }
   showLogin($("admin-login-message").textContent);

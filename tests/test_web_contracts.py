@@ -8285,7 +8285,8 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         static = Path(__file__).resolve().parents[1] / "bbw_web" / "static"
         for page, prefix in (("index.html", "app"), ("admin.html", "admin")):
             html = (static / page).read_text(encoding="utf-8")
-            files = ["theme.css", f"{prefix}.css", f"{prefix}.js", "favicon.svg"]
+            files = ["theme.css", f"{prefix}.css", f"{prefix}.js", "favicon.svg", "logout-guard.js"]
+            self.assertLess(html.index("/static/logout-guard.js?"), html.index(f"/static/{prefix}.js?"))
             if page == "index.html":
                 files.append("message-delivery.js")
                 self.assertLess(

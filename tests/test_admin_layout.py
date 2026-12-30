@@ -35,13 +35,14 @@ USER = {
 
 class OfflineAdmin:
     def __init__(self, browser, width=375, height=812, mobile=True):
-        self.page = browser.new_page(
+        context = browser.new_context(
             viewport={"width": width, "height": height},
             is_mobile=mobile,
             has_touch=mobile,
             reduced_motion="reduce",
             service_workers="block",
         )
+        self.page = context.new_page()
         self.page.set_default_timeout(4000)
         self.requests = []
         self.responses = {}
@@ -64,7 +65,7 @@ class OfflineAdmin:
             return route.abort()
         if path == "/admin":
             return route.fulfill(path=STATIC / "admin.html", headers={"Cache-Control": "no-store"})
-        if path in {"/static/theme.css", "/static/admin.css", "/static/admin.js", "/static/favicon.svg"}:
+        if path in {"/static/theme.css", "/static/admin.css", "/static/admin.js", "/static/logout-guard.js", "/static/favicon.svg"}:
             return route.fulfill(path=STATIC / path.split("/")[-1])
         if not path.startswith("/api/admin/"):
             self.errors.append("Unexpected request: " + path)
@@ -156,7 +157,7 @@ class AdminLayoutTests(unittest.TestCase):
     def fixture(self, *args):
         f = OfflineAdmin(self.browser, *args)
         self.addCleanup(self.assertEqual, f.errors, [])
-        self.addCleanup(f.page.close)
+        self.addCleanup(f.page.context.close)
         return f
 
     def assert_fits(self, p):
@@ -461,6 +462,34 @@ class AdminLayoutTests(unittest.TestCase):
         self.assertEqual(field.input_value(), "内部测试")
         self.assertEqual(f.requests, requests)
         self.assert_fits(p)
+
+    def test_logout_masks_other_tabs_and_blocks_restore_until_retry(self):
+        f = self.fixture()
+        p = f.open("overview")
+        other = p.context.new_page()
+        other.set_default_timeout(5000)
+        other.route("**/*", f.route)
+        other.goto(p.url)
+        other.locator("#admin-shell").wait_for()
+        f.failures.add("logout")
+        p.locator("#admin-logout").click()
+        retry = p.locator("#admin-logout-retry:enabled")
+        retry.wait_for()
+        self.assertIn("尚未确认退出", p.locator("#admin-login-message").inner_text())
+        other.locator("#admin-logout-retry").wait_for()
+        self.assertFalse(other.locator("#admin-shell").is_visible())
+        f.requests.clear()
+        p.reload()
+        retry.wait_for()
+        self.assertFalse(p.locator("#admin-shell").is_visible())
+        self.assertFalse(f.requests)
+        f.failures.clear()
+        f.responses["POST", "logout"] = {"ok": True}
+        retry.click()
+        p.locator("#admin-logout-retry").wait_for(state="hidden")
+        other.locator("#admin-logout-retry").wait_for(state="hidden")
+        self.assertEqual(f.requests, [("POST", "logout", {})])
+        self.assertFalse(p.locator("#admin-login-submit").evaluate("el => el.inert"))
 
     def test_invite_policy_conflicting_ack_requires_a_fresh_read(self):
         f = self.fixture()
