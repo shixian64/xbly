@@ -1049,6 +1049,209 @@ class JdHistoryPostgresTests(unittest.TestCase):
             self.assertTrue(created)
             self.assertEqual(sibling.body, "unrelated")
 
+    def test_voice_archive_jd_key_only_obeys_prior_recall_and_direction(self):
+        mid = str(uuid.uuid4())
+        control = {"from": self.peer, "peer": self.peer, "message_id": mid}
+        jobs.ingest_history_responses_batch(
+            str(self.owner), str(self.account),
+            [{"path": "/api/im/messages", "response_data": {"ok": True, "items": []}}],
+            jd_recalls=[control], expected_uid=self.uid,
+        )
+        with self.scope() as db:
+            for direction in ("incoming", "outgoing"):
+                for raw in ("", "0", mid):
+                    row, created, _ = jobs._ingest_message(
+                        db, settings=jobs.get_settings(), user=db.get(User, self.owner),
+                        account=db.get(ExternalAccount, self.account), enqueue_media_archive=False,
+                        report={"source": "history", "message_provider": "jd-chat", "peer_uid": self.peer,
+                                "direction": direction, "upstream_message_id": raw, "message_key": mid,
+                                "message_type": "audio", "media": {"name": "fixture.wav"},
+                                "sent_at": self.now.isoformat()},
+                    )
+                    self.assertEqual(row.upstream_message_id, mid)
+                    self.assertEqual(created, not raw)
+                    self.assertEqual(row.status == "revoked", direction == "incoming")
+                    self.assertEqual(bool(row.extra_data.get("media_report")), direction == "outgoing")
+
+    def _voice_batch(self, *reports):
+        from bbw_web.archive_api import MessageReport
+
+        payloads = []
+        for report in reports:
+            values = {
+                "source": "tim_sdk", "message_type": "audio", "message_provider": "tim",
+                "peer_uid": self.peer, "direction": "incoming", "message_random": "44783465",
+                "sent_at": self.now.isoformat(), "idempotency_key": "fixture:" + uuid.uuid4().hex,
+                "message_key": "web-message:derived", **report,
+            }
+            payloads.append(MessageReport.model_validate(values).browser_payload())
+        result = jobs.archive_message_batch_job(str(self.owner), str(self.account), payloads)
+        self.assertEqual(result["media_dispatched"], 0)
+        return result
+
+    def test_voice_archive_same_second_siblings_and_other_messages_survive_batch_replay(self):
+        sdk = [{"upstream_message_id": f"14411524451535792{n}-1784548811-44783465",
+                "message_sequence": str(1100 + n)} for n in range(3)]
+        history = [{"upstream_message_id": f"{1100+n}_44783465_1784548811",
+                    "message_sequence": str(1100 + n), "source": "history"} for n in range(3)]
+        ordinary = {"message_type": "text", "text": "ordinary", "upstream_message_id": "text-sibling"}
+        for direction, first, second in (("incoming", sdk, history), ("outgoing", history, sdk)):
+            def send(*reports):
+                return self._voice_batch(*[{**item, "direction": direction} for item in reports])
+
+            initial = send(ordinary, *first)
+            self.assertEqual(initial["created"], 4)
+            ids = initial["message_ids"]
+            self.assertEqual(len(set(ids)), 4)
+            # The second and third recordings have the same pair as the first.
+            # They must find their own exact-ID rows in either wire format.
+            mirrored = send(second[2], second[1], second[0], ordinary)
+            self.assertEqual(mirrored["message_ids"], ids[::-1])
+            self.assertEqual(send(*first)["message_ids"], ids[1:])
+            recalled = send({"upstream_message_id": "1101", "message_sequence": "1101",
+                             "message_random": "", "revoked": True})
+            self.assertEqual(recalled["message_ids"], [ids[2]])
+            self.assertEqual(send(*second)["created"], 0)
+            with self.scope() as db:
+                rows = list(db.scalars(select(Message).where(
+                    Message.owner_user_id == self.owner, Message.direction == direction,
+                )))
+                self.assertEqual(len(rows), 4)
+                self.assertEqual([str(row.id) for row in rows if row.status == "revoked"], [ids[2]])
+                self.assertEqual(next(row.body for row in rows if str(row.id) == ids[0]), "ordinary")
+
+    def test_voice_archive_late_sequence_and_recall_are_order_independent(self):
+        from itertools import permutations, product
+        from bbw_web import archive_api
+
+        controls = (("audio", ""), ("text", "0"), ("text", "314159"))
+        for n, (order, (kind, token)) in enumerate(product(permutations(range(3)), controls)):
+            seq = str(2200 + n)
+            mid = f"clip-late-{n}"
+            first = {"upstream_message_id": mid, "media": {"name": mid + ".wav", "duration": 7}}
+            revision = {**first, "message_sequence": seq}
+            recall = {"upstream_message_id": seq, "message_sequence": seq, "message_random": token,
+                      "message_type": kind, "revoked": True}
+            events = [first, revision, recall]
+            with self.subTest(order=order, kind=kind, token=token):
+                for index in order:
+                    self._voice_batch(events[index])
+                self._voice_batch(first, revision)
+                with self.scope() as db:
+                    rows = list(db.scalars(select(Message).where(
+                        Message.owner_user_id == self.owner, Message.upstream_message_id.in_([mid, seq]),
+                    )))
+                    self.assertTrue(any(row.upstream_message_id == mid for row in rows))
+                    self.assertTrue(all(row.status == "revoked" and not row.extra_data.get("media_report")
+                                        and not row.body for row in rows))
+                    projected = archive_api._deduplicate_archived_message_items([
+                        archive_api._archived_message_item(row) for row in rows
+                    ])
+                    self.assertEqual(len(projected), 1)
+                    self.assertTrue(projected[0]["revoked"])
+                    self.assertFalse(projected[0]["media"])
+
+    def test_voice_archive_tombstone_never_rekeys_a_same_second_sibling(self):
+        from bbw_web import archive_api
+
+        first = {"upstream_message_id": "144115244515357923-1784548811-44783465",
+                 "message_sequence": "1100", "media": {"name": "first.wav"}}
+        second = {"upstream_message_id": "144115244515357924-1784548811-44783465",
+                  "media": {"name": "second.wav"}}
+        recall = {"upstream_message_id": "1101", "message_sequence": "1101",
+                  "message_random": "", "revoked": True}
+        for direction, early in [("incoming", [second]), ("outgoing", [])]:
+            reports = [first, *early, recall, {**second, "message_sequence": "1101"}, first, second]
+            self._voice_batch(*[{**row, "direction": direction} for row in reports])
+            with self.scope() as db:
+                rows = list(db.scalars(select(Message).where(
+                    Message.owner_user_id == self.owner, Message.direction == direction,
+                )))
+                items = archive_api._deduplicate_archived_message_items([
+                    archive_api._archived_message_item(row) for row in rows
+                ])
+                self.assertEqual(len(items), 2)
+                self.assertEqual({item["sequence"]: item["revoked"] for item in items},
+                                 {"1100": False, "1101": True})
+                self.assertEqual([row.extra_data["media_report"]["name"] for row in rows
+                                  if row.status != "revoked"], ["first.wav"])
+
+    def test_voice_archive_recalled_fallback_cannot_return_in_the_other_wire_format(self):
+        from bbw_web import archive_api
+
+        for n, order in enumerate(("012", "021", "102", "120", "201", "210")):
+            stamp = str(1784548811 + n)
+            seq = str(5000 + n)
+            neighbour = {"upstream_message_id": f"144115244515357923-{stamp}-44783465",
+                         "message_sequence": str(6000 + n), "media": {"name": "keep.wav"}}
+            first = {"upstream_message_id": f"144115244515357924-{stamp}-44783465",
+                     "media": {"name": "target.wav"}}
+            updates = [
+                {**first, "message_sequence": seq},
+                {**first, "message_sequence": seq, "upstream_message_id": f"{seq}_44783465_{stamp}",
+                 "source": "history"},
+                {"upstream_message_id": seq, "message_sequence": seq, "message_random": "", "revoked": True},
+            ]
+            with self.subTest(order=order):
+                peer = str(int(self.peer) + n)
+                timeline = [neighbour, first, *(updates[int(i)] for i in order), first, *updates[:2]]
+                self._voice_batch(*[{**item, "peer_uid": peer} for item in timeline])
+                with self.scope() as db:
+                    rows = list(db.scalars(select(Message).where(
+                        Message.owner_user_id == self.owner, Message.sender_upstream_uid == peer,
+                    )))
+                    active = [r for r in rows if r.status != "revoked"]
+                    self.assertEqual([r.extra_data["media_report"]["name"] for r in active], ["keep.wav"])
+                    items = archive_api._deduplicate_archived_message_items([
+                        archive_api._archived_message_item(row) for row in rows
+                    ])
+                    self.assertEqual(len(items), 2)
+                    self.assertEqual([item["sequence"] for item in items if item["revoked"]], [seq])
+
+    def test_voice_archive_unnamed_original_cannot_reappear_after_sequence_only_recall(self):
+        # No time-only, media-only or random-only match. Require the complete
+        # original observation before upgrading an otherwise anonymous row.
+        first = {"upstream_message_id": "", "media": {"url": "https://audio.invalid/a.wav", "duration": 3}}
+        second = {**first, "media": {"url": "https://audio.invalid/b.wav", "duration": 3}}
+        newer = {**first, "message_sequence": "840", "upstream_message_id": "840"}
+        renewed = {**newer, "media": {"url": "https://audio.invalid/a.wav?new", "duration": 3}}
+        recall = {"upstream_message_id": "840", "message_sequence": "840", "revoked": True}
+        with patch.object(jobs, "_dispatch_media_outboxes", return_value=0):
+            result = self._voice_batch(first, second, newer, renewed, recall, first, newer)
+        a, b, *revisions = result["message_ids"]
+        self.assertEqual(revisions, [a] * 5)
+        self.assertNotEqual(a, b)
+        with self.scope() as db:
+            self.assertEqual(db.get(Message, uuid.UUID(a)).status, "revoked")
+            self.assertFalse(db.get(Message, uuid.UUID(b)).extra_data.get("revoked"))
+
+    def test_voice_archive_reused_random_is_not_an_identifier_or_a_recall_target(self):
+        original = {"upstream_message_id": "first", "media": {"name": "A.wav"}}
+        fallback = {"upstream_message_id": "", "message_sequence": "102", "media": {"name": "B.wav"}}
+        recall = {"upstream_message_id": "102", "message_sequence": "102", "revoked": True}
+        result = self._voice_batch(original, fallback, recall, original, fallback)
+        first, second, revoked, a, b = result["message_ids"]
+        self.assertEqual((first, second, revoked), (a, b, b))
+        self.assertNotEqual(a, b)
+        with self.scope() as db:
+            row = db.get(Message, uuid.UUID(first))
+            self.assertFalse(row.extra_data["revoked"])
+            self.assertEqual(row.extra_data["media_report"]["name"], "A.wav")
+            self.assertEqual(db.get(Message, uuid.UUID(second)).status, "revoked")
+
+    def test_voice_archive_zero_random_is_not_enough_to_bridge_two_formats(self):
+        for n, (seq, history_seq, expected) in enumerate([
+            ("771", "771", 1), ("", "772", 2), ("773", "774", 2),
+        ]):
+            stamp = str(1784548811 + n)
+            sdk = {"upstream_message_id": f"144115244515357923-{stamp}-0",
+                   "message_sequence": seq, "message_random": "0"}
+            history = {"upstream_message_id": f"{history_seq}_0_{stamp}",
+                       "message_sequence": history_seq, "source": "history", "message_random": "0"}
+            result = self._voice_batch(sdk, history, history, sdk)
+            self.assertEqual(result["created"], expected)
+            self.assertEqual(result["message_ids"], result["message_ids"][::-1])
+
     def test_tim_alias_cannot_collapse_two_different_native_ids_in_the_same_format(self):
         from bbw_web import archive_api
 

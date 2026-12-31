@@ -21,7 +21,7 @@ from bbw_prod.models import Conversation, ExternalAccount, MediaFlashClaim, Mess
 from bbw_prod.repositories import ConversationRepository, MessageRepository, archive_channel
 from bbw_web import bff_server as legacy
 from bbw_web import jd_messages
-from bbw_web.tim_identity import wire_ids
+from bbw_web.tim_identity import shares_recorded_wire, wire_ids
 from bbw_web.conversation_state import (
     archived_preview,
     is_conversation_dismissed,
@@ -448,22 +448,47 @@ def _annotate_native_flash_claims(
             item["native_flash_claimed"] = True
 
 
-_ARCHIVE_ID_FIELDS = ("canonical_message_id", "message_random", "message_key", "id", "sequence")
+# Random values never prove identity. Indexing them turns a page of
+# recordings with a shared placeholder into a quadratic scan.
+_VOICE_ID_FIELDS = ("tim_sdk_id", "tim_history_id")
+_ARCHIVE_ID_FIELDS = ("canonical_message_id", "message_key", "id", "sequence", *_VOICE_ID_FIELDS)
 _ARCHIVE_ID_PAIRS = (
     *((name, name) for name in _ARCHIVE_ID_FIELDS),
     ("id", "sequence"), ("sequence", "id"),
 )
 
 
-def _weak_recall(item: dict[str, Any]) -> bool:
-    # Only TIM emits recalls identified by a bare sequence. A numeric JD
-    # native ID is still a native ID.
-    mid = str(item.get("id") or "").strip()
-    return bool(
-        archive_channel(item) == "tim" and item.get("revoked")
-        and not item.get("canonical_message_id") and not item.get("message_random")
-        and (not mid or (mid.isdigit() and mid == str(item.get("sequence") or "")))
-    )
+def _archive_identity_value(item: dict[str, Any], field: str) -> str:
+    if field in _VOICE_ID_FIELDS and (
+        item.get("kind") != "audio" or item.get("provider") == "web-local" or archive_channel(item) != "tim"
+        or not item.get("id") or item["id"] not in (item.get("tim_sdk_id"), item.get("tim_history_id"))
+    ):
+        # Opaque IDs are authoritative. A shared message key on two
+        # unrelated rows is not evidence, even if the key looks like TIM.
+        return ""
+    value = str(item.get(field) or "").strip()
+    if item.get("kind") == "audio" and (
+        value == "0" or (field in ("message_key", "id") and value.startswith("web-message:"))
+    ):
+        return ""
+    return value
+
+
+def _weak_recall(item: dict[str, Any], *, voice: bool = False) -> bool:
+    # TIM also encodes recalls as text controls with a numeric ID. A JD
+    # native ID or a real TIM key must never be downgraded to a sequence.
+    if not item.get("revoked") or item.get("canonical_message_id") or archive_channel(item) != "tim":
+        return False
+    mid = _archive_identity_value(item, "id")
+    seq = _archive_identity_value(item, "sequence")
+    if voice or item.get("kind") == "audio":
+        key = _archive_identity_value(item, "message_key")
+        return bool(
+            re.fullmatch(r"[1-9][0-9]{0,19}", seq) and mid in ("", seq)
+            and (key in ("", "0", seq) or key.startswith("web-message:"))
+            and not item.get("tim_sdk_id") and not item.get("tim_history_id")
+        )
+    return not item.get("message_random") and (not mid or (mid.isdigit() and mid == seq))
 
 
 def _archived_items_refer_to_same_message(
@@ -477,26 +502,45 @@ def _archived_items_refer_to_same_message(
         return False
     if archive_channel(left) != archive_channel(right):
         return False
-    first, second = (str(row.get("canonical_message_id") or "").strip() for row in (left, right))
+    voice = "audio" in (left.get("kind"), right.get("kind"))
+    if voice and left.get("kind") != right.get("kind") and not (left.get("revoked") or right.get("revoked")):
+        return False
+    first, second = (_archive_identity_value(row, "canonical_message_id") for row in (left, right))
     if first and second:
         return first == second
     if (left.get("provider") == "web-local") != (right.get("provider") == "web-local"):
         return False
-    left_id, right_id = (str(row.get("id") or "").strip() for row in (left, right))
+    left_id, right_id = (_archive_identity_value(row, "id") for row in (left, right))
     if left_id and right_id and left_id == right_id:
         return True
-    if _weak_recall(left) or _weak_recall(right):
-        return bool(left.get("sequence") and left.get("sequence") == right.get("sequence"))
+    if left.get("kind") == right.get("kind") == "audio":
+        # When a timestamp/random collision forced two exact-key fallbacks,
+        # the two wire formats can be linked only by a recorded ID in common.
+        seq, other_seq = (_archive_identity_value(item, "sequence") for item in (left, right))
+        if seq and other_seq and seq != other_seq:
+            return False
+        if shares_recorded_wire(
+            (_archive_identity_value(left, "tim_sdk_id"), _archive_identity_value(left, "tim_history_id")),
+            (_archive_identity_value(right, "tim_sdk_id"), _archive_identity_value(right, "tim_history_id")),
+        ):
+            return True
+    if _weak_recall(left, voice=voice) or _weak_recall(right, voice=voice):
+        seq = _archive_identity_value(left, "sequence")
+        return bool(seq and seq == _archive_identity_value(right, "sequence"))
     if left_id and right_id:
         return False
-    return bool(left.get("message_key") and left.get("message_key") == right.get("message_key"))
+    key = _archive_identity_value(left, "message_key")
+    return bool(key and key == _archive_identity_value(right, "message_key"))
 
 
 def _merge_archived_message_items(
     previous: dict[str, Any], incoming: dict[str, Any]
 ) -> dict[str, Any]:
-    def quality(item: dict[str, Any]) -> tuple[int, int, int, int]:
+    voice = "audio" in (previous.get("kind"), incoming.get("kind"))
+
+    def quality(item: dict[str, Any]) -> tuple[int, ...]:
         return (
+            0 if voice and _weak_recall(item, voice=True) else 1,
             1 if str(item.get("message_random") or "").strip() else 0,
             1 if str(item.get("text") or "").strip() else 0,
             1 if str(item.get("message_key") or "").strip() else 0,
@@ -522,6 +566,10 @@ def _merge_archived_message_items(
         "recalled_text",
     ):
         merged[key] = primary.get(key) or secondary.get(key) or ""
+    if merged.get("kind") == "audio":
+        for field in _VOICE_ID_FIELDS:
+            if not merged.get(field) and _archive_identity_value(secondary, field):
+                merged[field] = secondary[field]
     cursor_candidates = [
         item
         for item in (previous, incoming)
@@ -721,31 +769,48 @@ def _deduplicate_archived_message_items(
     # A weak recall must have just one possible full counterpart on the
     # entire page (including rows that follow it in delivery order).
     def scope(item: dict[str, Any]) -> tuple:
-        return (archive_channel(item), item.get("from"), item.get("to"), item.get("flow"), item.get("sequence"))
+        return archive_channel(item), item.get("flow"), _archive_identity_value(item, "sequence")
 
-    full: dict[tuple, set[str]] = {}
+    # A sparse voice control can omit one or both parties. Count every
+    # candidate first; the pairwise check below still rejects mismatches.
+    clips = {scope(item) for item in items if item.get("kind") == "audio" and item.get("sequence")}
+
+    def group_for(item: dict[str, Any]) -> tuple:
+        group = scope(item)
+        return group if group in clips else (*group, item.get("from"), item.get("to"))
+
+    full: dict[tuple, set[tuple]] = {}
     for item in items:
-        if item.get("sequence") and not _weak_recall(item):
-            full.setdefault(scope(item), set()).add(item.get("canonical_message_id") or item.get("id"))
+        if not item.get("sequence"):
+            continue
+        group = group_for(item)
+        if not _weak_recall(item, voice=group in clips):
+            identity = (item.get("canonical_message_id") or _archive_identity_value(item, "id")
+                        or _archive_identity_value(item, "message_key"))
+            full.setdefault(group, set()).add((item.get("from"), item.get("to"), identity))
+
+    def compatible(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        if not _archived_items_refer_to_same_message(left, right):
+            return False
+        voice = "audio" in (left.get("kind"), right.get("kind"))
+        if not (_weak_recall(left, voice=voice) or _weak_recall(right, voice=voice)):
+            return True
+        group = group_for(right)
+        return group_for(left) == group and len(full.get(group, ())) <= 1
+
     for item in items:
         candidates: set[int] = set()
         for first, second in _ARCHIVE_ID_PAIRS:
-            value = str(item.get(second) or "").strip()
+            value = _archive_identity_value(item, second)
             if value:
                 candidates.update(positions.get((first, value), ()))
-        index = next(
-            (i for i in sorted(candidates)
-             if _archived_items_refer_to_same_message(merged[i], item)
-             and (not (_weak_recall(item) or _weak_recall(merged[i]))
-                  or (scope(merged[i]) == scope(item) and len(full.get(scope(item), ())) <= 1))),
-            len(merged),
-        )
+        index = next((i for i in sorted(candidates) if compatible(merged[i], item)), len(merged))
         if index == len(merged):
             merged.append(item)
         else:
             merged[index] = _merge_archived_message_items(merged[index], item)
         for field in _ARCHIVE_ID_FIELDS:
-            value = str(merged[index].get(field) or "").strip()
+            value = _archive_identity_value(merged[index], field)
             if value:
                 positions.setdefault((field, value), set()).add(index)
     result = _fold_imported_text_mirrors(merged, rows) if rows else merged

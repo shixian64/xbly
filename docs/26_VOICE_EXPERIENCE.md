@@ -23,6 +23,17 @@
 4. 直接播放出错、解码失败或长时间无进展时，对具备归档标识的 JD 语音最多尝试一次兼容读取。通常无进展 6 秒后可切换，普通等待或切换后的等待上限为 18 秒，时间随真实播放进展更新。不能保证未归档、已过期、已撤回或损坏的源可恢复。腾讯富媒体刷新和原生附件授权沿用各自渠道。
 5. `POST /api/media/voice/playback` 仅接受当前账号、对方编号和原消息 UUID，不接受 URL、存储路径或其他凭证。按登录归属、私聊、消息类型、有效期、撤回、媒体状态和关联地址核对；读取有大小限制并校验摘要。只将已验证的字节通过管道交给限定格式的 FFmpeg，内存中转 MP3，返回前再次检查授权对应的记录。不生成新外链，不覆盖原始录音。上限为 4 MiB 输入、180 秒音频、单次解码 6 秒，每个服务进程最多 2 个并发转换；另有按用户限频。
 
+## 语音的归属与乱序回放
+
+以下修复按本地验收记录，不代表已发布。兼容现有归档，不迁移、删除或重写历史记录。
+
+- 账号、会话、方向和消息通道不同的语音不能共享播放器、已听状态或转写任务。相同随机号、零值及网页生成的弱标识不能单独证明是同一条消息。
+- TIM 实时消息和历史记录可使用不同格式的 ID。同一秒收到多条语音，优先匹配完整 ID；跨格式匹配必须有对应的时间和随机号。随机号为零时还须双方提供相同的有效序号，并与历史 ID 的前缀相符。不能为了消除重复而合并两条不同的同格式 ID。
+- 后到的有效序号属于原消息的一次更新，不能被第一次上报的成功记录拦截。只带序号的撤回须有唯一目标；信息不足时不猜第一条。重放过期历史不能恢复已撤回的语音、媒体地址或文字。
+- 展示行可以由归档更新，但只有确认来自原 SDK 且仍关联同一条语音的对象可以交回该 SDK。切换会话、撤回或取消后，迟到结果不得覆盖其他消息。带明确 TIM 标记的 UUID 不当作 JD 授权凭据。
+- 消息菜单以被点中的行定位。两个通道使用同一 ID 时，引用和撤回不能选中另一条；旧引用信息不足时不跳转。不能确认归属的旧已听标记或旧转写不迁移。已被覆盖或丢失的历史录音无法从标识信息还原。
+- 空输入框沿用浏览器单行高度，系统字号变化后不等菜单打开再调整。向上翻阅时，延迟执行的滚动任务要让位给用户；切换聊天或主动点击“回到底部”仍能正常定位。
+
 ## 本地网页的识别边界
 
 - `static/voice-local.js` 只按需加载，要求安全上下文、语言包可用、`processLocally = true` 和独立音轨。用禁用麦克风的空白同源框架运行识别器，无法确认策略时拒绝开始。不使用无参 `start()`，音频不接到扬声器。原播放和识别相互独立。参考 [本机识别](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition/processLocally)、[语言包状态](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition/available_static) 和 [传入音轨](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition/start)。
@@ -63,16 +74,18 @@
 在已安装现有依赖和测试浏览器的环境执行；不需要登录和聊天数据。自动化测试使用受控媒体和识别器替身，不下载模型。Windows WebKit 端的交互用例不是 iOS 真机解码测试。
 
 ```powershell
-python -B -m pytest -q -p no:cacheprovider tests/test_voice_playback.py
+python -B -m pytest -q -p no:cacheprovider tests/test_voice_playback.py tests/test_message_dedup_contracts.py
+if ($LASTEXITCODE -ne 0) { throw "Voice archive regression" }
 $old = $env:XBLY_LAYOUT_ENGINE
 try {
     foreach ($engine in "chromium", "webkit") {
         $env:XBLY_LAYOUT_ENGINE = $engine
-        python -B -m pytest -q -p no:cacheprovider tests/test_client_layout.py -k "voice_chat or voice_release or voice_hold"
+        python -B -m pytest -q -p no:cacheprovider tests/test_client_layout.py -k "voice_ or chat_reader_motion or keyboard_resizing or message_actions_flip or conversation_reload_reconciles"
         if ($LASTEXITCODE -ne 0) { throw "Voice regression: $engine" }
     }
 } finally { $env:XBLY_LAYOUT_ENGINE = $old }
 ```
 
+- PostgreSQL 集成用例在独立空库完成迁移后运行 `python -B -m pytest -q -p no:cacheprovider tests/test_jd_history_integration.py -k voice_archive`。仅将 `BBW_TEST_DATABASE_URL` 指向临时测试库；未指定时用例会跳过。覆盖整批写入、重复上报、同秒多条、序号晚到、撤回先到及旧内容重放。
 - 播放链路另用合成片段模拟原地址 403，实际调用测试库中的鉴权及归档处理器、FFmpeg 和 Chromium 播放器。采用正式入口一致的静态文件与 CSP、启用用户手势限制，兼容读取仅一次，刷新消息、拖动、暂停再继续均有进度。正式站只核验了匿名入口文件摘要、服务健康和不含内容的状态码，未替真实用户播放录音。
 - 真机复验：刷新后点之前失败的一条语音，检查能否出声；在播放时收一条新消息、拖动进度、暂停再继续，再点另一条。若仍失败，记录手机型号、浏览器、出现时间、提示原文和是否所有语音都一样即可。不要提交真实聊天、音频地址、登录信息或令牌。

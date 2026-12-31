@@ -368,8 +368,17 @@ class ClientLayoutTests(unittest.TestCase):
         reads = []
         paths = {"/api/archive/conversations": "archive", "/api/im/conversations": "summary",
                  "/api/im/live": "live"}
+        followups = []
 
         def intercept(request, url):
+            # Only the first live page belongs to the permutation. A slow
+            # run can poll the established cursor again before page.reload().
+            # Answer that poll instead of carrying an old route into the next case.
+            if url.path == "/api/im/live" and parse_qs(url.query).get("cursor") == ["epoch:2"]:
+                followups.append("epoch:2")
+                request.fulfill(json={"ok": True, "provider": "jd-chat", "connected": True,
+                                      "cursor": "epoch:2", "items": []})
+                return True
             if url.path in paths:
                 held[paths[url.path]].append(request)
                 return True
@@ -417,6 +426,11 @@ class ClientLayoutTests(unittest.TestCase):
         for index, order in enumerate(permutations(held)):
             with self.subTest(order=order):
                 if index:
+                    # Let the prior page's delayed presence/notification
+                    # requests settle. WebKit can report an access-control
+                    # error if the mock host disappears during navigation.
+                    page.wait_for_function("() => !S.authenticatedServicesTimer && !S.socialNoticesRequest")
+                    page.wait_for_load_state("networkidle")
                     self.reload_with_presence(page)
                 for pending in held.values():
                     self.wait_for_held(page, pending)
@@ -441,6 +455,12 @@ class ClientLayoutTests(unittest.TestCase):
                                                      "items": [summary(reply), summary(fresh, 1)]})
                 page.wait_for_function("() => " + settled["summary"])
                 assert_list()
+                if index == 0:
+                    # Cover the follow-up deterministically, without a wall-clock sleep.
+                    self.assertTrue(page.evaluate("() => pollJdLiveMessages({force:true})"))
+                    self.assertTrue(followups)
+                    self.assertFalse(held["live"])
+                    assert_list()
                 self.assertEqual(reads, [])
 
     def open_sync_fixture(self, intercept=None, *, enter=True):
@@ -3575,6 +3595,628 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.evaluate("lookups.length"), 2)
         self.assertEqual(page.evaluate("S.imAudioSourceRefreshes.size"), 0)
 
+    def test_voice_archive_late_sequence_is_a_revision_not_a_second_clip(self):
+        page = self.open_voice_chat()
+        result = page.evaluate("""() => {
+          const base = {...voice(), source:"tim", provider:"tim", messageRandom:"314159"};
+          const late = {...base, sequence:"102"};
+          const first = messageArchivePayload(base);
+          const second = messageArchivePayload(late);
+          const queued = () => [...S.archiveQueue.values()].map(item => item.payload.message_sequence);
+          const enqueue = () => [base, late, late].forEach(entry => archiveMessageBestEffort(entry));
+          clearMessageArchiveDeliveryState();
+          enqueue();
+          const together = queued();
+          clearMessageArchiveDeliveryState();
+          rememberArchivedMessageKey(first.idempotency_key);
+          enqueue();
+          const later = queued();
+          clearMessageArchiveDeliveryState();
+          const ignored = ["0","-1","bad","999999999999999999999"].map(sequence =>
+            messageArchivePayload({...base,sequence}).idempotency_key === first.idempotency_key);
+          const text = {...base,kind:"text",media:{},text:"ordinary"};
+          return {together, later, ignored,
+            sameClip:first.client_message_key===second.client_message_key,
+            ordinary:messageArchivePayload(text).idempotency_key ===
+              messageArchivePayload({...text,sequence:"102"}).idempotency_key};
+        }""")
+        self.assertEqual(result, {
+            "together": ["", "102"], "later": ["102"], "ignored": [True] * 4,
+            "sameClip": True, "ordinary": True,
+        })
+
+    def test_voice_identity_sdk_transcript_survives_both_archive_orders(self):
+        page = self.open_voice_chat()
+        result = page.evaluate("""async () => {
+          const peer = "88002";
+          const clip = {from:peer,to:"88001",type:"TIMSoundElem",kind:"audio",
+            source:"tim",provider:"tim",timestamp:1784548811000,media:voice().media};
+          const converted = [];
+          for (const name of ["SpeechRecognition","webkitSpeechRecognition"]) {
+            Object.defineProperty(window,name,{value:undefined,configurable:true});
+          }
+          S.imMode = "sdk";
+          S.chat = {async convertVoiceToText({message}) {
+            converted.push(message);
+            return {data:{result:"原通道"}};
+          }};
+          const results = [];
+          for (const reverse of [false,true]) {
+            const raw = {...clip, ID:"late-" + reverse};
+            const sdk = timMessageEntry(raw,peer,"88001");
+            const history = () => timMessageEntry({...raw,source:"archive",message_provider:"tim"},peer,"88001");
+            S.imMessages = [reverse ? history() : sdk];
+            mergePeerMessages(peer,[reverse ? sdk : history()]);
+            const entry = S.imMessages[0];
+            refreshChatLog();
+            await convertChatVoiceToText(document.querySelector(".chat-voice-text"));
+            results.push([S.imMessages.length,converted.at(-1)===raw,voiceMessageText(entry)]);
+            // The same object copied into a different archive row is not an SDK origin.
+            const fake = {...history(),rawMessage:raw};
+            results.push([canUseSdkVoiceTranscript(fake),canUseSdkVoiceTranscript({...entry,provider:"jd-chat"})]);
+          }
+          return [results, converted.length];
+        }""")
+        self.assertEqual(result, [[[1, True, "原通道"], [False, False]] * 2, 2])
+
+    def test_voice_identity_recall_keeps_the_original_id_through_every_arrival_order(self):
+        page = self.open_voice_chat()
+        result = page.evaluate("""() => {
+          const peer = "88002", me = "88001";
+          const base = {from:peer,to:me,kind:"audio",type:"TIMSoundElem",source:"tim",provider:"tim",
+            timestamp:1784548811000,media:voice().media};
+          const make = data => timMessageEntry({...base,...data},peer,me);
+          const first = {ID:"clip-A",message_random:"314159"};
+          const revision = {...first,sequence:"102"};
+          const results = [];
+          for (const kind of ["audio", "text"]) {
+            const recall = {ID:"102",isRevoked:true,kind,type:kind==="audio"?"TIMSoundElem":"TIMTextElem",media:{}};
+            const events = [first, revision, recall];
+            for (const order of ["012","021","102","120","201","210"]) {
+              S.imMessages = [];
+              for (const i of order) mergePeerMessages(peer,[make(events[i])]);
+              mergePeerMessages(peer,[make(first)]);
+              const row = S.imMessages[0];
+              results.push([S.imMessages.length,row.id,row.revoked,!!row.media?.url]);
+            }
+            S.imMessages = [make(revision)];
+            applyMessageRevokedEvent({data:[{...base,...recall}]},me);
+            mergePeerMessages(peer,[make(first)]);
+            const row = S.imMessages[0];
+            results.push([S.imMessages.length,row.id,row.revoked,!!row.media?.url]);
+          }
+          clearMessageArchiveDeliveryState();
+          refreshChatLog();
+          return results;
+        }""")
+        self.assertEqual(result, [[1, "clip-A", True, False]] * 14)
+        self.assertFalse(page.locator("#im-log .chat-audio").count())
+
+    def test_voice_identity_anonymous_revision_requires_the_same_media_and_time(self):
+        page = self.open_voice_chat()
+        result = page.evaluate("""() => {
+          const peer = "88002", me = "88001";
+          const base = {from:peer,to:me,kind:"audio",type:"TIMSoundElem",source:"tim",provider:"tim",
+            timestamp:1784548811000,message_random:"314159",media:voice().media};
+          const otherMedia = voice(2).media;
+          const make = data => timMessageEntry({...base,...data},peer,me);
+          const weak = make({});
+          S.imMessages = [weak];
+          const originalKey = scopedVoiceKey(weak);
+          const other = [make({media:otherMedia}),make({timestamp:1784548821000})];
+          mergePeerMessages(peer,[...other,make({sequence:"102"})]);
+          const enhanced = S.imMessages.find(row=>row.sequence==="102");
+          const live = [S.imMessages.length, scopedVoiceKey(enhanced)===originalKey];
+          applyMessageRevokedEvent({data:[{...base,ID:"102",isRevoked:true,media:{}}]},me);
+          mergePeerMessages(peer,[make({}),make({sequence:"102"})]);
+          clearMessageArchiveDeliveryState();
+          const replay = [S.imMessages.length,S.imMessages.filter(row=>row.revoked).length];
+          S.imMessages = [];
+          mergePeerMessages(peer,[make({sequence:"102"}), make({sequence:"103"})]);
+          return [live,replay,S.imMessages.length];
+        }""")
+        self.assertEqual(result, [[3, True], [3, 1], 2])
+
+    def test_voice_identity_ambiguous_recall_does_not_pick_the_first_audio(self):
+        page = self.open_voice_chat()
+        result = page.evaluate("""() => {
+          const peer = "88002", me = "88001";
+          const base = {from:peer,to:me,kind:"audio",type:"TIMSoundElem",source:"tim",provider:"tim",
+            sequence:"102",message_random:"314159",timestamp:1784548811000,media:voice().media};
+          const make = ID => timMessageEntry({...base, ID},peer,me);
+          const control = {...base,ID:"102",media:{},isRevoked:true};
+          const rows = [make("clip-A"),make("clip-B")];
+          S.imMessages = rows;
+          applyMessageRevokedEvent({data:[control]},me);
+          const live = S.imMessages.filter(row=>!row.revoked).length;
+          mergePeerMessages(peer,[timMessageEntry(control,peer,me)]);
+          const history = S.imMessages.filter(row=>!row.revoked).length;
+          S.imMessages = [];
+          queuePendingMessageRevocation(timMessageEntry(control,peer,me));
+          const pending = mergePendingMessageRevocations(peer,rows);
+          clearMessageArchiveDeliveryState();
+          return [live,history,pending.filter(row=>!row.revoked).length];
+        }""")
+        self.assertEqual(result, [2, 2, 2])
+
+    def test_voice_identity_same_second_formats_resolve_by_unique_sequence(self):
+        page = self.open_voice_chat()
+        counts = page.evaluate("""() => {
+          const peer = "88002", media = voice().media;
+          const make = (i,history) => timMessageEntry({
+            from:peer,to:"88001",kind:"audio",type:"TIMSoundElem",provider:"tim",media,
+            source:history?"http":"tim",timestamp:1784548811000,sequence:String(1100+i),
+            ID: history ? (1100+i)+"_44783465_1784548811" : "14411524451535792"+i+"-1784548811-44783465"
+          },peer,"88001");
+          return [true,false].map(history=>{
+            S.imMessages = [];
+            mergePeerMessages(peer,[0,1,2].map(i=>make(i,history)));
+            mergePeerMessages(peer,[2,0,1].map(i=>make(i,!history)));
+            return [S.imMessages.length,new Set(S.imMessages.map(row=>row.sequence)).size,
+              S.imMessages.filter(row=>row.timSdkId && row.timHistoryId).length];
+          });
+        }""")
+        self.assertEqual(counts, [[3, 3, 3], [3, 3, 3]])
+
+    def test_voice_identity_zero_random_needs_sequence_and_both_wire_formats(self):
+        page = self.open_voice_chat()
+        rows = page.evaluate("""() => {
+          const peer = "88002", sdk = "144115244515357923-1784548811-0";
+          const history = "771_0_1784548811";
+          const base = {from:peer, to:"88001", source:"tim", provider:"tim", kind:"audio",
+            timestamp:1784548811000, media:voice().media, message_random:"0",sequence:"771"};
+          const make = data => timMessageEntry({...base,...data},peer,"88001");
+          const count = (a, b) => {
+            S.imMessages = [];
+            mergePeerMessages(peer,[make(a),make(b)]);
+            return S.imMessages.length;
+          };
+          const live = {ID:sdk}, roaming = {ID:history,source:"http"};
+          return [count(live,roaming), count(roaming,live),
+            count({...live,sequence:""},roaming), count(live,{...roaming,sequence:"772"}),
+            count(live,{...roaming,ID:"772_0_1784548811"}),
+            count(live,{ID:"144115244515357924-1784548811-0"}),
+            count(live,{ID:"unrelated",msg_key:sdk}),
+            count(live,{...roaming,provider:"jd-chat"})];
+        }""")
+        self.assertEqual(rows, [1, 1, 2, 2, 2, 2, 2, 2])
+
+    def test_voice_identity_same_uuid_in_two_channels_keeps_independent_controls(self):
+        page = self.open_voice_chat()
+        result = page.evaluate("""() => {
+          const peer = "88002";
+          const common = {from:peer,to:"88001",kind:"audio",source:"archive",provider:"tim",
+            id:"abcdefab-0000-4000-8000-000000000081",sequence:"99",
+            timestamp:1784548811000, media:voice().media};
+          const make = message_provider => timMessageEntry({...common,message_provider},peer,"88001");
+          S.imMessages = [];
+          mergePeerMessages(peer,[make("tim"),make("jd-chat")]);
+          mergePeerMessages(peer,[make("jd-chat"),make("tim")]);
+          refreshChatLog();
+          const info = S.imMessages.map(voiceInfo);
+          return [S.imMessages.length, document.querySelectorAll("#im-log .chat-audio").length,
+            new Set(info.map(item=>item.key)).size,new Set(info.map(item=>item.storageKey)).size,
+            info.filter(item=>item.archiveId).length];
+        }""")
+        self.assertEqual(result, [2, 2, 2, 2, 1])
+
+    def test_voice_identity_context_actions_follow_the_selected_channel_not_the_first_id(self):
+        page = self.open_voice_chat()
+        requests = []
+
+        def rest(route):
+            requests.append(route.request.post_data_json)
+            route.fulfill(json={"ok": True})
+
+        page.route("**/api/im/rest/revoke", rest)
+        targets = page.evaluate("""() => {
+          const peer = "88002", me = "88001", mid = "abcdefab-0000-4000-8000-000000000081";
+          const make = (source,provider,i,sequence) => timMessageEntry({
+            ID:mid,msg_key:mid,source,provider,sequence,from:me,to:peer,kind:"audio",type:"TIMSoundElem",
+            flow:"out",timestamp:Date.now()-2000+i,media:voice(i).media
+          },peer,me);
+          const tim = make("tim","tim",1,"707"), jd = make("jd_chat","jd-chat",2,"808");
+          window.sdkRevokes = [];
+          S.conversationAuthorityProvider = "tim";
+          S.imMode = "sdk";
+          S.chat = {async revokeMessage(message) {sdkRevokes.push(message.provider);return {code:0}}};
+          window.confirm = () => true;
+          S.imMessages = [tim,jd];
+          refreshChatLog();
+          const snap = messageQuoteSnapshot(jd);
+          return [findQuotedMessage(snap)?.provider,findQuotedMessage({...snap,message_sequence:""})];
+        }""")
+        self.assertEqual(targets, ["jd-chat", None])
+        row = page.locator('#im-log .chat-message-row[data-message-sequence="808"]')
+        for action in ("quote-chat-message", "revoke-chat-message"):
+            row.locator("[data-chat-actions-toggle]").press("Enter")
+            row.locator(f'[data-action="{action}"]').click()
+            if action == "quote-chat-message":
+                self.assertEqual(page.evaluate("S.imQuote?.message_sequence"), "808")
+        page.wait_for_function("S.imMessages.some(entry=>entry.revoked)")
+        self.assertEqual(page.evaluate("sdkRevokes"), [])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(page.evaluate("S.imMessages.map(x=>[x.provider,x.revoked])"),
+                         [["tim", False], ["jd-chat", True]])
+
+    def test_voice_identity_duplicate_random_isolated_in_log_player_text_and_recall(self):
+        for canonical, token in ((True, "314159"), (False, "314159"), (False, "0")):
+            with self.subTest(canonical=canonical, token=token):
+                page = self.open_voice_chat()
+                page.evaluate("""([canonical, token]) => {
+                  S.imMode = "sdk";
+                  S.chat = {async convertVoiceToText({message}) {
+                    window.converted = message.ID;
+                    return {data:{result:"只属于第二条"}};
+                  }};
+                  const make = i => {
+                    const id = "clip-" + i;
+                    return timMessageEntry({ID:id, message_key:id, message_random:token, sequence:100+i,
+                      canonical_message_id:canonical ? id : "", type:"TIMSoundElem", kind:"audio",
+                      flow:"in", from:"88002", to:"88001", timestamp:Date.now()-5000+1000*i,
+                      source:"tim", provider:"tim", media:{url:voice(i).media.url,duration:18}},
+                      "88002", "88001");
+                  };
+                  const clips = [make(1),make(2)];
+                  S.imMessages = [clips[0]];
+                  refreshChatLog();
+                  mergePeerMessages("88002", [clips[1]]);
+                  refreshChatMessageEntry(clips[1]);
+                  window.recallClip = i => applyMessageRevokedEvent({data:[{
+                    ...clips[i-1].rawMessage, isRevoked:true
+                  }]}, "88001");
+                }""", [canonical, token])
+                rows = page.locator(".chat-audio")
+                self.assertEqual(page.evaluate("S.imMessages.length"), 2)
+                self.assertEqual(rows.count(), 2)
+                self.assertEqual(page.evaluate(
+                    "findChatMessageByIdentity('clip-2', S.imMessages[1].messageRandom)?.id"
+                ), "clip-2")
+                rows.nth(1).locator(".chat-audio-button").tap()
+                rows.nth(1).locator(".chat-voice-text").tap()
+                page.wait_for_function("S.imVoiceTranscriptLoading.size === 0")
+                page.evaluate("refreshChatLog()")
+                self.assertEqual(page.evaluate("[transport().dataset.audioMessageId,converted]"), ["clip-2"]*2)
+                self.assertTrue(page.evaluate("transport().src.endsWith('/voice-2.wav')"))
+                self.assertEqual(rows.first.locator(".chat-audio-unplayed").count(), 1)
+                self.assertEqual(rows.first.locator(".chat-voice-transcript").count(), 0)
+                self.assertEqual(rows.nth(1).locator(".chat-voice-transcript").inner_text(), "只属于第二条")
+                page.evaluate("recallClip(1)")
+                self.assertEqual(page.evaluate("S.imMessages.map(x=>!!x.revoked)"), [True, False])
+                self.assertTrue(page.evaluate("!transport().paused"))
+                self.assertEqual(rows.first.locator(".chat-voice-transcript").inner_text(), "只属于第二条")
+                page.evaluate("recallClip(2)")
+                self.assertTrue(page.evaluate("!transport() && !document.querySelector('.chat-audio')"))
+                self.assertFalse(page.evaluate("S.imMessages.some(x=>voiceMessageText(x))"))
+                page.close()
+
+    def test_voice_identity_enrichment_keeps_progress_heard_and_pending_transcript(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          const id = "msg-303";
+          window.base = {id, message_key:id, type:"TIMSoundElem", kind:"audio", sequence:"303",
+            flow:"in", from:"88002", to:"88001", timestamp:Date.now()-5000, media:voice().media};
+          const archive = timMessageEntry({...base,source:"archive",provider:"tim"},"88002","88001");
+          S.imMessages = [archive];
+          refreshChatLog();
+        }""")
+        row = page.locator(".chat-audio")
+        row.locator(".chat-audio-button").tap()
+        page.evaluate("""() => {
+          window.original = transport();
+          advance("timeupdate",{currentTime:4.5});
+          S.imMode = "sdk";
+          S.chat = {convertVoiceToText:()=>new Promise(r=>window.completeText=r)};
+          window.enrich = extra => {
+            const next = timMessageEntry({...base,source:"tim",provider:"tim",message_random:"43212",...extra},
+              "88002","88001");
+            mergePeerMessages("88002",[next]);
+            refreshChatLog();
+          };
+          enrich({});
+        }""")
+        self.assertTrue(page.evaluate("transport()===original && !original.paused && original.currentTime===4.5"))
+        row.locator(".chat-voice-text").tap()
+        page.wait_for_function("typeof completeText === 'function'")
+        page.evaluate("""() => {
+          enrich({canonical_message_id:"canonical-303"});
+          completeText({data:{result:"同步后仍是原消息"}});
+        }""")
+        page.wait_for_function("S.imVoiceTranscriptLoading.size===0")
+        self.assertEqual(page.evaluate("S.imMessages.length"), 1)
+        self.assertTrue(page.evaluate("transport()===original && !original.paused && original.currentTime===4.5"))
+        self.assertEqual(row.locator(".chat-audio-unplayed").count(), 0)
+        self.assertEqual(row.locator(".chat-voice-transcript").inner_text(), "同步后仍是原消息")
+        page.evaluate("""() => {
+          leaveChatVoice({reset:true});
+          S.imMessages = [timMessageEntry({...base,canonical_message_id:"canonical-303",
+            source:"archive",provider:"tim"},"88002","88001")];
+          refreshChatLog();
+        }""")
+        self.assertEqual(row.locator(".chat-audio-unplayed").count(), 0)
+
+    def test_voice_identity_late_text_does_not_follow_switch_or_recall(self):
+        for action in ("switch", "recall", "account"):
+            with self.subTest(action=action):
+                page = self.open_voice_chat()
+                page.evaluate("""() => {
+                  S.imMode="sdk";
+                  S.chat={convertVoiceToText:()=>new Promise(r=>window.completeText=r),
+                    async getMessageList(){return {data:{isCompleted:true,messageList:[]}}}};
+                  S.imMessageLoadedPeers.add("88099");
+                  S.imMessages=["88002","88099"].map((peer,i)=>timMessageEntry({
+                    ID:"clip-"+peer, message_random:"0", sequence:15+i, flow:"in", from:peer,
+                    to:"88001", type:"TIMSoundElem", source:"tim", provider:"tim", kind:"audio",
+                    timestamp:Date.now()-2000,media:voice(i+1).media},peer,"88001"));
+                  refreshChatLog();
+                }""")
+                page.locator(".chat-voice-text").first.tap()
+                page.wait_for_function("typeof completeText==='function'")
+                page.evaluate("""async action=>{
+                  if (action==="switch") {
+                    if (!await openPrivateConversation("88099",{chatOrigin:"conversation",refreshList:false}))
+                      throw Error("fixture did not switch chat");
+                  } else if (action==="recall") {
+                    applyMessageRevokedEvent({data:[{...S.imMessages[0].rawMessage,isRevoked:true}]},"88001");
+                  } else {
+                    S.sessionGeneration++;
+                    resetMessageSession();
+                    S.user={uid:"88056"};
+                  }
+                  completeText({data:{result:"不应回填"}});
+                }""", action)
+                page.wait_for_function("S.imVoiceTranscriptLoading.size===0")
+                self.assertFalse(page.evaluate("""() => S.imMessages.some(item=>voiceMessageText(item)==="不应回填") ||
+                    document.querySelector("#im-log")?.innerText.includes("不应回填") ||
+                    JSON.stringify(localStorage).includes("不应回填")"""))
+                page.close()
+
+    def test_voice_identity_sdk_transcript_only_receives_original_provider_message(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          for (const name of ["SpeechRecognition","webkitSpeechRecognition"]) {
+            Object.defineProperty(window,name,{value:undefined,configurable:true});
+          }
+          S.imMode = "sdk";
+          window.convertedClips = [];
+          S.chat = {async convertVoiceToText({message}) {
+            convertedClips.push(message.ID);
+            return {data:{result:"原消息的文字"}};
+          }};
+          S.imMessages = [["jd-chat","jd_chat"],["tim","tim","native-id"],["tim","tim"]]
+            .map(([provider,source,attachment_id],i) => timMessageEntry({
+              ID:"clip-"+i,kind:"audio",type:"TIMSoundElem",from:"88002",to:"88001",
+              attachment_id,provider,source,timestamp:Date.now()-10000+i,media:voice(i+1).media
+            },"88002","88001"));
+          refreshChatLog();
+        }""")
+        for index in range(3):
+            page.evaluate("""i => {
+              const row = voiceRow(scopedVoiceKey(S.imMessages[i])).closest(".chat-message-row");
+              row.querySelector('[data-action="voice-to-text"]')?.click();
+            }""", index)
+            page.wait_for_function("S.imVoiceTranscriptLoading.size===0")
+        self.assertEqual(page.evaluate("convertedClips"), ["clip-2"])
+
+    def test_voice_identity_tencent_uuid_renews_only_the_exact_sdk_clip(self):
+        page = self.open_voice_chat()
+        archive_reads = []
+        def missing(route):
+            archive_reads.append(route.request.post_data_json)
+            route.fulfill(status=404, json={"detail":"not archived"})
+        page.route("**/api/media/voice/playback", missing)
+        page.evaluate("""() => {
+          const signed = (id, seq, value) => ({
+            ID:id, from:"88002", to:"88001", type:"TIMSoundElem", sequence:seq, message_random:"802",
+            payload:{second:18,url:"https://imrich.qcloud.com/file?authKey="+value},
+          });
+          S.imMessages = [timMessageEntry({...signed("voice-1",111,"old"), provider:"tim",source:"tim",
+            message_key:"14d6fd9e-36b6-4346-a2d4-b43cd49f0af2"},"88002","88001")];
+          S.imMode="sdk";
+          S.imConnected=true;
+          window.lookups=0;
+          S.chat={
+            findMessage() {return signed("voice-other",112,"wrong");},
+            async getMessageListHopping() {
+              lookups++;
+              return {data:{messageList:[signed("voice-other",112,"wrong"),signed("voice-1",111,"fresh")]}};
+            },
+            async getMessageList() {return {data:{isCompleted:true}};},
+          };
+          refreshChatLog();
+        }""")
+        page.locator(".chat-audio-button").tap()
+        page.evaluate("""() => {
+          advance("timeupdate",{currentTime:5.5});
+          advance("error",{error:{code:2}});
+        }""")
+        page.wait_for_function("S.imAudioSourceRefreshes.size === 0 && document.querySelector('.chat-audio').dataset.playback!=='loading'")
+        self.assertEqual(archive_reads, [])
+        self.assertTrue(page.evaluate("lookups===1 && transport()?.src.endsWith('authKey=fresh')"))
+        self.assertEqual(page.evaluate("transport().currentTime"), 5.5)
+        self.assertTrue(page.evaluate("voice().media.url===transport().src"))
+
+    def test_voice_identity_legacy_heard_is_migrated_once_for_the_right_account(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          window.playedKey="bbw:im:audio-played";
+          localStorage.setItem(playedKey, JSON.stringify(["voice-1",JSON.stringify(["88001","88002",false,"random:333"])]));
+          voice(3).messageRandom="333";
+          refreshChatLog();
+        }""")
+        self.assertEqual(page.locator(".chat-audio-unplayed").count(), 0)
+        self.assertFalse(page.evaluate("JSON.parse(localStorage.getItem(playedKey)).includes('voice-1')"))
+        page.evaluate("""() => {
+          S.user={uid:"88056"};
+          refreshChatLog();
+        }""")
+        self.assertEqual(page.locator(".chat-audio-unplayed").count(), 2)
+
+    def test_voice_identity_never_imports_ambiguous_played_or_transcript_markers(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          const marker=JSON.stringify(["88001","88002",false,"random:444"]);
+          localStorage.setItem("bbw:im:audio-played",JSON.stringify(["voice-1",marker]));
+          localStorage.setItem(readConversationStorageKey("88056"), JSON.stringify([["88002",Date.now()]]));
+          localStorage.setItem(VOICE_TRANSCRIPT_STORAGE_KEY,JSON.stringify({
+            "88001|tim|88002|in|444":{text:"旧转写不能串行",status:3}
+          }));
+          for(const item of [voice(),voice(3)]) {
+            item.direction="in"; item.messageRandom="444"; hydrateVoiceTranscript(item,{}, {});
+          }
+          refreshChatLog();
+        }""")
+        self.assertEqual(page.locator(".chat-audio-unplayed").count(), 2)
+        self.assertEqual(page.locator(".chat-voice-transcript").count(), 0)
+        self.assertFalse(page.evaluate("S.imMessages.some(x=>voiceMessageText(x))"))
+
+    def test_voice_identity_legacy_transcript_needs_an_exact_typed_message_key(self):
+        page = self.open_voice_chat()
+        texts = page.evaluate("""() => {
+          const uuid = "abcdefab-0000-4000-8000-000000000081";
+          const sdk = "144115244515357923-1784548811-44783465";
+          const make = (source, provider, id, key) => timMessageEntry({
+            ID:id, msg_key:key, source, provider, from:"88002", to:"88001", kind:"audio",
+            type:"TIMSoundElem", flow:"in", timestamp:Date.now(), media:voice().media,
+          }, "88002", "88001");
+          const prior = "88001|key|88002|in|";
+          localStorage.setItem(VOICE_TRANSCRIPT_STORAGE_KEY,JSON.stringify({
+            [prior+uuid]:{text:"跨通道共用",status:3},
+            [prior+sdk]:{text:"已核对原消息",status:3},
+            [prior+"opaque"]:{text:"共用的键",status:3},
+          }));
+          return [
+            make("tim", "tim", uuid, uuid), make("jd_chat", "jd-chat", uuid, uuid),
+            make("tim", "tim", "one", "opaque"), make("tim", "tim", "two", "opaque"),
+            make("tim", "tim", "other", sdk), make("tim", "tim", sdk, sdk),
+          ].map(voiceMessageText);
+        }""")
+        self.assertEqual(texts, ["", "", "", "", "", "已核对原消息"])
+
+    def test_voice_identity_outgoing_ack_and_read_receipt_do_not_clone_a_playing_row(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          const temp = {...voice(2), id:"local-audio-test", clientMessageId:"local-audio-test",
+            direction:"out", delivery:"sending", source:"local"};
+          S.imMessages = [temp];
+          refreshChatLog();
+        }""")
+        page.locator(".chat-audio-button").tap()
+        page.evaluate("""() => {
+          window.original = transport();
+          advance("timeupdate", {currentTime:6});
+          updateLocalMessage("local-audio-test", {id:"remote-803",clientMessageId:"local-audio-test",
+            delivery:"sent",source:"tim",messageRandom:"7000",sequence:"803"});
+          applyPeerReadEvent({data:[{ID:"remote-803",from:"88002",to:"88001"}]});
+        }""")
+        self.assertEqual(page.locator(".chat-audio").count(), 1)
+        self.assertTrue(page.evaluate("S.imMessages.length===1 && S.imMessages[0].peerRead"))
+        page.evaluate("refreshChatLog()")
+        self.assertTrue(page.evaluate("transport()===original && !original.paused && original.currentTime===6"))
+        page.evaluate("markLocalMessageRevoked(S.imMessages[0])")
+        self.assertTrue(page.evaluate("!transport() && !original.isConnected"))
+
+    def test_voice_identity_repeated_random_does_not_scan_the_page(self):
+        page = self.open_voice_chat()
+        result = page.evaluate("""() => {
+          const original = messagesReferToSameMessage;
+          const rows = Array.from({length:240}, (_,i) => ({
+            id:"recording-"+i, peer:"88002", kind:"audio", direction:"in", sequence:String(101+i),
+            messageRandom:"314159", msgKey:"web-message:shared", clientMessageId:"web-message:shared",
+            timestamp:Date.now()-50000+i, source:i%2?"archive":"tim", provider:"tim", media:voice().media
+          }));
+          S.imMessages = [];
+          let compared = 0;
+          messagesReferToSameMessage = (a,b) => {++compared; return original(a,b);};
+          try {
+            mergePeerMessages("88002", rows);
+            const keys = new Set(rows.map(item => messageArchivePayload({...item, revoked:true}).idempotency_key));
+            return [S.imMessages.length, keys.size, compared];
+          } finally {
+            messagesReferToSameMessage = original;
+          }
+        }""")
+        self.assertEqual(result[:2], [240, 240])
+        self.assertLess(result[2], 240)
+
+    def test_voice_identity_sdk_and_roaming_history_aliases_are_not_two_clips(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          const sdk = "144115244515357923-1784548811-44783465";
+          const history = "2000110001_44783465_1784548811";
+          const common = {kind:"audio",type:"TIMSoundElem",from:"88002",to:"88001",
+            timestamp:1784548811000,media:voice().media};
+          window.liveClip = timMessageEntry({...common,ID:sdk,source:"tim"},"88002","88001");
+          window.archiveClip = timMessageEntry({...common,id:"tim-c2c:sample",message_key:history,
+            message_random:"44783465",sequence:"2000110001",source:"archive",provider:"tim"},"88002","88001");
+          S.imMessages = [archiveClip];
+          refreshChatLog();
+        }""")
+        page.locator(".chat-audio-button").tap()
+        page.evaluate("""()=>{
+          window.original = transport();
+          advance("timeupdate",{currentTime:3});
+          mergePeerMessages("88002",[liveClip]);
+          mergePeerMessages("88002",[archiveClip]);
+          refreshChatLog();
+        }""")
+        self.assertEqual(page.evaluate("S.imMessages.length"), 1)
+        self.assertTrue(page.evaluate("transport()===original && !original.paused && original.currentTime===3"))
+        page.evaluate("""() => applyMessageRevokedEvent({data:[{
+          id:"2000110001", source:"tim", flow:"in", from:"88002", to:"88001", isRevoked:true
+        }]}, "88001")""")
+        self.assertTrue(page.evaluate("S.imMessages.length===1 && S.imMessages[0].revoked && !transport()"))
+
+    def test_voice_identity_sdk_id_survives_a_history_echo_and_quote_lookup(self):
+        page = self.open_voice_chat()
+        result = page.evaluate("""() => {
+          const id = "144115244515357923-1784548811-44783465";
+          const other = "144115244515357924-1784548811-44783465";
+          const common = {kind:"audio",type:"TIMSoundElem",from:"88002",to:"88001",
+            timestamp:1784548811000,media:voice().media};
+          const make = extra => timMessageEntry({...common,...extra},"88002","88001");
+          const archive = make({id:"tim-c2c:sample",message_key:"2000110001_44783465_1784548811",
+            sequence:"2000110001",source:"archive",provider:"tim"});
+          S.imMessages = [archive];
+          const target = findQuotedMessage({message_id:id,message_random:"44783465"});
+          const unrelated = findQuotedMessage({message_id:"absent",message_sequence:"2000110001"});
+          S.imMessages = [];
+          mergePeerMessages("88002", [make({ID:id}), archive, make({ID:other})]);
+          return [target === archive, !unrelated, S.imMessages.length];
+        }""")
+        self.assertEqual(result, [True, True, 2])
+
+    def test_voice_identity_renewal_cannot_overwrite_a_newer_request_after_return(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          Object.assign(voice(), {source:"tim",provider:"tim",messageRandom:"123"});
+          voice().media.url="https://imrich.qcloud.com/file?authkey=stale";
+          window.waiters=[];
+          S.imMode="sdk"; S.imConnected=true;
+          S.chat={
+            getMessageListHopping() {return new Promise(r=>waiters.push(r));},
+            async getMessageList() {throw Error("unexpected history scan");},
+          };
+          window.resolveGrant=(i,tag)=>waiters[i]({data:{messageList:[{
+            ID:"voice-1",type:"TIMSoundElem",from:"88002",to:"88001",
+            payload:{url:"https://imrich.qcloud.com/file?authkey="+tag,second:18}
+          }]}});
+          refreshChatLog();
+        }""")
+        button = page.locator(".chat-audio-button").first
+        for i in (1, 2):
+            button.tap()
+            page.evaluate("advance('error',{error:{code:2}})")
+            page.wait_for_function("n => waiters.length===n", arg=i)
+            if i == 1:
+                page.evaluate("leaveChatVoice();refreshChatLog()")
+        page.evaluate("resolveGrant(1,'current')")
+        page.wait_for_function("transport()?.src.endsWith('authkey=current')")
+        page.evaluate("resolveGrant(0,'old')")
+        page.wait_for_timeout(100)
+        self.assertTrue(page.evaluate("""()=>transport().src.endsWith('authkey=current') &&
+          voice().media.url===transport().src && !transport().paused && S.imAudioSourceRefreshes.size===0"""))
+
     def test_voice_chat_existing_and_sdk_text_survive_rerender_cancel_and_recall(self):
         page = self.open_voice_chat()
         requested = []
@@ -3653,6 +4295,9 @@ class ClientLayoutTests(unittest.TestCase):
           voice(2).source = "tim";
           voice(3).source = "tim";
           voice(3).provider = "jd-chat";
+          // The fixture changes a channel in place after the first render.
+          // Rebuild the controls with the same channel as their messages.
+          refreshChatLog();
         }""")
         return audio
 
@@ -5627,6 +6272,35 @@ class ClientLayoutTests(unittest.TestCase):
                     self.assertTrue(page.locator("#bottom-nav").is_visible())
                     self.assertLessEqual(page.locator(".chat-composer").evaluate("e=>e.getBoundingClientRect().bottom"),
                                          page.locator("#bottom-nav").bounding_box()["y"] + 1)
+
+    def test_chat_reader_motion_wins_before_scroll_event_in_a_pending_frame(self):
+        page, _ = self.open_mobile_chat(375, 520)
+        # A native scroll notification can arrive after another animation
+        # callback in the same frame. Simulate that ordering, not a timeout.
+        for source, pending in (("wheel", "settle"), ("touchmove", "resize"), ("keydown", "resize")):
+            with self.subTest(source=source):
+                result = page.evaluate("""async ([source, pending]) => {
+                  const log = document.getElementById("im-log");
+                  scrollChatLogToBottom(log);
+                  cancelChatLogScheduledScroll(log);
+                  const bottom = log.scrollTop;
+                  requestAnimationFrame(() => {
+                    const event = source === "wheel" ? new WheelEvent("wheel", {bubbles:true, deltaY:-300}) :
+                      source === "keydown" ? new KeyboardEvent("keydown", {bubbles:true, key:"PageUp"}) :
+                      new Event("touchmove", {bubbles:true});
+                    log.dispatchEvent(event);
+                    log.scrollTop = 120;
+                  });
+                  if (pending === "settle") scrollChatLogToBottom(log);
+                  else scheduleChatLogBottomMaintenance(log);
+                  await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+                  const reading = log.scrollTop;
+                  scrollChatLogToBottom(log);
+                  return [bottom, reading, chatLogIsNearBottom(log)];
+                }""", [source, pending])
+                self.assertGreater(result[0], 150)
+                self.assertAlmostEqual(result[1], 120, delta=1)
+                self.assertTrue(result[2])
 
     def test_keyboard_resizing_does_not_jump_to_latest_or_block_send(self):
         page = self.open_page()

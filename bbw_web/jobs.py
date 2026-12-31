@@ -109,7 +109,10 @@ from bbw_web.r2 import R2Storage
 from bbw_web.tim_identity import (
     HISTORY_ID as _TIM_HISTORY_MESSAGE_ID,
     SDK_ID as _TIM_SDK_MESSAGE_ID,
+    shares_recorded_wire,
+    voice_wire_match,
     wire_conflict,
+    wire_ids,
 )
 from bbw_web.transports import (
     MessageHistoryTransport,
@@ -856,6 +859,8 @@ def _tim_message_random(report: Mapping[str, Any]) -> str:
 
 
 def _tim_message_sequence(report: Mapping[str, Any]) -> str:
+    voice = _normal_message_type(report.get("message_type") or report.get("type")) == "audio"
+    validate = voice and archive_channel(report) == "tim"
     for key in (
         "message_sequence",
         "sequence",
@@ -865,14 +870,15 @@ def _tim_message_sequence(report: Mapping[str, Any]) -> str:
         "seq",
     ):
         candidate = str(report.get(key) or "").strip()
-        if candidate:
+        if candidate and (not validate or re.fullmatch(r"[1-9][0-9]{0,19}", candidate)):
             return candidate[:80]
     if archive_channel(report) != "tim" or not _as_bool(report.get("revoked")):
         return ""
     for key in ("upstream_message_id", "message_key", "upstream_message_key"):
         candidate = str(report.get(key) or "").strip()
         if candidate.isdigit() and len(candidate) <= 20:
-            return candidate
+            if not validate or re.fullmatch(r"[1-9][0-9]{0,19}", candidate):
+                return candidate
     return ""
 
 
@@ -885,6 +891,20 @@ def _tim_stamp(native: str) -> str:
     return ""
 
 
+def _report_native_id(report: Mapping[str, Any]) -> str:
+    """Use one ID for the preview, recall gate, database row and replay."""
+    if _normal_message_type(report.get("message_type") or report.get("type")) != "audio":
+        return _bounded(report.get("upstream_message_id"), 512)
+    # Numeric TIM sequence fallbacks and browser keys are not provider IDs.
+    # A JD UUID may be present only in the key on a history projection.
+    seq = _tim_message_sequence(report) if archive_channel(report) == "tim" else ""
+    for key in ("upstream_message_id", "message_key", "upstream_message_key"):
+        value = str(report.get(key) or "").strip()
+        if value and value not in ("0", seq) and not value.startswith(("web-message:", "tim-c2c:")):
+            return value
+    return seq
+
+
 def _message_identifier(
     report: Mapping[str, Any],
     peer_uid: str,
@@ -895,8 +915,28 @@ def _message_identifier(
     message_random = _tim_message_random(report)
     sender = str(sender_uid or "").strip()
     recipient = str(recipient_uid or "").strip()
+    native = _report_native_id(report)
+    if _normal_message_type(report.get("message_type") or report.get("type")) == "audio":
+        media = report.get("media")
+        anonymous_revision = (
+            archive_channel(report) == "tim" and native and native == _tim_message_sequence(report)
+            and report.get("sent_at") and isinstance(media, Mapping) and media.get("url")
+            and not _as_bool(report.get("revoked"))
+        )
+        if not native or anonymous_revision:
+            # With no native ID, keep the identical timestamp + source +
+            # media observation stable as a sequence is added. A random
+            # value or a shared web key alone cannot link two recordings.
+            reference = report.get("canonical_message_id") or report.get("client_message_id")
+            return "derived:" + _stable_json_digest([
+                "audio", peer_uid, report.get("direction"), sender, recipient,
+                reference or [report.get("sent_at"), message_random, report.get("media")],
+            ])
+        if archive_channel(report) != "tim" or not _tim_stamp(native) or not sender or not recipient:
+            return _stable_identifier(native, prefix="message:")
+        # The encoded pair wins over an incidental placeholder in the report.
+        message_random = _tim_message_random({"upstream_message_id": native})
     if message_random and sender and recipient:
-        native = str(report.get("upstream_message_id") or "").strip()
         stamp = _tim_stamp(native)
         # The SDK and roaming keys share both timestamp and random. An
         # unrelated, opaque native ID takes precedence over a reused random.
@@ -1018,6 +1058,7 @@ def _find_message_by_sequence(
     native_id: str,
     canonical_id: str,
     revoked: bool,
+    message_type: str,
 ) -> Message | None:
     normalized = str(sequence or "").strip()
     if not normalized or channel != "tim":
@@ -1049,20 +1090,50 @@ def _find_message_by_sequence(
             )
         )
     # Never choose the first/best of several messages with the same sequence.
-    rows = list(db.scalars(select(Message).where(*conditions).limit(2).with_for_update()))
+    audio_wire = message_type == "audio" and bool(_tim_stamp(native_id))
+    rows = list(db.scalars(select(Message).where(*conditions).limit(3 if audio_wire else 2).with_for_update()))
+    if audio_wire and len(rows) == 2:
+        # A resolved sequence-only control can coexist with its original.
+        # Do not let it mask an exact wire lookup on the next history page.
+        full = [r for r in rows if not (r.upstream_message_id == normalized and is_revoked(r))]
+        if len(full) == 1 and voice_wire_match(full[0].extra_data or {}, native_id, normalized):
+            rows = full
     if len(rows) != 1:
         return None
     row = rows[0]
     metadata = row.extra_data or {}
     if canonical_id and metadata.get("canonical_message_id") not in ("", None, canonical_id):
         return None
+    voice = row.message_type == "audio"
+    if voice and not re.fullmatch(r"[1-9][0-9]{0,19}", normalized):
+        return None
     weak_event = revoked and native_id in ("", normalized)
-    weak_row = (
-        (row.status == "revoked" or metadata.get("revoked"))
-        and row.upstream_message_id == normalized
-        and not metadata.get("message_random")
+    # TIM also sends a bare recall as a text control, sometimes retaining
+    # a random number. A real native ID or a provider key still wins.
+    key = str(metadata.get("message_key") or "")
+    bare_voice_control = (
+        message_type == "audio" and not metadata.get("canonical_message_id")
+        and metadata.get("raw_upstream_message_id") in (None, "", normalized)
+        and (not key or key == normalized or key.startswith("web-message:"))
     )
-    return row if weak_event or weak_row else None
+    weak_row = (
+        is_revoked(row) and row.upstream_message_id == normalized
+        and (voice or bare_voice_control or not metadata.get("message_random"))
+    )
+    if weak_event or weak_row:
+        return row
+    if not voice or message_type != "audio":
+        return None
+    if (
+        native_id == normalized == metadata.get("raw_upstream_message_id")
+        and row.upstream_message_id.startswith("derived:")
+    ):
+        # After a recording gains its sequence a renewed URL is not a new
+        # recording. Keep the first observation key for stale browser retries.
+        return row
+    # A sibling can already own the generic timestamp/random key. Only
+    # a unique, verified wire match may follow the exact-ID fallback row.
+    return row if voice_wire_match(metadata, native_id, normalized) else None
 
 
 def _retention_days(user: User, settings: Settings) -> int:
@@ -1104,7 +1175,7 @@ def _report_conversation_preview_metadata(
         "preview_origin": "message",
         "preview_direction": str(report.get("direction") or "unknown"),
         "preview_sequence": seq,
-        "preview_message_id": _bounded(report.get("upstream_message_id"), 512),
+        "preview_message_id": _report_native_id(report),
         "preview_provider": archive_channel(report),
         "preview_revoked": revoked,
         "preview_authoritative": True,
@@ -1115,10 +1186,46 @@ def _report_conversation_preview_metadata(
 def _recalls_for_reports(db: Any, user: Any, account: Any, reports: Iterable[Mapping[str, Any]]):
     return archive_recalls.lookup(
         db, user.id, account,
-        (_stable_identifier(report["upstream_message_id"], prefix="message:") for report in reports
-         if archive_channel(report) == "jd-chat" and report.get("upstream_message_id")),
+        (_stable_identifier(mid, prefix="message:") for report in reports
+         if archive_channel(report) == "jd-chat" and (mid := _report_native_id(report))),
         utcnow(),
     )
+
+
+def _sync_voice_alias_recall(db: Any, repository: MessageRepository, row: Message) -> None:
+    """Cover a split exact-ID fallback when the other encoding arrived first."""
+    data = row.extra_data or {}
+    sequence = data.get("message_sequence")
+    if not sequence or not _tim_stamp(row.upstream_message_id):
+        return
+    sdk, history = wire_ids(data)
+    if not sdk or not history or row.upstream_message_id not in (sdk, history):
+        return
+    # Only a collision can leave both exact IDs in storage. No scans and
+    # no lookup by random, timestamp, media address or sequence alone.
+    other_id = sdk if row.upstream_message_id == history else history
+    other = repository.get_by_upstream(
+        row.owner_user_id, CHAT_PROVIDER, other_id, conversation_id=row.conversation_id,
+        direction=row.direction, archive_channel="tim",
+    )
+    if other is None or other.message_type != "audio":
+        return
+    if (row.sender_upstream_uid, row.recipient_upstream_uid) != (
+        other.sender_upstream_uid, other.recipient_upstream_uid
+    ):
+        return
+    prior = other.extra_data or {}
+    if prior.get("message_sequence") not in (None, "", sequence):
+        return
+    canonical = data.get("canonical_message_id")
+    if canonical and prior.get("canonical_message_id") not in (None, "", canonical):
+        return
+    if not shares_recorded_wire((sdk, history), wire_ids(prior)):
+        return
+    if is_revoked(other):
+        row.status = "revoked"
+    elif is_revoked(row):
+        redact_provider_message(db, other, utcnow())
 
 
 def _ingest_message(
@@ -1139,12 +1246,13 @@ def _ingest_message(
     direction = _bounded(report.get("direction"), 16).lower()
     if direction not in {"incoming", "outgoing", "unknown"}:
         direction = "unknown"
+    raw_upstream_message_id = _report_native_id(report)
     if archive_channel(report) == "jd-chat":
         if recall_keys is None:
             recall_keys = _recalls_for_reports(db, user, account, [report])
         me = str(account.upstream_uid)
         sender, recipient = (me, peer_uid) if direction == "outgoing" else (peer_uid, me)
-        mid = _stable_identifier(report.get("upstream_message_id"), prefix="message:")
+        mid = _stable_identifier(raw_upstream_message_id, prefix="message:")
         if (sender, recipient, mid) in recall_keys:
             report = {**report, "revoked": True, "text": "", "quote": {}, "media": None}
     if occurred_at is None:
@@ -1171,7 +1279,6 @@ def _ingest_message(
     else:
         sender_uid = _bounded(report.get("sender_upstream_uid"), 128) or None
         recipient_uid = _bounded(report.get("recipient_upstream_uid"), 128) or None
-    raw_upstream_message_id = _bounded(report.get("upstream_message_id"), 512)
     message_random = _tim_message_random(report)
     message_sequence = _tim_message_sequence(report)
     metadata = {
@@ -1221,8 +1328,30 @@ def _ingest_message(
         native_id=raw_upstream_message_id,
         canonical_id=metadata["canonical_message_id"],
         revoked=metadata["revoked"],
+        message_type=message_type,
     )
     created = False
+    tim = metadata["message_provider"] == "tim"
+    voice_wire = tim and message_type == "audio" and bool(_tim_stamp(raw_upstream_message_id))
+
+    anonymous_revision = (
+        tim and message_type == "audio" and message_sequence and raw_upstream_message_id == message_sequence
+        and upstream_message_id.startswith("derived:")
+    )
+
+    def conflicting_wire(prior: Mapping[str, Any]) -> bool:
+        if anonymous_revision and prior.get("message_sequence"):
+            return prior["message_sequence"] != message_sequence
+        if voice_wire:
+            return not voice_wire_match(prior, raw_upstream_message_id, message_sequence)
+        return tim and wire_conflict(prior, raw_upstream_message_id)
+
+    if row is not None and (
+        (voice_wire and not conflicting_wire(row.extra_data or {}))
+        or (message_type == "audio" and raw_upstream_message_id == message_sequence
+            and row.upstream_message_id.startswith("derived:"))
+    ):
+        upstream_message_id = row.upstream_message_id
     if row is None and message_random and raw_upstream_message_id:
         # Read pre-v2 TIM keys only when an actual stored native alias matches.
         legacy_id = _message_identifier(
@@ -1235,15 +1364,36 @@ def _ingest_message(
                 prior = old.extra_data or {}
                 aliases = [prior.get("raw_upstream_message_id"), prior.get("message_key"),
                            *(prior.get("raw_upstream_message_ids") or [])]
-                if not wire_conflict(prior, raw_upstream_message_id) and any(alias and _message_identifier(
+                if not conflicting_wire(prior) and any(alias and _message_identifier(
                     {"upstream_message_id": alias}, peer_uid,
                     sender_uid=sender_uid or "", recipient_uid=recipient_uid or "",
                 ) == upstream_message_id for alias in aliases):
                     row = old
                     upstream_message_id = legacy_id
-    if row is not None and not metadata["revoked"] and row.upstream_message_id != upstream_message_id:
+    identifies_voice = (
+        row is not None and message_type == "audio" and row.upstream_message_id == message_sequence
+        and (anonymous_revision or raw_upstream_message_id not in ("", message_sequence))
+    )
+    if identifies_voice and is_revoked(row):
+        # Keep a resolved text-shaped tombstone recognizable even when
+        # the original row already exists under a different archive ID.
+        row.message_type = "audio"
+    if (row is not None and row.upstream_message_id != upstream_message_id
+            and (not metadata["revoked"] or identifies_voice)):
         canonical = repository.get_by_upstream(user.id, CHAT_PROVIDER, upstream_message_id, **scope)
+        if (canonical is not None and (voice_wire or anonymous_revision)
+                and conflicting_wire(canonical.extra_data or {})):
+            # A bare recall arrived first, but another recording already
+            # occupies the time/random key. Resolve the exact ID before
+            # transferring *any* status to an existing row.
+            upstream_message_id = _stable_identifier(raw_upstream_message_id, prefix="message:")
+            canonical = repository.get_by_upstream(user.id, CHAT_PROVIDER, upstream_message_id, **scope)
         if canonical is not None:
+            # The full ID may have arrived without a sequence, followed by
+            # a bare recall and finally the revision carrying both fields.
+            # Carry the tombstone, never the media, onto that known row.
+            if message_type == "audio" and is_revoked(row):
+                metadata["revoked"] = True
             row = canonical
         else:
             row.upstream_message_id = upstream_message_id
@@ -1265,8 +1415,7 @@ def _ingest_message(
             extra_data=metadata,
         )
         row, created = repository.insert_idempotent(**values)
-        if (not created and metadata["message_provider"] == "tim"
-                and wire_conflict(row.extra_data or {}, raw_upstream_message_id)):
+        if not created and conflicting_wire(row.extra_data or {}):
             # Concurrent SDK/history aliases share a scoped database key.
             # If the same wire format names a different message, retry
             # under the exact native ID before merging status or content.
@@ -1302,6 +1451,8 @@ def _ingest_message(
             row.recipient_upstream_uid = recipient_uid
         db.flush()
 
+    if tim and getattr(row, "message_type", message_type) == "audio":
+        _sync_voice_alias_recall(db, repository, row)
     if is_revoked(row):
         redact_provider_message(db, row, utcnow())
         metadata = getattr(conversation, "extra_data", None) or {}

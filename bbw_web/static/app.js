@@ -2085,13 +2085,18 @@ function messageArchivePayload(entry, direction = "") {
   const media = archiveMediaPayload(entry);
   const quote = normalizeMessageQuote(entry.quote);
   const channel = messageTransport(entry) || "tim";
-  const identity = upstreamMessageId || upstreamMessageKey || messageRandom ||
+  const audio = entry.kind === "audio";
+  const sequence = audio && channel === "tim" ? voiceSequence(entry.sequence) : String(entry.sequence || "").slice(0, 80);
+  const identity = (audio ? voiceRecordToken(entry) : upstreamMessageId || upstreamMessageKey || messageRandom) ||
     [sentAt, entry.kind, entry.text, media.url || media.uuid || ""].join("|");
   const clientMessageKey = `web-message:${archiveHash(JSON.stringify([peer, channel, normalizedDirection, identity]))}`;
   const revision = archiveHash(
     JSON.stringify({
       revoked: Boolean(entry.revoked),
       delivery: String(entry.delivery || ""),
+      // The SDK can supply a sequence after the initial upload. Persist that
+      // revision so a subsequent sequence-only recall can target this row.
+      ...(audio && sequence ? { message_sequence: sequence } : {}),
       text: String(entry.text || ""),
       media,
       quote,
@@ -2108,7 +2113,7 @@ function messageArchivePayload(entry, direction = "") {
     upstream_message_id: upstreamMessageId,
     upstream_message_key: upstreamMessageKey,
     message_key: upstreamMessageKey || clientMessageKey,
-    message_sequence: String(entry.sequence || "").slice(0, 80),
+    message_sequence: sequence,
     message_random: messageRandom,
     peer_uid: peer,
     conversation_id: `C2C${peer}`,
@@ -5653,6 +5658,7 @@ function applyJdLiveControls(data) {
           readState: "read",
           readAt: Number(entry.readAt || 0) || receiptAt || observedAt,
         };
+        if (entry.kind === "audio") carryVoiceIdentity(entry, next);
         if (entry.peer === S.activePeer) changedEntries.push(next);
         return next;
       });
@@ -12352,25 +12358,197 @@ function formatMediaDuration(value) {
   return `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
+// An SDK random number is not a message ID. A history projection can add it
+// later, omit it, report zero, or reuse it for an entirely different clip.
+const voiceAnchors = new WeakMap();
+const voiceSdkOrigins = new WeakMap();
+const voiceObservations = new WeakMap();
+let voiceInstance = 0;
+
+function voiceSequence(value) {
+  const sequence = String(value || "").trim();
+  return /^[1-9]\d{0,19}$/.test(sequence) ? sequence : "";
+}
+
+function voiceReference(entry) {
+  const id = String(entry.id || "").trim();
+  const key = String(entry.msgKey || "").trim();
+  const sequence = voiceSequence(entry.sequence || entry.messageSequence || (entry.revoked && timMessageSequence(entry)));
+  const fallback = messageTransport(entry) !== "jd-chat" && !isWebLocalCanonicalMessage(entry) ? sequence : "";
+  const client = String(entry.clientMessageId || entry.client_message_id || "").trim();
+  return {
+    canonical: String(entry.canonicalMessageId || "").trim(),
+    id: /^(?:tim-c2c:|web-message:|derived:|local-)/.test(id) || id === fallback || id === "0" ? "" : id,
+    key: /^(?:tim-c2c:|web-message:|derived:)/.test(key) || key === fallback || key === "0" ? "" : key,
+    client: client.startsWith("web-message:") || client === "0" ? "" : client,
+    sequence,
+  };
+}
+
+// A TIM row can arrive without an ID and acquire only a sequence later.
+// Use a private observation for that exact media at that exact time, never
+// a URL in storage or a random value as evidence on its own.
+function voiceObservation(entry, ref = voiceReference(entry)) {
+  if (entry.kind !== "audio" || ref.id || ref.key || ref.canonical || ref.client ||
+      entry.timSdkId || entry.timHistoryId || messageTransport(entry) !== "tim" ||
+      nativeMediaAttachmentId(entry)) return "";
+  const known = voiceObservations.get(entry);
+  if (known) return known;
+  if (!entry.timestamp || !archiveRemoteUrl(entry.media?.url)) return "";
+  const key = archiveHash(JSON.stringify([
+    archiveTimestamp(entry.timestamp), timMessageRandom(entry), archiveMediaPayload(entry),
+  ]));
+  voiceObservations.set(entry, key);
+  return key;
+}
+
+function voiceRecordToken(entry) {
+  const ref = voiceReference(entry);
+  const id = ref.canonical || ref.id || entry.timSdkId || entry.timHistoryId || ref.key;
+  if (id) return "id:" + id;
+  if (ref.client) return "client:" + ref.client;
+  if (ref.sequence) return "sequence:" + ref.sequence;
+  const attachment = nativeMediaAttachmentId(entry);
+  if (attachment) return "attachment:" + attachment;
+  return String(entry.id || "").startsWith("tim-c2c:") ? "archive:" + entry.id : "";
+}
+
+function voiceAnchor(entry) {
+  const token = voiceAnchors.get(entry) || voiceRecordToken(entry);
+  if (token) return token;
+  // Anonymous rows may play, but must never share state or save a guessed ID.
+  const temporary = "instance:" + ++voiceInstance;
+  voiceAnchors.set(entry, temporary);
+  return temporary;
+}
+
+function scopedVoiceKey(entry, token = voiceAnchor(entry)) {
+  const channel = isWebLocalCanonicalMessage(entry) ? "web-local" : messageTransport(entry) || "tim";
+  return JSON.stringify([messageSyncAccountId(), String(entry.peer || ""), entry.type === "mine", channel, token]);
+}
+
+// Called only after a confirmed merge/ack. Preserve the existing player and any
+// pending task across local ID -> server ID and history -> SDK replacements.
+// The alias is in-memory only; it cannot leak into a quote, archive, or search.
+function carryVoiceIdentity(previous, next) {
+  if (previous?.kind === "audio" && next.kind === "audio" && previous.peer === next.peer &&
+      (previous.type === "mine") === (next.type === "mine")) {
+    // More provider aliases can be attached later in this same merge.
+    // Pin the current anchor even if the tokens happen to match right now.
+    voiceAnchors.set(next, voiceAnchor(previous));
+    const observation = voiceObservation(previous);
+    if (observation) voiceObservations.set(next, observation);
+    // An archive projection can win the display fields, not the right to
+    // submit arbitrary objects to the SDK. Carry only the identical object.
+    if (!next.revoked && next.rawMessage && next.rawMessage === previous.rawMessage &&
+        hasSdkVoiceOrigin(previous)) rememberSdkVoiceOrigin(next);
+  }
+  return next;
+}
+
+// A zero random is a placeholder, not a usable cross-format alias on
+// its own. Only bridge it with the same positive sequence on both sides.
+function voiceWireStamp(entry, wire) {
+  if (messageTransport(entry) === "jd-chat" || !wire.stamp) return "";
+  if (!wire.stamp.endsWith(":0")) return wire.stamp;
+  const sequence = voiceSequence(entry.sequence || entry.messageSequence);
+  if (!sequence || (wire.history && !wire.history.startsWith(sequence + "_"))) return "";
+  return wire.stamp + ":" + sequence;
+}
+
+function sameVoiceReference(left, right) {
+  const a = voiceReference(left), b = voiceReference(right);
+  if (a.canonical && b.canonical) return a.canonical === b.canonical;
+  if (a.id && a.id === b.id) return true;
+  if (a.sequence && b.sequence && a.sequence !== b.sequence) return false;
+  if (a.client && a.client === b.client && (!a.id || !b.id)) return true;
+  const observation = voiceObservation(left, a);
+  if (observation && observation === voiceObservation(right, b)) return true;
+  const first = timWireIds(left), second = timWireIds(right);
+  // Canonical promotion can replace entry.id while retaining the original
+  // provider ID in the key. Two distinct provider IDs take precedence over
+  // a shared key in all other cases.
+  if (a.id && b.id && !a.canonical && !b.canonical &&
+      (![first.sdk, first.history].includes(a.id) || ![second.sdk, second.history].includes(b.id))) return false;
+  if (first.stamp && second.stamp) {
+    if ((first.sdk && second.sdk && first.sdk !== second.sdk) ||
+        (first.history && second.history && first.history !== second.history)) return false;
+    if ((first.sdk && first.sdk === second.sdk) || (first.history && first.history === second.history)) return true;
+    const pair = voiceWireStamp(left, first);
+    return Boolean(pair && pair === voiceWireStamp(right, second));
+  }
+  if ((a.key && (a.key === b.key || a.key === b.id)) || (b.key && b.key === a.id)) return true;
+  // A bare sequence can target a unique row, never two different native IDs.
+  if ((a.canonical || a.id || a.key) && (b.canonical || b.id || b.key)) return false;
+  return Boolean((a.sequence && (a.sequence === b.sequence || a.sequence === b.id)) ||
+    (b.sequence && b.sequence === a.id));
+}
+
+const PLAYED_VOICE_STORAGE = "bbw:im:audio-played";
+
 function audioPlayedStorage() {
   try {
-    const value = JSON.parse(localStorage.getItem("bbw:im:audio-played") || "[]");
+    const value = JSON.parse(localStorage.getItem(PLAYED_VOICE_STORAGE) || "[]");
     return new Set(Array.isArray(value) ? value.map(String) : []);
   } catch {
     return new Set();
   }
 }
 
-function isAudioPlayed(id) {
-  return Boolean(id) && audioPlayedStorage().has(String(id));
+function savePlayedVoice(played, key) {
+  played.delete(key);
+  played.add(key);
+  localStorage.setItem(PLAYED_VOICE_STORAGE, JSON.stringify([...played].slice(-300)));
 }
 
-function rememberAudioPlayed(id) {
-  if (!id) return;
+// Pre-player releases saved bare IDs. Only import a non-numeric message ID
+// from a known, single-account browser and an already read conversation.
+// Do not guess ownership on shared devices or match by bare sequence.
+function legacyVoiceOwner(info, played) {
+  if (!currentVoiceContextForMessage(info) || !S.imMessageLoadedPeers.has(info.peer)) return false;
+  const readKey = readConversationStorageKey(info.account);
+  const reads = JSON.parse(localStorage.getItem(readKey) || "[]");
+  if (!Array.isArray(reads) || !reads.some(row => Array.isArray(row) && row[0] === info.peer)) return false;
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (/^bbw:im:(read-conversations|notified-watermarks):/.test(key) &&
+        key !== readKey && key !== incomingNotifiedStorageKey(info.account)) return false;
+  }
+  for (const key of played) {
+    if (key.startsWith("[") && JSON.parse(key)?.[0] !== info.account) return false;
+  }
+  return true;
+}
+
+function isAudioPlayed(info) {
+  const played = audioPlayedStorage();
+  if (!info.storageKey || !info.account || !info.peer) return false;
+  if (played.has(info.storageKey)) return true;
   try {
-    const played = audioPlayedStorage();
-    played.add(String(id));
-    localStorage.setItem("bbw:im:audio-played", JSON.stringify([...played].slice(-300)));
+    let old = played.has(info.key) ? info.key : "";
+    const random = info.messageRandom;
+    if (!old && random && random !== "0") {
+      const prior = JSON.stringify([info.account, info.peer, info.mine, "random:" + random]);
+      if (played.has(prior) && S.imMessages.filter(row => row.kind === "audio" && row.peer === info.peer &&
+          (row.type === "mine") === info.mine && timMessageRandom(row) === random).length === 1) old = prior;
+    }
+    if (!old && played.has(info.id) && !/^\d+$/.test(info.id) && info.id === info.stableId &&
+        S.imMessages.filter(row => row.id === info.id).length === 1 && legacyVoiceOwner(info, played)) old = info.id;
+    if (!old) return false;
+    // A confirmed SDK and history alias may each appear first on reload.
+    // Keep the prior scoped ID, but retire raw and random-only markers.
+    if (old !== info.key) played.delete(old);
+    savePlayedVoice(played, info.storageKey);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function rememberAudioPlayed(info) {
+  if (!info.storageKey || !info.account || !info.peer || info.mine) return;
+  try {
+    savePlayedVoice(audioPlayedStorage(), info.storageKey);
   } catch {
     /* Private browsing can disable localStorage. */
   }
@@ -12390,32 +12568,48 @@ function voiceTranscriptStorage() {
 let voicePlayer = null;
 const sessionTranscripts = new Map();
 
-function voiceTranscriptEntryKey(entry) {
-  const peer = String(entry?.peer || "");
-  const token = timMessageRandom(entry);
-  const id = token && token !== "0" ? "random:" + token : entry.id ? "id:" + entry.id :
-    "sequence:" + (entry.sequence || timMessageSequence(entry) || entry.timestamp);
-  return JSON.stringify([messageSyncAccountId(), peer, entry.type === "mine", id]);
-}
-
 function voiceEntry(key) {
   if (!key || !S.authenticated || S.route !== "msg") return null;
-  return S.imMessages.find((entry) => entry.kind === "audio" && !entry.revoked &&
-    String(entry.peer) === S.activePeer && voiceTranscriptEntryKey(entry) === key);
+  let match = null;
+  for (const entry of S.imMessages) {
+    if (entry.kind !== "audio" || entry.revoked || String(entry.peer) !== S.activePeer ||
+        scopedVoiceKey(entry) !== key) continue;
+    if (match) return null;
+    match = entry;
+  }
+  return match;
 }
 
 function voiceRow(key) {
   return $("im-log")?.querySelector('.chat-audio[data-voice-key="' + CSS.escape(key) + '"]');
 }
 
+function archivedVoiceId(entry, source) {
+  if (nativeMediaAttachmentId(entry) || isWebLocalCanonicalMessage(entry)) return "";
+  const provider = String(entry.provider || "").trim().toLowerCase();
+  const origin = String(entry.source || "").trim().toLowerCase();
+  const jd = ["jd-chat", "jd_chat", "jd", "jd_live"];
+  // UUID shape is used by the timeline for ordering, not proof of a media
+  // provider. Legacy JD archive rows have provider "tim" and no provider tag.
+  const legacy = origin === "archive" && (entry.legacySharedProvider ?? !provider) &&
+    !isTencentRichMediaUrl(source);
+  if (!jd.includes(provider) && !jd.includes(origin) && !legacy) return "";
+  return [entry.msgKey, entry.id, entry.canonicalMessageId].find(id => JD_UUID_MESSAGE_KEY_RE.test(id || "")) || "";
+}
+
 function voiceInfo(entry) {
   const source = mediaUrl(entry.media?.url);
   const duration = Number(entry.media?.duration);
-  const archiveId = !nativeMediaAttachmentId(entry) && isJdSequenceAuthoritativeMessage(entry)
-    ? [entry.msgKey, entry.id].find((id) => JD_UUID_MESSAGE_KEY_RE.test(String(id || ""))) : "";
+  const archiveId = archivedVoiceId(entry, source);
+  const token = voiceRecordToken(entry);
   return {
     archiveId, account: messageSyncAccountId(),
-    key: voiceTranscriptEntryKey(entry),
+    key: scopedVoiceKey(entry),
+    storageKey: token ? scopedVoiceKey(entry, token) : "",
+    stableId: token.startsWith("id:") ? token.slice(3) : "",
+    sdkId: entry.rawMessage?.ID || entry.timSdkId, timHistoryId: entry.timHistoryId,
+    provider: messageTransport(entry),
+    canonicalMessageId: entry.canonicalMessageId, msgKey: entry.msgKey, clientMessageId: entry.clientMessageId,
     peer: String(entry.peer), id: String(entry.id || ""), mine: entry.type === "mine",
     messageRandom: timMessageRandom(entry),
     messageSequence: String(entry.sequence || timMessageSequence(entry) || ""),
@@ -12452,7 +12646,7 @@ async function archivedVoiceAudio(info, signal) {
 }
 
 function resolveVoiceSource(info, renew = false, signal) {
-  if (info.archiveId && (renew || !info.source)) return archivedVoiceAudio(info, signal);
+  if (info.archiveId && (renew || info.needsRefresh || !info.source)) return archivedVoiceAudio(info, signal);
   if (info.attachment && (!info.source || info.needsRefresh || renew)) {
     return requestNativeMediaAccess(info.attachment).then((grant) => grant.url);
   }
@@ -12462,18 +12656,22 @@ function resolveVoiceSource(info, renew = false, signal) {
   return info.source;
 }
 
+function currentVoiceContextForMessage(info) {
+  return isCurrentAuthenticatedSession(info.generation) && messageSyncAccountId() === info.account &&
+    S.route === "msg" && S.activePeer === info.peer;
+}
+
 function chatVoicePlayer() {
   if (!voicePlayer) {
     voicePlayer = createChatVoicePlayer({
-      isCurrent: (info) => isCurrentAuthenticatedSession(info.generation) &&
-        S.route === "msg" && S.activePeer === info.peer,
+      isCurrent: currentVoiceContextForMessage,
       resolveSource: resolveVoiceSource,
       mayRenew: mayRenewVoice,
       beforePlay(audio) {
         pauseVoicePreview();
         pauseOtherPlayingMedia(audio);
       },
-      heard(info) { rememberAudioPlayed(info.key); },
+      heard: rememberAudioPlayed,
       draw: syncChatAudioPlaybackUi,
     });
   }
@@ -12482,8 +12680,11 @@ function chatVoicePlayer() {
 
 function reconcileChatVoice() {
   const selected = voicePlayer?.current;
-  if (selected && !voiceEntry(selected.key)) voicePlayer.forget(selected.key);
-  else voicePlayer?.reconcile();
+  if (selected) {
+    const entry = voiceEntry(selected.key);
+    if (entry) voicePlayer.reconcile(voiceInfo(entry));
+    else voicePlayer.forget(selected.key);
+  }
   for (const [key, task] of S.imVoiceTranscriptLoading) {
     if (!voiceEntry(key)) {
       task.abort();
@@ -12494,6 +12695,7 @@ function reconcileChatVoice() {
 }
 
 function leaveChatVoice({ reset = false } = {}) {
+  S.imAudioSourceRefreshes.clear();
   if (reset) {
     voicePlayer?.reset();
     sessionTranscripts.clear();
@@ -12505,21 +12707,79 @@ function leaveChatVoice({ reset = false } = {}) {
   }
 }
 
-function storedVoiceTranscript(entry) {
-  const cached = sessionTranscripts.get(voiceTranscriptEntryKey(entry));
-  if (cached) return cached;
-  // Older versions stored transcripts on disk. Only read a legacy key if
-  // it includes the correct peer. ID-only keys can collide across chats.
+function voiceTranscriptStorageKeys(entry) {
+  // Older transcripts did not store the transport. Neither a random nor a
+  // shared key (including a UUID) proves which recording owns the text.
   const owner = messageSyncAccountId();
-  const key = messageIdentityKey(entry);
-  if (!owner || !["tim|", "key|"].some((prefix) => key.startsWith(prefix + entry.peer + "|"))) return null;
-  const stored = voiceTranscriptStorage()[owner + "|" + key];
+  if (!owner || !entry.peer) return [];
+  const token = voiceRecordToken(entry);
+  const keys = token ? [scopedVoiceKey(entry, token)] : [];
+  const { id, key } = voiceReference(entry);
+  const direction = timMessageDirection(entry);
+  if (key && direction && messageTransport(entry) === "tim" &&
+      !isWebLocalCanonicalMessage(entry) && !nativeMediaAttachmentId(entry)) {
+    const { sdk, history } = timWireIds(entry);
+    if ((key === sdk || key === history) && (!id || id === key)) {
+      keys.push([owner, "key", entry.peer, direction, key].join("|"));
+    }
+  }
+  return keys;
+}
+
+function rememberSdkVoiceOrigin(entry) {
+  voiceSdkOrigins.set(entry, {
+    raw: entry.rawMessage, account: messageSyncAccountId(), generation: S.sessionGeneration,
+  });
+}
+
+function hasSdkVoiceOrigin(entry) {
+  const raw = entry.rawMessage;
+  const tim = ["tim", "sdk", "tim_sdk"];
+  if (!raw || entry.revoked || entry.kind !== "audio" || nativeMediaAttachmentId(entry) ||
+      isWebLocalCanonicalMessage(entry) || messageTransport(entry) === "jd-chat") return false;
+  const allowed = value => !value || tim.includes(String(value).trim().toLowerCase());
+  if (!allowed(entry.provider) || !allowed(raw.provider) || !allowed(raw.source) ||
+      !allowed(raw.message_provider)) return false;
+  if (tim.includes(entry.source)) return true;
+  const origin = voiceSdkOrigins.get(entry);
+  return ["http", "history", "archive"].includes(entry.source) && origin?.raw === raw &&
+    origin.account === messageSyncAccountId() && origin.generation === S.sessionGeneration;
+}
+
+function canUseSdkVoiceTranscript(entry) {
+  return S.imMode === "sdk" && typeof S.chat?.convertVoiceToText === "function" &&
+    hasSdkVoiceOrigin(entry);
+}
+
+function storedVoiceTranscript(entry) {
+  const cached = sessionTranscripts.get(scopedVoiceKey(entry));
+  if (cached) return cached;
+  const history = voiceTranscriptStorage();
+  const stored = voiceTranscriptStorageKeys(entry).map(key => history[key]).find(Boolean);
   const text = typeof stored?.text === "string" ? stored.text.trim().slice(0, 5000) : "";
   return text ? { text, status: Number(stored.status) === 1 ? 1 : 3 } : null;
 }
 
+function forgetVoiceMessage(entry) {
+  const key = scopedVoiceKey(entry);
+  voicePlayer?.forget(key);
+  S.imVoiceTranscriptLoading.get(key)?.abort();
+  S.imVoiceTranscriptLoading.delete(key);
+  S.imAudioSourceRefreshes.delete(key);
+  sessionTranscripts.delete(key);
+  try {
+    const stored = voiceTranscriptStorage();
+    const keys = [key, ...voiceTranscriptStorageKeys(entry)].filter(k => Object.prototype.hasOwnProperty.call(stored, k));
+    if (!keys.length) return;
+    for (const k of keys) delete stored[k];
+    localStorage.setItem(VOICE_TRANSCRIPT_STORAGE_KEY, JSON.stringify(stored));
+  } catch {
+    /* Persisted history can be unavailable in a private browsing context. */
+  }
+}
+
 function rememberVoiceTranscript(entry, text, status) {
-  const key = voiceTranscriptEntryKey(entry);
+  const key = scopedVoiceKey(entry);
   sessionTranscripts.delete(key);
   sessionTranscripts.set(key, { text, status });
   if (sessionTranscripts.size > VOICE_TRANSCRIPT_STORAGE_LIMIT) {
@@ -12568,12 +12828,12 @@ function hydrateVoiceTranscript(entry, message, payload) {
 
 function voiceMessageText(entry) {
   if (!entry || entry.revoked) return "";
-  const session = entry.kind === "audio" && sessionTranscripts.get(voiceTranscriptEntryKey(entry));
+  const session = entry.kind === "audio" && sessionTranscripts.get(scopedVoiceKey(entry));
   return session?.text || (typeof entry.voiceText === "string" ? entry.voiceText.trim().slice(0, 5000) : "");
 }
 
 function voiceTextState(entry) {
-  const key = voiceTranscriptEntryKey(entry);
+  const key = scopedVoiceKey(entry);
   const task = S.imVoiceTranscriptLoading.get(key);
   const cached = sessionTranscripts.get(key);
   const text = voiceMessageText(entry);
@@ -12645,8 +12905,8 @@ async function convertChatVoiceToText(button, install = false) {
   }
 
   const task = new AbortController();
-  const current = () => !task.signal.aborted && isCurrentAuthenticatedSession(info.generation) &&
-    S.imVoiceTranscriptLoading.get(key) === task && Boolean(voiceEntry(key));
+  const current = () => !task.signal.aborted && currentVoiceContextForMessage(info) &&
+    S.imVoiceTranscriptLoading.get(key) === task && voiceEntry(key);
   const status = (label) => {
     task.label = label;
     if (current()) refreshVoiceText(key);
@@ -12655,12 +12915,7 @@ async function convertChatVoiceToText(button, install = false) {
   sessionTranscripts.delete(key);
   let text = "";
   try {
-    // Only the original IM message can go back to its existing provider.
-    // Never forward a JD/native attachment or a local recording to TIM.
-    if (!install && entry.rawMessage && S.imMode === "sdk" && !info.attachment &&
-        ["tim", "sdk", "tim_sdk"].includes(entry.source) &&
-        ["", "tim", "sdk", "tim_sdk"].includes(String(entry.provider || "").toLowerCase()) &&
-        typeof S.chat?.convertVoiceToText === "function") {
+    if (!install && canUseSdkVoiceTranscript(entry)) {
       status("正在转换…");
       try {
         const result = await withTimeout(
@@ -12687,11 +12942,12 @@ async function convertChatVoiceToText(button, install = false) {
         ? (signal) => resolveVoiceSource(info, true, signal) : null;
       text = await local.recognizeVoice({ source, recover, status, signal: task.signal, install });
     }
-    if (!current()) return;
-    if (text) rememberVoiceTranscript(entry, text.trim().slice(0, 5000), 3);
+    const live = current();
+    if (live && text) rememberVoiceTranscript(live, text.trim().slice(0, 5000), 3);
   } catch (error) {
-    if (!current()) return;
-    rememberVoiceTranscript(entry, "", 0);
+    const live = current();
+    if (!live) return;
+    rememberVoiceTranscript(live, "", 0);
     const failure = sessionTranscripts.get(key);
     failure.note = error?.voiceNote || "这条语音暂时无法转文字";
     failure.install = error?.offerInstall === true;
@@ -12837,7 +13093,8 @@ function nativeMessageID(entry) {
 
 function timWireIds(entry) {
   let sdk = "", history = "", stamp = "";
-  for (const value of [entry?.timSdkId, entry?.timHistoryId, entry?.id, entry?.msgKey]) {
+  const original = entry?.kind === "audio" ? entry.rawMessage?.ID : entry?.sdkId;
+  for (const value of [entry?.timSdkId, entry?.timHistoryId, original, entry?.id, entry?.msgKey]) {
     if (!value) continue;
     const live = !sdk && /^\d{12,}-(\d{9,13})-(\d{1,20})$/.exec(value);
     if (live) {
@@ -12861,6 +13118,7 @@ function sameTimWireId(left, right) {
 }
 
 function messageIdentityKey(entry) {
+  if (entry?.kind === "audio") return "voice|" + scopedVoiceKey(entry);
   const peer = String(entry?.peer || "");
   const direction = timMessageDirection(entry) || "unknown";
   const canonicalID = canonicalMessageID(entry);
@@ -13017,6 +13275,7 @@ function messagesShareCompatibilityProjection(left, right) {
 }
 
 function messageCompatibilityLookupKeys(entry, lookup = false) {
+  if (entry.kind === "audio") return [];
   const archive = messageIsArchiveProjection(entry);
   if (!archive && !messageIsProviderProjection(entry)) return [];
   const keys = [];
@@ -13057,6 +13316,11 @@ function messagesReferToSameMessage(left, right) {
   const rightCanonicalID = canonicalMessageID(right);
   if (leftCanonicalID && rightCanonicalID && leftCanonicalID === rightCanonicalID) return true;
   if (leftCanonicalID && rightCanonicalID) return false;
+  if (left.kind === "audio" || right.kind === "audio") {
+    if (left.kind !== right.kind && !left.revoked && !right.revoked) return false;
+    if (isWebLocalCanonicalMessage(left) !== isWebLocalCanonicalMessage(right)) return false;
+    return sameVoiceReference(left, right);
+  }
   const a = nativeMessageID(left);
   const b = nativeMessageID(right);
   if (leftTransport && rightTransport && a && b && a !== b) {
@@ -13384,7 +13648,8 @@ function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.
     timestamp: timMessageTimestamp(message),
     source,
     provider,
-    legacySharedProvider: source === "archive" && provider === "tim" && !message?.message_provider,
+    legacySharedProvider: source === "archive" && !message?.message_provider &&
+      (provider === "tim" || (kind === "audio" && !provider)),
     timSdkId: String(message?.tim_sdk_id || ""),
     timHistoryId: String(message?.tim_history_id || ""),
     canonicalAuthority,
@@ -13551,7 +13816,7 @@ function chatVoiceHtml(entry) {
   const time = state?.time || 0;
   const phase = state?.phase || "idle";
   const { label, status } = voicePlaybackLabels(phase, time);
-  const heard = entry.type === "mine" || state?.heard || isAudioPlayed(info.key);
+  const heard = entry.type === "mine" || isAudioPlayed(info) || state?.heard;
   const view = voiceTextState(entry);
   const textButton = ["sending", "failed"].includes(entry.delivery) ? "" :
     `<button type="button" data-action="voice-to-text" class="chat-voice-text" aria-expanded="${Boolean(view.expanded || view.task || view.note)}" aria-label="${esc(view.title)}" title="${esc(view.title)}">${esc(view.label)}</button>`;
@@ -14073,6 +14338,8 @@ function chatMessageNodeAliases(entry) {
   const sequence = String(entry?.sequence || timMessageSequence(entry) || "").trim();
   const messageKey = String(entry?.msgKey || "").trim();
   if (identity) aliases.add(`identity|${identity}`);
+  // Never replace a neighbouring voice row through a shared random/sequence.
+  if (identity.startsWith("voice|")) return [...aliases];
   if (messageRandom) aliases.add(`random|${messageRandom}`);
   if (messageKey) aliases.add(`message-key|${messageKey}`);
   if (id) aliases.add(`id-sequence|${id}`);
@@ -14330,6 +14597,7 @@ function scrollChatLogToBottom(log = $("im-log")) {
   const generation = Number(CHAT_LOG_AUTO_SCROLL_GENERATIONS.get(log) || 0) + 1;
   CHAT_LOG_AUTO_SCROLL_GENERATIONS.set(log, generation);
   CHAT_LOG_BOTTOM_FOLLOW.set(log, true);
+  let placed = false;
   const scroll = () => {
     if (
       !log.isConnected ||
@@ -14337,7 +14605,14 @@ function scrollChatLogToBottom(log = $("im-log")) {
     ) {
       return false;
     }
+    // The first placement is explicit (e.g. the reader tapped "latest").
+    // Only the deferred adjustments should yield to a newer gesture.
+    if (placed && chatReaderMovedBeforeScrollEvent(log)) {
+      cancelChatLogAutoScroll(log, { preserveUserIntent: true });
+      return false;
+    }
     log.scrollTop = log.scrollHeight;
+    placed = true;
     CHAT_LOG_LAST_SCROLL_TOP.set(log, Number(log.scrollTop || 0));
     syncChatJumpLatestUi(log);
     return true;
@@ -14368,8 +14643,15 @@ function chatSearchAnchor() {
   return origin?.followMatch && origin.target === S.activePeer ? origin.identity : null;
 }
 
+// WebKit can run a pending resize/settle frame before dispatching scroll.
+// Require both a gesture and measured movement, not just keyboard resizing.
+function chatReaderMovedBeforeScrollEvent(log) {
+  return chatLogHasRecentUserScrollIntent(log) &&
+    log.scrollTop < CHAT_LOG_LAST_SCROLL_TOP.get(log) - 1 && !chatLogIsNearBottom(log);
+}
+
 function chatLogShouldFollowBottom(log = $("im-log")) {
-  if (!log || chatSearchAnchor()) return false;
+  if (!log || chatSearchAnchor() || chatReaderMovedBeforeScrollEvent(log)) return false;
   const tracked = CHAT_LOG_BOTTOM_FOLLOW.get(log);
   return tracked === undefined ? chatLogIsNearBottom(log) : tracked;
 }
@@ -14666,6 +14948,13 @@ function positionChatMessageActions(row, log) {
   menu.dataset.side = side;
 }
 
+// Menu actions must address the row that opened the menu. A legacy TIM
+// entry and a JD recording can share the very same remote UUID.
+function chatActionMessage(button, fallback) {
+  const identity = button?.closest(".chat-message-row")?.dataset.messageIdentity || "";
+  return identity.startsWith("voice|") ? voiceEntry(identity.slice("voice|".length)) : fallback();
+}
+
 function toggleChatMessageActions(row) {
   if (!row?.classList.contains("has-context-actions")) return false;
   const shouldOpen = !row.classList.contains("is-actions-open");
@@ -14676,7 +14965,7 @@ function toggleChatMessageActions(row) {
     // The message may have passed the two-minute window while the chat was open.
     const revoke = row.querySelector('[data-action="revoke-chat-message"]');
     if (revoke) {
-      const info = revokeActionInfo(findRevocableMessage(revoke.dataset.messageId));
+      const info = revokeActionInfo(chatActionMessage(revoke, () => findRevocableMessage(revoke.dataset.messageId)));
       revoke.hidden = !info;
       if (info) {
         revoke.textContent = info.label;
@@ -14719,17 +15008,34 @@ function schedulePeerMediaReconcile(peer) {
 
 function messageIdentityLookupKeys(entry) {
   const keys = new Set();
-  if (messageTransport(entry) === "tim") {
-    const { stamp } = timWireIds(entry);
+  if (messageTransport(entry) === "tim" || entry.kind === "audio") {
+    const wire = timWireIds(entry);
+    const stamp = entry.kind === "audio" ? voiceWireStamp(entry, wire) : wire.stamp;
     if (stamp) keys.add(`tim-wire|${timMessageDirection(entry)}|${stamp}`);
+    if (entry.kind === "audio") {
+      if (wire.sdk) keys.add(`id-sequence|${wire.sdk}`);
+      if (wire.history) keys.add(`id-sequence|${wire.history}`);
+    }
   }
   const canonicalID = canonicalMessageID(entry);
+  if (canonicalID) keys.add(`canonical|${canonicalID}`);
+  if (entry.kind === "audio") {
+    // Never index a reused random or a browser key derived from it.
+    const ref = voiceReference(entry);
+    const observation = voiceObservation(entry, ref);
+    if (observation) keys.add(`voice-observation|${observation}`);
+    if (ref.client) keys.add(`client-message|${ref.client}`);
+    if (ref.key) keys.add(`message-key|${ref.key}`);
+    for (const alias of [ref.id, ref.key, ref.sequence]) {
+      if (alias) keys.add(`id-sequence|${alias}`);
+    }
+    return [...keys];
+  }
   const clientMessageID = String(entry?.clientMessageId || entry?.client_message_id || "").trim();
   const messageRandom = String(entry?.messageRandom || timMessageRandom(entry) || "").trim();
   const messageKey = String(entry?.msgKey || "").trim();
   const id = String(entry?.id || "").trim();
   const sequence = String(entry?.sequence || timMessageSequence(entry) || "").trim();
-  if (canonicalID) keys.add(`canonical|${canonicalID}`);
   if (clientMessageID) keys.add(`client-message|${clientMessageID}`);
   if (messageRandom) keys.add(`random|${messageRandom}`);
   if (messageKey) keys.add(`message-key|${messageKey}`);
@@ -14769,17 +15075,26 @@ function findIndexedMessage(identityIndex, byKey, orderByKey, entry, key) {
   if (!candidates.size) return undefined;
   const pair = aliases.find((alias) => alias.startsWith("tim-wire|"));
   const ambiguous = pair && identityIndex.get(pair)?.size > 1;
-  const matches = [...candidates]
+  let matches = [...candidates]
     .map((candidateKey) => [candidateKey, byKey.get(candidateKey)])
-    .filter(([, previous]) => {
-      if (!previous || !messagesReferToSameMessage(previous, entry)) return false;
-      if (!ambiguous) return true;
-      // Two rows already claim this time/random. Only exact wire evidence
-      // can distinguish a replay from a third message.
-      const a = timWireIds(previous), b = timWireIds(entry);
+    .filter(([, previous]) => previous && messagesReferToSameMessage(previous, entry));
+  if (ambiguous) {
+    const b = timWireIds(entry);
+    const exact = matches.filter(([, previous]) => {
+      const a = timWireIds(previous);
       return (a.sdk && a.sdk === b.sdk) || (a.history && a.history === b.history);
     });
+    // An exact ID wins. Otherwise, a verified cross-format audio pair
+    // still needs a unique matching sequence among the same-second rows.
+    const sequence = entry.kind === "audio" && voiceSequence(entry.sequence);
+    if (!exact.length && sequence) {
+      const corresponding = matches.filter(([, row]) => voiceSequence(row.sequence) === sequence);
+      if (corresponding.length === 1) return corresponding[0];
+    }
+    matches = exact;
+  }
   if (entry.revoked && !nativeMessageID(entry) && matches.length !== 1) return undefined;
+  if (matches.length > 1 && entry.kind === "audio" && voiceObservation(entry)) return undefined;
   return matches.sort((left, right) => {
     const leftDistance = messageCompatibilityDistance(left[1], entry);
     const rightDistance = messageCompatibilityDistance(right[1], entry);
@@ -14844,6 +15159,46 @@ function peerMessageRevisionEquals(left, right) {
   return true;
 }
 
+// A sequence-only control can arrive before the SDK supplies that
+// sequence on the original clip. Resolve against the whole page, not the
+// first row in arrival order. Never replace a known ID with a bare number.
+function bindVoiceRecalls(entries, controls = entries) {
+  const groups = new Map();
+  const bindings = new Map();
+  const scope = (row, sequence) => JSON.stringify([row.peer, timMessageDirection(row), sequence]);
+  const supports = row => messageTransport(row) !== "jd-chat" && !isWebLocalCanonicalMessage(row);
+  for (const row of controls) {
+    if (!row.revoked || voiceObservations.has(row) || !supports(row)) continue;
+    const ref = voiceReference(row);
+    if (!ref.sequence || ref.id || ref.key || ref.canonical || row.timSdkId || row.timHistoryId) continue;
+    const key = scope(row, ref.sequence);
+    if (!groups.has(key)) groups.set(key, { sequence: ref.sequence, controls: new Set() });
+    groups.get(key).controls.add(row);
+  }
+  if (!groups.size) return bindings;
+  for (const row of entries) {
+    const sequence = voiceSequence(row.sequence);
+    if (!sequence || !supports(row)) continue;
+    const group = groups.get(scope(row, sequence));
+    if (!group || group.controls.has(row)) continue;
+    if (row.kind === "audio") group.audio = true;
+    if (!group.target) group.target = row;
+    else if (!messagesReferToSameMessage(group.target, row)) group.ambiguous = true;
+  }
+  for (const group of groups.values()) {
+    if (!group.audio) continue;
+    const clip = group.target;
+    for (const control of group.controls) {
+      bindings.set(control, group.ambiguous ? null : {
+        ...control, kind: "audio", id: clip.id, msgKey: clip.msgKey, sequence: group.sequence,
+        canonicalMessageId: clip.canonicalMessageId, messageRandom: clip.messageRandom,
+        timSdkId: clip.timSdkId, timHistoryId: clip.timHistoryId,
+      });
+    }
+  }
+  return bindings;
+}
+
 function mergePeerMessages(peer, incoming, onIncoming = null) {
   const target = String(peer || "");
   const summary = S.conversations.find(item => conversationPeer(item) === target);
@@ -14873,7 +15228,11 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
   const identityIndex = new Map();
   const aliasesByKey = new Map();
   const orderByKey = new Map();
-  [...targetMessages, ...incoming].forEach((entry, index) => {
+  const rows = [...targetMessages, ...incoming];
+  const recalls = bindVoiceRecalls(rows);
+  rows.forEach((row, index) => {
+    const entry = recalls.has(row) ? recalls.get(row) : row;
+    if (!entry) return; // Multiple real messages share this bare sequence.
     const key = messageIdentityKey(entry);
     const matched = findIndexedMessage(identityIndex, byKey, orderByKey, entry, key);
     const previousKey = matched?.[0] || "";
@@ -14979,6 +15338,11 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
                 : Number(previous.voiceTextStatus || 0),
           }
         : entry;
+    if (previous?.kind === "audio") {
+      // A recall event can omit the media type, but must clear that clip's state.
+      if (merged.revoked) merged.kind = previous.kind;
+      carryVoiceIdentity(previous, merged);
+    }
     if (previous && messageTransport(merged) === "tim") {
       // Keep both forms even when an echo replaces the displayed ID.
       const oldWire = timWireIds(previous), newWire = timWireIds(entry);
@@ -15022,6 +15386,7 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
         const pending = byKey.get(alias);
         if (!pending || !chatMessageAwaitingDelivery(pending) || pending.kind !== merged.kind) continue;
         optimistic = pending;
+        if (pending.kind === "audio" && !merged.revoked && !previous) carryVoiceIdentity(pending, merged);
         merged.localSendOrder = pending.localSendOrder;
         merged.localSequenceFloor = pending.localSequenceFloor;
         if (!merged.revoked && merged.kind === "image" && !merged.media?.url) {
@@ -16874,13 +17239,16 @@ function chatMessageRowByIdentity({ id = "", msgKey = "", messageRandom = "", se
   const targetSequence = String(sequence || "");
   const rows = [...document.querySelectorAll("#im-log .chat-message-row")]
     .filter((row) => mine === undefined || row.classList.contains("mine") === mine);
-  return (
+  const exact =
     (targetId && rows.find((row) => row.dataset.messageId === targetId)) ||
     (msgKey && rows.find((row) => row.dataset.messageKey === msgKey)) ||
-    (targetSequence && rows.find((row) => row.dataset.messageSequence === targetSequence)) ||
-    (targetRandom && rows.find((row) => row.dataset.messageRandom === targetRandom)) ||
-    null
-  );
+    (targetSequence && targetSequence !== "0" && rows.find((row) => row.dataset.messageSequence === targetSequence));
+  if (exact) return exact;
+  if (!targetRandom || targetRandom === "0") return null;
+  const randomRows = rows.filter(row => row.dataset.messageRandom === targetRandom);
+  if (randomRows.length !== 1) return null;
+  if ((targetId || msgKey || targetSequence) && randomRows[0].dataset.messageIdentity?.startsWith("voice|")) return null;
+  return randomRows[0];
 }
 
 function highlightSearchTargetMessage(identity, { scroll = S.messageSearchReturn?.followMatch ?? true, behavior = "smooth" } = {}) {
@@ -18305,6 +18673,12 @@ function syncChatComposerInput(input = $("im-text")) {
   syncVoiceInputHint(input, document.activeElement === input);
   const previousHeight = input.getBoundingClientRect().height;
   input.style.height = "auto";
+  if (input.value === "") {
+    // Keep rows=1 intrinsic while empty. A text-size change must resize the
+    // editor in the same layout, not on a later frame during a tap.
+    input.style.overflowY = "hidden";
+    return Math.abs(previousHeight - input.getBoundingClientRect().height) > 1;
+  }
   const computedMaxHeight = Number.parseFloat(window.getComputedStyle(input).maxHeight);
   const maxHeight = Number.isFinite(computedMaxHeight) ? computedMaxHeight : 120;
   const nextHeight = Math.min(Math.max(input.scrollHeight, 44), maxHeight);
@@ -18934,6 +19308,7 @@ function updateLocalMessage(id, patch) {
   if (index < 0) return null;
   const current = S.imMessages[index];
   const next = typeof patch === "function" ? patch(current) : { ...current, ...patch };
+  if (current.kind === "audio") carryVoiceIdentity(current, next);
   S.imMessages[index] = next;
   if (next.peer) mergePeerMessages(next.peer, []);
   const merged =
@@ -19040,11 +19415,7 @@ function originalRecalledText(value) {
 
 function redactRevokedContent(entry) {
   if (entry.kind === "audio") {
-    const key = voiceTranscriptEntryKey(entry);
-    voicePlayer?.forget(key);
-    S.imVoiceTranscriptLoading.get(key)?.abort();
-    S.imVoiceTranscriptLoading.delete(key);
-    sessionTranscripts.delete(key);
+    forgetVoiceMessage(entry);
     entry.voiceText = "";
     entry.voiceTextStatus = 0;
   }
@@ -19217,16 +19588,21 @@ function updateConversationPreviewFromMessages(peer) {
 function markLocalMessageRevoked(entry, serverEntry = null) {
   if (!entry) return null;
   // A history merge can replace the object while the revoke request is in flight.
-  const index = S.imMessages.findIndex(item => item === entry || (
-    item.peer === entry.peer && item.type === entry.type &&
-    ((entry.id && item.id === entry.id) || (entry.msgKey && item.msgKey === entry.msgKey))
-  ));
+  let index = S.imMessages.indexOf(entry);
+  if (index < 0) {
+    index = S.imMessages.findIndex(item => {
+      if (item.peer !== entry.peer || item.type !== entry.type) return false;
+      if (entry.kind === "audio") return item.kind === "audio" && messagesReferToSameMessage(item, entry);
+      return (entry.id && item.id === entry.id) || (entry.msgKey && item.msgKey === entry.msgKey);
+    });
+  }
   const current = S.imMessages[index] || entry;
   cancelWithdrawnNotice(entry.peer, entry.id);
   releaseMessageLocalMedia(current);
-  const next = redactRevokedContent({
+  const next = redactRevokedContent(carryVoiceIdentity(current, {
     ...current,
     ...(serverEntry || {}),
+    kind: current.kind,
     recalledText:
       serverEntry?.recalledText ||
       current.recalledText ||
@@ -19234,7 +19610,7 @@ function markLocalMessageRevoked(entry, serverEntry = null) {
       (entry.kind === "text" ? String(entry.text || "") : ""),
     delivery: "sent",
     progress: 1,
-  });
+  }));
   if (index >= 0) S.imMessages[index] = next;
   updateConversationPreviewFromMessages(next.peer);
   if (next.peer === S.activePeer && !refreshChatMessageEntry(next)) refreshChatLog();
@@ -19265,19 +19641,46 @@ function findChatMessage(id, peer = S.activePeer) {
   );
 }
 
-function findChatMessageByIdentity(id, messageRandom, messageSequence = "", peer = S.activePeer) {
+function findChatMessageByIdentity(id, messageRandom, messageSequence = "", peer = S.activePeer, sender = "") {
   const messageID = String(id || "").trim();
   const random = String(messageRandom || "").trim();
   const sequence = String(messageSequence || "").trim();
   const target = String(peer || "");
-  return (
-    S.imMessages.find((entry) => {
-      if (String(entry.peer || "") !== target) return false;
-      if (messageID && String(entry.id || "") === messageID) return true;
-      if (random && String(entry.messageRandom || timMessageRandom(entry) || "") === random) return true;
-      return Boolean(sequence && String(entry.sequence || timMessageSequence(entry) || "") === sequence);
-    }) || null
-  );
+  const reference = { id: messageID, sequence };
+  const exact = [];
+  const me = messageSyncAccountId();
+  let sequenceMatch = null;
+  let ambiguousSequence = false;
+  let randomMatch = null;
+  let ambiguous = false;
+  for (const entry of S.imMessages) {
+    if (String(entry.peer || "") !== target) continue;
+    if (sender && (sender === me || sender === target) && (entry.type === "mine") !== (sender === me)) continue;
+    const audio = entry.kind === "audio";
+    if (messageID && (!audio || messageID !== "0") && String(entry.id || "") === messageID) {
+      exact.push(entry);
+      continue;
+    }
+    const matches = audio
+      ? (messageID || sequence) && sameVoiceReference(entry, reference)
+      : sequence && sequence !== "0" && String(entry.sequence || timMessageSequence(entry)) === sequence;
+    if (matches) {
+      if (sequenceMatch && (audio || sequenceMatch.kind === "audio")) ambiguousSequence = true;
+      sequenceMatch ||= entry;
+    }
+    if (random && random !== "0" && String(entry.messageRandom || timMessageRandom(entry)) === random) {
+      if (randomMatch) ambiguous = true;
+      randomMatch = entry;
+    }
+  }
+  if (exact.length) {
+    if (exact.length === 1 || !exact.some(row => row.kind === "audio")) return exact[0];
+    const selected = exact.filter(row => sequence && sequence !== "0" && String(row.sequence) === sequence);
+    return selected.length === 1 ? selected[0] : null;
+  }
+  if (sequenceMatch) return ambiguousSequence ? null : sequenceMatch;
+  if (ambiguous || ((messageID || sequence) && randomMatch?.kind === "audio")) return null;
+  return randomMatch;
 }
 
 function findChatMessageByClientMessageId(clientMessageId, peer = S.activePeer) {
@@ -19294,8 +19697,8 @@ function findChatMessageByClientMessageId(clientMessageId, peer = S.activePeer) 
   );
 }
 
-function quoteChatMessage(id, messageRandom = "") {
-  const entry = findChatMessageByIdentity(id, messageRandom);
+function quoteChatMessage(id, messageRandom = "", button = null) {
+  const entry = chatActionMessage(button, () => findChatMessageByIdentity(id, messageRandom));
   if (!canQuoteChatMessage(entry)) throw new Error("这条消息当前无法引用");
   const quote = messageQuoteSnapshot(entry);
   if (!quote) throw new Error("无法生成这条消息的引用摘要");
@@ -19312,7 +19715,8 @@ function findQuotedMessage(quote, peer = S.activePeer) {
     normalized.message_id,
     normalized.message_random,
     normalized.message_sequence,
-    peer
+    peer,
+    normalized.sender_uid
   );
 }
 
@@ -19331,12 +19735,12 @@ async function jumpToQuotedMessage(quote) {
   if (ensureChatMessageRenderWindowIncludes(entry)) {
     refreshChatLog({ suppressBottom: true });
   }
-  const rows = [...document.querySelectorAll("#im-log .chat-message-row")];
-  const target = rows.find((row) => {
-    if (normalized.message_id && row.dataset.messageId === normalized.message_id) return true;
-    if (normalized.message_random && row.dataset.messageRandom === normalized.message_random) return true;
-    return Boolean(normalized.message_sequence && row.dataset.messageSequence === normalized.message_sequence);
-  });
+  const target = entry.kind === "audio"
+    ? findRenderedChatMessageNode($("im-log"), entry)
+    : chatMessageRowByIdentity({
+        id: entry.id, msgKey: entry.msgKey, messageRandom: entry.messageRandom,
+        sequence: entry.sequence, mine: entry.type === "mine",
+      });
   if (!target) return false;
   cancelChatLogAutoScroll(target.closest("#im-log"));
   target.classList.remove("is-quote-target");
@@ -19372,8 +19776,8 @@ async function retryFailedChatMessage(id) {
   });
 }
 
-async function revokeChatMessage(id) {
-  const entry = findRevocableMessage(id);
+async function revokeChatMessage(id, button = null) {
+  const entry = chatActionMessage(button, () => findRevocableMessage(id));
   const actionInfo = revokeActionInfo(entry);
   if (!entry || !actionInfo) throw new Error("这条消息当前无法撤回");
   const prompt = actionInfo.outsideDefaultWindow ? "消息已发出超过 2 分钟，仍要尝试撤回吗？" : "确认撤回这条消息？";
@@ -19397,6 +19801,7 @@ async function revokeChatMessage(id) {
     if (mode === "sdk") {
       if (
         S.conversationAuthorityProvider === "jd-chat" ||
+        (entry.kind === "audio" && !hasSdkVoiceOrigin(entry)) ||
         !(entry.rawMessage && S.imMode === "sdk" && S.chat && typeof S.chat.revokeMessage === "function")
       ) {
         continue;
@@ -20868,18 +21273,9 @@ function finishVoiceRecording(pointer, cancel = false) {
 
 function chatAudioEntryMatchesIdentity(entry, identity) {
   if (!entry || entry.kind !== "audio" || entry.revoked || String(entry.peer || "") !== identity.peer ||
-      (entry.type === "mine") !== identity.mine) return false;
-  if (identity.id && String(entry.id || "") === identity.id) return true;
-  if (
-    identity.messageRandom && identity.messageRandom !== "0" &&
-    timMessageRandom(entry) === identity.messageRandom
-  ) {
-    return true;
-  }
-  return Boolean(
-    identity.messageSequence && identity.messageSequence !== "0" &&
-      String(entry.sequence || timMessageSequence(entry) || "") === identity.messageSequence
-  );
+      (entry.type === "mine") !== identity.mine || identity.provider === "jd-chat" ||
+      messageTransport(entry) === "jd-chat" || isWebLocalCanonicalMessage(entry)) return false;
+  return sameVoiceReference(entry, identity);
 }
 
 function chatAudioEntryHasRefreshedSource(entry, identity) {
@@ -20893,12 +21289,12 @@ function chatAudioEntryHasRefreshedSource(entry, identity) {
   );
 }
 
-async function findSdkAudioMessage(identity) {
+async function findSdkAudioMessage(identity, current) {
   const conversationID = `C2C${identity.peer}`;
   const me = String(S.user?.uid || S.user?.id || "");
   const deadline = Date.now() + CHAT_AUDIO_REFRESH_MAX_MS;
   const matchingMessage = (message) => {
-    if (!message) return null;
+    if (!message || !current()) return null;
     const peer = timMessagePeer(message, me);
     if ((peer && peer !== identity.peer) || (message.conversationID && message.conversationID !== conversationID)) return null;
     const entry = timMessageEntry(message, identity.peer, me);
@@ -20944,6 +21340,7 @@ async function findSdkAudioMessage(identity) {
   const seenCursors = new Set();
   let nextReqMessageID = "";
   for (let page = 0; page < CHAT_AUDIO_REFRESH_MAX_PAGES; page += 1) {
+    if (!current()) return null;
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) return null;
     const options = { conversationID, count: CHAT_AUDIO_REFRESH_PAGE_SIZE };
@@ -20970,7 +21367,10 @@ async function findSdkAudioMessage(identity) {
 
 function updateRefreshedChatAudioEntry(identity, sdkMessage, sdkEntry) {
   const current = voiceEntry(identity.key);
-  if (!current) throw new Error("这条语音已不在当前聊天记录中");
+  if (!current || !currentVoiceContextForMessage(identity) ||
+      !chatAudioEntryMatchesIdentity(sdkEntry, voiceInfo(current))) {
+    throw new Error("这条语音已不在当前聊天记录中");
+  }
   const refreshedUrl = mediaUrl(sdkEntry?.media?.url);
   if (!chatAudioEntryHasRefreshedSource(sdkEntry, identity)) {
     throw new Error("语音播放地址仍未更新，请稍后重试");
@@ -20982,7 +21382,8 @@ function updateRefreshedChatAudioEntry(identity, sdkMessage, sdkEntry) {
   };
   const index = S.imMessages.indexOf(current);
   if (index < 0) throw new Error("这条语音已不在当前聊天记录中");
-  S.imMessages[index] = next;
+  S.imMessages[index] = carryVoiceIdentity(current, next);
+  if (sdkEntry.rawMessage === sdkMessage && hasSdkVoiceOrigin(sdkEntry)) rememberSdkVoiceOrigin(next);
   archiveMessageBestEffort(next, next.type === "mine" ? "outgoing" : "incoming");
   return next;
 }
@@ -20999,29 +21400,33 @@ function canRefreshChatAudioSourceFromSdk() {
 }
 
 async function refreshChatAudioSource(identity) {
-  if (!identity.peer || (!identity.id && !identity.messageRandom && !identity.messageSequence)) {
+  if (!identity.peer || !voiceRecordToken(identity)) {
     throw new Error("无法定位这条语音消息");
   }
   if (!canRefreshChatAudioSourceFromSdk()) throw new Error("语音播放地址已失效，请等待实时消息连接后重试");
   const key = identity.key;
   let pending = S.imAudioSourceRefreshes.get(key);
   if (!pending) {
-    const generation = S.sessionGeneration;
     const chat = S.chat;
-    pending = (async () => {
+    const current = () => currentVoiceContextForMessage(identity) && chat === S.chat &&
+      S.imAudioSourceRefreshes.get(key) === pending;
+    // Register before touching the SDK; a return to this same conversation
+    // may already have its own request when this lookup eventually resolves.
+    pending = Promise.resolve().then(async () => {
+      if (!current()) throw new Error("实时消息连接已变化，请重新尝试播放");
       let found;
       try {
-        found = await findSdkAudioMessage(identity);
+        found = await findSdkAudioMessage(identity, current);
       } catch (error) {
         if (error instanceof AuthExpiredError) throw error;
         throw new Error("语音播放地址刷新失败，请稍后重试");
       }
-      if (generation !== S.sessionGeneration || chat !== S.chat) {
+      if (!current()) {
         throw new Error("实时消息连接已变化，请重新尝试播放");
       }
       if (!found) throw new Error("未能从实时消息记录中找到这条语音，请稍后重试");
       return updateRefreshedChatAudioEntry(identity, found.message, found.entry);
-    })().finally(() => {
+    }).finally(() => {
       if (S.imAudioSourceRefreshes.get(key) === pending) S.imAudioSourceRefreshes.delete(key);
     });
     S.imAudioSourceRefreshes.set(key, pending);
@@ -27484,6 +27889,7 @@ function applyPeerReadEvent(event, { conversationLevel = false } = {}) {
     const readAt = readAtCandidates.length ? Math.max(...readAtCandidates) : observedAt;
     if (entry.peerRead === true && Number(entry.readAt || 0) === readAt) return entry;
     const next = { ...entry, peerRead: true, readState: "read", readAt };
+    if (entry.kind === "audio") carryVoiceIdentity(entry, next);
     changedEntries.push(next);
     return next;
   });
@@ -27493,7 +27899,7 @@ function applyPeerReadEvent(event, { conversationLevel = false } = {}) {
 function mergeRevokedMessage(previous, revoked) {
   if (!shouldApplyCompatibilityRevocation(previous, revoked) || !mergedMessageRevoked(previous, revoked)) return previous;
   const authority = preferredCanonicalMessageAuthority(previous, revoked);
-  return redactRevokedContent({
+  return redactRevokedContent(carryVoiceIdentity(previous, {
     ...previous,
     ...revoked,
     id: revoked.id || previous.id || "",
@@ -27518,7 +27924,7 @@ function mergeRevokedMessage(previous, revoked) {
       previous.recalledText ||
       (previous.kind === "text" ? String(previous.text || "") : "") ||
       revoked.recalledText,
-  });
+  }));
 }
 
 function queuePendingMessageRevocation(revoked) {
@@ -27538,7 +27944,10 @@ function mergePendingMessageRevocations(peer, incoming, { keepMissing = false } 
   if (!pending.length) return Array.isArray(incoming) ? incoming : [];
   S.imPendingRevocations.delete(target);
   const merged = [...(Array.isArray(incoming) ? incoming : [])];
-  pending.forEach((revoked) => {
+  const recalls = bindVoiceRecalls([...merged, ...S.imMessages], pending);
+  pending.forEach((control) => {
+    const revoked = recalls.has(control) ? recalls.get(control) : control;
+    if (!revoked) return;
     const incomingIndex = merged.findIndex((entry) => messagesReferToSameMessage(entry, revoked));
     if (incomingIndex >= 0) {
       const previous = merged[incomingIndex];
@@ -27580,10 +27989,17 @@ function applyMessageRevokedEvent(event, me = String(S.user?.uid || S.user?.id |
   timEventRows(event).forEach((message) => {
     if (!message || typeof message !== "object") return;
     const peer = timMessagePeer(message, me);
-    const revoked = timMessageEntry(message, peer, me);
+    const control = timMessageEntry(message, peer, me);
+    control.recalledText ||= originalRecalledText(control.text);
+    redactRevokedContent(control);
+    const recalls = bindVoiceRecalls(S.imMessages, [control]);
+    const revoked = recalls.has(control) ? recalls.get(control) : control;
+    if (!revoked) {
+      // Keep the event for the archive, but do not guess a local target.
+      archiveMessageBestEffort(control);
+      return;
+    }
     cancelWithdrawnNotice(peer, revoked.id);
-    revoked.recalledText ||= originalRecalledText(revoked.text);
-    redactRevokedContent(revoked);
     let archived = revoked;
     const index = S.imMessages.findIndex(
       (entry) =>
@@ -29602,11 +30018,11 @@ async function handleAction(action, button, activation = null) {
     return;
   }
   if (action === "revoke-chat-message") {
-    await revokeChatMessage(button.dataset.messageId);
+    await revokeChatMessage(button.dataset.messageId, button);
     return;
   }
   if (action === "quote-chat-message") {
-    quoteChatMessage(button.dataset.messageId, button.dataset.messageRandom);
+    quoteChatMessage(button.dataset.messageId, button.dataset.messageRandom, button);
     return;
   }
   if (action === "voice-to-text" || action === "install-voice-pack") {
