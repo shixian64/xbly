@@ -125,6 +125,52 @@ class ChatExportCsvSecurityTests(unittest.TestCase):
         filtered = envelope([dict(row, fromUserId=700)], "42", "9", page_size=200, probe_short_pages=True)
         self.assertFalse(filtered["history_verified"])
 
+    def test_native_export_probe_requires_a_short_unfiltered_window_and_cannot_leak_notices(self):
+        from bbw_protocol.adapters.jd_chat import JdChatResult
+        from bbw_web import jd_messages
+
+        def row(index):
+            return {"messageId": f"m{index}", "fromUserId": 42, "toUserId": 9,
+                    "sequence": index, "timestamp": 1700000000000 + index}
+
+        sample = [row(i) for i in range(1, 21)]
+        notice = {**row(0), "fromUserId": 0, "toUserId": 42, "type": "SYSTEM", "content": "hidden notice"}
+        for raw, expected in ((sample, True), ([row(1), notice], True), ([notice], False),
+                              (sample + [row(21)], False), (sample + [notice], False),
+                              ([row(1), row(1)], False), ([row(1), {}], False),
+                              ([row(1), {**row(2), "toUserId": 99}], False),
+                              ([row(1), {**notice, "type": "TEXT"}], False),
+                              ([row(1), {**notice, "toUserId": 77}], False),
+                              ({"data": sample, "hasMore": True}, False)):
+            result = JdChatResult(True, 200, raw)
+            items = jd_messages.message_envelope(result, "42", "9", require_exact_pair=True)["items"]
+            self.assertEqual(jd_messages.verified_export_tail(result, "42", "9", items), expected)
+            self.assertNotIn("hidden notice", str(items))
+
+        history = Mock(return_value=JdChatResult(True, 200, [row(1), notice]))
+        user = SimpleNamespace(
+            uid="42", role="user", is_admin=False, authentication_source="upstream",
+            app=SimpleNamespace(session=SimpleNamespace(uid="42"), im=SimpleNamespace()),
+            native=SimpleNamespace(jd_chat=SimpleNamespace(history=history)),
+        )
+        handler = SimpleNamespace(
+            path="/api/im/messages?peer=9&export=1&export_probe=1&before_seq=2&before=1700000000002",
+            _check_api_origin=lambda: True, sid=lambda: "sid", user=lambda sid: user,
+            ok=lambda payload, status=200, **kw: (status, payload),
+        )
+        with patch.object(bff_server, "STORE", SimpleNamespace()), patch.object(
+            bff_server.Handler, "can_view_message_peer", return_value=True,
+        ):
+            status, payload = bff_server.Handler.do_GET(handler)
+            self.assertEqual((status, history.call_args.kwargs["limit"]), (200, 21))
+            self.assertTrue(payload["export_tail_verified"])
+            self.assertFalse(payload["has_more"])
+            self.assertEqual([i["id"] for i in payload["items"]], ["m1"])
+            handler.path = "/api/im/messages?peer=9&export_probe=1"
+            status, payload = bff_server.Handler.do_GET(handler)
+            self.assertEqual(history.call_args.kwargs["limit"], 200)
+            self.assertNotIn("export_tail_verified", payload)
+
     def test_exported_history_does_not_change_transport_on_an_interrupted_page(self):
         from bbw_protocol.adapters.jd_chat import JdChatResult
 

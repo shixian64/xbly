@@ -12,6 +12,7 @@ from bbw_prod.config import Settings
 from bbw_prod.crypto import CredentialCipher
 from bbw_prod.repositories import ExternalAccountRepository
 from bbw_web import jd_messages
+from bbw_web.jd_messages import notice_page_kind as _notice_page_kind
 from bbw_web.conversation_state import SYSTEM_CUSTOMER_SERVICE_UID, epoch_seconds
 from bbw_web.persistence import RuntimePersistence, UserIdentity
 from bbw_web.providers import ProviderSessionState
@@ -45,46 +46,6 @@ def _unrelated_history_page(payload: Any, account: str, peer: str) -> bool:
         if {sender, receiver} == {account, peer}:
             return False
     return bool(rows)
-
-
-def _notice_page_kind(payload: Any, account: str, now: datetime, *, peer: str = "") -> str:
-    """Recognize the entire original notice page, never a filtered projection.
-
-    A strictly mixed page is still rejected, never credited as private history
-    or as a pure system page. The distinction only scopes its retry hold.
-    """
-    if not isinstance(payload, list) or not payload:
-        return ""
-    native = other = False
-    ids = set()
-    for row in payload:
-        if not isinstance(row, Mapping) or row.get("type") not in ("SYSTEM", "OFFENSE_REVIEW"):
-            return ""
-        if row.keys() & {
-            "senderId", "sender_id", "from_user_id", "from", "receiverId", "receiver_id",
-            "to_user_id", "to", "partnerId", "partner_id", "peerId", "peer_id",
-        }:
-            return ""
-        if str(row.get("toUserId")) != account:
-            return ""
-        sender = str(row.get("fromUserId"))
-        if re.fullmatch(r"0|-[1-9][0-9]{0,18}", sender):
-            native = True
-        elif (peer and sender not in {account, peer, SYSTEM_CUSTOMER_SERVICE_UID}
-              and re.fullmatch(r"[1-9][0-9]{0,18}", sender)):
-            other = True
-        else:
-            return ""
-        if not isinstance(row.get("messageId"), str) or not row["messageId"].strip():
-            return ""
-        ids.add(row["messageId"].strip())
-        if not _EARLIEST_MESSAGE <= epoch_seconds(row.get("timestamp")) <= now.timestamp() + 60:
-            return ""
-    if not native:
-        return ""
-    if other:
-        return "mixed" if len(ids) == len(payload) else ""
-    return "native"
 
 
 def _participant_issue(sender: str, receiver: str, account: str) -> str:

@@ -3927,7 +3927,7 @@ class Handler(BaseHTTPRequestHandler):
             ))
         if path == "/api/profile/me":
             if q("verify_nickname") == "1":
-                return self.ok(*profile_service.verify_nickname(u))
+                return self.ok(*profile_service.verify_nickname(u, inspect_only=q("inspect") == "1"))
             return self.ok(*profile_service.read_me(u))
         if path == "/api/profile/regions":
             return self.ok({"ok": True, "regions": profile_service.regions()})
@@ -5257,6 +5257,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.ok({"ok": False, "error": "缺少聊天对象 UID"}, 400)
             summary_only = q("summary", "0") == "1"
             exporting = q("export") == "1" and not summary_only
+            tail_probe = exporting and q("export_probe") == "1"
             raw_around_time = str(q("at", "") or "").strip()
             around_time = int(raw_around_time) if raw_around_time.isdigit() else None
             raw_before_time = str(q("before", "") or "").strip()
@@ -5326,7 +5327,7 @@ class Handler(BaseHTTPRequestHandler):
                 if has_jd_history:
                     jd_hist_kwargs: Dict[str, Any] = {
                         "peer_id": str(peer),
-                        "limit": 200 if not summary_only else 50,
+                        "limit": jd_messages.NATIVE_HISTORY_LOOKAHEAD if tail_probe else (50 if summary_only else 200),
                         "before": jd_before_ms,
                     }
                     if jd_before_seq is not None:
@@ -5350,11 +5351,19 @@ class Handler(BaseHTTPRequestHandler):
                         envelope = _jd_message_envelope(
                             jd_result, sender, str(peer),
                             page_size=0 if summary_only else jd_hist_kwargs["limit"],
-                            probe_short_pages=exporting,
+                            probe_short_pages=exporting, require_exact_pair=tail_probe,
                         )
                         if exporting:
+                            # A probe is another authorized read, never an instruction
+                            # from the client to treat an unverified page as complete.
+                            envelope["export_lookahead"] = jd_messages.NATIVE_HISTORY_LOOKAHEAD
+                            if tail_probe and jd_messages.verified_export_tail(
+                                jd_result, sender, str(peer), envelope["items"],
+                            ):
+                                envelope["export_tail_verified"] = True
+                                envelope["has_more"] = False
                             # Diagnose paging without query strings, identifiers or message bodies.
-                            mode = "sequence" if jd_before_seq else ("time" if jd_before_ms else "initial")
+                            mode = "probe" if tail_probe else "sequence" if jd_before_seq else ("time" if jd_before_ms else "initial")
                             state = ("unverified" if envelope.get("history_verified") is False
                                      else "more" if envelope["has_more"] else "end")
                             if mode != "sequence" or state != "more":

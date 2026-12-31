@@ -523,7 +523,7 @@ def _remember_value(user: Any, field: str, value: str, version: int) -> bool:
 
 
 def verify_nickname(user: Any, *, expected: str = "", account: dict | None = None,
-                    owner: str = "", version: int | None = None) -> Reply:
+                    owner: str = "", version: int | None = None, inspect_only: bool = False) -> Reply:
     """A resetNew acknowledgement is not a published nickname.
 
     Read the two owner-scoped views, never the visitor endpoint. Don't use
@@ -543,9 +543,15 @@ def verify_nickname(user: Any, *, expected: str = "", account: dict | None = Non
         public = own_record(app.profile.get_user(timeout=6), uid) or {}
     except httpx.HTTPError:
         public = {}
-    if str(app.session.uid) != uid or _profile_value(public, "nickname") != current:
-        return uncertain("账号资料和公开资料的昵称尚未核对一致，请稍后核对，不要重复提交")
-    if not _remember_value(user, "nickname", current, revision):
+    if str(app.session.uid) != uid or not app.session.logged_in or user.display_revision != revision:
+        return uncertain("资料已变化，请刷新核对昵称")
+    published = _profile_value(public, "nickname")
+    if published != current:
+        reply, status = uncertain("账号资料和公开资料的昵称尚未核对一致，请稍后核对，不要重复提交")
+        if inspect_only and published:
+            reply["public_nickname"] = published
+        return reply, status
+    if not inspect_only and not _remember_value(user, "nickname", current, revision):
         return uncertain("资料已变化，请刷新核对昵称")
     return {"ok": True, "user": {"nickname": current}, "confirmed_by": "profile"}, 200
 

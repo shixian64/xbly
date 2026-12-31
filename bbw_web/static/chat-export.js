@@ -129,20 +129,55 @@ function belongsToChat(row, peer, me) {
     (!from || !to || from !== to);
 }
 
-function nextProviderPage(job, data, entries, boundary) {
+function nextProviderPage(job, data, entries, boundary, timeOnly = false) {
   if (data.has_more === false || (!entries.length && data.has_more !== true)) return null;
   if (!entries.length) throw interrupted("page");
   const next = job.bounds(entries);
   const jd = job.jd || data.provider === "jd-chat" || data.source === "jd_chat";
   // TIM sequences are per sender. JD's native OldestCursor instead orders by
   // sequence, then timestamp. Never combine minima from two different rows.
-  const seq = jd ? next.sequence : 0;
+  // Once JD falls back to time, a later sequence on an older row is
+  // normal. Keep the timestamp cursor monotonic instead of replaying it.
+  const seq = jd && !timeOnly ? next.sequence : 0;
   const anchor = seq && entries.find(entry => Number(entry.sequence) === seq);
   const before = jd ? Number(anchor?.timestamp || next.timestamp) : Math.floor(next.timestamp / 1000);
   if (!Number.isSafeInteger(before) || before <= 0 || !Number.isSafeInteger(seq)) throw interrupted("page");
   if (boundary.before && (seq && boundary.before_seq
     ? seq >= boundary.before_seq : before >= boundary.before)) throw interrupted("cursor");
   return { before, ...(seq > 0 ? { before_seq: seq } : {}) };
+}
+
+// The native client requests 21 rows and consumes 20. On a broken next
+// page, reread a small *overlapping* window, not a page after a made-up
+// cursor. A short list is terminal only with the server's raw-page proof
+// and the exact oldest message already seen in this conversation.
+function overlapProbe(data, entries, boundary) {
+  if (data.provider !== "jd-chat" || data.export_lookahead !== 21) return null;
+  const ordered = entries.filter(e => e.id && Number.isSafeInteger(Number(e.sequence)) && Number(e.sequence) > 0 &&
+    Number.isSafeInteger(e.timestamp) && e.timestamp > 0).sort((a, b) => Number(a.sequence) - Number(b.sequence));
+  const oldest = ordered[0];
+  if (!oldest) return null;
+  const previous = ordered.find(e => Number(e.sequence) > Number(oldest.sequence));
+  const start = previous ? { before: previous.timestamp, before_seq: Number(previous.sequence) } : boundary;
+  return { params: { ...start, export_probe: 1 }, id: oldest.id, sequence: Number(oldest.sequence) };
+}
+
+async function verifyOverlap(job, probe, boundary) {
+  const { data, rows } = await readPage(job, "provider", probe.params);
+  if (data.provider !== "jd-chat" || data.export_lookahead !== 21 || data.context || data.summary ||
+      data.history_verified === false || (data.peer && String(data.peer) !== job.peer) ||
+      !rows.length || rows.length > 21 || !rows.every(row => belongsToChat(row, job.peer, job.me))) return null;
+  const entries = rows.map(row => job.normalize(row, false, data));
+  if (!entries.some(e => e.id === probe.id && Number(e.sequence) === probe.sequence)) return null;
+  if (data.export_tail_verified === true && data.has_more === false && rows.length < 21) {
+    return { entries, next: null };
+  }
+  // A full overlap can reveal a previously missing page. It must progress
+  // beyond the OLD cursor before it may replace the interrupted page.
+  if (data.has_more !== true || !boundary.before_seq) return null;
+  const next = nextProviderPage(job, data, entries, boundary, false);
+  if (!next?.before_seq || next.before_seq >= boundary.before_seq) return null;
+  return { entries, next, probe: overlapProbe(data, entries, probe.params) };
 }
 
 async function historyPage(job, archive, boundary, seen, timeOnly) {
@@ -159,7 +194,11 @@ async function historyPage(job, archive, boundary, seen, timeOnly) {
   const entries = rows.filter(row => belongsToChat(row, job.peer, job.me))
     .map(row => job.normalize(row, archive, data));
   if (rows.length && !entries.length) throw incomplete();
-  if (!archive) return { entries, next: nextProviderPage(job, data, entries, boundary) };
+  if (!archive) {
+    const clock = timeOnly || Boolean(boundary.before && !boundary.before_seq);
+    const next = nextProviderPage(job, data, entries, boundary, clock);
+    return { entries, next, probe: next && overlapProbe(data, entries, params) };
+  }
   const cursor = String(data.next_cursor || "").trim();
   if (!cursor && (data.has_more === false || (!rows.length && data.has_more !== true))) {
     return { entries, next: null };
@@ -173,10 +212,25 @@ async function readHistory(job, index, archive, revocations = null) {
   let boundary = {};
   let scanned = 0;
   let timeOnly = false;
+  let probe = null;
+  let previousIds;
   while (boundary) {
     let page;
     try {
-      page = await historyPage(job, archive, boundary, seen, timeOnly);
+      try {
+        page = await historyPage(job, archive, boundary, seen, timeOnly);
+        // A clock-skewed duplicate can have a smaller timestamp without
+        // supplying a single older row. Never advance past a replay.
+        if (timeOnly && page.next && previousIds && page.entries.every(e => previousIds.has(e.id))) {
+          throw interrupted("cursor");
+        }
+      } catch (error) {
+        if (!probe || timeOnly || !["cursor", "page"].includes(error.reason)) throw error;
+        job.check();
+        job.progress("正在核对聊天记录起点…");
+        page = await verifyOverlap(job, probe, boundary);
+        if (!page) throw error;
+      }
     } catch (error) {
       job.check();
       if (!error.reason) throw error;
@@ -204,6 +258,8 @@ async function readHistory(job, index, archive, revocations = null) {
     scanned += page.entries.length;
     job.progress(archive ? "已核对 " + scanned + " 条归档记录" : "已读取 " + index.size + " 条消息");
     boundary = page.next;
+    probe = page.probe;
+    previousIds = boundary?.before_seq ? new Set(page.entries.map(e => e.id)) : null;
     if (boundary?.cursor) seen.add(boundary.cursor);
     timeOnly = false;
   }

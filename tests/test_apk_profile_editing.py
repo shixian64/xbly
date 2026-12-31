@@ -136,6 +136,25 @@ class ProfileProviderCase(OwnerProviderCase):
                           "getUserAttributes", "getUserAttributesMe1", "getUserAttributes"])
         self.assertEqual(set(parts(self.requests[2])), {"userID", "value", "sign", "type"})
 
+    def test_public_nickname_inspection_only_reports_uid_matched_names_without_mutation(self):
+        current = {"id": "42", "nickname": "春天"}
+        path = "/api/profile/me?verify_nickname=1&inspect=1"
+        self.replies.extend([current, {"id": "42", "nickname": "冬天", "token": "private"}])
+        data, status = self.dispatch(path)
+        self.assertEqual((status, data["public_nickname"]), (202, "冬天"))
+        self.assertNotIn("private", str(data))
+        self.replies.extend([current, {"id": "77", "nickname": "旁人"}])
+        data, status = self.dispatch(path)
+        self.assertEqual(status, 202)
+        self.assertNotIn("旁人", str(data))
+        self.assertNotIn("public_nickname", data)
+        self.replies.extend([current, current])
+        data, status = self.dispatch(path)
+        self.assertEqual((status, data["user"]["nickname"]), (200, "春天"))
+        self.assertEqual(self.session.nickname, "原名")
+        self.assertEqual([r.url.params["do"] for r in self.requests],
+                         ["getUserAttributesMe1", "getUserAttributes"] * 3)
+
     def test_successful_receipt_is_not_a_synchronized_name(self):
         old = {"id": "42", "nickname": "原名"}
         new = {"id": "42", "nickname": "候鸟", "token": "not-returned"}

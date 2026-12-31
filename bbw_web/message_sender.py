@@ -64,10 +64,72 @@ def _confirmed_jd_sequence(body: Mapping[str, Any], inner: Mapping[str, Any], ke
     return ""
 
 
+# Only map provider control fields to fixed, safe labels. An ACK's content is
+# usually the original message ID. Neither it nor raw error text is displayable.
+_REJECTION_STATUS = {"401": "auth", "403": "access", "413": "size", "429": "rate_limit"}
+_REJECTION_HINTS = {
+    "rate_limit": "发送太快，请稍后再试",
+    "content": "内容未通过审核，请修改后再发",
+    "size": "内容过长或附件过大，请调整后再发",
+    "access": "当前无法向对方发送消息，请检查聊天权限",
+    "auth": "聊天登录已失效，请重新登录",
+    "temporary": "消息服务暂时繁忙，请稍后重试",
+    "unknown": "这条消息未发出，请稍后重试",
+}
+
+
+def _rejection_reason(payload: Mapping[str, Any]) -> str:
+    data = payload.get("data")
+    data = data if isinstance(data, Mapping) else {}
+    ack = data.get("ack")
+    ack = ack if isinstance(ack, Mapping) else {}
+    # Do not walk data.data: that is the outbound draft, not a control frame.
+    for part in (ack, ack.get("data"), data):
+        if not isinstance(part, Mapping):
+            continue
+        reason = " ".join(
+            str(part[key])[:160].lower().replace("-", "_") for key in (
+                "errorReason", "error_reason", "rejectReason", "reject_reason", "reason",
+                "errorCode", "error_code", "code",
+            ) if type(part.get(key)) in (str, int)
+        )
+        for category, signals in (
+            ("content", ("敏感", "违规", "违禁", "审核", "不当内容", "不合规", "屏蔽词",
+                         "sensitive", "content_filter", "moderation", "prohibited", "illegal_content")),
+            ("size", ("过长", "超长", "过大", "too_long", "too_large", "too long", "too large")),
+            ("access", ("权限", "拉黑", "黑名单", "好友", "禁言", "封禁", "限制发言",
+                        "blocked", "blacklist", "not_friend", "forbidden", "muted", "banned")),
+            ("auth", ("登录失效", "登录过期", "token_expired", "unauthorized")),
+            ("rate_limit", ("频繁", "太快", "限流", "频率", "rate_limit", "too_fast", "too_many", "too fast", "too many")),
+            ("temporary", ("繁忙", "稍后重试", "系统异常", "内部错误", "busy", "unavailable", "internal_error")),
+        ):
+            if any(signal in reason for signal in signals):
+                return category
+        for key in ("errorCode", "error_code", "code", "status"):
+            value = str(part.get(key, ""))
+            if value in _REJECTION_STATUS:
+                return _REJECTION_STATUS[value]
+    return _REJECTION_STATUS.get(
+        str(payload.get("status_code") or payload.get("status")), "unknown",
+    )
+
+
 def _jd_rejection(result: Any, client_message_id: str) -> dict[str, Any]:
+    payload = result_dict(result)
+    reason = _rejection_reason(payload)
+    body = payload.get("data")
+    via = "ws" if isinstance(body, Mapping) and body.get("ws_sent") is True else "other"
+    ack = body.get("ack") if isinstance(body, Mapping) else None
+    ack = ack if isinstance(ack, Mapping) else {}
+    state = str(ack.get("status") or ack.get("type") or "").upper()
+    if state not in {"REJECTED", "FAILED", "FAIL", "ERROR", "NACK", "ACK"}:
+        state = "other"
+    detail = any(ack.get(key) for key in ("errorReason", "error_reason", "reason", "errorCode", "rejectReason"))
+    LOGGER.warning("jd_send_rejected via=%s reason=%s ack=%s detail=%s", via, reason, state, bool(detail))
     return {
         "ok": False, "code": "JD_MESSAGE_REJECTED", "retryable": False,
-        "error": "消息服务拒绝了本次发送", "source": "jd_chat", "provider": "jd-chat",
+        "error": _REJECTION_HINTS[reason], "rejection_reason": reason, "delivery_rejected": True,
+        "source": "jd_chat", "provider": "jd-chat",
         "client_message_id": client_message_id, "message_id": jd_result_message_id(result),
     }
 

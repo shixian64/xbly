@@ -3100,6 +3100,74 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(p.evaluate("S.imHistoryRetryAt.get('88002')"), retry_at)
         self.assertEqual(p.locator("#im-log").get_by_text("暂停期间发送", exact=True).count(), 1)
 
+    def test_delivery_rejected_text_can_be_edited_after_refresh_without_resending(self):
+        writes = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                writes.append(request.request.post_data_json)
+                if len(writes) == 1:
+                    request.fulfill(status=409, json={
+                        "ok": False, "code": "JD_MESSAGE_REJECTED", "delivery_rejected": True,
+                        "error": "内容未通过审核，请修改后再发", "rejection_reason": "content",
+                        "client_message_id": writes[0]["client_message_id"],
+                    })
+                else:
+                    request.fulfill(json={"ok": True, "provider": "jd-chat", "message_id": "fixed", "sequence": 101})
+                return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        p.evaluate("() => sendTextMessage('88002', '未发出的草稿').catch(() => false)")
+        self.assertIn("内容未通过审核", p.locator("#im-log .chat-retry-reason").inner_text())
+        self.assertEqual(p.locator('[data-action="retry-chat-message"]').count(), 0)
+        self.assertEqual(p.locator('[data-action="edit-rejected-text"]').count(), 1)
+        self.assertFalse(p.evaluate("JSON.stringify(localStorage).includes('未发出的草稿')"))
+        self.reload_with_presence(p)
+        p.wait_for_function("() => S.messagePolicyReady && S.conversations.length && !S.conversationRefreshPromise")
+        if not p.evaluate("S.activePeer"):
+            p.locator(".conversation-card").first.tap()
+        edit = p.locator('[data-action="edit-rejected-text"]')
+        edit.wait_for()
+        self.assertEqual(len(writes), 1)
+        p.locator("#im-text").fill("刚输入的下一条")
+        p.once("dialog", lambda dialog: dialog.dismiss())
+        edit.tap()
+        self.assertEqual(p.locator("#im-text").input_value(), "刚输入的下一条")
+        p.locator("#im-text").fill("")
+        edit.tap()
+        self.assertEqual(p.locator("#im-text").input_value(), "未发出的草稿")
+        self.assertEqual(edit.count(), 0)
+        self.assertEqual(len(writes), 1)
+        self.assertFalse(p.evaluate("JSON.stringify(sessionStorage).includes('未发出的草稿')"))
+        p.evaluate("() => sendTextMessage('88002', '改后再发')")
+        self.assertEqual(len(writes), 2)
+        self.assertNotEqual(writes[1]["client_message_id"], writes[0]["client_message_id"])
+
+    def test_delivery_temporary_rejection_keeps_retry_and_clears_draft_before_next_write(self):
+        writes = []
+
+        def handle(request, url, event, summary):
+            if url.path == "/api/im/rest/send":
+                writes.append(request)
+                if len(writes) == 1:
+                    request.fulfill(status=409, json={
+                        "ok": False, "code": "JD_MESSAGE_REJECTED", "delivery_rejected": True,
+                        "error": "消息服务暂时繁忙，请稍后重试", "rejection_reason": "temporary",
+                    })
+                return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        p.evaluate("() => sendTextMessage('88002', '短暂故障').catch(() => false)")
+        self.assertTrue(p.evaluate("JSON.stringify(sessionStorage).includes('短暂故障')"))
+        p.locator('[data-action="retry-chat-message"]').tap()
+        self.wait_for_held(p, writes, 2)
+        self.assertFalse(p.evaluate("JSON.stringify(sessionStorage).includes('短暂故障')"))
+        self.assertEqual(writes[0].request.post_data_json, writes[1].request.post_data_json)
+        writes[1].fulfill(json={"ok": True, "message_id": "recovered", "provider": "jd-chat", "sequence": 101})
+        p.wait_for_function("() => S.imMessages.some(m => m.text === '短暂故障' && m.delivery === 'sent')")
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(p.locator('[data-action="edit-rejected-text"]').count(), 0)
+
     def test_delivery_failed_send_is_marked_on_card_and_double_retry_only_issues_one_write(self):
         sends = []
 
@@ -6405,6 +6473,40 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(provider[1]["before"], [str(start + ((total - 99) // 5) * 1000)])
         self.assertEqual(provider[-1]["before_seq"], ["6"])
         self.assertEqual([q.get("cursor") for q in archive], [None, ["time+id/encoded="]])
+
+    def test_chat_export_recovers_the_2830_boundary_by_verified_overlap(self):
+        calls = []
+
+        def row(seq):
+            return {"id": f"m-{seq}", "sequence": str(seq), "timestamp": 1798691519123 + seq,
+                    "from": "88002", "to": "88001", "type": "text", "text": f"消息{seq}"}
+
+        def intercept(request, url):
+            query = parse_qs(url.query)
+            if url.path == "/api/im/messages" and query.get("export") == ["1"]:
+                calls.append(query)
+                count = int(query.get("before_seq", [2832])[0])
+                page = {"ok": True, "provider": "jd-chat", "export_lookahead": 21, "has_more": True}
+                if "export_probe" in query:
+                    page.update(items=[row(2), row(1)], has_more=False, export_tail_verified=True)
+                elif count == 2:
+                    page.update(items=[], history_verified=False, has_more=False)
+                else:
+                    page["items"] = [row(i) for i in range(count - 1, max(count - 201, 1), -1)]
+                request.fulfill(json=page)
+                return True
+            if url.path == "/api/archive/messages" and calls:
+                request.fulfill(json={"ok": True, "items": [row(1)], "has_more": False})
+                return True
+            return False
+
+        page, button = self.open_chat_for_export(intercept, csp=True)
+        page.evaluate("S.conversationAuthorityProvider='jd-chat'; S.imArchiveLoadedPeers.add(S.activePeer)")
+        rows = self.download_chat_csv(page, button)
+        self.assertEqual([r[-1] for r in rows], [f"消息{i}" for i in range(1, 2832)])
+        self.assertEqual(len(calls), 17)
+        self.assertEqual(calls[-1]["before_seq"], ["3"])
+        self.assertEqual(calls[-1]["export_probe"], ["1"])
 
     def test_chat_export_stalled_sequence_retries_by_the_same_clock_and_can_resume(self):
         calls, downloads = [], []
@@ -10574,6 +10676,39 @@ class ClientLayoutTests(unittest.TestCase):
           return [current.nickname, sender.name];
         }""")
         self.assertEqual(values, ["公开新昵称", "公开新昵称"])
+
+    def test_inspect_public_nickname_never_saves_visits_or_consumes_a_draft(self):
+        reads, writes = [], []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/me" and parse_qs(url.query).get("inspect") == ["1"]:
+                reads.append((r.request.method, parse_qs(url.query)))
+                if len(reads) == 1:
+                    r.fulfill(status=202, json={"ok": False, "pending": True, "public_nickname": "旧名字"})
+                else:
+                    r.fulfill(json={"ok": True, "user": {"nickname": "新名字"}, "confirmed_by": "profile"})
+            elif url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": {"uid": "88001", "nickname": "新名字"}})
+            elif url.path in ("/api/profile/reset", "/api/profile/user"):
+                writes.append(url.path)
+                r.fulfill(status=500, json={"ok": False})
+            else:
+                return False
+            return True
+
+        p = self.open_page(320, 640, route="me", intercept=intercept)
+        p.locator(".profile-edit-button").tap()
+        button = p.get_by_role("button", name="核对公开昵称")
+        button.tap()
+        p.locator("[data-public-name-result]").filter(has_text="仍显示「旧名字」").wait_for()
+        p.locator("#profile-nickname").fill("新草稿")
+        button.tap()
+        p.locator("[data-public-name-result]").filter(has_text="均显示「新名字」").wait_for()
+        self.assertEqual(p.locator("#profile-nickname").input_value(), "新草稿")
+        self.assertFalse(p.locator(".profile-card-consent input").is_checked())
+        self.assertTrue(p.locator("#profile-editor").evaluate("e => e.scrollWidth <= e.clientWidth + 1"))
+        self.assertEqual(reads, [("GET", {"verify_nickname": ["1"], "inspect": ["1"]})] * 2)
+        self.assertFalse(writes)
 
     def test_unconfirmed_nickname_only_checks_published_name_and_never_renames_twice(self):
         writes, checks = [], []

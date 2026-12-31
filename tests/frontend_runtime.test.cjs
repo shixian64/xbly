@@ -26,7 +26,7 @@ function loadChatDelivery(ctx) {
   vm.runInContext([
     'isCurrentAuthenticatedSession', 'findChatMessageByClientMessageId',
     'applyChatSendMedia', 'handleChatSendFailure', 'sendRestChatMessage', 'usesTimMediaSdk',
-    'chatWriteTransportResult', 'chatWriteRejection',
+    'chatWriteTransportResult', 'chatWriteRejection', 'canEditRejectedText',
   ].map((name) => fn(app, name)).join('\n'), ctx);
 }
 function deferred() {
@@ -431,6 +431,74 @@ test('chat export: JD can retry a stalled sequence boundary by timestamp, never 
   const file = await collectChatRecord(job);
   assert.equal(file.count, 3);
   assert.deepEqual(calls, [{}, { before: 1800000000080, before_seq: 6 }, { before: 1800000000080 }]);
+});
+
+test('chat export: 2830 rows plus a filtered next page resolve only by a matching short native lookahead', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  const paths = [];
+  const job = jdExportJob(async (source, params) => {
+    if (source === 'archive') return jdExportPage([[1, 1], [2, 2]], false, true);
+    paths.push(params);
+    assert.ok(paths.length < 20);
+    if (params.export_probe) {
+      assert.equal(params.before_seq, 3);
+      assert.equal(params.before, 1800000000003);
+      const tail = jdExportPage([[2, 2], [1, 1]], false);
+      return { ...tail, data: { ...tail.data, export_tail_verified: true, export_lookahead: 21 } };
+    }
+    const upper = params.before_seq || 2832;
+    if (upper === 2) return { data: { history_verified: false, has_more: false }, rows: [] };
+    const page = jdExportPage(Array.from({ length: Math.min(200, upper - 2) }, (_, i) =>
+      [upper - 1 - i, upper - 1 - i]), true);
+    page.data.export_lookahead = 21;
+    return page;
+  });
+  const file = await collectChatRecord(job);
+  assert.equal(file.count, 2831);
+  assert.equal(file.archiveOnly, false);
+  assert.equal(paths.length, 17);
+});
+
+test('chat export: fallback keeps a monotonic time cursor even when the next sequence is newer', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  const paths = [];
+  const job = jdExportJob(async (source, params) => {
+    if (source === 'archive') return jdExportPage([], false, true);
+    paths.push(params);
+    if (paths.length === 1) return jdExportPage([[2, 90], [3, 95]], true);
+    if (params.before_seq) return { data: { history_verified: false }, rows: [] };
+    if (paths.length === 3) return jdExportPage([[5, 89], [6, 70]], true);
+    assert.deepEqual(params, { before: 1800000000070 });
+    return jdExportPage([[1, 66]], false);
+  });
+  assert.equal((await collectChatRecord(job)).count, 5);
+  assert.equal(paths.length, 4);
+});
+
+test('chat export: a short overlap cannot close the history on another message, subject or missing proof', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  for (const fault of ['id', 'peer', 'missing-proof', 'denied', 'empty']) {
+    let calls = 0;
+    const job = jdExportJob(async (source, params) => {
+      assert.equal(source, 'provider');
+      assert.ok(++calls < 5);
+      if (!params.before) {
+        const page = jdExportPage([[7, 70], [6, 60]], true);
+        page.data.export_lookahead = 21;
+        return page;
+      }
+      if (!params.export_probe) return { data: { history_verified: false }, rows: [] };
+      if (fault === 'denied') throw Object.assign(new Error('denied'), { status: 403 });
+      const tail = jdExportPage(fault === 'empty' ? [] : [[6, 60]], false);
+      if (fault === 'id') tail.rows[0].id = 'other';
+      if (fault === 'peer') tail.rows[0].from = 'foreign';
+      tail.data.export_tail_verified = fault !== 'missing-proof';
+      tail.data.export_lookahead = 21;
+      return tail;
+    });
+    await assert.rejects(collectChatRecord(job), /没有下载文件|无权导出/);
+    if (fault === 'denied') assert.equal(calls, 3);
+  }
 });
 
 test('chat export: recover the interrupted page without starting over or mixing a partial file', async () => {

@@ -14108,7 +14108,13 @@ function chatMessageState(entry) {
   return { label: "已发送", className: "is-sent", indicator: false };
 }
 
+function canEditRejectedText(entry) {
+  return Boolean(entry?.type === "mine" && entry.kind === "text" && !entry.revoked &&
+    entry.delivery === "failed" && entry.rejectionReason && String(entry.text || "").trim());
+}
+
 function canRetryFailedChatMessage(entry) {
+  if (entry?.rejectionReason && !["temporary", "rate_limit", "unknown"].includes(entry.rejectionReason)) return false;
   if (!entry || entry.type !== "mine" || entry.delivery !== "failed" || entry.revoked) return false;
   if (entry.kind === "text") return Boolean(String(entry.text || "").trim());
   if (entry.kind === "face") return Boolean(entry.payload?.data);
@@ -14474,6 +14480,10 @@ function chatMessageRowHtml(entry, previous = null) {
   const metaHtml = `${chatDeliveryLabelHtml(entry, state, retryReasonText, sentTime)}${
     showRetryReason ? `<span class="chat-retry-reason" title="${esc(retryReasonText)}">${esc(retryReasonText)}</span>` : ""
   }${
+    canEditRejectedText(entry)
+      ? `<button type="button" class="chat-message-action retry" data-action="edit-rejected-text" data-message-id="${esc(entry.id)}">重新编辑</button>`
+      : ""
+  }${
     canRetry
       ? `<button type="button" class="chat-message-action retry" data-action="retry-chat-message" data-message-id="${esc(
           entry.id
@@ -14664,7 +14674,7 @@ async function exportActiveChatRecord() {
   }
   try {
     pushScreenLayer("chat-export", cancelChatExport);
-    const tools = await import("/static/chat-export.js?v=d947b3565b3b2658").catch(() => {
+    const tools = await import("/static/chat-export.js?v=ea33de6d213b2d4f").catch(() => {
       check();
       throw new Error("导出工具加载失败，请稍后重试。");
     });
@@ -16070,6 +16080,12 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
   const mergedRows = [...byKey.values()];
   rebaseChatDisplayOrder(mergedRows);
   S.imMessages = [...otherPeers, ...mergedRows];
+  // Forget before a manual retry, and if a matching live receipt arrives.
+  if (chatReeditDrafts.some(row => row.rejected?.peer === target)) {
+    const kept = chatReeditDrafts.filter(row => row.rejected?.peer !== target ||
+      mergedRows.some(entry => entry.clientMessageId === row.rejected.client && canEditRejectedText(entry)));
+    if (kept.length !== chatReeditDrafts.length) setChatReeditDrafts(kept);
+  }
   trimChatMessages();
   const retainedBlobUrls = new Set();
   S.imMessages.forEach((entry) => collectBlobObjectUrls(entry.media, retainedBlobUrls));
@@ -20409,6 +20425,36 @@ function rememberChatReeditDraft(entry, text) {
   }]);
 }
 
+// Reuse the tab's short-lived edit buffer. Only keep the sender's own
+// explicitly rejected text, never quotes, attachment data or uncertain writes.
+function rememberRejectedText(entry) {
+  const account = messageSyncAccountId();
+  if (!account || !canEditRejectedText(entry)) return;
+  const key = JSON.stringify([account, entry.peer, entry.clientMessageId]);
+  setChatReeditDrafts([...chatReeditDrafts.filter(row => row.key !== key), {
+    account, key, text: entry.text, expires: Date.now() + CHAT_REEDIT_TTL_MS,
+    rejected: { peer: entry.peer, client: entry.clientMessageId, timestamp: entry.timestamp },
+  }]);
+}
+
+function restoreRejectedTexts() {
+  for (const { rejected, text } of chatReeditDrafts) {
+    if (!rejected || !text.trim()) continue;
+    const { peer, client, timestamp } = rejected;
+    if (typeof peer !== "string" || !/^\d{1,20}$/.test(peer) ||
+        typeof client !== "string" || !/^local-text-[a-zA-Z0-9-]{1,100}$/.test(client) ||
+        !Number.isSafeInteger(timestamp) || timestamp <= 0 || timestamp > Date.now()) continue;
+    // After a reload only editing is offered. Do not silently retry without
+    // the original quote or project a failure into the delivered archive.
+    S.imMessages.push({
+      id: client, clientMessageId: client, peer, timestamp, text, preview: text,
+      type: "mine", kind: "text", source: "local", delivery: "failed",
+      payload: { text }, media: {}, localSendOrder: ++S.imLocalSendOrder,
+      rejectionReason: "restored", retryError: "未发出，可重新编辑",
+    });
+  }
+}
+
 function recalledMessageText(entry) {
   if (entry?.type !== "mine" || !entry.revoked || entry.kind !== "text") return "";
   return String(entry.recalledText || chatReeditDraft(entry));
@@ -20792,10 +20838,14 @@ function editRevokedMessage(id) {
   const entry = findRevocableMessage(id);
   const text = recalledMessageText(entry);
   if (!canEditRevokedMessage(entry)) throw new Error("这条撤回消息没有可重新编辑的文字");
+  return restoreTextToComposer(text, "撤回的消息");
+}
+
+function restoreTextToComposer(text, label) {
   const currentInput = $("im-text");
   if (!currentInput) throw new Error("消息输入框当前不可用");
   const draft = String(currentInput.value || "");
-  if (draft.trim() && draft !== text && !window.confirm("输入框已有未发送内容，确认替换为撤回的消息？")) {
+  if (draft.trim() && draft !== text && !window.confirm(`输入框已有未发送内容，确认替换为${label}？`)) {
     return false;
   }
   if (S.imComposerPanel) {
@@ -21186,10 +21236,11 @@ function handleChatSendFailure(pending, error, fallback) {
   // confirmed write (or an uncertain one) into an invitation to send twice.
   const current = findChatMessageByClientMessageId(pending.clientMessageId, pending.peer);
   if (current?.revoked || ["sent", "pending", "unconfirmed"].includes(current?.delivery)) return current;
-  updateLocalMessage(pending.id, {
-    ...pending, delivery: "failed", progress: 0,
+  const failed = updateLocalMessage(pending.id, {
+    ...pending, delivery: "failed", progress: 0, rejectionReason: error?.rejectionReason || "",
     retryError: String(error?.message || error || fallback),
   });
+  if (canEditRejectedText(failed)) rememberRejectedText(failed);
   throw error;
 }
 
@@ -21203,6 +21254,11 @@ function chatWriteTransportResult(error, upload) {
 }
 
 function chatWriteRejection(response, status, label) {
+  if (status === 409 && response.code === "JD_MESSAGE_REJECTED" && response.delivery_rejected === true) {
+    const error = new Error(localizedSystemText(response.error, "这条消息未发出"));
+    error.rejectionReason = response.rejection_reason || "unknown";
+    return error;
+  }
   const fallback = status === 413 ? `${label}过大，请缩小后再发送` :
     status === 415 ? `${label}格式不受支持` : `${label}发送失败`;
   const info = errorInfo(response, fallback);
@@ -26570,9 +26626,11 @@ async function pageMe(signal) {
           <div class="profile-field-heading">
             <label for="profile-nickname">昵称</label>
             <span id="profile-nickname-help">最多 10 个字</span>
+            <button type="button" class="btn secondary small" data-action="inspect-public-nickname">核对公开昵称</button>
           </div>
           <input id="profile-nickname" name="nickname" value="${esc(user.nickname || user.name || "")}"
             maxlength="10" autocomplete="nickname" aria-describedby="profile-nickname-help" required />
+          <p class="field-help" data-public-name-result role="status" hidden></p>
           <p class="field-help profile-rename-hint"><span data-last-change></span>普通用户每 180 天可改名一次，额外修改可能消耗改名卡。</p>
         </div>
         <div class="field">
@@ -26758,6 +26816,33 @@ function hydrateProfileEditor() {
   note.textContent = form.querySelector("[data-unconfirmed]") ? "上次保存结果待核对，不会重复提交。" :
     form.querySelector(".profile-conflict") ? "资料有更新，请选择要保留的版本。" : "已恢复本页尚未保存的修改。";
   syncProfileEditor(form);
+}
+
+async function inspectPublicNickname(button) {
+  const form = button.closest("form");
+  const result = form?.querySelector("[data-public-name-result]");
+  if (!result || form.dataset.pending === "true") return;
+  const owner = messageSyncAccountId(), generation = S.sessionGeneration, revision = S.profileRevision;
+  const current = () => result.isConnected && isCurrentAuthenticatedSession(generation) &&
+    owner === messageSyncAccountId() && revision === S.profileRevision && form.dataset.pending !== "true";
+  if (!owner) return;
+  result.hidden = false;
+  result.textContent = "正在核对公开资料…";
+  let text = "暂时无法核对公开昵称，未提交改名。";
+  try {
+    const { ok, data } = await api("/api/profile/me?verify_nickname=1&inspect=1",
+      { cache: "no-store", timeout: 20000 });
+    if (ok && data?.ok && data.confirmed_by === "profile" && data.user?.nickname) {
+      text = "账号和公开资料均显示「" + data.user.nickname + "」。";
+    } else if (data?.pending && data.public_nickname) {
+      text = "公开资料仍显示「" + data.public_nickname + "」，与账号资料不一致。请稍后核对，不要重复改名。";
+    }
+  } catch {
+    // A check is read-only; it never consumes the draft or authorizes a save.
+  } finally {
+    if (current()) result.textContent = text;
+    else { result.hidden = true; result.textContent = ""; }
+  }
 }
 
 function loadProfileHistory(field) {
@@ -30009,6 +30094,7 @@ function resetMessageSession(restoredUser = null) {
   resetJdLiveMessages();
   S.imMessages = [];
   S.imLocalSendOrder = 0;
+  restoreRejectedTexts();
   S.imPendingRevocations.clear();
   S.imMessageLoadingPeers.clear();
   S.imMessageLoadingPromises.clear();
@@ -31316,6 +31402,16 @@ async function handleAction(action, button, activation = null) {
     }
     return;
   }
+  if (action === "edit-rejected-text") {
+    const entry = findChatMessage(button.dataset.messageId, S.activePeer);
+    if (canEditRejectedText(entry) && restoreTextToComposer(entry.text, "未发出的消息")) {
+      if (entry.quote && !S.imQuote) setChatMessageQuote(entry.quote, entry.peer);
+      S.imMessages = S.imMessages.filter(row => row !== entry);
+      mergePeerMessages(entry.peer, []);
+      refreshMessageConversationRegion({ refreshList: true, refreshPane: true });
+    }
+    return;
+  }
   if (action === "edit-revoked-message") {
     editRevokedMessage(button.dataset.messageId);
     return;
@@ -32021,6 +32117,7 @@ async function handleAction(action, button, activation = null) {
     field.focus({ preventScroll: true });
     return;
   }
+  if (action === "inspect-public-nickname") return inspectPublicNickname(button);
   if (action === "cancel-profile-editor") {
     const editor = $("profile-editor");
     const form = editor?.querySelector("form");
@@ -32699,6 +32796,8 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     }
     // Read back only the uncertain operation, even when another field has
     // become invalid since the first click.
+    const published = form.querySelector("[data-public-name-result]");
+    if (published) published.hidden = true;
     const unconfirmed = requested.filter((item) =>
       form.elements.namedItem(item.field).dataset.unconfirmed === item.value
     );

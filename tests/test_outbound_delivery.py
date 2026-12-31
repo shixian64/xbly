@@ -24,6 +24,33 @@ from bbw_web.store import SessionStore, WebUser
 
 
 class DeliveryContractTests(unittest.TestCase):
+    def test_rejected_ack_classifies_only_control_fields_and_never_writes_twice(self):
+        for reason, expected in (("发言频繁，请稍后重试", "rate_limit"), ("content_filter", "content"),
+                                 ("聊天权限不足", "access"), ("系统繁忙", "temporary"),
+                                 ("token_expired", "auth"), ("消息过长", "size"), ("", "unknown")):
+            with self.subTest(reason=reason):
+                adapter = Mock()
+                adapter.send_text.return_value = JdChatResult(False, 502, {
+                    "ws_sent": True, "delivery_rejected": True,
+                    "data": {"messageId": "original", "status": "SENT", "content": "敏感文字不应被分析"},
+                    "ack": {"messageId": "control", "type": "ACK", "status": "REJECTED",
+                            "content": "original", "errorReason": reason + " PRIVATE_FRAME"},
+                })
+                tim = Mock()
+                sender = ChatSender(SimpleNamespace(jd_chat=adapter, tim_rest=tim), "42", "9", "attempt")
+                with self.assertLogs("bbw_web.message_sender", "WARNING") as logs:
+                    reply, status = sender.send_text("test", quote={}, local_only=False, local_sender=None,
+                                                      history_mirror=Mock(side_effect=AssertionError))
+                self.assertEqual((status, reply["message_id"], reply["rejection_reason"]), (409, "original", expected))
+                self.assertTrue(reply["delivery_rejected"])
+                self.assertFalse(reply["retryable"])
+                self.assertNotIn("PRIVATE_FRAME", str(reply) + str(logs.output))
+                self.assertNotIn("original", str(logs.output))
+                self.assertNotIn("敏感文字", str(reply) + str(logs.output))
+                self.assertIn("jd_send_rejected via=ws reason=" + expected, logs.output[0])
+                adapter.send_text.assert_called_once()
+                tim.send_text.assert_not_called()
+
     def test_confirmed_positions_are_consistent_for_text_images_and_other_media(self):
         for kind in ("text", "image", "audio", "video", "face", "file"):
             for extra, expected in (

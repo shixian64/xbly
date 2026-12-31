@@ -9,10 +9,11 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Iterable, Iterator
+from datetime import UTC, datetime
 from typing import Any, Mapping, NamedTuple
 from urllib.parse import urlparse
 
-from bbw_web.conversation_state import conversation_time, provider_sequence
+from bbw_web.conversation_state import SYSTEM_CUSTOMER_SERVICE_UID, conversation_time, epoch_seconds, provider_sequence
 from bbw_web.message_quote import normalize_message_quote
 
 
@@ -192,6 +193,80 @@ def verified_collection_size(value: Any, *, require_complete: bool = False) -> i
             return None
         value = value[keys[0]]
     return None
+
+
+_EARLIEST_NOTICE = datetime(2000, 1, 1, tzinfo=UTC).timestamp()
+
+
+def notice_page_kind(payload: Any, account: str, now: datetime, *, peer: str = "") -> str:
+    """Recognize the entire original notice page, never a filtered projection.
+
+    A strictly mixed page is still rejected, never credited as private history
+    or as a pure system page. The distinction only scopes its retry hold.
+    """
+    if not isinstance(payload, list) or not payload:
+        return ""
+    native = other = False
+    ids = set()
+    for row in payload:
+        if not isinstance(row, Mapping) or row.get("type") not in ("SYSTEM", "OFFENSE_REVIEW"):
+            return ""
+        if row.keys() & {
+            "senderId", "sender_id", "from_user_id", "from", "receiverId", "receiver_id",
+            "to_user_id", "to", "partnerId", "partner_id", "peerId", "peer_id",
+        }:
+            return ""
+        if str(row.get("toUserId")) != account:
+            return ""
+        sender = str(row.get("fromUserId"))
+        if re.fullmatch(r"0|-[1-9][0-9]{0,18}", sender):
+            native = True
+        elif (peer and sender not in {account, peer, SYSTEM_CUSTOMER_SERVICE_UID}
+              and re.fullmatch(r"[1-9][0-9]{0,18}", sender)):
+            other = True
+        else:
+            return ""
+        if not isinstance(row.get("messageId"), str) or not row["messageId"].strip():
+            return ""
+        ids.add(row["messageId"].strip())
+        if not _EARLIEST_NOTICE <= epoch_seconds(row.get("timestamp")) <= now.timestamp() + 60:
+            return ""
+    if not native:
+        return ""
+    if other:
+        return "mixed" if len(ids) == len(payload) else ""
+    return "native"
+
+
+# v162 ChatRepository.loadMoreMessages asks for PAGE_SIZE + 1, takes 20
+# and uses the 21st original row as the continuation flag.
+NATIVE_HISTORY_LOOKAHEAD = 21
+
+
+def verified_export_tail(result: Any, account: str, peer: str, items: list[dict[str, Any]]) -> bool:
+    """Certify only a short native window. The browser must also match its overlap."""
+    payload = result_data(result)
+    if not isinstance(payload, list) or not 0 < len(payload) < NATIVE_HISTORY_LOOKAHEAD or not items:
+        return False
+    # A projection shortened by a foreign message, broken DTO, or duplicate
+    # is NOT evidence of the end. Native notices addressed to this account
+    # may share a page; they are never exported and cannot prove an end alone.
+    ids: set[str] = set()
+    notices = []
+    for row in payload:
+        if not isinstance(row, Mapping):
+            return False
+        pair = conversation_pair(row, account, require_exact_pair=True)
+        if not pair or pair[2] != peer:
+            notices.append(row)
+            continue
+        key = message_id(row)
+        if not key or key in ids:
+            return False
+        ids.add(key)
+    if notices and not notice_page_kind(notices, account, datetime.now(UTC), peer=peer):
+        return False
+    return ids == {item["id"] for item in items}
 
 
 def verified_empty_history_page(value: Any) -> bool:
