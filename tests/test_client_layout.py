@@ -3118,8 +3118,8 @@ class ClientLayoutTests(unittest.TestCase):
 
         p, _, _ = self.open_sync_fixture(handle)
         p.evaluate("() => sendTextMessage('88002', '未发出的草稿').catch(() => false)")
-        self.assertIn("内容未通过审核", p.locator("#im-log .chat-retry-reason").inner_text())
-        self.assertEqual(p.locator('[data-action="retry-chat-message"]').count(), 0)
+        self.assertEqual(p.locator("#im-log .chat-retry-reason").inner_text(), "这条消息未发出，请稍后重试")
+        self.assertEqual(p.locator('[data-action="retry-chat-message"]').count(), 1)
         self.assertEqual(p.locator('[data-action="edit-rejected-text"]').count(), 1)
         self.assertFalse(p.evaluate("JSON.stringify(localStorage).includes('未发出的草稿')"))
         self.reload_with_presence(p)
@@ -3128,6 +3128,7 @@ class ClientLayoutTests(unittest.TestCase):
             p.locator(".conversation-card").first.tap()
         edit = p.locator('[data-action="edit-rejected-text"]')
         edit.wait_for()
+        self.assertEqual(p.locator('[data-action="retry-chat-message"]').count(), 1)
         self.assertEqual(len(writes), 1)
         p.locator("#im-text").fill("刚输入的下一条")
         p.once("dialog", lambda dialog: dialog.dismiss())
@@ -3152,7 +3153,7 @@ class ClientLayoutTests(unittest.TestCase):
                 if len(writes) == 1:
                     request.fulfill(status=409, json={
                         "ok": False, "code": "JD_MESSAGE_REJECTED", "delivery_rejected": True,
-                        "error": "消息服务暂时繁忙，请稍后重试", "rejection_reason": "temporary",
+                        "error": "这条消息未发出，请稍后重试",
                     })
                 return True
 

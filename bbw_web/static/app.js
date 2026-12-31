@@ -14110,11 +14110,11 @@ function chatMessageState(entry) {
 
 function canEditRejectedText(entry) {
   return Boolean(entry?.type === "mine" && entry.kind === "text" && !entry.revoked &&
-    entry.delivery === "failed" && entry.rejectionReason && String(entry.text || "").trim());
+    entry.delivery === "failed" && entry.sendRejected === true && String(entry.text || "").trim());
 }
 
 function canRetryFailedChatMessage(entry) {
-  if (entry?.rejectionReason && !["temporary", "rate_limit", "unknown"].includes(entry.rejectionReason)) return false;
+  if (entry?.editOnly) return false;
   if (!entry || entry.type !== "mine" || entry.delivery !== "failed" || entry.revoked) return false;
   if (entry.kind === "text") return Boolean(String(entry.text || "").trim());
   if (entry.kind === "face") return Boolean(entry.payload?.data);
@@ -20433,7 +20433,7 @@ function rememberRejectedText(entry) {
   const key = JSON.stringify([account, entry.peer, entry.clientMessageId]);
   setChatReeditDrafts([...chatReeditDrafts.filter(row => row.key !== key), {
     account, key, text: entry.text, expires: Date.now() + CHAT_REEDIT_TTL_MS,
-    rejected: { peer: entry.peer, client: entry.clientMessageId, timestamp: entry.timestamp },
+    rejected: { peer: entry.peer, client: entry.clientMessageId, timestamp: entry.timestamp, quoted: Boolean(entry.quote) },
   }]);
 }
 
@@ -20444,13 +20444,12 @@ function restoreRejectedTexts() {
     if (typeof peer !== "string" || !/^\d{1,20}$/.test(peer) ||
         typeof client !== "string" || !/^local-text-[a-zA-Z0-9-]{1,100}$/.test(client) ||
         !Number.isSafeInteger(timestamp) || timestamp <= 0 || timestamp > Date.now()) continue;
-    // After a reload only editing is offered. Do not silently retry without
-    // the original quote or project a failure into the delivered archive.
+    // Quotes are not stored. Only plain text can be retried as-is after reload.
     S.imMessages.push({
       id: client, clientMessageId: client, peer, timestamp, text, preview: text,
       type: "mine", kind: "text", source: "local", delivery: "failed",
       payload: { text }, media: {}, localSendOrder: ++S.imLocalSendOrder,
-      rejectionReason: "restored", retryError: "未发出，可重新编辑",
+      sendRejected: true, editOnly: rejected.quoted !== false, retryError: "这条消息未发出",
     });
   }
 }
@@ -21237,7 +21236,7 @@ function handleChatSendFailure(pending, error, fallback) {
   const current = findChatMessageByClientMessageId(pending.clientMessageId, pending.peer);
   if (current?.revoked || ["sent", "pending", "unconfirmed"].includes(current?.delivery)) return current;
   const failed = updateLocalMessage(pending.id, {
-    ...pending, delivery: "failed", progress: 0, rejectionReason: error?.rejectionReason || "",
+    ...pending, delivery: "failed", progress: 0, sendRejected: error?.sendRejected === true,
     retryError: String(error?.message || error || fallback),
   });
   if (canEditRejectedText(failed)) rememberRejectedText(failed);
@@ -21255,9 +21254,7 @@ function chatWriteTransportResult(error, upload) {
 
 function chatWriteRejection(response, status, label) {
   if (status === 409 && response.code === "JD_MESSAGE_REJECTED" && response.delivery_rejected === true) {
-    const error = new Error(localizedSystemText(response.error, "这条消息未发出"));
-    error.rejectionReason = response.rejection_reason || "unknown";
-    return error;
+    return Object.assign(new Error("这条消息未发出，请稍后重试"), { sendRejected: true });
   }
   const fallback = status === 413 ? `${label}过大，请缩小后再发送` :
     status === 415 ? `${label}格式不受支持` : `${label}发送失败`;
