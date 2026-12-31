@@ -609,6 +609,17 @@ class ProfileProviderCase(OwnerProviderCase):
                 patch("bbw_web.flash_photo.delete_image") as discard:
             for reply in ({"code": 200, "success": True, "message": "已提交审核，如审核失败请修改后重试"},
                           {"code": 500, "message": "网络失败"},
+                          httpx.Response(202, json={"code": 403}),
+                          httpx.Response(403, json=True),
+                          httpx.Response(403, json="已提交审核"),
+                          httpx.Response(403, json=["pending"]),
+                          {"code": 403, "queued": True},
+                          {"code": 403, "error": "pending"},
+                          {"code": 403, "reason": "queued"},
+                          {"code": 403, "accepted": True},
+                          {"code": 403, "status": "PROCESSING"},
+                          {"code": 403, "status": 202},
+                          {"code": 403, "message": "处理中"},
                           httpx.Response(500, json={"code": 500, "message": "失败"})):
                 self.replies.extend([False, reply])
                 data, status = self.dispatch("/api/profile/album", files=frame)
@@ -839,6 +850,13 @@ class PublicMomentProviderCase(OwnerProviderCase):
             replies = [httpx.ReadTimeout("slow"), httpx.Response(307, headers={"Location": "/no"}), "",
                        {"code": 200, "success": True, "message": "已提交审核，如审核失败请修改后重试"},
                        {"code": 500, "message": "网络失败"}, {"message": "审核结果未知"},
+                       httpx.Response(202, json={"code": 403}), httpx.Response(403, json=True),
+                       httpx.Response(403, json="已提交审核"), httpx.Response(403, json=["pending"]),
+                       {"code": 403, "queued": True},
+                       {"code": 403, "error": "pending"},
+                       {"code": 403, "reason": "queued"},
+                       {"code": 403, "accepted": True}, {"code": 403, "status": "PROCESSING"},
+                       {"code": 403, "status": 202}, {"code": 403, "message": "处理中"},
                        {"code": 200, "message": "提交成功", "data": {"ok": False}},
                        {"code": 200, "result": False}, {"code": 200, "json": "false"}]
             for reply in replies:

@@ -1,13 +1,14 @@
 """Owner-only APK contact names. Never feed them into public profile models."""
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Iterable, Mapping
 
 import httpx
 
 from . import normalize as N
-from .account_response import provider_declined
+from .account_response import interim_flags, provider_declined
 from .profile_service import Reply, account_row, fail, uncertain
 
 PEER = re.compile(r"[1-9][0-9]{0,19}")
@@ -67,6 +68,89 @@ def _current(user: Any, owner: str) -> dict[str, str] | None:
     return names
 
 
+_WRAPPERS = (
+    "list", "items", "data", "rows", "records", "result", "json", "json_obj", "users", "userlist",
+    "userInfoList", "user_info_list", "applyList", "apply_list", "friendList", "friendsList",
+    "friend_list", "friends_list",
+)
+
+
+def valid_envelope(data: Any) -> bool:
+    """Validate only envelope decisions. An application row's status may be pending."""
+    if provider_declined(data):
+        return False
+    if not isinstance(data, dict):
+        return True
+    if interim_flags(data) or any(str(data[key]).strip().lower() not in {"true", "1"}
+                                  for key in ("accepted", "submitted") if key in data):
+        return False
+    return "status" not in data or str(data["status"]).strip().lower() in {"0", "1", "200", "ok", "success"}
+
+
+def valid_write(data: Any, depth: int = 0) -> bool:
+    if depth > 4 or not valid_envelope(data):
+        return False
+    if isinstance(data, str) and data.strip().startswith(("{", "[")):
+        try:
+            return valid_write(json.loads(data), depth + 1)
+        except (ValueError, RecursionError):
+            return False
+    if not isinstance(data, dict):
+        return not depth or str(data).strip().lower() in {"1", "true", "ok", "success", "t"}
+    return all(valid_write(data[key], depth + 1) for key in _WRAPPERS if key in data)
+
+
+def _collection(data: Any, *, complete: bool, depth: int = 0) -> list[dict[str, Any]] | None:
+    """Decode and validate the same wrappers. Never fall back to an unrelated list."""
+    if depth > 4:
+        return None
+    if isinstance(data, str) and data.strip().startswith(("{", "[")):
+        try:
+            data = json.loads(data)
+        except (ValueError, RecursionError):
+            return None
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict) or not data or not valid_envelope(data):
+        return None
+    if all(str(key).isascii() and str(key).isdigit() for key in data):
+        return list(data.values())
+    if complete:
+        if any(str(data[key]).strip().lower() not in {"false", "0"}
+               for key in ("has_more", "hasMore") if key in data):
+            return None
+        if any(data.get(key) not in (None, False, "", "0") for key in ("next_page", "nextPage")):
+            return None
+    # The client may provide both json and its already decoded json_obj.
+    rows = None
+    for key in _WRAPPERS:
+        if key not in data:
+            continue
+        values = _collection(data[key], complete=complete, depth=depth + 1)
+        if values is None or (rows is not None and rows != values):
+            return None
+        rows = values
+    if complete and rows is not None and any(str(data[key]) != str(len(rows))
+                                               for key in ("total", "total_count", "totalCount") if key in data):
+        return None
+    return rows
+
+
+def friend_rows(result: Any, *, complete: bool = False) -> list[dict[str, Any]] | None:
+    """A failed collection is not an empty page or evidence of a relationship."""
+    if getattr(result, "status", None) != 200:
+        return None
+    data = getattr(result, "data", None)
+    if data is False and str(result.raw).strip().lower() == "false":
+        return []  # Friendsapply0 and getAddFriend's explicit end-of-list sentinel.
+    if not getattr(result, "ok", False):
+        return None
+    rows = _collection(data, complete=complete)
+    if rows is None or any(not isinstance(row, dict) or provider_declined(row) for row in rows):
+        return None
+    return rows
+
+
 def _friends(app: Any, owner: str) -> set[str] | None:
     """Require the actual accepted relationship. A chat, a pending application,
     a local display name or a public profile alone is never permission to edit.
@@ -75,14 +159,16 @@ def _friends(app: Any, owner: str) -> set[str] | None:
         result = app.social.friends()
     except httpx.HTTPError:
         return None
-    if result.status != 200 or str(app.session.uid) != owner:
+    rows = friend_rows(result, complete=True)
+    if rows is None or str(app.session.uid) != owner:
         return None
-    if result.data is False and result.raw.strip() == "false":
-        return set()
-    if not result.ok or provider_declined(result.data):
-        return None
-    peers = set()
-    for row in N.extract_list(result.data):
+    return {item["id"] for item in accepted_contacts(rows, owner)}
+
+
+def accepted_contacts(rows: Iterable[Any], owner: str) -> list[dict[str, Any]]:
+    """Use the same account, status and identity checks for all relationship evidence."""
+    contacts = []
+    for row in rows:
         if not isinstance(row, dict) or provider_declined(row):
             continue
         if row.get("type") not in (None, "", "好友"):
@@ -108,8 +194,8 @@ def _friends(app: Any, owner: str) -> set[str] | None:
             continue
         parsed = N.normalize_friends([row], owner)
         if len(parsed) == 1 and parsed[0].get("id") == peer:
-            peers.add(peer)
-    return peers
+            contacts.append(parsed[0])
+    return contacts
 
 
 def _unavailable() -> Reply:

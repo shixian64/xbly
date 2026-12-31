@@ -46,6 +46,57 @@ class WalletReceipts(OwnerProviderCase):
                 self.assertTrue(StandaloneWalletJournal(Path(tmp), "42").pending_withdrawal())
                 self.assertFalse(StandaloneWalletJournal(Path(tmp), "43").pending_withdrawal())
 
+    def test_nonterminal_or_malformed_flags_keep_the_same_account_blocked(self):
+        for response in (
+            httpx.Response(202, json={"success": False}),
+            {"code": 202, "success": False},
+            {"ok": False, "status": "PENDING"},
+            {"success": "pending"},
+            {"success": False, "status": "SUCCESS"},
+            {"success": False, "submitted": True},
+            {"success": True, "submitted": False},
+            {"success": False, "code": 200},
+            {"success": False, "message": "提现申请已受理"},
+            {"success": True, "status": "PROCESSING"},
+            {"success": True, "status": 500},
+            {"success": True, "data": {"status": 500}},
+            {"ok": False, "pending": True},
+            {"success": True, "processing": True},
+            {"success": True, "result": "processing"},
+            {"success": True, "result": 202},
+            {"success": True, "data": 500},
+            {"code": 403, "error": "pending", "success": False},
+            {"code": 403, "error": 202},
+            {"success": True, "data": {"queued": True}},
+            {"success": True, "data": {"message": "处理中"}},
+            {"success": True, "json": '{"status":"processing"}'},
+            {"success": True, "message": "提现成功", "msg": "处理中"},
+        ):
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(bff_server, "WEB_META_DIR", Path(tmp)), patch.object(bff_server, "RECENT_MUTATIONS", {}):
+                before = len(self.requests)
+                self.replies[:] = [response, True]
+                first = self.withdraw("1.00")
+                bff_server.RECENT_MUTATIONS.clear()
+                second = self.withdraw("1.00")
+                self.assertEqual(len(self.requests), before + 1)
+                self.assertEqual((first, second), (withdrawal.unknown(), withdrawal.unknown()))
+                self.assertTrue(StandaloneWalletJournal(Path(tmp), "42").pending_withdrawal())
+
+    def test_final_provider_receipts_still_release_the_account(self):
+        for response, terminal in (
+            ({"success": False}, "rejected"),
+            ({"ok": False, "status": "FAILED"}, "rejected"),
+            ({"code": 403, "message": "余额不足"}, "rejected"),
+            ({"code": 200, "message": "提现申请已提交"}, "accepted"),
+            ({"success": True, "data": {"reference": "fixture"}}, "accepted"),
+        ):
+            with self.subTest(response=response):
+                bff_server.RECENT_MUTATIONS.clear()
+                self.replies.append(response)
+                self.assertEqual(self.withdraw("1.00")[0]["outcome"], terminal)
+                self.assertFalse(StandaloneWalletJournal(bff_server.WEB_META_DIR, "42").pending_withdrawal())
+
     def test_completed_request_id_is_never_reused(self):
         values = {"alipay": "fixture@example.invalid", "name": "模拟", "amount": "1.20"}
         request_id = str(uuid.uuid4())

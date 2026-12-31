@@ -22,8 +22,14 @@ def gateway_unknown(result: Any) -> bool:
     except (TypeError, ValueError, OverflowError):
         return True
     code = str(getattr(result, "code", "") or "").strip()
-    return (status <= 0 or status == 408 or status >= 500 or 300 <= status < 400
-            or code == "408" or (len(code) == 3 and code.isdecimal() and code.startswith("5")))
+    return (status <= 0 or status in (202, 408) or status >= 500 or 300 <= status < 400
+            or code in {"202", "408"} or (len(code) == 3 and code.isdecimal() and code.startswith("5")))
+
+
+def interim_flags(obj: dict[str, Any]) -> bool:
+    """An explicitly pending, or malformed, control flag vetoes a final decision."""
+    return any(str(obj[key]).strip().lower() not in {"false", "0"}
+               for key in ("pending", "processing", "queued") if key in obj)
 
 
 def confirmed_unreferenced(result: Any) -> bool:
@@ -32,20 +38,43 @@ def confirmed_unreferenced(result: Any) -> bool:
     Natural-language diagnostics (including advice about a *future* rejection)
     are not a deletion capability. A nested envelope can carry a second decision.
     """
-    if gateway_unknown(result):
+    if gateway_unknown(result) or result.status not in {200, 400, 401, 403, 413, 422, 429}:
         return False
-    obj = result.data if isinstance(result.data, dict) else {}
+    data = getattr(result, "data", None)
+    # An error status plus an opaque value (including an HTTP error page,
+    # a JSON string or an array) is not a structured refusal.
+    if data is not False and not isinstance(data, dict):
+        return False
+    obj = data if isinstance(data, dict) else {}
     if obj.keys() & {"result", "data", "json", "json_obj"}:
         return False
-    if any(str(obj.get(k, "")).lower() in {"true", "1"} for k in ("success", "ok", "submitted")):
+    # The object key might already be in use even when an outer code
+    # indicates failure. Unknown flag values are not a deletion capability.
+    flags = ("success", "ok", "submitted", "accepted")
+    if interim_flags(obj) or any(str(obj[k]).strip().lower() not in {"false", "0"} for k in flags if k in obj):
         return False
-    notes = " ".join([str(result.message or ""), *(str(obj.get(k, "")) for k in (
-        "message", "msg", "info", "reason", "status",
-    ))]).lower()
-    if any(marker in notes for marker in ("审核", "成功", "受理", "已提交", "pending", "success")):
+    if "status" in obj and str(obj["status"]).strip().lower() not in {
+        "rejected", "declined", "failed", "fail", "denied", "error", "400", "401", "403", "413", "422", "429", "700",
+    }:
         return False
-    return ((result.status in {400, 401, 403, 413, 422, 429} and str(result.code or "") not in {"0", "200"})
-            or str(result.code) in {"400", "401", "403", "413", "422", "429", "700"})
+    # Allow only known terminal diagnostics. Free text, pending markers or
+    # another code in "error" cannot authorise an irreversible deletion.
+    refusals = {
+        "不允许发布", "禁止发布", "发布失败", "提交失败", "申请失败", "未实名", "过于频繁",
+        "rejected", "declined", "failed", "denied", "forbidden", "service returned false",
+    }
+    notes = [getattr(result, "message", ""), *(obj.get(k) for k in ("message", "msg", "info", "reason"))]
+    if any(str(note).strip().rstrip("!！。").lower() not in refusals for note in notes if note):
+        return False
+    if obj.get("error") not in (None, "", "0", 0, False) and str(obj["error"]).strip().lower() not in (
+        refusals | {"400", "401", "403", "413", "422", "429", "700"}
+    ):
+        return False
+    code = str(getattr(result, "code", "") or "")
+    return code in {"400", "401", "403", "413", "422", "429", "700"} or (
+        result.status in {400, 401, 403, 413, 422, 429} and code in {"", "FALSE_RESPONSE"}
+        and (data is False or any(k in obj for k in flags))
+    )
 
 
 def provider_declined(data: Any) -> bool:
@@ -67,8 +96,8 @@ def publish_verdict(result: Any) -> str:
     if gateway_unknown(result):
         return "unknown"
     status, code = result.status, str(getattr(result, "code", "") or "")
-    if status in {400, 401, 403, 413, 422, 429} or code in {"400", "401", "403", "429", "700"}:
-        return "declined"
+    if status in {400, 401, 403, 413, 422, 429} or code in {"400", "401", "403", "413", "422", "429", "700"}:
+        return "declined" if confirmed_unreferenced(result) else "unknown"
     if status != 200:
         return "unknown"
     data = getattr(result, "data", None)

@@ -1,6 +1,7 @@
 """v162 friend-remark display, ownership and read-after-write isolation."""
 from __future__ import annotations
 
+import json
 from unittest.mock import Mock
 from urllib.parse import parse_qs
 
@@ -22,6 +23,57 @@ class ContactRemarkTests(OwnerProviderCase):
         self.owner = {"id": "42", "nickname": "我", "friendsremark": "52:同学;69:其他备注;"}
         self.renamed = {**self.owner, "friendsremark": "52:同桌;69:其他备注;"}
         self.change = {"peer": "52", "remark": "同桌", "previous": "同学", "confirm_clear": False}
+
+    def test_invalid_friend_snapshots_do_not_grant_or_clear_known_relationships(self):
+        self.user.friend_message_peers = {"73"}
+        for response in ({"success": False, "items": [self.contact]}, {"code": 503}, "unrecognized",
+                         {"status": "FAILED", "items": [self.contact]},
+                         {"pending": True, "items": []},
+                         {"data": json.dumps({"ok": False, "items": [self.contact]})},
+                         {"items": [], "result": "false"}, {"list": [], "items": [self.contact]},
+                         {"has_more": True, "items": [self.contact]}, {"data": {"hasMore": 1, "list": []}},
+                         {"next_page": 2, "items": []}, {"items": [], "total": 2},
+                         {"topics": [self.contact]}, {"data": None, "items": []},
+                         {"data": {"success": False, "items": [self.contact]}},
+                         [{**self.contact, "agree": "0"}], [{**self.contact, "myid": "17"}]):
+            with self.subTest(response=response):
+                self.user.friend_message_peers = {"73"}
+                self.replies.append(response)
+                payload, status = self.dispatch("/api/social/friends")
+                self.assertEqual(status, 503)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(self.user.friend_message_peers, {"73"})
+        for response, expected in (({"code": 200, "data": {"list": []}}, set()),
+                                   ({"json": json.dumps([self.contact])}, {"52"}),
+                                   ({"json": json.dumps({"friendList": [], "has_more": False})}, set())):
+            self.replies.append(response)
+            self.assertTrue(self.dispatch("/api/social/friends")[0]["ok"])
+            self.assertEqual(self.user.friend_message_peers, expected)
+        self.replies.extend([[self.contact], False])
+        self.assertTrue(self.dispatch("/api/social/friends")[0]["ok"])
+        self.assertEqual(self.user.friend_message_peers, {"52"})
+        self.assertTrue(self.dispatch("/api/social/friends")[0]["ok"])
+        self.assertFalse(self.user.friend_message_peers)
+
+    def test_negative_friend_receipts_do_not_report_success(self):
+        for action in ("add-friend", "delete-friend", "friend-apply"):
+            with self.subTest(action=action):
+                before = len(self.requests)
+                self.replies.append({"success": False, "items": [self.contact]})
+                body = None if action == "friend-apply" else {"uid": "52"}
+                payload, _ = self.dispatch("/api/social/" + action, json_data=body)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(len(self.requests), before + 1)
+
+    def test_pending_friendship_is_neither_a_receipt_nor_permission_to_write_remarks(self):
+        self.replies.extend([
+            {"code": 200, "processing": True}, {"code": 200, "accepted": False},
+            {"data": {"status": "PENDING", "list": [self.contact]}},
+        ])
+        for action in ("add-friend", "delete-friend"):
+            self.assertFalse(self.dispatch("/api/social/" + action, json_data={"uid": "52"})[0]["ok"])
+        self.assertEqual(self.dispatch(PATH, json_data=self.change)[1], 503)
+        self.assertEqual([r.url.params["do"] for r in self.requests[-1:]], ["getAddFriend"])
 
     def test_serialized_notes_are_owner_only_and_never_a_public_profile_label(self):
         for raw in ("52:同学;69:其他备注", "52:同学", {"52": "同学"}, '["同学"]', "52:同学;"):

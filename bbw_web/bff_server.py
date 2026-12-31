@@ -40,6 +40,7 @@ from bbw_prod.telemetry import measure_upstream_call, measured_pool_map, record_
 from bbw_web import jd_conversations, jd_messages, withdrawal  # noqa: E402
 from bbw_web import normalize as N  # noqa: E402
 from bbw_web import flash_photo as F  # noqa: E402
+from bbw_web.account_response import write_issue  # noqa: E402
 from bbw_web import contact_remarks, moment_publish, personal_plan, profile_privacy, profile_service, profile_showcase, sms_auth, social_report  # noqa: E402
 from bbw_web.conversation_state import (  # noqa: E402
     SYSTEM_CUSTOMER_SERVICE_UID,
@@ -872,16 +873,35 @@ def _relationship_summary(
     return summary
 
 
+def _friend_write_ack(result: Any, *, empty_ok: bool = False) -> bool:
+    if getattr(result, "status", None) != 200:
+        return False
+    if getattr(result, "kind", "") == "empty":
+        return empty_ok
+    data = getattr(result, "data", None)
+    if not getattr(result, "ok", False) or not contact_remarks.valid_write(data) or write_issue(result):
+        return False
+    if isinstance(data, dict):
+        return (str(data.get("code")) in ("0", "200") or any(
+            str(data.get(key, "")).lower() in ("1", "true") for key in ("ok", "success")
+        ))
+    return data is True or str(data or "").strip().lower() in {
+        "true", "1", "t", "ok", "success", "成功", "申请成功", "发送成功", "删除成功", "已发送",
+    }
+
+
+def _friend_mutation(result: Any, *, empty_ok: bool = False) -> Dict[str, Any]:
+    payload = R(result, empty_ok=empty_ok)
+    if payload["ok"] and not _friend_write_ack(result, empty_ok=empty_ok):
+        return {"ok": False, "verified": False, "retryable": False,
+                "error": "暂未确认处理结果，请刷新列表核对", "code": "FRIEND_REQUEST_UNCONFIRMED"}
+    return payload
+
+
 def _accepted_friend_ids(app: Any, current_uid: str) -> Set[str]:
     try:
-        result = app.social.friends()
-        if not getattr(result, "ok", False):
-            return set()
-        return {
-            str(item.get("id") or "")
-            for item in N.normalize_friends(result.data, current_uid)
-            if item.get("id")
-        }
+        rows = contact_remarks.friend_rows(app.social.friends(), complete=True)
+        return {item["id"] for item in contact_remarks.accepted_contacts(rows or [], current_uid)}
     except Exception:
         return set()
 
@@ -899,7 +919,7 @@ def _friend_applications(
     page_limit = max(1, min(int(scan_pages), FRIEND_APPLICATION_SCAN_PAGES))
     primary = result if result is not None else app.social.friend_apply_list(str(first_page))
     page_results: List[Tuple[int, Any]] = [(first_page, primary)]
-    first_raw = N.extract_list(getattr(primary, "data", None))
+    first_raw = contact_remarks.friend_rows(primary) or []
     if len(first_raw) >= FRIEND_APPLICATION_PAGE_SIZE and page_limit > 1:
         pages = list(range(first_page + 1, first_page + page_limit))
         with ThreadPoolExecutor(
@@ -914,16 +934,12 @@ def _friend_applications(
     next_page = ""
     scanned_pages = 0
     for page, page_result in page_results:
-        if not getattr(page_result, "ok", False) and not _is_false_response(
-            page_result, "false"
-        ):
+        raw_items = contact_remarks.friend_rows(page_result)
+        if raw_items is None:
             next_page = str(page)
             break
-        raw_items = N.extract_list(getattr(page_result, "data", None))
         scanned_pages += 1
-        for item in N.normalize_friend_applications(
-            getattr(page_result, "data", None), current_uid
-        ):
+        for item in N.normalize_friend_applications(raw_items, current_uid):
             key = str(item.get("apply_id") or item.get("id") or "").strip()
             if not key or key in seen:
                 continue
@@ -974,16 +990,8 @@ def _decision_page(
     except Exception:
         LOGGER.warning("friend application list unavailable")
         return None
-    if _is_false_response(result, "false"):
-        return []  # Friendsapply0's explicit end-of-list sentinel
-    if not result.ok:
-        return None
-    data = result.data
-    raw = N.extract_list(data)
-    if not raw and data != [] and not (
-        isinstance(data, dict)
-        and any(data.get(key) == [] for key in ("list", "data", "items", "rows", "applyList", "json_obj"))
-    ):
+    raw = contact_remarks.friend_rows(result)
+    if raw is None:
         return None
     rows = N.normalize_friend_applications(raw, owner)
     return rows if len(rows) == len(raw) else None
@@ -1051,7 +1059,7 @@ def _decide_friend_request(
         if remaining is not None:
             current = [row for row in remaining if row["apply_id"] == request_id]
             if (
-                not reject and (getattr(result, "ok", False) is True or getattr(result, "kind", "") == "empty")
+                not reject and _friend_write_ack(result, empty_ok=True)
                 and len(current) == 1 and current[0]["id"] == peer and current[0]["can_accept"]
             ):
                 # A positive ACK can precede replication. Allow one bounded
@@ -1066,9 +1074,7 @@ def _decide_friend_request(
                     and current[0]["to_uid"] == owner and current[0]["from_uid"] == peer
                     and current[0]["direction"] == "incoming" and current[0]["status"] == expected
                 )
-            elif reject and result is not None and 200 <= result.status < 300 and (
-                result.ok or getattr(result, "kind", "") == "empty"
-            ):
+            elif reject and _friend_write_ack(result, empty_ok=True):
                 removed = True
                 # Deletion may shift the page boundary. Check both possible
                 # neighbours before interpreting absence as a deletion.
@@ -1152,7 +1158,10 @@ def _social_notifications(app: Any, notices: Any) -> Dict[str, Any]:
                 return cached
             if kind == "apply":
                 result = app.social.friend_apply_list("1", timeout=2.5)
-                rows = N.normalize_friend_applications(result.data, str(app.session.uid or ""))
+                raw = contact_remarks.friend_rows(result)
+                if raw is None:
+                    return None
+                rows = N.normalize_friend_applications(raw, str(app.session.uid or ""))
             else:
                 result = app.social.viewed_me("0", timeout=2.5)
                 rows = _visitor_page(result, 0).get("items", [])
@@ -4058,6 +4067,8 @@ class Handler(BaseHTTPRequestHandler):
             if not page.isdigit() or not 1 <= int(page) <= 100000:
                 return self.ok({"ok": False, "error": "好友申请页码无效"}, 400)
             result = app.social.friend_apply_list(page)
+            if contact_remarks.friend_rows(result) is None:
+                return self.ok({"ok": False, "error": "暂时无法核对好友申请"}, 503)
             result, items, metadata = _friend_applications(
                 app,
                 str(app.session.uid or ""),
@@ -4092,7 +4103,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.ok(payload)
         if path == "/api/social/friends":
             result = app.social.friends()
-            items = N.normalize_friends(result.data, str(app.session.uid or ""))
+            rows = contact_remarks.friend_rows(result, complete=True)
+            items = contact_remarks.accepted_contacts(rows or [], str(app.session.uid or ""))
+            # Both the in-memory peers and the durable policy are full snapshots.
+            # A partial or failed snapshot must replace neither.
+            if rows is None or len(items) != len(rows):
+                return self.ok({"ok": False, "error": "暂时无法核对好友列表"}, 503)
             friend_message_peers = {
                 peer
                 for peer in _message_peer_ids({"items": items})
@@ -5722,7 +5738,7 @@ class Handler(BaseHTTPRequestHandler):
                 ):
                     return
                 return self.ok(
-                    R(
+                    _friend_mutation(
                         app.social.add_friend(
                             target_uid,
                             leave_word or "你好，想和你成为好友",
@@ -5736,7 +5752,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return self.ok(payload, status)
             if path == "/api/social/delete-friend":
-                return self.ok(R(app.social.delete_friend(**_params(data))))
+                return self.ok(_friend_mutation(app.social.delete_friend(**_params(data))))
             if path == "/api/social/visit":
                 target_uid = str(data.get("uid") or data.get("yourid") or "").strip()
                 if not target_uid:

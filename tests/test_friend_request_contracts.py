@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from contextlib import contextmanager
 import sys
 import unittest
@@ -14,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from bbw_protocol.client import ApiResult  # noqa: E402
+from bbw_protocol.client import ApiResult, _parse_result  # noqa: E402
 from bbw_protocol.modules.social import SocialAPI  # noqa: E402
 from bbw_web import bff_server as BFF  # noqa: E402
 from bbw_web.jobs import ingest_social_snapshot, record_product_events_batch  # noqa: E402
@@ -128,6 +129,27 @@ class FriendDecisionTests(unittest.TestCase):
                     self.assertEqual(code, 409)
         self.social.reject_friend.assert_not_called()
         self.social.agree_friend.assert_not_called()
+
+    def test_negative_or_failed_read_envelopes_cannot_issue_or_verify_a_decision(self):
+        for fields in ({"success": False}, {"ok": False}, {"status": "FAILED"},
+                       {"processing": True}, {"data": {"success": False}}):
+            with self.subTest(fields=fields):
+                def failed(rows):
+                    return _parse_result(200, json.dumps({**fields, "items": rows}), {})
+
+                self.social.reject_friend.reset_mock()
+                self.assertEqual(self.run_decision(failed([self.incoming]))[1], 503)
+                self.social.reject_friend.assert_not_called()
+                self.social.reject_friend.return_value = _parse_result(200, "true", {})
+                self.assertEqual(self.run_decision([self.incoming], failed([]))[1], 409)
+                self.social.reject_friend.return_value = _parse_result(200, json.dumps({"code": 200, **fields}), {})
+                self.assertEqual(self.run_decision([self.incoming], [])[1], 409)
+                self.social.agree_friend.return_value = _parse_result(200, "true", {})
+                accepted = dict(self.incoming, agree="1")
+                self.social.friends.return_value = failed([accepted])
+                self.assertEqual(self.run_decision([self.incoming], [], reject=False)[1], 409)
+                self.social.friends.return_value = self.page([self.incoming])
+                self.assertEqual(self.run_decision([self.incoming], failed([accepted]), reject=False)[1], 409)
 
     def test_missing_and_conflicting_identifiers_do_not_even_fetch(self):
         for invalid in ({"uid": ""}, {"uid": "42"}, {"apply_id": ""}, {"id": "another"},
