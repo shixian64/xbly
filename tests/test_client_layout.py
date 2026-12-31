@@ -3487,6 +3487,9 @@ class ClientLayoutTests(unittest.TestCase):
         )
         page.locator(".conversation-card").first.click()
         page.wait_for_function("S.imMessageLoadedPeers.has('88002')")
+        # The first history read establishes the account's read state. After we
+        # replace it with audio, a late sync must not reinsert the 15 sample texts.
+        page.route("**/api/im/messages?peer=88002", lambda r: r.fulfill(json={"ok": True, "items": []}))
         page.evaluate("""() => {
           stopMessageSyncTimer();
           S.imMessageHistoryExhaustedPeers.add("88002");
