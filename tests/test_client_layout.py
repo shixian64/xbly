@@ -1789,6 +1789,8 @@ class ClientLayoutTests(unittest.TestCase):
             if url.path != "/api/profile/likes":
                 return False
             if "received" in url.query:
+                # Keep the request pending through the assertions, not past context teardown.
+                self.addCleanup(r.abort)
                 held.append(r)
             elif not sent:
                 sent.append(r)
@@ -9301,6 +9303,8 @@ class ClientLayoutTests(unittest.TestCase):
 
         def intercept(r, url):
             if url.path == "/api/profile/privacy":
+                # Keep the request pending through the assertions, not past context teardown.
+                self.addCleanup(r.abort)
                 held.append(r)
                 return True
             return False
