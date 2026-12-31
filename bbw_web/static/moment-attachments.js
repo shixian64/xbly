@@ -6,6 +6,9 @@ const TYPES = {
   video: ["video/mp4", "video/quicktime"],
 };
 
+// Only these local, fixed validation messages belong in the composer.
+export class AttachmentSelectionError extends Error {}
+
 function readLocal(el, file, event) {
   const url = URL.createObjectURL(file);
   return new Promise((resolve, reject) => {
@@ -15,7 +18,7 @@ function readLocal(el, file, event) {
       el.onload = el.onloadedmetadata = el.onerror = null;
       URL.revokeObjectURL(url);
       if (ok) resolve();
-      else reject(new Error(el.tagName === "IMG" ? "图片无法预览，请换一张" : "视频无法预览，请换一个视频"));
+      else reject(new AttachmentSelectionError(el.tagName === "IMG" ? "图片无法预览，请换一张" : "视频无法预览，请换一个视频"));
     }
     el[event] = () => finish(true);
     el.onerror = () => finish(false);
@@ -24,12 +27,12 @@ function readLocal(el, file, event) {
 }
 
 async function photoPreview(file) {
-  if (file.size > 8 * MIB) throw new Error("每张照片不能超过 8 MB");
+  if (file.size > 8 * MIB) throw new AttachmentSelectionError("每张照片不能超过 8 MB");
   const image = new Image();
   await readLocal(image, file, "onload");
   const w = image.naturalWidth, h = image.naturalHeight;
   if (Math.min(w, h) < 32 || Math.max(w, h) > 8192 || w * h > 16000000) {
-    throw new Error("请选择至少 32 × 32 像素、不超过 1600 万像素的照片");
+    throw new AttachmentSelectionError("请选择每边 32 至 8192 像素、总计不超过 1600 万像素的照片");
   }
   // Keep a small preview, not nine full-size decoded images on a phone.
   const canvas = document.createElement("canvas");
@@ -42,14 +45,14 @@ async function photoPreview(file) {
   ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
   return new Promise((resolve, reject) => canvas.toBlob((blob) => {
     if (blob) resolve(blob);
-    else reject(new Error("照片处理失败，请重选"));
+    else reject(new AttachmentSelectionError("照片处理失败，请重选"));
   }, "image/jpeg", 0.85));
 }
 
 async function moviePreview(file) {
   const header = new Uint8Array(await file.slice(0, 12).arrayBuffer());
   if (file.size < 32 || String.fromCharCode(...header.slice(4, 8)) !== "ftyp") {
-    throw new Error("请选择 MP4 或 MOV 格式的视频");
+    throw new AttachmentSelectionError("视频文件无效，请换一个 MP4 或 MOV 视频");
   }
   const player = document.createElement("video");
   player.preload = "metadata";
@@ -65,7 +68,7 @@ async function moviePreview(file) {
     }
     if (!player.videoWidth || !player.videoHeight || !Number.isFinite(player.duration)
         || player.duration < 1 || player.duration > 60.05) {
-      throw new Error("请选择 1 至 60 秒的短视频");
+      throw new AttachmentSelectionError("请选择 1 至 60 秒的短视频");
     }
     return file;
   } finally {
@@ -90,13 +93,13 @@ export function createAttachments(kind) {
     },
     async add(selection) {
       const next = [...files.map((item) => item.file), ...selection];
-      if (kind === "image" && next.length > 9) throw new Error("最多选择 9 张照片");
-      if (kind === "video" && next.length !== 1) throw new Error("一次只能选择一个视频");
+      if (kind === "image" && next.length > 9) throw new AttachmentSelectionError("最多选择 9 张照片");
+      if (kind === "video" && next.length !== 1) throw new AttachmentSelectionError("一次只能选择一个视频");
       if (next.some((file) => !file.size || !TYPES[kind].includes(file.type))) {
-        throw new Error(kind === "image" ? "请选择 JPG、PNG 或 WebP 照片" : "请选择 MP4 或 MOV 视频");
+        throw new AttachmentSelectionError(kind === "image" ? "请选择 JPG、PNG 或 WebP 照片" : "请选择 MP4 或 MOV 视频");
       }
       if (next.reduce((total, file) => total + file.size, 0) > 20 * MIB) {
-        throw new Error("附件合计不能超过 20 MB");
+        throw new AttachmentSelectionError("附件合计不能超过 20 MB");
       }
       const prepared = [];
       for (const file of selection) {

@@ -11,7 +11,7 @@
   <title>XBLY 管理工作台</title>
   <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/theme.css?v=be0bce2af26656a4" />
-  <link rel="stylesheet" href="/static/admin.css?v=aaccc2a5ecb4b031" />
+  <link rel="stylesheet" href="/static/admin.css?v=b1ff7160f6a44fed" />
 </head>
 <body>
   <svg class="admin-symbols" xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true">
@@ -43,7 +43,7 @@
     <section class="admin-login-card" aria-labelledby="admin-login-title">
       <header>
         <p class="admin-eyebrow"><img src="/static/favicon.svg?v=be8601900dea3508" width="30" height="30" alt="" /> XBLY 管理工作台</p>
-        <h1 id="admin-login-title">管理员登录</h1>
+        <h1 id="admin-login-title"><span>管理员登录</span><span class="logout-title">退出管理端</span></h1>
       </header>
       <form id="admin-login-form" class="admin-form" method="post" action="/admin" novalidate>
         <div class="admin-field">
@@ -56,7 +56,7 @@
         </div>
         <button id="admin-login-submit" class="admin-button admin-button-primary admin-button-full" type="submit">登录</button>
         <p id="admin-login-message" class="admin-form-message" role="alert"></p>
-        <button type="button" id="admin-logout-retry" class="admin-button admin-button-primary admin-button-full" hidden>重试退出</button>
+        <button type="button" id="admin-logout-retry" class="admin-button admin-button-primary admin-button-full" aria-describedby="admin-login-message" hidden>重试退出</button>
       </form>
     </section>
   </main>
@@ -158,11 +158,7 @@
             </section>
           </div>
           <section class="admin-panel admin-overview-data-panel" aria-labelledby="admin-jobs-title">
-            <div class="admin-panel-title">
-              <div>
-                <h3 id="admin-jobs-title">归档数据</h3>
-              </div>
-            </div>
+            <h3 id="admin-jobs-title">归档数据</h3>
             <div id="admin-overview-jobs"></div>
           </section>
         </section>
@@ -666,6 +662,6 @@
   </dialog>
 
   <script src="/static/logout-guard.js?v=9e2207fcfda6a250"></script>
-  <script src="/static/admin.js?v=abecaf7cd707f4be"></script>
+  <script src="/static/admin.js?v=a0497fb4d6e7dbb0"></script>
 </body>
 </html>

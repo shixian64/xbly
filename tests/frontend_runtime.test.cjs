@@ -509,6 +509,7 @@ function jdLiveContext(call) {
       text: raw.text, type: raw.from === me ? 'mine' : '', timestamp: raw.timestamp }),
     messagesReferToSameMessage: (a, b) => a.id === b.id || Boolean(a.client_message_id && a.client_message_id === b.client_message_id),
     isVisibleActiveConversation: peer => peer === state.activePeer,
+    announceChatUpdate: () => {},
     markConversationRead: peer => state.readConversationPeers.set(peer, Date.now()),
     ensureConversationForPeer: peer => {
       let conversation = state.conversations.find(item => item.peer_id === peer);
@@ -802,8 +803,17 @@ test('JD live: incoming message notifies only after initial live cursor is estab
   // Replaying the same message or receiving on the visible active conversation must not re-notify
   h.context.applyJdLiveMessages([liveMessage({ id: 'jd-live-2', message_id: 'jd-live-2', text: 'Realtime hello' })]);
   h.state.activePeer = '9';
-  h.context.applyJdLiveMessages([liveMessage({ id: 'jd-live-3', message_id: 'jd-live-3', text: 'In active chat' })]);
+  h.state.route = 'msg';
+  const spoken = [];
+  h.context.announceChatUpdate = (peer, label) => spoken.push({peer, label});
+  const batch = [3, 4].map(sequence => liveMessage({
+    id: 'jd-live-' + sequence, message_id: 'jd-live-' + sequence, text: 'In active chat',
+    sequence, timestamp: Date.now() + sequence,
+  }));
+  h.context.applyJdLiveMessages(batch);
+  h.context.applyJdLiveMessages(batch);
   assert.equal(notices.length, 1);
+  assert.deepEqual(spoken, [{peer: '9', label: '收到 2 条新消息'}]);
 });
 
 test('JD live: drain a cold backlog without silencing genuinely new arrivals on its last page', async () => {
@@ -1470,7 +1480,7 @@ test('handleChatComposerPaste sends clipboard screenshot only when plain text is
   vm.createContext(ctx);
   vm.runInContext(
     ['isCurrentAuthenticatedSession', 'sendChatUploadBatch', 'normalizePastedChatImageFile',
-      'handleChatComposerPaste'].map((name) => fn(app, name)).join('\n'),
+      'reviewChatUploads', 'handleChatComposerPaste'].map((name) => fn(app, name)).join('\n'),
     ctx
   );
 
@@ -2683,6 +2693,7 @@ function dismissalRuntimeHarness({ storage = new Map(), apiCalls = [], channelHu
     }),
     messagesReferToSameMessage: (a, b) => Boolean(a.id && a.id === b.id),
     isVisibleActiveConversation: (peer) => peer === state.activePeer,
+    announceChatUpdate: () => {},
     mergeJdLiveBatch: (peer, entries) => {
       state.imMessages.push(...entries.map(entry => ({ ...entry, peer })));
       return new Set(entries);
@@ -3918,8 +3929,11 @@ test("moment image loading & gallery viewer: progressive skeleton, orientation t
   const scheduledTimers = [];
   const viewerImg = {
     style: { transform: "" },
+    offsetWidth: 300, offsetHeight: 100,
+    parentElement: { clientWidth: 300, clientHeight: 480 },
     classes: new Set(),
     classList: {
+      remove: (c) => viewerImg.classes.delete(c),
       toggle: (c, force) => {
         if (force) viewerImg.classes.add(c);
         else viewerImg.classes.delete(c);
@@ -3929,7 +3943,10 @@ test("moment image loading & gallery viewer: progressive skeleton, orientation t
   const zoomBtn = {
     hidden: false,
     textContent: "放大",
+    querySelector: (sel) => sel === "span" ? zoomBtn : null,
+    classList: { toggle: () => {} },
     attrs: new Map(),
+    hasAttribute: (k) => zoomBtn.attrs.has(k),
     setAttribute: (k, v) => zoomBtn.attrs.set(k, String(v)),
   };
   const fakeDialog = {
@@ -3957,7 +3974,7 @@ test("moment image loading & gallery viewer: progressive skeleton, orientation t
   vm.createContext(context);
   vm.runInContext(
     "const mediaGalleryPreloadCache = new Map();\n" +
-      "const mediaViewerZoomState = { scale: 1, tx: 0, ty: 0, pointerId: null, moved: false };\n" +
+      "const mediaViewerZoomState = { scale: 1, tx: 0, ty: 0, pointers: new Map(), pinch: null };\n" +
       [
         fn(app, "annotateMomentSingleImageOrientation"),
         fn(app, "hydrateMomentMediaItems"),
@@ -3982,6 +3999,7 @@ test("moment image loading & gallery viewer: progressive skeleton, orientation t
   const itemClasses = new Set(["is-loading"]);
   const mediaItem = {
     dataset: {},
+    style: { setProperty(key, value) { this[key] = value; } },
     classList: {
       add: (...cs) => cs.forEach((c) => itemClasses.add(c)),
       remove: (...cs) => cs.forEach((c) => itemClasses.delete(c)),
@@ -4017,6 +4035,8 @@ test("moment image loading & gallery viewer: progressive skeleton, orientation t
   assert.equal(itemClasses.has("is-loading"), false);
   assert.equal(itemClasses.has("is-loaded"), true);
   assert.equal(mediaItem.dataset.orientation, "ultra-tall");
+  assert.equal(mediaItem.style["--photo-ratio"], String(400 / 1200));
+  assert.equal(mediaItem.style["--photo-limit"], "600px");
 
   // 2. Transient errors retry automatically twice before exposing retry button
   context.handleMomentImageError(momentImg);
@@ -4046,6 +4066,11 @@ test("moment image loading & gallery viewer: progressive skeleton, orientation t
   assert.equal(zoomBtn.textContent, "还原");
   assert.equal(zoomBtn.attrs.get("aria-pressed"), "true");
   assert.match(viewerImg.style.transform, /scale\(2\.00\)/);
+
+  vm.runInContext("mediaViewerZoomState.tx = 310; mediaViewerZoomState.ty = -150;", context);
+  context.applyMediaViewerZoomDom(fakeDialog);
+  assert.match(viewerImg.style.transform, /translate3d\(150px, 0px, 0\)/);
+  assert.equal(zoomBtn.attrs.get("aria-label"), "还原");
 
   context.resetMediaViewerZoom(fakeDialog);
   assert.equal(zoomBtn.textContent, "放大");
@@ -4106,7 +4131,7 @@ function momentViewContext({ enabled = false, view } = {}) {
   const parts = [
     "resetMomentViewSession", "showMomentReward",
     "validMomentTrackPostId", "momentCardInTrackableFeed", "momentCardIsVisible", "resetMomentCardViewTracking",
-    "scanVisibleMomentCards", "reportMomentView", "isBrowseMomentsTaskTitle", "taskCard",
+    "scanVisibleMomentCards", "reportMomentView", "isBrowseMomentsTaskTitle", "knownCount", "taskCard",
   ];
   vm.runInContext(parts.map((name) => fn(app, name)).join("\n"), c);
   return { c, card, state, calls, messages, timers, invalidations };
@@ -4185,6 +4210,12 @@ test("task cards only link to the feed or explicitly claim a reward; no automate
   const { c } = momentViewContext();
   const task = { id: "v", title: "浏览动态", progress: 5, total: 10, reward: "匹配卡一张" };
   assert.match(c.taskCard(task), /data-route="moments">查看动态/);
+  assert.match(c.taskCard(task), /<progress [^>]*value="5" max="10"/);
+  for (const info of [
+    { progress_known: false }, { progress: null }, { progress: "" }, { total: 0 },
+    { progress: -1 }, { is_inactive: true }, { is_claimed: true }, { claim_pending: true },
+    { is_chat_task: true, chat_sent_today: 8 },
+  ]) assert.doesNotMatch(c.taskCard({ ...task, ...info }), /<progress|NaN/);
   assert.doesNotMatch(c.taskCard(task), /receive-task|assist-moment-task/);
   assert.match(c.taskCard({ ...task, progress: 10 }), /data-action="receive-task"/);
   assert.match(c.taskCard({ ...task, auto_receive: true }), /浏览达标后自动领取/);

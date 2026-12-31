@@ -17,21 +17,25 @@ export function createReportEditor(form, target, ui, { loadImage, accountDialog 
     <div class="report-field" ${isPost || scene ? "hidden" : ""}>
       <label for="report-scene">涉及内容</label>
       <select id="report-scene" name="scene">
-        <option value="">用户资料（文字举报）</option>
+        <option value="">资料文字</option>
         <option>头像</option><option>聊天</option><option>好友申请</option>
       </select>
     </div>
     <div class="report-field">
       <label for="report-category">举报原因</label>
       <select id="report-category" name="category">
-        <option value="">选择原因或填写说明</option>
+        <option value="">请选择</option>
         ${categories.map((item) => "<option>" + item + "</option>").join("")}
       </select>
     </div>
     <div class="report-field">
-      <label for="report-reason">具体情况</label>
+      <div class="report-reason-head">
+        <label for="report-reason">具体情况</label>
+        <span id="report-count">0 / 120</span>
+      </div>
       <textarea id="report-reason" name="reason" rows="2" maxlength="120" autocomplete="off"
-        placeholder="请说明需要核实的情况，最多 120 字"></textarea>
+        aria-describedby="report-count${scene === "聊天" ? " report-scope" : ""}" aria-required="true" placeholder="选原因或说明"></textarea>
+      ${scene === "聊天" ? '<p id="report-scope" class="report-feedback">不会自动附带聊天记录，可按需添加截图。</p>' : ""}
     </div>
     <div class="report-evidence" hidden>
       <div class="report-photos"></div>
@@ -48,7 +52,9 @@ export function createReportEditor(form, target, ui, { loadImage, accountDialog 
   person.querySelector("span").textContent = (isPost ? "动态编号 " : "用户编号 ") + id;
   const number = form.querySelector("#report-id");
   const source = form.querySelector("#report-scene");
-  const note = form.querySelector(".report-feedback");
+  const note = form.querySelector(".report-feedback[role=status]");
+  const categoryField = form.querySelector("#report-category");
+  const reasonField = form.querySelector("#report-reason");
   const photos = form.querySelector(".report-photos");
   const evidence = form.querySelector(".report-evidence");
   const pick = form.querySelector("#report-file");
@@ -65,6 +71,45 @@ export function createReportEditor(form, target, ui, { loadImage, accountDialog 
     note.textContent = text;
     note.classList.toggle("is-error", error);
   }
+
+  const reasonDescription = reasonField.getAttribute("aria-describedby");
+  const issue = document.createElement("p");
+  issue.id = "report-field-error";
+  issue.className = "report-feedback is-error";
+  issue.setAttribute("role", "alert");
+  function clearFieldIssue() {
+    const field = form.querySelector('[aria-invalid="true"]');
+    if (!field) return;
+    field.removeAttribute("aria-invalid");
+    if (field === reasonField) field.setAttribute("aria-describedby", reasonDescription);
+    else field.removeAttribute("aria-describedby");
+    issue.remove();
+  }
+  function flagField(field, text) {
+    clearFieldIssue();
+    message("");
+    const group = field.closest(".report-field");
+    issue.textContent = text;
+    field.after(issue);
+    field.setAttribute("aria-invalid", "true");
+    field.setAttribute("aria-describedby", issue.id + (field === reasonField ? " " + reasonDescription : ""));
+    // The shared submit lock re-enables fields after validation settles.
+    requestAnimationFrame(() => {
+      if (!active() || !group.contains(issue) || field.disabled) return;
+      field.focus({ preventScroll: true });
+      group.scrollIntoView({ block: "nearest" });
+    });
+  }
+  reasonField.oninput = () => {
+    form.querySelector("#report-count").textContent = reasonField.value.length + " / " + reasonField.maxLength;
+    if (reasonField.value.trim() && reasonField.hasAttribute("aria-invalid")) clearFieldIssue();
+  };
+  categoryField.onchange = () => {
+    const required = !categoryField.value || categoryField.value === "其它";
+    reasonField.setAttribute("aria-required", String(required));
+    reasonField.placeholder = !categoryField.value ? "选原因或说明" : required ? "请补充说明" : "可补充说明";
+    if (!required && reasonField.hasAttribute("aria-invalid")) clearFieldIssue();
+  };
 
   async function viewPhoto(trigger, file, index) {
     if (loading || !active() || form.dataset.pending === "true") return;
@@ -128,7 +173,9 @@ export function createReportEditor(form, target, ui, { loadImage, accountDialog 
       photos.append(card);
     });
     choose.disabled = loading || files.length >= 9;
-    choose.textContent = loading ? "正在检查…" : files.length ? "继续添加" : "添加图片";
+    choose.textContent = loading ? "正在检查…" : files.length >= 9 ? "已选满" : files.length ? "继续添加" : "添加图片";
+    form.querySelector("#report-file-limit").textContent = files.length
+      ? `已选 ${files.length} / 9 张，合计限 16 MB` : "可选，最多 9 张，共 16 MB";
     save.disabled = loading || finished;
   }
 
@@ -142,13 +189,14 @@ export function createReportEditor(form, target, ui, { loadImage, accountDialog 
     renderFiles();
   }
   source.onchange = resetPictures;
-  number.oninput = resetPictures;
+  number.oninput = () => {
+    if (number.hasAttribute("aria-invalid")) clearFieldIssue();
+    resetPictures();
+  };
   resetPictures();
   choose.onclick = () => {
     if (!id && !/^[1-9][0-9]{0,127}$/.test(number.value.trim())) {
-      message("请先填写对方的用户编号", true);
-      number.focus();
-      return;
+      return flagField(number, "请先填写对方的用户编号");
     }
     pick.click();
   };
@@ -192,13 +240,15 @@ export function createReportEditor(form, target, ui, { loadImage, accountDialog 
 
   async function submit(values) {
     if (!active() || loading || finished) return;
+    clearFieldIssue();
     const itemid = id || String(values.itemid || "").trim();
     if (!/^[1-9][0-9]{0,127}$/.test(itemid) || (!isPost && [owner, "1"].includes(itemid))) {
+      if (!id) return flagField(number, "请核对举报对象和编号");
       return message("请核对举报对象和编号", true);
     }
     const category = String(values.category || "");
     const reason = String(values.reason || "").trim();
-    if (!reason && (!category || category === "其它")) return message("请说明需要核实的情况", true);
+    if (!reason && (!category || category === "其它")) return flagField(reasonField, "请说明需要核实的情况");
     const selectedScene = isPost ? "" : scene || values.scene || "";
     const fields = { type, itemid, category, reason, scene: selectedScene };
     let payload = JSON.stringify(fields);

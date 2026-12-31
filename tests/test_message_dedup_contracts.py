@@ -12,6 +12,7 @@ import uuid
 from unittest.mock import Mock, patch
 
 from bbw_web.archive_api import (
+    MessageReport,
     _archived_message_item,
     _deduplicate_archived_message_items,
 )
@@ -157,6 +158,140 @@ class TimMessageDeduplicationTests(unittest.TestCase):
             ),
             "",
         )
+
+    def test_voice_archive_browser_keeps_the_sequence_without_trusting_provider_fields(self):
+        data = {
+            "message_type": "audio", "message_sequence": "102", "message_random": "314159",
+            "upstream_message_id": "clip-b", "peer_uid": "88002", "direction": "incoming",
+            "idempotency_key": "synthetic:clip-b", "message_provider": "jd-chat",
+            "canonical_message_id": "not-authoritative",
+        }
+        report = MessageReport.model_validate(data).model_dump(mode="json")
+        self.assertEqual(_tim_message_sequence(report), "102")
+        self.assertNotIn("message_provider", report)
+        self.assertNotIn("canonical_message_id", report)
+        for kind, value in (("audio", "0"), ("audio", "bad"), ("audio", "9" * 21), ("text", "102")):
+            payload = MessageReport.model_validate({**data, "message_type": kind, "message_sequence": value})
+            self.assertEqual(_tim_message_sequence(payload.model_dump(mode="json")), "")
+
+    def test_voice_archive_anonymous_clips_are_not_keyed_by_random_or_placeholders(self):
+        for mid, token, key in (("0", "0", "0"), ("", "314159", "web-message:shared"), ("", "314159", "")):
+            def identifier(index):
+                report = {
+                    "message_type": "audio", "message_random": token, "message_sequence": "0",
+                    "upstream_message_id": mid, "message_key": key, "client_message_key": "web-message:shared",
+                    "direction": "incoming", "sent_at": 1784548811,
+                    "media": {"url": f"https://audio.invalid/voice-{index}.aac"},
+                }
+                return _message_identifier(report, "88002", sender_uid="88002", recipient_uid="88001")
+
+            first = identifier(1)
+            self.assertNotEqual(first, identifier(2))
+            self.assertEqual(first, identifier(1))
+
+    def test_voice_archive_jd_keeps_uuid_even_when_random_is_present(self):
+        for token in ("0", "314159"):
+            for mid in ("9024eb0e-4951-45b9-a363-52913b5ea161", "14d6fd9e-36b6-4346-a2d4-b43cd49f0af2"):
+                for raw in (mid, "", "0"):
+                    report = {
+                        "message_type": "audio", "message_provider": "jd-chat",
+                        "upstream_message_id": raw, "message_key": mid, "message_random": token,
+                    }
+                    # The compatibility reader selects the authorized copy by the actual UUID.
+                    self.assertEqual(_message_identifier(
+                        report, "88002", sender_uid="88002", recipient_uid="88001"
+                    ), mid)
+
+    def test_voice_archive_never_folds_unrelated_ids_on_random_or_web_key(self):
+        for random in ("0", "314159"):
+            first = {
+                "id":"clip-one", "kind":"audio", "message_key":"web-message:shared",
+                "sequence":"31", "message_random":random, "flow":"in", "from":"88002", "to":"88001",
+            }
+            other = {**first, "id":"clip-two", "sequence":"32", "revoked":True}
+            projected = _deduplicate_archived_message_items([first, other])
+            self.assertEqual(len(projected), 2)
+            self.assertFalse(projected[0].get("revoked"))
+            self.assertTrue(projected[1]["revoked"])
+            # Sparse TIM recall still targets the correct sequence, not its neighbour.
+            recalled = {"flow":"in","kind":"text","id":"31","revoked":True,"sequence":"31"}
+            projected = _deduplicate_archived_message_items([first, other, recalled])
+            self.assertEqual(len(projected), 2)
+            self.assertTrue(projected[0]["revoked"])
+
+    def test_voice_archive_ignores_placeholder_keys_and_does_not_scan_the_page(self):
+        for token in ("0", "314159"):
+            clips = [
+                {
+                    "id": f"clip-{i}", "kind": "audio", "sequence": str(i + 100),
+                    "message_random": token, "message_key": "web-message:shared", "flow": "in",
+                }
+                for i in range(240)
+            ]
+            with patch("bbw_web.archive_api._archived_items_refer_to_same_message",
+                       side_effect=AssertionError("weak voice alias was indexed")):
+                self.assertEqual(_deduplicate_archived_message_items(clips), clips)
+            anonymous = [
+                {**item, "id": "0", "sequence": "0", "message_key": "0"} for item in clips[:2]
+            ]
+            self.assertEqual(_deduplicate_archived_message_items(anonymous), anonymous)
+
+    def test_voice_archive_ingest_separates_random_reuse_and_keeps_wire_aliases(self):
+        owner = SimpleNamespace(id=uuid.uuid4(), chat_retention_days=180)
+        conversation = SimpleNamespace(id=uuid.uuid4())
+        records = {}
+        repo = Mock()
+
+        def insert(**values):
+            key = values["upstream_message_id"]
+            if key in records:
+                return records[key], False
+            row = SimpleNamespace(id=uuid.uuid4(), **values)
+            records[key] = row
+            return row, True
+
+        repo.insert_idempotent.side_effect = insert
+        repo.get_by_upstream.side_effect = lambda _owner, _provider, key, **scope: records.get(key)
+
+        def ingest(mid, seq="", **changes):
+            report = {
+                "message_type":"audio", "peer_uid":"88002", "direction":"incoming", "source":"tim_sdk",
+                "upstream_message_id":mid, "message_key":mid, "message_sequence":seq,
+                "message_random":"44783465", "sent_at":1784548811, **changes,
+            }
+            return _ingest_message(
+                Mock(), settings=SimpleNamespace(message_retention_days=180), user=owner,
+                account=SimpleNamespace(upstream_uid="88001"), conversation=conversation, report=report,
+                enqueue_media_archive=False,
+            )[0]
+
+        with patch("bbw_web.jobs.MessageRepository", return_value=repo), patch(
+            "bbw_web.jobs._find_message_by_sequence", return_value=None
+        ) as by_seq:
+            first = ingest("144115244515357923-1784548811-44783465")
+            self.assertIs(first, ingest("2000110001_44783465_1784548811", "2000110001", source="history"))
+            second_id = "144115244515357923-1784548999-44783465"
+            second = ingest(second_id)
+            self.assertIsNot(second, first)
+            self.assertIs(second, ingest(second_id))
+            self.assertIs(second, ingest("2000110002_44783465_1784548999", "2000110002", source="history"))
+            by_seq.return_value = second
+            self.assertIs(second, ingest(second_id, "2000110002", revoked=True))
+            self.assertFalse(first.extra_data["revoked"])
+            self.assertTrue(second.extra_data["revoked"])
+            self.assertEqual(len(records), 2)
+            projected = _deduplicate_archived_message_items([_archived_message_item(r) for r in records.values()])
+            self.assertEqual(len(projected), 2)
+            self.assertFalse(projected[0]["revoked"])
+            self.assertTrue(projected[1]["revoked"])
+
+            # Identical time/random is only a bridge across two encodings.
+            # It must not erase a distinct, already known SDK wire ID.
+            by_seq.return_value = None
+            sibling = ingest("144115244515357924-1784548811-44783465")
+            self.assertIsNot(sibling, first)
+            self.assertIs(sibling, ingest("144115244515357924-1784548811-44783465"))
+            self.assertIsNot(ingest("7121"), ingest("7122"))
 
     def test_revoke_event_merges_into_existing_complete_message(self) -> None:
         owner_id = uuid.uuid4()

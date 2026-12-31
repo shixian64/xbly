@@ -134,12 +134,25 @@ export async function openShowcase(trigger, key, ui, tools) {
     const field = element("textarea");
     field.maxLength = 500;
     field.rows = 6;
-    field.placeholder = "遇到了什么问题？请勿填写密码或验证码";
-    field.setAttribute("aria-label", "反馈内容");
+    const heading = element("div", "", "profile-field-heading");
+    const title = element("label", "反馈内容");
+    title.htmlFor = field.id = "showcase-feedback";
+    const length = element("span", "0 / " + field.maxLength);
+    length.id = "showcase-feedback-count";
+    const privacy = element("p", "请勿填写密码、验证码或他人的个人信息。", "field-help");
+    privacy.id = "showcase-feedback-privacy";
+    heading.append(title, length);
+    field.placeholder = "遇到了什么问题？可以说说当时的操作。";
+    field.setAttribute("aria-describedby", privacy.id + " " + length.id);
     const send = button("提交反馈", () => submit({ content: field.value.trim() }), "primary");
     send.disabled = true;
-    field.oninput = () => { send.disabled = !field.value.trim(); };
-    content.append(field, send);
+    field.oninput = () => {
+      send.disabled = !field.value.trim();
+      length.textContent = field.value.length + " / " + field.maxLength;
+    };
+    const group = element("div", "", "showcase-feedback");
+    group.append(heading, field);
+    content.append(group, privacy, send);
   }
   function showTags(data) {
     const items = data.items || [];

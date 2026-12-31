@@ -12,7 +12,7 @@ from typing import Any, Literal, Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from sqlalchemy import and_, or_, select, tuple_
 
 from bbw_prod.db import session_scope
@@ -91,12 +91,12 @@ class MessageReport(BaseModel):
     )
     client_message_key: str = Field(default="", max_length=512)
     message_random: str = Field(default="", max_length=80)
-    message_sequence: str = Field(default="", max_length=80)
     # A browser hint can suppress a duplicate, but cannot attest JD ownership.
     message_provider: Literal["tim", "jd-chat"] = Field(default="tim", exclude=True)
     peer_uid: str = Field(min_length=1, max_length=128)
     conversation_id: str = Field(default="", max_length=256)
     message_type: str = Field(default="text", max_length=80)
+    message_sequence: str = Field(default="", max_length=20)
     object_name: str = Field(default="", max_length=128)
     text: str = Field(default="", max_length=100_000)
     sent_at: str | float = ""
@@ -106,6 +106,16 @@ class MessageReport(BaseModel):
     media: Optional[MediaReport] = None
     quote: Optional[QuoteReport] = None
     flash_id: str = Field(default="", max_length=512)
+
+    @field_validator("message_sequence", mode="before")
+    @classmethod
+    def voice_sequence(cls, value: Any, info: ValidationInfo) -> str:
+        # A TIM recall may name only the sequence. The browser already sends
+        # it, but never supplies the authority/provider for playback access.
+        if info.data.get("message_type") != "audio":
+            return ""
+        sequence = str(value or "").strip()
+        return sequence if re.fullmatch(r"[1-9][0-9]{0,19}", sequence) else ""
 
     def browser_payload(self) -> dict[str, Any] | None:
         # JD sends, live frames and history are archived by the server. Do
@@ -341,6 +351,10 @@ def _archived_message_item(message: Any) -> dict[str, Any]:
         or metadata.get("client_message_key")
         or ""
     )
+    if message.message_type == "audio" and (message_key in ("", "0") or message_key.startswith("web-message:")):
+        # Old browser keys could be derived only from the random number. Send
+        # the real SDK wire ID instead when the archive carries one.
+        message_key = str(metadata.get("raw_upstream_message_id") or message_key)
     revoked = is_revoked(message)
     message_sequence = str(metadata.get("message_sequence") or "")
     if not message_sequence and revoked and message_id.isdigit() and len(message_id) <= 20:
@@ -455,14 +469,26 @@ _ARCHIVE_ID_PAIRS = (
 )
 
 
+def _archive_lookup_value(item: dict[str, Any], field: str) -> str:
+    value = str(item.get(field) or "").strip()
+    if item.get("kind") == "audio":
+        # A repeated random, including a browser key derived from it, is not
+        # proof of identity. Do not build large candidate sets for it either.
+        if field == "message_random" or value == "0" or value.startswith("web-message:"):
+            return ""
+    return value
+
+
 def _weak_recall(item: dict[str, Any]) -> bool:
     # Only TIM emits recalls identified by a bare sequence. A numeric JD
     # native ID is still a native ID.
-    mid = str(item.get("id") or "").strip()
+    mid = _archive_lookup_value(item, "id")
+    sequence = _archive_lookup_value(item, "sequence")
     return bool(
         archive_channel(item) == "tim" and item.get("revoked")
-        and not item.get("canonical_message_id") and not item.get("message_random")
-        and (not mid or (mid.isdigit() and mid == str(item.get("sequence") or "")))
+        and not _archive_lookup_value(item, "canonical_message_id")
+        and not _archive_lookup_value(item, "message_random")
+        and sequence and sequence != "0" and (not mid or (mid.isdigit() and mid == sequence))
     )
 
 
@@ -477,19 +503,24 @@ def _archived_items_refer_to_same_message(
         return False
     if archive_channel(left) != archive_channel(right):
         return False
-    first, second = (str(row.get("canonical_message_id") or "").strip() for row in (left, right))
+    voice = left.get("kind") == "audio" or right.get("kind") == "audio"
+    if voice and left.get("kind") != right.get("kind") and not (left.get("revoked") or right.get("revoked")):
+        return False
+    first, second = (_archive_lookup_value(row, "canonical_message_id") for row in (left, right))
     if first and second:
         return first == second
     if (left.get("provider") == "web-local") != (right.get("provider") == "web-local"):
         return False
-    left_id, right_id = (str(row.get("id") or "").strip() for row in (left, right))
-    if left_id and right_id and left_id == right_id:
+    left_id, right_id = (_archive_lookup_value(row, "id") for row in (left, right))
+    if left_id and left_id == right_id:
         return True
+    seq, other = (_archive_lookup_value(row, "sequence") for row in (left, right))
     if _weak_recall(left) or _weak_recall(right):
-        return bool(left.get("sequence") and left.get("sequence") == right.get("sequence"))
-    if left_id and right_id:
+        return bool(seq and seq == other)
+    if (left_id and right_id) or (voice and seq and other and seq != other):
         return False
-    return bool(left.get("message_key") and left.get("message_key") == right.get("message_key"))
+    key = _archive_lookup_value(left, "message_key")
+    return bool(key and key == _archive_lookup_value(right, "message_key"))
 
 
 def _merge_archived_message_items(
@@ -721,16 +752,20 @@ def _deduplicate_archived_message_items(
     # A weak recall must have just one possible full counterpart on the
     # entire page (including rows that follow it in delivery order).
     def scope(item: dict[str, Any]) -> tuple:
-        return (archive_channel(item), item.get("from"), item.get("to"), item.get("flow"), item.get("sequence"))
+        # Sparse TIM recalls may lack the sender/recipient. Count all
+        # distinct candidates in this conversation before checking parties.
+        return archive_channel(item), item.get("flow"), _archive_lookup_value(item, "sequence")
 
-    full: dict[tuple, set[str]] = {}
+    full: dict[tuple, set[tuple]] = {}
     for item in items:
-        if item.get("sequence") and not _weak_recall(item):
-            full.setdefault(scope(item), set()).add(item.get("canonical_message_id") or item.get("id"))
+        if _archive_lookup_value(item, "sequence") and not _weak_recall(item):
+            identity = (_archive_lookup_value(item, "canonical_message_id")
+                        or _archive_lookup_value(item, "id") or _archive_lookup_value(item, "message_key"))
+            full.setdefault(scope(item), set()).add((item.get("from"), item.get("to"), identity))
     for item in items:
         candidates: set[int] = set()
         for first, second in _ARCHIVE_ID_PAIRS:
-            value = str(item.get(second) or "").strip()
+            value = _archive_lookup_value(item, second)
             if value:
                 candidates.update(positions.get((first, value), ()))
         index = next(
@@ -745,7 +780,7 @@ def _deduplicate_archived_message_items(
         else:
             merged[index] = _merge_archived_message_items(merged[index], item)
         for field in _ARCHIVE_ID_FIELDS:
-            value = str(merged[index].get(field) or "").strip()
+            value = _archive_lookup_value(merged[index], field)
             if value:
                 positions.setdefault((field, value), set()).add(index)
     result = _fold_imported_text_mirrors(merged, rows) if rows else merged

@@ -1270,7 +1270,9 @@ function showAdminScreen(id) {
   $("admin-boot").hidden = true;
   $("admin-login-screen").hidden = id !== "admin-login-screen";
   $("admin-shell").hidden = id !== "admin-shell";
-  document.querySelector(".admin-skip-link").hidden = false;
+  // There is no navigation to skip on the sign-in and logout-recovery
+  // screens. Their first available field or action is already the target.
+  document.querySelector(".admin-skip-link").hidden = id !== "admin-shell";
 }
 
 function showLogin(message = "") {
@@ -1399,7 +1401,9 @@ async function readAdminListPage(requestState, endpoint, page, filters) {
 
 function renderLoading(container, text = "正在加载数据") {
   container.setAttribute("aria-busy", "true");
-  container.replaceChildren(element("div", "admin-loading", text));
+  const loading = element("div", "admin-loading", text);
+  loading.setAttribute("role", "status");
+  container.replaceChildren(loading);
 }
 
 function replaceLoaded(container, ...nodes) {
@@ -1409,12 +1413,30 @@ function replaceLoaded(container, ...nodes) {
 
 function renderEmpty(container, text = "暂无数据") {
   container.removeAttribute("aria-busy");
-  container.replaceChildren(element("div", "admin-empty", text));
+  const empty = element("div", "admin-empty", text);
+  empty.setAttribute("role", "status");
+  container.replaceChildren(empty);
+}
+
+// An empty result may arrive after the operator has already edited another query.
+// Return to the filters without resetting that draft or fetching a different page.
+function offerFilterEdit(container, scope) {
+  const empty = container.querySelector(".admin-empty");
+  if (!empty) return;
+  const edit = element("button", "admin-button admin-button-secondary", "调整筛选");
+  edit.type = "button";
+  edit.addEventListener("click", () => {
+    const field = $(`admin-${scope}-filter-form`).querySelector("input, select");
+    field?.focus();
+  });
+  empty.after(edit);
 }
 
 function renderError(container, error) {
   const panel = element("div", "admin-error-panel");
-  panel.appendChild(element("p", "", error?.message || "数据加载失败"));
+  const problem = element("p", "", error?.message || "数据加载失败");
+  problem.setAttribute("role", "alert");
+  panel.appendChild(problem);
   const retry = element("button", "admin-button admin-button-secondary admin-button-small", "重新加载");
   retry.type = "button";
   // Only the current view's read path may be retried. Never replay a submission.
@@ -1444,6 +1466,7 @@ function renderTable(container, columns, rows, emptyText = "暂无数据") {
   const headerRow = document.createElement("tr");
   columns.forEach((column) => {
     const th = document.createElement("th");
+    if (column.className) th.className = column.className;
     th.scope = "col";
     th.textContent = column.label;
     headerRow.appendChild(th);
@@ -1456,7 +1479,8 @@ function renderTable(container, columns, rows, emptyText = "暂无数据") {
     columns.forEach((column, columnIndex) => {
       const td = document.createElement("td");
       td.dataset.label = column.label;
-      appendCellValue(td, column.render(row));
+      if (column.className) td.className = column.className;
+      appendCellValue(td, column.render(row, rowIndex));
       if (column.compactDetail?.(row, td)) {
         td.classList.add("admin-row-extra");
         td.id = `${container.id}-extra-${rowIndex}-${columnIndex}`;
@@ -1482,8 +1506,9 @@ function renderTable(container, columns, rows, emptyText = "暂无数据") {
   container.appendChild(table);
 }
 
-function renderPagination(container, meta, onPage) {
+function renderPagination(container, meta, onPage, subject = "") {
   container.replaceChildren();
+  if (meta.total === 0 && !meta.hasMore && meta.page === 1) return;
   const changePage = (page) => {
     onPage(page);
     const results = container.previousElementSibling;
@@ -1510,6 +1535,7 @@ function renderPagination(container, meta, onPage) {
       ? `第 ${meta.page} 页`
       : `第 ${meta.page} / ${lastPage} 页，共 ${formatNumber(meta.total)} 条`
   );
+  if (subject) summary.prepend(subject + " · ");
   container.append(summary, actions);
 }
 
@@ -1556,7 +1582,7 @@ function metricCard(icon, label, value, note = "") {
   const card = element("article", "admin-metric");
   const title = element("span");
   title.append(adminIcon(icon), label);
-  card.append(title, element("strong", "", value));
+  card.append(title, element("strong", value === "未提供" ? "admin-unknown" : "", value));
   if (note) card.appendChild(element("small", "", note));
   return card;
 }
@@ -1696,7 +1722,7 @@ function renderOverviewDependencies(container, dependencies) {
 
 function dataMetric(label, value, className = "admin-data-metric") {
   const card = element("article", className);
-  card.append(element("span", "", label), element("strong", "", value));
+  card.append(element("span", "", label), element("strong", value === "未提供" ? "admin-unknown" : "", value));
   return card;
 }
 
@@ -1721,7 +1747,9 @@ async function loadOverview() {
   try {
     const data = await adminApi(ADMIN_ENDPOINTS.overview);
     if (!isCurrentAdminListRequest(requestState)) return;
-    const overview = data.overview || data.data?.overview || data.data || data;
+    // "data" may contain archive counts on a flat snapshot, not the entire overview.
+    const overview = data.overview || data.data?.overview ||
+      (data.users || data.sessions || data.storage || data.dependencies || data.invites ? data : data.data || data);
     ADMIN_STATE.overviewSnapshot = overview;
     const users = overview.users || {};
     const archivedData = overview.data || {};
@@ -1732,19 +1760,24 @@ async function loadOverview() {
     const disabledUsers = knownMetric(users, ["disabled"]);
     const activeInvites = knownMetric(invites, ["active"]);
     const totalInvites = knownMetric(invites, ["total"]);
-    const inviteSummary = totalInvites == null ? "总数未提供" : `共 ${formatNumber(totalInvites)} 个`;
+    const adminSessions = knownMetric(sessions, ["admin_active"]);
     const messageCount = knownMetric(archivedData, ["messages"]);
+    const userSummary = [
+      activeUsers == null ? "" : "正常 " + formatNumber(activeUsers),
+      disabledUsers == null ? "" : "停用 " + formatNumber(disabledUsers),
+    ].filter(Boolean).join(" · ");
+    const inviteSummary = [
+      typeof invites.invite_required !== "boolean" ? "" : invites.invite_required ? "需邀请码" : "免邀请码",
+      totalInvites == null ? "" : "共 " + formatNumber(totalInvites) + " 个",
+    ].filter(Boolean).join(" · ");
     alerts.replaceChildren();
     replaceLoaded(metrics,
-      metricCard("users", "用户总数", formatNumber(totalUsers), "正常 " + formatNumber(activeUsers) + " · 停用 " + formatNumber(disabledUsers)),
-      metricCard("sessions", "有效用户会话", formatNumber(knownMetric(sessions, ["web_active"])), "管理端 " + formatNumber(knownMetric(sessions, ["admin_active"]))),
-      metricCard("chat", "归档会话", formatNumber(knownMetric(archivedData, ["conversations"])), messageCount == null ? "消息数未提供" : "消息 " + formatNumber(messageCount) + " 条"),
-      metricCard(
-        "ticket", "可用邀请码", formatNumber(activeInvites),
-        typeof invites.invite_required === "boolean"
-          ? (invites.invite_required ? "需邀请码" : "免邀请码") + " · " + inviteSummary
-          : inviteSummary
-      )
+      metricCard("users", "用户总数", formatNumber(totalUsers), userSummary),
+      metricCard("sessions", "有效用户会话", formatNumber(knownMetric(sessions, ["web_active"])),
+        adminSessions == null ? "" : "管理端 " + formatNumber(adminSessions)),
+      metricCard("chat", "归档会话", formatNumber(knownMetric(archivedData, ["conversations"])),
+        messageCount == null ? "" : "消息 " + formatNumber(messageCount) + " 条"),
+      metricCard("ticket", "可用邀请码", formatNumber(activeInvites), inviteSummary)
     );
     renderOverviewDependencies(health, overview.dependencies);
     renderOverviewStorage(storage, overview.storage);
@@ -1937,8 +1970,9 @@ async function loadInvites(page = ADMIN_STATE.invitePage) {
         },
       ],
       rows,
-      "没有符合条件的邀请码"
+      state === "all" ? "暂无邀请码" : "没有符合条件的邀请码"
     );
+    if (!rows.length && state !== "all") offerFilterEdit(container, "invite");
     const stateLabels = { all: "全部状态", active: "可使用", exhausted: "已用尽", expired: "已过期", disabled: "已禁用" };
     summary.textContent = resultSummaryText(meta, rows.length, `筛选条件：${stateLabels[state] || state}`);
     renderPagination($("admin-invite-pagination"), meta, (nextPage) => void loadInvites(nextPage));
@@ -2101,8 +2135,9 @@ async function loadUsers(page = ADMIN_STATE.userPage, returnUser = "") {
         },
       ],
       rows,
-      "没有符合条件的用户"
+      status || q ? "没有符合条件的用户" : "暂无用户"
     );
+    if (!rows.length && (status || q)) offerFilterEdit(container, "user");
     const statusLabel = status === "active" ? "正常用户" : status === "disabled" ? "已停用用户" : "";
     summary.textContent = resultSummaryText(meta, rows.length, [statusLabel, q ? `“${q}”` : ""].filter(Boolean).join(" · "));
     renderPagination($("admin-user-pagination"), meta, (nextPage) => void loadUsers(nextPage));
@@ -2764,10 +2799,14 @@ function detailTableShell(container, title, description = "") {
   replaceLoaded(container);
   const toolbar = element("div", "admin-detail-toolbar");
   const copy = element("div", "admin-detail-toolbar-copy");
-  copy.appendChild(element("h3", "", title));
+  const heading = element("h3", "", title);
+  heading.id = "admin-detail-section-title";
+  copy.appendChild(heading);
   if (description) copy.appendChild(element("p", "", description));
   toolbar.appendChild(copy);
   const region = element("div", "admin-table-region");
+  region.setAttribute("role", "region");
+  region.setAttribute("aria-labelledby", heading.id);
   container.append(toolbar, region);
   return { toolbar, region };
 }
@@ -2839,19 +2878,24 @@ async function loadUserConversations(page = 1, returnId = "") {
     const { rows, meta } = await readConversationPage(requestState.userId, requestedPage);
     if (!isCurrentUserDetailRequest(requestState)) return;
     ADMIN_STATE.detailPage = meta.page;
-    const shell = detailTableShell(container, "会话列表");
+    const shell = detailTableShell(container, "会话列表", resultSummaryText(meta, rows.length));
+    shell.region.classList.add("admin-conversation-list");
     let returnButton;
     renderTable(
       shell.region,
       [
-        { label: "会话名称", render: (row) => row.title },
-        { label: "对方用户编号", render: (row) => row.peerUid },
-        { label: "未读数量", render: (row) => formatNumber(row.unread) },
-        { label: "最近消息时间", render: (row) => formatDate(row.lastMessageAt) },
+        { label: "会话名称", className: "admin-peer-name", render: (row) => row.title },
+        { label: "对方用户编号", className: "admin-peer-uid", render: (row) => row.peerUid },
         {
-          label: "操作",
+          label: "未读数量", className: "admin-peer-unread",
+          render: (row) => element("span", Number(row.unread) > 0 ? "admin-unread-count" : "", formatNumber(row.unread)),
+        },
+        { label: "最近消息时间", className: "admin-peer-time", render: (row) => formatDate(row.lastMessageAt) },
+        {
+          label: "操作", className: "admin-peer-open",
           render: (row) => {
-            const button = element("button", "admin-button admin-button-primary admin-button-small", "查看消息");
+            const button = element("button", "admin-button admin-button-secondary admin-button-small", "查看消息");
+            button.setAttribute("aria-label", "查看消息，" + row.title);
             button.type = "button";
             button.disabled = !row.id;
             if (returnId && row.id === returnId) returnButton = button;
@@ -2863,7 +2907,7 @@ async function loadUserConversations(page = 1, returnId = "") {
       rows,
       "该用户暂无聊天会话"
     );
-    renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadUserConversations(nextPage));
+    renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadUserConversations(nextPage), "会话");
     if (returnButton) {
       returnButton.focus({ preventScroll: true });
       returnButton.closest("tr").scrollIntoView({ block: "nearest" });
@@ -2912,15 +2956,24 @@ async function crossConversationPage(selection, step, controls) {
   }
 }
 
+// A wrapped name or large system font can make a pinned switcher cover the transcript.
+const conversationSizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver((entries) => {
+  for (const { target } of entries) {
+    if (!target.isConnected) conversationSizeObserver.unobserve(target);
+    else target.classList.toggle("fits-sticky", target.offsetHeight <= 156);
+  }
+}) : null;
+
 function conversationHeader(selection) {
   const { rows, index, meta } = selection;
   const current = rows[index];
   const toolbar = element("div", "admin-conversation-header");
   const identity = element("div", "admin-detail-toolbar-copy");
   const title = element("h3", "", current.title);
+  title.id = "admin-conversation-title";
   title.title = current.title;
   title.tabIndex = -1;
-  identity.append(title, element("p", "", `对方用户编号 ${current.peerUid}`));
+  identity.append(title, element("p", "", `对方用户编号 ${current.peerUid} · 最新在前`));
 
   const controls = element("fieldset", "admin-conversation-nav");
   controls.setAttribute("aria-label", "切换会话");
@@ -2951,6 +3004,67 @@ function conversationHeader(selection) {
   return { toolbar, title, controls, previous, next };
 }
 
+const ADMIN_MESSAGE_KINDS = new Map([
+  ["text", "文本"], ["image", "图片"], ["photo", "图片"], ["video", "视频"],
+  ["audio", "语音"], ["voice", "语音"], ["file", "文件"], ["location", "位置"],
+  ["sticker", "表情"], ["system", "系统"], ["custom", "自定义"],
+]);
+
+const ADMIN_MESSAGE_STATES = new Map([
+  ["delivered", "已送达"], ["sent", "已发送"], ["received", "已接收"],
+  ["read", "已读"], ["unread", "未读"], ["accepted", "已受理"],
+  ["revoked", "已撤回"], ["cancelled", "已取消"],
+]);
+
+function archiveMessageStatus(row) {
+  const state = String(row.status || "").trim().toLowerCase();
+  return row.revoked === true || state === "recalled" ? "revoked" : state;
+}
+
+function archiveMessageBadge(row) {
+  const status = archiveMessageStatus(row);
+  const badge = statusBadge(status || "archived");
+  if (ADMIN_MESSAGE_STATES.has(status)) badge.textContent = ADMIN_MESSAGE_STATES.get(status);
+  if (status === "revoked") badge.dataset.tone = "neutral";
+  return badge;
+}
+
+function archiveMessageType(row) {
+  const type = String(row.message_type || row.kind || "").trim();
+  return ADMIN_MESSAGE_KINDS.get(type.toLowerCase()) || type || "未提供";
+}
+
+function archiveMessageBody(row, index) {
+  const revoked = archiveMessageStatus(row) === "revoked";
+  const body = revoked ? "" : String(row.body || row.text || "").replace(/\r\n?/g, "\n");
+  if (!body.trim()) return element("span", "admin-table-muted", revoked ? "消息已撤回" : "无文字内容");
+  const block = element("div", "admin-message-body");
+  const text = element("div", "admin-message-text");
+  block.appendChild(text);
+  // Only preview very long entries. Never insert markup or keep a second, hidden transcript.
+  if (body.length > 220 || body.split("\n", 6).length > 5) {
+    const preview = Array.from(body.split("\n", 3).join("\n")).slice(0, 100).join("").trimEnd() + "…";
+    text.id = "admin-message-text-" + index;
+    text.textContent = preview;
+    const toggle = element("button", "admin-button admin-button-quiet admin-button-small", "展开正文");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.setAttribute("aria-controls", text.id);
+    toggle.addEventListener("click", () => {
+      const expand = toggle.getAttribute("aria-expanded") !== "true";
+      text.textContent = expand ? body : preview;
+      toggle.textContent = expand ? "收起正文" : "展开正文";
+      toggle.setAttribute("aria-expanded", String(expand));
+      if (!expand) toggle.scrollIntoView({ block: "nearest" });
+    });
+    block.prepend(toggle);
+  } else {
+    text.textContent = body;
+  }
+  if (row.body_truncated === true) block.appendChild(element("span", "admin-table-muted", "服务端仅返回部分正文"));
+  return block;
+}
+
 async function loadConversationMessages(selection, page = 1, step = 0) {
   const conversation = selection.rows[selection.index];
   if (!conversation?.id) return;
@@ -2962,14 +3076,22 @@ async function loadConversationMessages(selection, page = 1, step = 0) {
   if (!requestState.userId) return;
   const container = $("admin-user-detail-content");
   const { toolbar, title, controls, previous, next } = conversationHeader(selection);
-  const tableRegion = element("div", "admin-table-region");
+  const tableRegion = element("div", "admin-table-region admin-message-list");
+  tableRegion.setAttribute("role", "region");
+  tableRegion.setAttribute("aria-labelledby", title.id);
   controls.disabled = true;
   renderLoading(tableRegion, "正在加载聊天消息");
   replaceLoaded(container, toolbar, tableRegion);
+  conversationSizeObserver?.disconnect();
+  conversationSizeObserver?.observe(toolbar);
   $("admin-user-detail-pagination").replaceChildren();
   if (changing) {
     title.focus({ preventScroll: true });
-    toolbar.scrollIntoView({ block: "nearest" });
+    if (step && container.getBoundingClientRect().top < document.querySelector(".admin-topbar").getBoundingClientRect().bottom) {
+      container.scrollIntoView({ block: "start" });
+    } else {
+      toolbar.scrollIntoView({ block: "nearest" });
+    }
   }
   try {
     const data = await adminApi(
@@ -2987,17 +3109,17 @@ async function loadConversationMessages(selection, page = 1, step = 0) {
     renderTable(
       tableRegion,
       [
-        { label: "时间", render: (row) => formatDate(row.occurred_at || row.sent_at || row.created_at) },
-        { label: "方向", render: (row) => formatStatus(row.direction) },
-        { label: "类型", render: (row) => row.message_type || row.kind || "text" },
-        { label: "消息正文", render: (row) => row.body || row.text || (row.revoked ? "消息已撤回" : "无文字内容") },
-        { label: "状态", render: (row) => statusBadge(row.status || (row.revoked ? "revoked" : "archived")) },
+        { label: "时间", className: "admin-message-time", render: (row) => formatDate(row.occurred_at || row.sent_at || row.created_at) },
+        { label: "方向", className: "admin-message-direction", render: (row) => formatStatus(row.direction) },
+        { label: "类型", className: "admin-message-kind", render: archiveMessageType },
+        { label: "消息正文", className: "admin-message-content", render: archiveMessageBody },
+        { label: "状态", className: "admin-message-state", render: archiveMessageBadge },
       ],
       rows,
       "该会话暂无已归档消息"
     );
     const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
-    renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadConversationMessages(selection, nextPage));
+    renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadConversationMessages(selection, nextPage), "消息");
     markPageUpdated();
     return true;
   } catch (error) {
@@ -3830,11 +3952,12 @@ async function loadAudits(page = ADMIN_STATE.auditPage) {
         },
       ],
       rows,
-      "没有符合条件的审计日志"
+      action || targetUserId || actorType ? "没有符合条件的审计日志" : "暂无审计日志"
     );
     const filters = [action ? `操作 ${action}` : "", targetUserId ? `目标用户 ${targetUserId}` : "", actorType ? `操作者 ${auditActorLabel(actorType)}` : ""]
       .filter(Boolean)
       .join("，");
+    if (!rows.length && filters) offerFilterEdit(container, "audit");
     summary.textContent = resultSummaryText(meta, rows.length, filters ? `筛选条件：${filters}` : "筛选条件：全部日志");
     renderPagination($("admin-audit-pagination"), meta, (nextPage) => void loadAudits(nextPage));
     markPageUpdated();
@@ -3864,7 +3987,7 @@ function renderSecurityStatus() {
 
 function securityCard(label, value, description) {
   const card = element("article", "admin-security-card");
-  card.append(element("span", "", label), element("strong", "", value));
+  card.append(element("span", "", label), element("strong", value === "未提供" ? "admin-unknown" : "", value));
   if (description) card.appendChild(element("small", "", description));
   return card;
 }
@@ -4380,7 +4503,8 @@ $("admin-global-search-form").addEventListener("keydown", (event) => {
 
 document.querySelector(".admin-skip-link").addEventListener("click", (event) => {
   event.preventDefault();
-  const target = ADMIN_STATE.authenticated ? $("admin-content") : $("admin-username");
+  if (!ADMIN_STATE.authenticated || $("admin-shell").hidden) return;
+  const target = $("admin-content");
   target.focus({ preventScroll: true });
   target.scrollIntoView({ block: "start" });
 });

@@ -150,6 +150,8 @@ const MESSAGE_SEARCH_FILTERS = [
 ];
 const MEDIA_RECONCILE_DELAYS_MS = [1200, 3500, 8000];
 const CHAT_MEDIA_RETRY_DELAYS_MS = [700, 1800, 4000];
+const CHAT_MEDIA_RETRY_TIMERS = new WeakMap();
+const CHAT_VIDEO_SLOW_START_MS = 12000;
 const CHAT_AUDIO_REFRESH_PAGE_SIZE = 15;
 const CHAT_AUDIO_REFRESH_MAX_PAGES = 8;
 const CHAT_AUDIO_REFRESH_MAX_MS = 20 * 1000;
@@ -271,6 +273,7 @@ const S = {
   momentDraft: null,
   momentAttachments: null,
   momentPreparing: false,
+  momentSelectionError: "",
   momentNeedsCheck: false,
   momentPublishing: false,
   withdrawalState: "",
@@ -430,12 +433,13 @@ const S = {
   imComposerDraft: "",
   imComposerDraftRevision: 0,
   imComposerDrafts: new Map(),
+  imComposerDraftPositions: new Map(),
   imComposerDraftRevisions: new Map(),
   imQuote: null,
   imQuoteDrafts: new Map(),
   chatAssistByPeer: new Map(),
   chatAssistLoadingPeers: new Set(),
-  chatAssistGeneratingPeers: new Set(),
+  chatAssistGeneratingPeers: new Map(),
   chatAssistRequestTokens: new Map(),
   chatAssistRefreshTimers: new Map(),
   chatAssistSuggestions: new Map(),
@@ -662,11 +666,30 @@ let stableVisualViewportWidth = Math.max(
   Number(window.visualViewport?.width || window.innerWidth || 0)
 );
 
+function preferredScrollBehavior() {
+  return window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ? "instant" : "smooth";
+}
+
 function resetMobileChatDocumentScroll() {
   if (!usesCoarsePointer() || S.route !== "msg" || !S.activePeer || S.messageSearchOpen) return false;
   if ((window.scrollY || 0) <= 0 && (document.documentElement.scrollTop || 0) <= 0) return false;
   window.scrollTo({ top: 0, left: 0, behavior: "auto" });
   return true;
+}
+
+// The UA may expose only a textarea's first line, or leave a modal editor
+// below a shrinking visual viewport. Scroll the sheet, never the page behind it.
+function revealDialogField(field) {
+  if (!field?.matches?.("textarea, input:not([type=checkbox], [type=radio], [type=range], [type=file])")) return;
+  const dialog = field.closest("dialog[open]:is(.account-dialog, #relationship-dialog)");
+  if (!dialog) return;
+  const panel = dialog.getBoundingClientRect();
+  const header = dialog.querySelector(":scope > .account-dialog-head");
+  const top = (header?.getBoundingClientRect().bottom ?? panel.top) + 6;
+  const bottom = panel.bottom - 6;
+  const box = field.getBoundingClientRect();
+  if (box.top < top || box.height > bottom - top) dialog.scrollTop += box.top - top;
+  else if (box.bottom > bottom) dialog.scrollTop += box.bottom - bottom;
 }
 
 function syncVisualViewport() {
@@ -689,7 +712,11 @@ function syncVisualViewport() {
     );
     const viewportWidthChanged = Math.abs(viewportWidth - stableVisualViewportWidth) > 40;
 
-    if (viewportWidthChanged || !typing) {
+    // Touch-enabled laptops also advertise touch points. A desktop resize
+    // that changes both viewport heights together is not a soft keyboard.
+    const desktopResize = typing && Math.abs(window.innerHeight - viewportHeight) < 1 &&
+      window.matchMedia?.("(min-width: 961px) and (pointer: fine)")?.matches;
+    if (viewportWidthChanged || !typing || desktopResize) {
       stableVisualViewportHeight = viewportHeight;
       stableVisualViewportWidth = viewportWidth;
     } else {
@@ -738,8 +765,9 @@ function syncVisualViewport() {
     rootClasses.toggle("keyboard-visible", keyboardVisible);
     if (!geometryChanged && !viewportWidthChanged && !keyboardChanged) return;
 
+    if (heightChanged || viewportWidthChanged) revealDialogField(document.activeElement);
     if (composerFocused && (keyboardChanged || viewportWidthChanged || (keyboardVisible && heightChanged))) {
-      syncChatComposerInput();
+      syncChatComposerInput($("im-text"), { revealEnd: true });
     }
     if ((shouldMaintainChatBottom || chatSearchAnchor()) && S.route === "msg" && S.activePeer) {
       scheduleChatLogBottomMaintenance(chatLog);
@@ -1263,6 +1291,8 @@ function chatStatusBannerHtml() {
 function updateImConnectionStatus() {
   const status = document.getElementById("im-conn-status");
   if (status) status.textContent = imConnectionStatusText();
+  const offline = document.querySelector("[data-conversation-offline]");
+  if (offline) offline.hidden = typeof navigator === "undefined" || navigator.onLine !== false;
   const banner = document.querySelector("[data-chat-status-banner]");
   if (!banner) return;
   const state = chatStatusBannerState();
@@ -1534,7 +1564,7 @@ function messageReminderHtml() {
   const blocked = supported && Notification.permission === "denied";
   const enabled = systemNoticeEnabled();
   const detail = !supported ? "当前浏览器不支持系统提醒，仍可使用页面内提醒。"
-    : blocked ? "此站点的通知被阻止，请在浏览器的网站设置中允许通知。"
+    : blocked ? "此站点的通知被阻止。请在浏览器的网站设置中允许通知。"
     : "页面在后台运行时提醒，不显示昵称和消息内容。关闭页面或系统暂停网页后无法提醒。";
   const copy = `<span><strong id="notice-title">系统消息提醒</strong><small class="field-help" id="notice-help">${esc(detail)}</small></span>`;
   if (!supported || blocked) return `<div class="notice-preference">${copy}</div>`;
@@ -2085,7 +2115,8 @@ function messageArchivePayload(entry, direction = "") {
   const media = archiveMediaPayload(entry);
   const quote = normalizeMessageQuote(entry.quote);
   const channel = messageTransport(entry) || "tim";
-  const identity = upstreamMessageId || upstreamMessageKey || messageRandom ||
+  const voiceId = entry.kind === "audio" ? voiceRecordToken(entry) : "";
+  const identity = voiceId || upstreamMessageId || upstreamMessageKey || messageRandom ||
     [sentAt, entry.kind, entry.text, media.url || media.uuid || ""].join("|");
   const clientMessageKey = `web-message:${archiveHash(JSON.stringify([peer, channel, normalizedDirection, identity]))}`;
   const revision = archiveHash(
@@ -2373,7 +2404,8 @@ function clearLoginFieldError() {
   if (!error) return;
   const input = $(error.dataset.field);
   input?.removeAttribute("aria-invalid");
-  input?.removeAttribute("aria-describedby");
+  if (error.dataset.previousDescription) input?.setAttribute("aria-describedby", error.dataset.previousDescription);
+  else input?.removeAttribute("aria-describedby");
   error.remove();
 }
 
@@ -2387,7 +2419,8 @@ function loginFieldError(id, message) {
   error.setAttribute("role", "alert");
   input.closest(".field").append(error);
   input.setAttribute("aria-invalid", "true");
-  input.setAttribute("aria-describedby", error.id);
+  error.dataset.previousDescription = input.getAttribute("aria-describedby") || "";
+  input.setAttribute("aria-describedby", [error.id, error.dataset.previousDescription].filter(Boolean).join(" "));
   input.readOnly = false;
   input.focus();
   if (input.disabled) requestAnimationFrame(() => { if (error.isConnected) input.focus(); });
@@ -2406,13 +2439,21 @@ function withLoginPending(button, task) {
   buttons.forEach((item) => {
     if (item !== button) item.disabled = true;
   });
-  if ($("session-recovery-retry").classList.contains("hide")) $("login-message").textContent = "";
+  $("login-message").textContent = "";
   return withPending(button, async () => {
     try {
       return await task();
     } catch (error) {
       if (error?.name === "AbortError" || error instanceof AuthExpiredError || S.authenticated) throw error;
       $("login-message").textContent = error?.message || "请求失败，请重试";
+      const widget = $("turnstile-field");
+      const needsCheck = S.turnstileRequired && !S.turnstileToken && !widget.classList.contains("hide");
+      const target = needsCheck ? widget : $("login-message");
+      // The submit button can be above a newly inserted challenge on short screens.
+      if (document.activeElement === document.body || document.activeElement === button) {
+        if (needsCheck) widget.focus({ preventScroll: true });
+        target.scrollIntoView({ block: "nearest" });
+      }
     }
   }).finally(() => {
     form.dataset.pending = "false";
@@ -2567,6 +2608,8 @@ async function checkLoginSecurity(flight) {
     S.turnstileWidgetId = turnstile.render(container, {
       sitekey: siteKey,
       theme: "light",
+      // The flexible widget still has a 300 CSS pixel minimum.
+      size: container.clientWidth < 300 ? "compact" : "flexible",
       callback: (token) => {
         S.turnstileToken = String(token || "");
         $("login-message").textContent = "";
@@ -2620,7 +2663,8 @@ function scrubAuthenticatedDom() {
   for (const id of ["friend-request-dialog", "relationship-dialog", "friend-decision-dialog"]) {
     if ($(id)?.open) $(id).close("cancel");
   }
-  ["chat-media-viewer", "chat-flash-confirm"].forEach((id) => {
+  cancelChatUploadReview({ discard: true });
+  ["chat-media-viewer", "chat-flash-confirm", "chat-upload-review"].forEach((id) => {
     const dialog = $(id);
     if (!dialog) return;
     if (dialog.open) dialog.close();
@@ -2738,11 +2782,15 @@ function showLogin(show, clearSecrets = false) {
   }
   $("screen-login").classList.toggle("hide", !show);
   $("screen-app").classList.toggle("hide", show);
-  if (show) document.body.classList.remove("chat-conversation-open");
+  if (show) document.body.classList.remove("chat-conversation-open", "has-section-tabs");
   if (show) closeDrawer();
   if (clearSecrets) resetLoginInputs();
   if (show) {
     setTimeout(() => {
+      // Don't show the keyboard on a touch screen before the user has
+      // chosen a sign-in method, or steal focus from a just-selected tab.
+      if ($("screen-login").classList.contains("hide") || $("login-form").contains(document.activeElement)) return;
+      if (S.loginStage !== "invite" && matchMedia("(pointer: coarse)").matches) return;
       const target = S.loginStage === "invite" ? $("invite-code") : $("phone");
       target?.focus();
     }, 0);
@@ -2907,6 +2955,7 @@ function updateAiAgentStatusItem(page, name, tone, label, detail) {
   const item = page?.querySelector?.(`[data-agent-status="${name}"]`);
   if (!item) return;
   item.dataset.tone = tone;
+  if (name === "connection" && tone !== "danger") page.querySelector("[data-connection-error]")?.remove();
   const strong = item.querySelector("strong");
   const small = item.querySelector("small");
   if (strong) strong.textContent = label;
@@ -3444,7 +3493,7 @@ function setLoginMode(mode) {
   if (S.loginMode !== next) {
     showPassword(false);
     clearLoginFieldError();
-    if ($("session-recovery-retry").classList.contains("hide")) $("login-message").textContent = "";
+    $("login-message").textContent = "";
     $("password").value = "";
     $("sms-code").value = "";
     $("sms-delivery").textContent = "";
@@ -3457,6 +3506,7 @@ function setLoginMode(mode) {
   $("sms-agreement").classList.toggle("hide", next !== "sms");
   document.querySelector(".login-note")?.classList.toggle("hide", next === "sms");
   syncLoginLabels();
+  $("login-fields").setAttribute("aria-labelledby", `login-${next}-tab`);
   $("login-tabs").querySelectorAll("[data-mode]").forEach((button) => {
     const on = button.dataset.mode === S.loginMode;
     button.classList.toggle("on", on);
@@ -3470,7 +3520,7 @@ function syncLoginLabels() {
   const sms = S.loginMode === "sms";
   $("login-submit").textContent = invite ? "验证并进入" : sms ? "验证并继续" : "登录";
   $("login-eyebrow").textContent = invite ? "账号已验证" : "XBLY";
-  $("login-title").textContent = invite ? "首次使用网页版" : sms ? "手机号登录或注册" : "欢迎回来";
+  $("login-stage-title").textContent = invite ? "首次使用网页版" : sms ? "短信验证" : "欢迎回来";
 }
 
 function setLoginStage(stage) {
@@ -3512,8 +3562,14 @@ function isRouteAllowed(id) {
   return id === "match" || navItems().some((item) => item.id === id) || Object.prototype.hasOwnProperty.call(LEGACY_RELATION_ROUTES, id);
 }
 
+// The directory is shared: the highlighted tab must agree with its Back action.
+function currentNavigationRoute() {
+  if (S.route === "match") return "nearby";
+  if (S.route === "social" && history.state?.bbwMineOrigin === "msg") return "msg";
+  return S.route;
+}
+
 function navParentRoute(id) {
-  if (id === "match") return "nearby";
   if (id === "lab" && S.labEnabled) return "me";
   const parent = visiblePrimaryNav().find(
     (item) => item.id === id || (item.children || []).some((child) => child.id === id)
@@ -3544,6 +3600,7 @@ const UI_ICONS = {
   topic: '<path d="M10 3 6.5 21M17.5 3 14 21M4 8.5h17m-18 7h17" stroke-width="2.4"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/>',
   more: '<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.4"/>',
+  camera: '<path d="M8 6l1.5-2h5L16 6h3a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3z"/><circle cx="12" cy="13" r="3.8"/>',
   photo: '<path d="M14 5h5v5M19 5l-6 6M10 19H5v-5M5 19l6-6"/>',
   location: '<path d="M19 10c0 4.9-7 10.6-7 10.6S5 14.9 5 10a7 7 0 0 1 14 0Z"/><circle cx="12" cy="10" r="2.5"/>',
   add: '<path d="M5 12h14M12 5v14"/>',
@@ -3552,6 +3609,7 @@ const UI_ICONS = {
   back: '<path d="m15 5-7 7 7 7"/>',
   verified: '<path d="M4 6.5 12 3l8 3.5v5.1c0 4.6-3 7.5-8 9.4-5-1.9-8-4.8-8-9.4Z"/><path d="m8.5 12 2.3 2.3 4.8-5"/>',
   expand: '<path d="m6 9 6 6 6-6"/>',
+  zoom: '<circle cx="10.5" cy="10.5" r="7.25"/><path d="m16 16 5 5M7.5 10.5h6"/><path class="zoom-in-mark" d="M10.5 7.5v6"/>',
   close: '<path d="m6.5 6.5 11 11m0-11-11 11"/>',
   lookup: '<circle cx="9" cy="7" r="3.8"/><path d="M2.5 20c.2-4 3.1-6.3 6.5-6.3M19 19l3 3"/><circle cx="16" cy="16" r="4.2"/>',
   check: '<path d="m4 12 5 5L20 6" stroke-width="2.7"/>',
@@ -3571,13 +3629,15 @@ function uiIcon(key) {
 }
 
 function navButton(item, bottom = false) {
-  const current = item.id === S.route || (S.route === "match" && item.id === "nearby");
-  const branchOn = visiblePrimaryNav().some((nav) => nav.id === item.id) && navParentRoute(S.route) === item.id;
+  const selected = currentNavigationRoute();
+  const current = item.id === selected;
+  const branchOn = visiblePrimaryNav().some((nav) => nav.id === item.id) && navParentRoute(selected) === item.id;
   const on = current || branchOn;
-  const unread = item.id === "msg" ? `<small class="nav-unread${S.unreadTotal ? "" : " hide"}" data-unread-badge>${esc(
+  const unread = item.id === "msg" ? `<small class="nav-unread${S.unreadTotal ? "" : " hide"}" aria-hidden="true" data-unread-badge>${esc(
     S.unreadTotal > 99 ? "99+" : S.unreadTotal
   )}</small>` : "";
-  const notice = item.id === "me" ? 'aria-describedby="visitor-notice"' : "";
+  const notice = item.id === "msg" ? 'aria-describedby="unread-notice"'
+    : item.id === "me" ? 'aria-describedby="visitor-notice"' : "";
   if (bottom) {
     return `<button type="button" class="bottom-item${on ? " on" : ""}" data-route="${item.id}" aria-label="${esc(
       item.name
@@ -3640,6 +3700,9 @@ function withMineSubnav(route, html) {
 }
 
 function updateUnreadBadges() {
+  const description = $("unread-notice");
+  const text = S.unreadTotal ? `${S.unreadTotal} 条未读消息` : "";
+  if (description && description.textContent !== text) description.textContent = text;
   document.querySelectorAll("[data-unread-badge]").forEach((badge) => {
     badge.textContent = S.unreadTotal > 99 ? "99+" : String(S.unreadTotal || 0);
     badge.classList.toggle("hide", !S.unreadTotal);
@@ -5508,6 +5571,10 @@ function applyJdLiveMessages(rows) {
           })) readChanged = true;
         }
       } else if (!duplicate || ((advances || fillsMissingCounter) && beyondCounter)) {
+        if (!suppressReplayBanner && !duplicate && (advances || fillsMissingCounter) && beyondCounter &&
+            peer === S.activePeer && S.route === "msg") {
+          batch.arrivals = (batch.arrivals || 0) + 1;
+        }
         // A fast archive page may already contain this row without ever
         // having counted the incoming delivery. Identity and unread
         // authority are separate; do not insert another bubble.
@@ -5587,6 +5654,7 @@ function applyJdLiveMessages(rows) {
       repair.recheckOnLive = false;
       void loadConversationMessages(peer, { force: true, automatic: true });
     }
+    if (batch.arrivals) announceChatUpdate(peer, `收到 ${batch.arrivals} 条新消息`);
     if (batch.newUnread && S.pendingChatScrollUnread && peer === S.activePeer && S.route === "msg") {
       const log = $("im-log");
       if (log && !chatLogShouldFollowBottom(log)) {
@@ -5653,11 +5721,12 @@ function applyJdLiveControls(data) {
           readState: "read",
           readAt: Number(entry.readAt || 0) || receiptAt || observedAt,
         };
+        if (entry.kind === "audio") carryVoiceIdentity(entry, next);
         if (entry.peer === S.activePeer) changedEntries.push(next);
         return next;
       });
       if (changedEntries.length) {
-        if (typeof refreshChatMessageEntries !== "function" || !refreshChatMessageEntries(changedEntries)) {
+        if (typeof refreshChatMessageEntries !== "function" || !refreshChatMessageEntries(changedEntries, { receiptsOnly: true })) {
           if (typeof refreshChatLog === "function") refreshChatLog();
         }
       }
@@ -6095,12 +6164,18 @@ function syncScreenHeading() {
   if (heading.textContent !== title) heading.textContent = title;
 }
 
+function hasAsyncRouteTabs(route) {
+  return route === "nearby" || route === "match" || route === "social";
+}
+
 function syncNav() {
   syncScreenHeading();
+  document.body.classList.toggle("has-section-tabs", hasAsyncRouteTabs(S.route) || S.route === "moments");
+  const selected = currentNavigationRoute();
   document.querySelectorAll("#primary-nav [data-route], #secondary-nav [data-route], #bottom-nav [data-route]").forEach((button) => {
     const route = button.dataset.route;
-    const current = route === S.route || (S.route === "match" && route === "nearby");
-    const branchOn = visiblePrimaryNav().some((item) => item.id === route) && navParentRoute(S.route) === route;
+    const current = route === selected;
+    const branchOn = visiblePrimaryNav().some((item) => item.id === route) && navParentRoute(selected) === route;
     const bottomBranchOn = button.classList.contains("bottom-item") && branchOn;
     button.classList.toggle("on", current || bottomBranchOn);
     button.classList.toggle("branch-on", !button.classList.contains("bottom-item") && !current && branchOn);
@@ -6486,7 +6561,7 @@ async function switchMineTab(id, { force = false, replace = false, pageData = nu
       return;
     }
   } else {
-    panel.innerHTML = loadingState("正在准备页面…");
+    renderRouteSurface(panel, routeProgressHtml(target));
   }
   panel.setAttribute("aria-busy", "true");
   if (cached) {
@@ -6505,7 +6580,10 @@ async function switchMineTab(id, { force = false, replace = false, pageData = nu
     const page = PAGE_RENDERERS[target] || pageMe;
     const html = await page(controller.signal, { force, data: pageData });
     if (controller.signal.aborted || seq !== S.routeSeq || S.route !== target) return;
-    if (!panelDomRestored || cached?.html !== html) panel.innerHTML = html;
+    if (!panelDomRestored || cached?.html !== html) {
+      if (target === "social") renderRouteSurface(panel, html);
+      else panel.innerHTML = html;
+    }
     clearViewProgress(panel);
     rememberPanelSnapshot(panelKey, html);
     rememberPanelDomSnapshot(panelKey, panel);
@@ -6519,12 +6597,13 @@ async function switchMineTab(id, { force = false, replace = false, pageData = nu
     if (cached) {
       rememberPanelDomSnapshot(panelKey, panel);
       rememberCurrentPageSnapshot(routeKey);
-      toast("页面已显示缓存内容，后台更新失败", "error", 3600);
+      toast("刷新失败，已保留原内容", "error", 3600);
       return;
     }
-    if (!previousPanelDom) {
-      // The interrupted tab had only a loading placeholder. Keep the current route retryable.
-      panel.innerHTML = errorState(error?.message || String(error), target);
+    if (!previousPanelDom || target === "social") {
+      // Keep the destination retryable when it has other usable tabs
+      // or the previous view was only a placeholder.
+      renderRouteSurface(panel, routeProgressHtml(target, error));
       return;
     }
     S.route = previousRoute;
@@ -6676,6 +6755,7 @@ function leaveTabPanel(key, panel) {
   // immediately: its stale finally block is deliberately ignored.
   if (tabPanelReady(panel)) rememberPanelDomSnapshot(key, panel);
   clearViewProgress(panel);
+  if (root().classList.contains("is-refreshing")) clearViewProgress(root());
 }
 
 function rememberPanelDomSnapshot(key, panel) {
@@ -6842,7 +6922,13 @@ function updateMeStatsDom() {
   if (S.route !== "me") return;
   ["friends", "follows", "fans", "visitors"].forEach((key) => {
     const element = root().querySelector(`[data-me-stat="${key}"]`);
-    if (element) element.textContent = meStatText(key);
+    if (!element) return;
+    const count = meStatText(key);
+    element.textContent = count;
+    element.classList.toggle("long-count", count.length > 4);
+    const amount = count === "—" ? "人数暂未获取" : count.endsWith("+") ? `至少 ${count.slice(0, -1)} 人` : `${count} 人`;
+    const label = element.nextElementSibling?.textContent;
+    if (label) element.closest("button").setAttribute("aria-label", `${label}，${amount}`);
   });
 }
 
@@ -7024,6 +7110,7 @@ async function activateRoute(id, { force = false } = {}) {
   }
   if (target !== "msg" && S.messageSearchOpen) closeMessageSearch();
   if (target !== "msg" && S.route === "msg") {
+    cancelChatUploadReview();
     leaveChatVoice();
     cancelOpeningConversation();
     resetVoiceComposer();
@@ -7031,7 +7118,11 @@ async function activateRoute(id, { force = false } = {}) {
     root().querySelectorAll(".conversation-item.is-delete-revealed").forEach((row) => setConversationDeleteRevealed(row, false));
   }
   if (S.route === "wallet") clearWithdrawalDetails();
-  if (target !== "nearby") S.nearbyController?.abort();
+  if (S.route === "match" && target !== "match") {
+    // Store the choices, not the temporary open tools, when leaving.
+    root().querySelectorAll('details[name="match-tools"][open]').forEach((tool) => { tool.open = false; });
+  }
+  if (target !== "nearby" || force) S.nearbyController?.abort();
   if (target === "social") {
     const params = hashParams();
     if (!params.has("tab")) {
@@ -7057,6 +7148,9 @@ async function activateRoute(id, { force = false } = {}) {
   }
   const cacheKey = routeCacheKey(target);
   const previousDomKey = S.routeDomKey;
+  const focusSurface = () => {
+    if (!hasAsyncRouteTabs(target) || !root().contains(document.activeElement)) root().focus({ preventScroll: true });
+  };
   if (S.route === "agent" && target !== "agent") {
     clearAgentApiKeyInputs(root());
     clearAiAgentPendingExecution();
@@ -7065,6 +7159,7 @@ async function activateRoute(id, { force = false } = {}) {
     suspendMomentVideos(root(), { cancelCompat: true });
   }
   disconnectMomentViewTracking();
+  if (S.route === "msg" && target !== "msg") saveChatEditorForLater();
   if (previousDomKey) rememberRouteDomSnapshot(previousDomKey);
   if (S.routeController) S.routeController.abort();
   const controller = new AbortController();
@@ -7091,7 +7186,7 @@ async function activateRoute(id, { force = false } = {}) {
     : false;
   if (routeDomRestored) {
     S.routeDomKey = cacheKey;
-    root().focus({ preventScroll: true });
+    focusSurface();
     syncVisibleTabs();
     hydrateRenderedRoute(target, controller.signal, seq);
     void refreshVisiblePeerPresence();
@@ -7128,7 +7223,7 @@ async function activateRoute(id, { force = false } = {}) {
   if (cached && !routeDomRestored) {
     root().innerHTML = cached.html;
     S.routeDomKey = cacheKey;
-    root().focus({ preventScroll: true });
+    focusSurface();
     syncVisibleTabs();
     hydrateRenderedRoute(target, controller.signal, seq);
     void refreshVisiblePeerPresence();
@@ -7139,7 +7234,8 @@ async function activateRoute(id, { force = false } = {}) {
     root().setAttribute("aria-busy", "true");
     root().classList.add("is-refreshing");
   } else if (!routeDomRestored) {
-    root().innerHTML = withMineSubnav(target, loadingState("正在准备页面…"));
+    const progress = withMineSubnav(target, routeProgressHtml(target));
+    renderRouteSurface(root(), hasAsyncRouteTabs(target) ? `<div data-route-frame>${progress}</div>` : progress);
     S.routeDomKey = cacheKey;
     window.scrollTo({ top: 0, behavior: "auto" });
   }
@@ -7149,7 +7245,7 @@ async function activateRoute(id, { force = false } = {}) {
     if (controller.signal.aborted || seq !== S.routeSeq) return;
     if (target === "match" && matchResultRevision !== S.matchResultRevision) return;
     const rendered = `<div class="page-enter">${withMineSubnav(target, html)}</div>`;
-    if (!routeDomRestored || cached?.html !== rendered) root().innerHTML = rendered;
+    const restoredTabFocus = (!routeDomRestored || cached?.html !== rendered) && renderRouteSurface(root(), rendered);
     S.routeDomKey = cacheKey;
     if (target !== "msg" && !isSensitiveRouteCacheKey(target)) {
       S.pageCache.set(cacheKey, { html: rendered, time: Date.now() });
@@ -7160,11 +7256,12 @@ async function activateRoute(id, { force = false } = {}) {
         rememberPanelDomSnapshot(panelKey, $("mine-tab-panel"));
       }
     }
-    root().focus({ preventScroll: true });
+    if (!restoredTabFocus) focusSurface();
     syncVisibleTabs();
     hydrateRenderedRoute(target, controller.signal, seq);
     if (target === "msg") {
-      syncChatComposerInput();
+      sizeChatMedia($("im-log"));
+      mountChatEditor();
       scrollChatLogToBottom();
     }
     void refreshVisiblePeerPresence();
@@ -7184,13 +7281,10 @@ async function activateRoute(id, { force = false } = {}) {
     if (error instanceof AuthExpiredError) return;
     if (seq !== S.routeSeq) return;
     if (cached) {
-      toast("已显示缓存内容，最新数据暂时无法更新", "error", 3600);
+      toast("刷新失败，已保留原内容", "error", 3600);
       return;
     }
-    root().innerHTML = withMineSubnav(
-      target,
-      errorState(error.message || String(error), target)
-    );
+    renderRouteSurface(root(), withMineSubnav(target, routeProgressHtml(target, error)));
     S.routeDomKey = cacheKey;
     syncVisibleTabs();
     if (target !== "agent") rememberRouteDomSnapshot(cacheKey);
@@ -7202,18 +7296,153 @@ async function activateRoute(id, { force = false } = {}) {
   }
 }
 
+// A slow read belongs to its panel, not the whole navigation. Use the
+// same tabs and IDs for loading, failure and content. Busy panels are
+// excluded from both the page and panel DOM caches.
+function tabbedRouteHtml(route, tab, content, { busy = false, applyCount, applyHasMore } = {}) {
+  const pending = busy ? ' aria-busy="true" data-route-pending' : "";
+  if (route === "nearby") {
+    return `<div class="discovery-page">${discoveryTabsHtml(tab)}<div id="discovery-panel" class="discovery-panel" role="tabpanel" aria-labelledby="discovery-tab-${tab}"${pending}>${content}</div></div>`;
+  }
+  if (route === "match") {
+    return `<div class="match-hub">${matchHubHeader(tab)}<div id="match-hub-panel" class="match-hub-panel" role="tabpanel" aria-labelledby="match-hub-tab-${tab}"${pending}>${content}</div></div>`;
+  }
+  if (route === "social") {
+    return `<nav class="tab-row relationship-tabs ui-scrollbar ui-scrollbar--compact" role="tablist" aria-label="关系中心分类">${socialTabsHtml(
+      tab, applyCount, applyHasMore
+    )}</nav>${profileVisitHintHtml()}<div id="social-tab-panel" class="social-tab-panel" role="tabpanel" aria-labelledby="social-tab-${tab}"${pending}>${content}</div>`;
+  }
+  return content;
+}
+
+function socialLoadingLabel(tab) {
+  const title = RELATIONSHIP_SECTIONS.find(([key]) => key === tab)?.[1];
+  return `正在加载${tab === "apply" ? "好友申请" : title || "列表"}…`;
+}
+
+function routeProgressHtml(route, error = null) {
+  let tab;
+  let label = "正在准备页面…";
+  if (route === "nearby") {
+    tab = normalizeDiscoveryTab(S.nearbyTab);
+    label = tab === "nearby" ? "正在加载附近的人…" : "正在加载在线列表…";
+  } else if (route === "match") {
+    tab = normalizeMatchTab(S.matchTab);
+    label = "正在核对匹配状态…";
+  } else if (route === "social") {
+    tab = normalizeSocialTab(S.socialTab);
+    label = socialLoadingLabel(tab);
+  }
+  const body = error ? errorState(error.message || String(error), route) : loadingState(label);
+  return tabbedRouteHtml(route, tab, body, { busy: !error });
+}
+
+// When a cached page or just one of its lists refreshes, keep the actual
+// field mounted. Recreating a focused input can interrupt IME composition.
+// Only reuse editing controls on the same list; counts, prices and results
+// always come from the new response.
+function refreshOpenTabTools(panel, next) {
+  if (typeof next === "string") {
+    if (!panel.querySelector("details[open], details:focus-within, .contact-search input")) return false;
+    const template = document.createElement("template");
+    template.innerHTML = next;
+    next = template.content;
+  }
+  if (panel.id === "social-tab-panel") {
+    const field = panel.querySelector("#friend-filter, [data-social-filter]");
+    if (!field || (!field.value && field !== document.activeElement)) return false;
+    const bar = field.closest(".contact-search");
+    const replacement = next.querySelector(".contact-search");
+    const list = bar?.closest(".contact-surface");
+    const fresh = replacement?.closest(".contact-surface");
+    const count = bar?.querySelector('[role="status"]');
+    const nextCount = replacement?.querySelector('[role="status"]');
+    if (!list || !fresh || !count || !nextCount || list.dataset.relationshipList !== fresh.dataset.relationshipList) return false;
+    for (const key of ["listTotal", "noticeRevision"]) {
+      if (fresh.dataset[key] != null) list.dataset[key] = fresh.dataset[key];
+    }
+    // Keep the search box and visitor direction; hydrateSocialPanel
+    // applies the live query to the replacement rows.
+    count.replaceWith(nextCount);
+    while (bar.nextSibling) bar.nextSibling.remove();
+    while (replacement.nextSibling) list.append(replacement.nextSibling);
+    return true;
+  }
+
+  let sections;
+  if (panel.id === "discovery-panel") {
+    const draft = panel.querySelector(".discovery-filters:is([open], :focus-within) form");
+    const form = next.querySelector(".discovery-filter-form");
+    if (!draft || !form || draft.dataset.tab !== form.dataset.tab ||
+        Boolean(draft.elements.namedItem("city")) !== Boolean(form.elements.namedItem("city"))) return false;
+    sections = [".discovery-result-head", ".discovery-results"];
+  } else if (panel.id === "match-hub-panel") {
+    const tools = panel.querySelector('details[name="match-tools"]:is([open], :focus-within)');
+    if (!tools || next.querySelector("[data-match-waiting]") || panel.querySelector("[data-match-waiting]")) return false;
+    sections = [".match-filter-actions", "#match-result", "#match-history"];
+    if (tools.id === "match-stats") sections.push(".match-preferences", "#match-stats summary", "#match-quota-panel");
+    else sections.push("#match-stats");
+  } else return false;
+
+  const parts = sections.map((selector) => [panel.querySelector(selector), next.querySelector(selector)]);
+  if (parts.some(([current, replacement]) => !current || !replacement)) return false;
+  for (const [current, replacement] of parts) {
+    if (current.matches("summary")) current.replaceChildren(...replacement.childNodes);
+    else current.replaceWith(replacement);
+  }
+  return true;
+}
+
+// A response can land between pointerdown and pointerup. Re-focusing
+// a replacement button does not restore its native click. Keep the tabs
+// mounted while resolving this exact panel, including its error state.
+function settleTabbedRoutePanel(container, html) {
+  const panel = container.classList.contains("is-refreshing")
+    ? container.querySelector("#discovery-panel, #match-hub-panel, #social-tab-panel")
+    : container.querySelector("[data-route-pending]");
+  if (!panel) return false;
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const next = template.content.getElementById(panel.id);
+  if (!next || next.hasAttribute("data-route-pending") ||
+      next.getAttribute("aria-labelledby") !== panel.getAttribute("aria-labelledby")) return false;
+  if (!refreshOpenTabTools(panel, next)) panel.replaceWith(next);
+  const frame = container.querySelector(":scope > [data-route-frame]");
+  if (frame) {
+    frame.removeAttribute("data-route-frame");
+    if (template.content.firstElementChild?.classList.contains("page-enter")) frame.classList.add("page-enter");
+  }
+  return true;
+}
+
+function renderRouteSurface(container, html) {
+  const current = document.activeElement;
+  const tab = current?.matches?.('.discovery-tabs [role="tab"], .relationship-tabs [role="tab"]') &&
+    container.contains(current) && current.id;
+  if (settleTabbedRoutePanel(container, html)) {
+    if (container.contains(current)) return true;
+  } else {
+    container.innerHTML = html;
+  }
+  const next = tab && $(tab);
+  if (!next) return false;
+  next.focus({ preventScroll: true });
+  revealTab(next);
+  return true;
+}
+
 function loadingState(text = "加载中…") {
-  return `<div class="loading-state"><span>${esc(text)}</span></div>`;
+  return `<div class="loading-state" role="status"><span>${esc(text)}</span></div>`;
 }
 
 function emptyState(title, detail = "", route = "") {
   return `<div class="empty-state"><div><strong>${esc(title || "暂无内容")}</strong><span>${esc(detail)}</span>${
-    route ? `<button type="button" class="btn soft small" data-route="${esc(route)}">去看看</button>` : ""
+    route ? `<button type="button" class="btn soft small" data-route="${esc(route)}">${route === "me" ? "前往我的" : "查看详情"}</button>` : ""
   }</div></div>`;
 }
 
 function errorState(message, route = "") {
-  return `<div class="error-state"><div><strong>页面暂时没有加载成功</strong><span>${esc(localizedSystemText(message, "请稍后重试"))}</span>${
+  return `<div class="error-state" role="status"><div><strong>页面暂时没有加载成功</strong><span>${esc(localizedSystemText(message, "请稍后重试"))}</span>${
     route ? `<button type="button" class="btn secondary small" data-action="refresh-route">重新加载</button>` : ""
   }</div></div>`;
 }
@@ -8011,27 +8240,33 @@ async function manageUserBlock(button, removeOnly) {
 function syncPrivateMessageControls({ refreshChat = true } = {}) {
   document.querySelectorAll('[data-action="open-chat"]').forEach((button) => {
     const allowed = canOpenPrivateChatEntry(button.dataset.uid, button.dataset.chatOrigin);
+    const losingFocus = !allowed && document.activeElement === button;
     button.hidden = !allowed;
     button.classList.toggle("hide", !allowed);
     button.setAttribute("aria-disabled", String(!allowed));
+    if (losingFocus) {
+      const target = button.closest(".user-card")?.querySelector('[data-action="open-profile"]') ||
+        button.closest("#profile-actions")?.querySelector('[data-action="add-friend"]') ||
+        button.closest("#profile-dialog")?.querySelector("#close-profile");
+      target?.focus();
+    }
   });
   document.querySelectorAll('[data-action="select-conversation"]').forEach((button) => {
     const allowed = canSelectConversation(button.dataset.uid);
     const wasDisabled = button.disabled;
     button.disabled = !S.conversationBatchMode && !allowed;
     if (!S.conversationBatchMode && wasDisabled !== button.disabled) {
-      const name = button.dataset.name;
+      const name = button.querySelector(".conversation-title-line strong")?.textContent || button.dataset.name;
+      const unread = button.querySelector(".unread-badge")?.getAttribute("aria-label");
+      const draft = button.querySelector(".conversation-draft:not([hidden])");
       button.title = allowed ? name : "当前私聊权限不可用";
-      button.setAttribute("aria-label", allowed ? `打开与 ${name} 的聊天` : `当前无法打开与 ${name} 的聊天`);
+      button.setAttribute("aria-label", allowed
+        ? `打开与 ${name} 的聊天${unread ? `，${unread}` : ""}${draft ? "，有草稿" : ""}`
+        : `当前无法打开与 ${name} 的聊天`);
     }
     button.setAttribute("aria-disabled", String(button.disabled));
   });
-  if (refreshChat && S.route === "msg") {
-    refreshMessageConversationRegion({
-      refreshList: false,
-      refreshPane: document.activeElement?.matches?.("#im-text") !== true,
-    });
-  }
+  if (refreshChat && S.route === "msg" && S.activePeer) syncChatAccessRegion();
 }
 
 function userCard(item, options = {}) {
@@ -8065,9 +8300,11 @@ function userCard(item, options = {}) {
   const discoveryProfile = options.className === "discovery-user-card" && options.profile !== false && id;
   const renderChatAction = options.chat !== false && options.profile !== false;
   const chatAction = renderChatAction && id
-    ? userChatButtonHtml({ user, id, name, chatOrigin, directory: options.directory })
+    ? userChatButtonHtml({ user, id, name, chatOrigin, withIcon: options.directory || discoveryProfile })
     : "";
-  if (!options.directory && chatAction) actions.push(chatAction);
+  // Chat availability can arrive after the list. Insert it before the
+  // trailing actions so that a tap on an existing button stays on target.
+  if (chatAction) actions.unshift(chatAction);
   if (options.follow && id) {
     actions.push(`<button type="button" class="btn soft small" data-action="follow-user" data-uid="${esc(id)}">关注</button>`);
   }
@@ -8083,16 +8320,15 @@ function userCard(item, options = {}) {
     } aria-haspopup="dialog" title="查看资料可能留下访客记录">资料</button>`);
   }
   if (options.reportApplication && blockTargetAvailable(id)) {
-    actions.push(`<button type="button" class="btn secondary small" data-action="application-report" data-uid="${esc(id)}" data-name="${esc(name)}" aria-haspopup="dialog" aria-label="举报好友申请">举报</button>`);
+    actions.push(`<button type="button" class="btn secondary small" data-action="application-report" data-uid="${esc(id)}" data-name="${esc(name)}" aria-haspopup="dialog" aria-label="举报好友申请：${esc(name)}">举报</button>`);
   }
   if (options.decision && id) {
     const target = `data-id="${esc(user.apply_id)}" data-uid="${esc(id)}"`;
     if (user.can_reject !== false) {
-      actions.push(`<button type="button" class="btn danger small" data-action="reject-friend" ${target} aria-haspopup="dialog"><span>拒绝</span></button>`);
+      actions.push(`<button type="button" class="btn danger small" data-action="reject-friend" ${target} aria-label="拒绝${esc(name)}的好友申请" aria-haspopup="dialog"><span>拒绝</span></button>`);
     }
-    actions.push(`<button type="button" class="btn primary small" data-action="agree-friend" ${target}><span>同意</span></button>`);
+    actions.push(`<button type="button" class="btn primary small" data-action="agree-friend" ${target} aria-label="同意${esc(name)}的好友申请"><span>同意</span></button>`);
   }
-  if (options.directory && chatAction) actions.push(chatAction);
   const titleMetaHtml = String(options.titleMetaHtml || "");
   const detailMetaHtml = String(options.detailMetaHtml || "");
   const relation = relationship ? `<span class="relationship-label">${relationship}</span>` : "";
@@ -8160,10 +8396,10 @@ function userCard(item, options = {}) {
   </article>`;
 }
 
-function userChatButtonHtml({ user = {}, id, name, chatOrigin, directory }) {
+function userChatButtonHtml({ user = {}, id, name, chatOrigin, withIcon }) {
   const chatAllowed = canOpenPrivateChatEntry(id, chatOrigin);
-  const chatLabel = directory ? `${uiIcon("chat")}<span>聊天</span>` : "聊天";
-  const description = directory ? ` aria-label="与${esc(name)}聊天" title="聊天"` : "";
+  const chatLabel = withIcon ? `${uiIcon("chat")}<span>聊天</span>` : "聊天";
+  const description = withIcon ? ` aria-label="与${esc(name)}聊天" title="聊天"` : "";
   return `<button type="button" class="btn primary small${chatAllowed ? "" : " hide"}" data-action="open-chat" data-uid="${esc(id)}" data-name="${esc(
     name
   )}" data-avatar="${esc(user.avatar || user.portrait || "")}" data-avatar-fallback="${esc(
@@ -9664,7 +9900,7 @@ function conversationCard(item) {
       peer
     )}" data-name="${esc(name)}" data-avatar="${esc(avatar || "")}" data-avatar-fallback="${esc(
       avatarFallback || ""
-    )}" data-chat-origin="conversation" aria-label="${esc(cardLabel)}" ${
+    )}" data-chat-origin="conversation" aria-label="${esc(cardLabel)}" ${active && !S.conversationBatchMode ? 'aria-current="true"' : ""} ${
       presence && onlineLabel.isOnline != null ? `aria-description="在线状态：${esc(onlineLabel.label)}"` : ""
     } ${
       S.conversationBatchMode ? `aria-pressed="${String(batchSelected)}"` :
@@ -9676,6 +9912,7 @@ function conversationCard(item) {
       <span class="conversation-copy">
         <span class="conversation-title-line"><strong>${esc(displayName)}</strong><span class="conversation-draft" ${hasDraft ? "" : "hidden"}>有草稿</span></span>
         <span class="conversation-preview">${deliveryLabel}${esc(preview)}</span>
+          <span class="conversation-restricted">当前无法私聊</span>
       </span>
       <span class="conversation-meta">
         ${presence}
@@ -9870,8 +10107,8 @@ function syncApplicationGroups(section) {
 function markFriendApplicationAccepted(button) {
   const card = button.closest("[data-friend-application-key]");
   const name = card.querySelector("strong")?.textContent || "";
-  const chat = userChatButtonHtml({ id: button.dataset.uid, name, chatOrigin: "friends", directory: true });
-  card.querySelector(".card-actions").insertAdjacentHTML("beforeend", chat);
+  const chat = userChatButtonHtml({ id: button.dataset.uid, name, chatOrigin: "friends", withIcon: true });
+  card.querySelector(".card-actions").insertAdjacentHTML("afterbegin", chat);
   syncPrivateMessageControls({ refreshChat: false });
 }
 
@@ -9904,6 +10141,72 @@ function reflectFriendDecision(section, card, data) {
   }
 }
 
+function showFriendDecisionProblem(card, reason) {
+  // Keep a read-only next step beside the affected request after a toast
+  // would have disappeared. Do not replay an uncertain decision.
+  const hint = document.createElement("div");
+  hint.className = "friend-decision-problem";
+  hint.setAttribute("role", "alert");
+  const message = localizedSystemText(reason, "处理结果待确认，请勿重复操作。");
+  hint.innerHTML = `<span>${esc(message)}</span>
+    <button type="button" class="btn secondary small" data-action="check-friend-application">核对申请状态</button>`;
+  card.append(hint);
+  const actions = card.querySelector(".card-actions")?.getBoundingClientRect();
+  // Keep the recovery action above the bottom navigation. If the reader
+  // has already left this row or opened a dialog, don't pull them back.
+  if (actions && actions.bottom > 0 && actions.top < window.innerHeight && !hasOpenDialogSurface()) {
+    hint.scrollIntoView({ block: "nearest" });
+  }
+}
+
+async function checkFriendApplication(button) {
+  const card = button.closest('[data-application-status="pending"]');
+  const section = card?.closest(".friend-application-section");
+  const page = Number(card?.dataset.page);
+  const uid = card?.querySelector(".user-card")?.dataset.uid;
+  if (!section || !uid || !Number.isSafeInteger(page) || page < 1) return;
+
+  // Re-read just the original page: reloading from the top loses every
+  // previously expanded page. A missing/moved row proves no outcome.
+  const signal = S.routeController.signal;
+  const hint = button.closest(".friend-decision-problem");
+  const message = hint.querySelector("span");
+  const decisions = card.querySelectorAll('[data-action="agree-friend"], [data-action="reject-friend"]');
+  decisions.forEach((item) => { item.disabled = true; });
+  try {
+    const { data } = requireApiSuccess(
+      await api(`/api/social/friend-apply?page=${page}`, { signal }), "暂时无法核对，请稍后重试。"
+    );
+    if (signal.aborted || !button.isConnected) return;
+    const current = itemsOf(data).find((item) =>
+      friendApplicationDirection(item) === "incoming" &&
+      String(item.id || item.uid || "") === uid && friendApplicationKey(item) === card.dataset.friendApplicationKey
+    );
+    if (!current || friendApplicationStatus(current) === "unknown") {
+      message.textContent = "原位置未查到结果，请从第一页重新查看。";
+      button.dataset.action = "refresh-friend-applications";
+      button.textContent = "刷新申请列表";
+    } else if (isPendingIncoming(current)) {
+      message.textContent = "仍显示待处理，稍后可再次核对。";
+    } else {
+      const restoreFocus = !hasOpenDialogSurface() && (card.contains(document.activeElement) || document.activeElement === document.body);
+      const records = section.querySelector("[data-application-records]");
+      records.insertAdjacentHTML("afterbegin", friendApplicationCard(current));
+      card.remove();
+      syncApplicationGroups(section);
+      clearRelationshipCache(["friends", "apply"]);
+      syncPrivateMessageControls({ refreshChat: false });
+      if (restoreFocus) records.firstElementChild.querySelector('[data-action="open-profile"]')?.focus();
+    }
+  } catch (error) {
+    if (!signal.aborted && button.isConnected && !(error instanceof AuthExpiredError)) {
+      message.textContent = "暂时无法核对，请稍后重试。";
+    }
+  } finally {
+    decisions.forEach((item) => { item.disabled = false; });
+  }
+}
+
 async function decideFriendRequest(button, reject) {
   const card = button.closest('[data-application-status="pending"]');
   if (!card || button.disabled) return;
@@ -9919,6 +10222,7 @@ async function decideFriendRequest(button, reject) {
   }
 
   S.friendDecisions.add(key);
+  card.querySelector(".friend-decision-problem")?.remove();
   const other = card.querySelector(reject ? '[data-action="agree-friend"]' : '[data-action="reject-friend"]');
   const report = card.querySelector('[data-action="application-report"]');
   if (report) report.disabled = true;
@@ -9927,16 +10231,25 @@ async function decideFriendRequest(button, reject) {
   try {
     await withPending(button, async () => {
       const path = reject ? "/api/social/reject-friend" : "/api/social/agree-friend";
-      const response = await api(path, {
-        method: "POST",
-        body: JSON.stringify({ uid, apply_id: id, page: card.dataset.page }),
-      });
-      if (session !== S.sessionGeneration) return;
-      clearRelationshipCache(["friends", "apply"]);
-      const { data } = requireApiSuccess(response, "无法核对申请状态，请刷新列表");
-      if (data.verified !== true || data.application_status !== (reject ? "rejected" : "accepted")) {
-        throw new Error("处理结果待确认，请刷新列表");
+      let data;
+      try {
+        const response = await api(path, {
+          method: "POST",
+          body: JSON.stringify({ uid, apply_id: id, page: card.dataset.page }),
+        });
+        if (session !== S.sessionGeneration) return;
+        data = requireApiSuccess(response, "无法核对申请状态，请刷新列表").data;
+        if (data.verified !== true || data.application_status !== (reject ? "rejected" : "accepted")) {
+          throw new Error("处理结果待确认，请勿重复操作。");
+        }
+      } catch (error) {
+        if (session !== S.sessionGeneration || error?.name === "AbortError" || error instanceof AuthExpiredError) return;
+        clearRelationshipCache(["friends", "apply"]);
+        if (!card.isConnected || card.closest("[hidden]")) throw error;
+        showFriendDecisionProblem(card, error?.message);
+        return;
       }
+      clearRelationshipCache(["friends", "apply"]);
       if (!reject) {
         S.privateMessagePeers.add(uid);
         S.friendAppliedPeers.delete(uid);
@@ -10001,9 +10314,8 @@ function friendApplicationCountText(count, hasMore = false) {
 
 function applicationTabLabel(count, hasMore = false) {
   const suffix = friendApplicationCountText(count, hasMore);
-  return suffix
-    ? `<span><span class="application-label-prefix">好友</span>申请</span> <span class="application-count">${esc(suffix)}</span>`
-    : "好友申请";
+  const label = '<span><span class="application-label-prefix">好友</span>申请</span>';
+  return suffix ? `${label} <span class="application-count">${esc(suffix)}</span>` : label;
 }
 
 function syncFriendApplicationCount(count, hasMore = false) {
@@ -10241,10 +10553,9 @@ async function hydrateFriendApplicationCount(signal) {
 
 function giftCard(item) {
   const gift = item && typeof item === "object" ? item : { name: String(item || "礼物") };
+  const price = String(gift.price ?? "").trim();
   return `<article class="gift-card">
-    <div><strong>${esc(gift.name || gift.giftname || "心意礼物")}</strong><span>${esc(
-      gift.price === 0 || gift.price ? `${gift.price} 乐园币` : "人气礼物"
-    )}</span></div>
+    <div><strong>${esc(gift.name || gift.giftname || "礼物")}</strong>${price ? `<span>${esc(price)} 乐园币</span>` : ""}</div>
   </article>`;
 }
 
@@ -10458,6 +10769,10 @@ function annotateMomentSingleImageOrientation(image) {
   if (w <= 0 || h <= 0) return;
   const ratio = h / w;
   item.dataset.orientation = ratio > 2.25 ? "ultra-tall" : ratio > 1.15 ? "portrait" : "landscape";
+  // Size the preview, not just the image inside a shrink-to-fit button.
+  // Small originals shouldn't be magnified to fill a desktop feed.
+  item.style.setProperty("--photo-ratio", String(w / h));
+  item.style.setProperty("--photo-limit", `${Math.max(80, Math.round(w * 1.5))}px`);
 }
 
 function hydrateMomentMediaItems(container = root()) {
@@ -10892,14 +11207,19 @@ function taskCard(item) {
   const pending = !inactive && !done && task.claim_pending === true;
   const progress = Number(task.progress);
   const total = Number(task.total);
-  const completedByProgress = Number.isFinite(progress) && Number.isFinite(total) && total > 0 && progress >= total;
+  const knownProgress = task.progress_known !== false && knownCount(task.progress) !== null;
+  const hasGoal = knownProgress && Number.isSafeInteger(total) && total > 0;
+  const completedByProgress = hasGoal && progress >= total;
   const canReceive = !done && !inactive && !pending && (Boolean(task.can_receive) || completedByProgress);
   const viewMoments = !done && !inactive && !pending && !canReceive && isBrowseMomentsTaskTitle(titleText);
   const sent = task.chat_sent_today;
   const ahead = !inactive && !done && !pending && !canReceive && task.is_chat_task === true &&
     Number.isSafeInteger(sent) && sent >= 0 && (task.progress_known === false || sent > progress);
   const checkReward = ahead && total > 0 && sent >= total && task.can_check_chat_reward === true;
-  const progressText = task.progress_text || (total > 0 ? `${progress}/${total}` : "");
+  const progressText = task.progress_text || (hasGoal ? `${progress}/${total}` : "");
+  // The server's task counter and today's local send count may differ.
+  // Never fill a bar with local activity or interpret missing data as zero.
+  const showMeter = hasGoal && !ahead && !inactive && !done && !pending && !canReceive;
   let status = statusText || "进行中";
   if (done) status = "已领取";
   else if (inactive) status = statusText || "已结束";
@@ -10911,10 +11231,14 @@ function taskCard(item) {
   const action = (canReceive || checkReward) && id
     ? `<button type="button" class="btn ${canReceive ? "primary" : "secondary"} small" data-action="receive-task" data-id="${esc(id)}">${checkReward ? "核对并领取" : "领取奖励"}</button>`
     : viewMoments ? '<button type="button" class="btn secondary small" data-route="moments">查看动态</button>' : "";
-  return `<article class="task-card${done ? " done" : ""}" data-task-id="${esc(id)}">
-    <div class="card-copy"><strong>${esc(titleText)}</strong><span data-task-progress>${esc(status)}</span>${
-      task.reward ? `<span class="task-reward">奖励 ${esc(task.reward)}</span>` : ""
-    }</div>
+  return `<article class="task-card${done ? " done" : ""}" data-task-id="${esc(id)}" aria-label="${esc(titleText)}">
+    <div class="card-copy">
+      <strong>${esc(titleText)}</strong>
+      ${task.reward ? `<span class="task-reward">奖励 ${esc(task.reward)}</span>` : ""}
+    </div>
+    <div class="task-progress">${showMeter
+        ? `<progress aria-label="${esc(titleText)}进度" value="${progress}" max="${total}"></progress>`
+        : ""}<span data-task-progress>${esc(status)}</span></div>
     ${action ? `<div class="card-actions">${action}</div>` : ""}
   </article>`;
 }
@@ -11330,6 +11654,15 @@ function matchQuotaCard(value, mode) {
 
 function matchQuota(data = {}) {
   const display = data.display || data.status?.display || {};
+  // Native discovery reports one rolling window, not two wallets of free tries.
+  if (data.status?.rate_limit_scope === "shared_text_match") {
+    const rate = data.status.rate_limit || {};
+    const remaining = data.nums_ok === false ? null : matchCount(rate.remaining);
+    const limit = matchCount(rate.limit);
+    const seconds = matchCount(rate.window_seconds);
+    const count = limit !== null && remaining > limit ? null : remaining;
+    return { shared: true, online: count, local: count, limit, seconds, money: display.money ?? data.user?.money };
+  }
   const parsed = data.status?.parsed || {};
   const online = data.nums_ok === false || parsed.online_ok === false ? null : display.online;
   const local = data.nums_ok === false || parsed.local_ok === false ? null : display.local;
@@ -11338,41 +11671,69 @@ function matchQuota(data = {}) {
 }
 
 function matchCost(data, mode) {
-  const count = matchCount(matchQuota(data)[mode]);
+  const quota = matchQuota(data);
+  const count = matchCount(quota[mode]);
+  if (quota.shared) {
+    const label = count === null ? "次数待核对" : count ? `剩余 ${count} 次` : "次数已用完";
+    return { shared: true, known: count !== null, free: count > 0, label };
+  }
   const cards = mode === "online" ? 1 : 2;
   if (count === null) return { known: false, free: false, label: "次数未知，先核对" };
+  const balance = matchCount(quota.cards);
+  if (count === 0 && balance !== null && balance < cards) {
+    return { known: true, free: false, label: `需 ${cards} 张卡 · 余 ${balance} 张` };
+  }
   return { known: true, free: count > 0, label: count > 0 ? `免费 · 余 ${count} 次` : `消耗 ${cards} 张匹配卡` };
 }
 
+function matchBalanceSummary(data) {
+  const cost = matchCost(data, "online");
+  if (!cost.shared) return "次数与余额";
+  // Both actions spend the same allowance. Keep one visible counter,
+  // and describe both buttons with it even while the panel is expanded.
+  return `<span class="match-balance-title">次数与余额</span><span id="match-shared-left"><span class="sr-only">在线和同城共用，</span>${cost.label}</span>`;
+}
+
 function matchSubmitHtml(data, mode) {
-  const { known, free, label } = matchCost(data, mode);
+  const { known, free, shared, label } = matchCost(data, mode);
   const online = mode === "online";
-  return `<button type="submit" class="match-submit ${online ? "primary" : "secondary"}" name="intent" value="${mode}">
+  return `<button type="submit" class="match-submit ${online ? "primary" : "secondary"}" name="intent" value="${mode}"${shared ? ' aria-describedby="match-shared-left"' : ""}>
     <strong>${online ? "在线匹配" : "同城匹配"}</strong>
-    <span data-match-cost="${mode}" data-known="${known}" data-free="${free}">${label}</span>
+    <span data-match-cost="${mode}" data-shared="${Boolean(shared)}" data-known="${known}" data-free="${free}"${shared ? " hidden" : ""}>${shared ? "" : label}</span>
   </button>`;
 }
 
 function updateMatchQuota(data) {
   setPanel("match-quota-panel", matchStatsHtml(data));
+  const summary = document.querySelector("#match-stats summary");
+  if (summary) summary.innerHTML = matchBalanceSummary(data);
   document.querySelectorAll("[data-match-cost]").forEach((label) => {
     const cost = matchCost(data, label.dataset.matchCost);
-    label.textContent = cost.label;
+    const button = label.closest("button");
+    if (cost.shared) button.setAttribute("aria-describedby", "match-shared-left");
+    else button.removeAttribute("aria-describedby");
+    label.hidden = Boolean(cost.shared);
+    label.textContent = cost.shared ? "" : cost.label;
+    label.dataset.shared = String(Boolean(cost.shared));
     label.dataset.known = String(cost.known);
     label.dataset.free = String(cost.free);
   });
 }
 
 function matchStatsHtml(data = {}) {
-  const { online, local, cards, money } = matchQuota(data);
-  const incomplete = [online, local, cards].some((item) => matchCount(item) === null);
-  return `<div class="stats-grid match-stats-grid">
-      ${matchQuotaCard(online, "在线")}${matchQuotaCard(local, "同城")}
-      ${statCard(matchCount(cards) ?? "—", "匹配卡")}${statCard(money ?? "—", "乐园币")}
+  const { online, local, cards, money, shared, limit, seconds } = matchQuota(data);
+  const incomplete = (shared ? [online] : [online, local, cards]).some((item) => matchCount(item) === null);
+  const pattern = limit && seconds ? `，${seconds} 秒内最多 ${limit} 次` : "";
+  const info = shared ? `<span class="match-shared-info">在线和同城共用次数${pattern}。${online === 0 ? "请稍后刷新。" : ""}</span>` : "";
+  const counters = shared
+    ? statCard(online === null ? "—" : `${online} 次`, "共用剩余")
+    : matchQuotaCard(online, "在线") + matchQuotaCard(local, "同城") + statCard(matchCount(cards) ?? "—", "匹配卡");
+  return `<div class="stats-grid match-stats-grid${shared ? " is-shared" : ""}">
+      ${counters}${statCard(money ?? "—", "乐园币")}
     </div>
     <button type="button" class="btn quiet small match-quota-retry" data-action="match-stats-refresh"
       aria-label="刷新次数" title="刷新次数">${uiIcon("refresh")}</button>
-    ${incomplete ? '<span class="match-quota-note" role="status">部分数据未更新</span>' : ""}`;
+    ${info}${incomplete ? '<span class="match-quota-note" role="status">部分数据未更新</span>' : ""}`;
 }
 
 function voiceMatchStatsHtml(status = {}, display = {}) {
@@ -12352,25 +12713,161 @@ function formatMediaDuration(value) {
   return `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
+// An SDK random number is not a message ID. A history projection can add it
+// later, omit it, report zero, or reuse it for an entirely different clip.
+const voiceAnchors = new WeakMap();
+let voiceInstance = 0;
+
+function voiceReference(entry) {
+  const id = String(entry.id || "").trim();
+  const key = String(entry.msgKey || "").trim();
+  const sequence = String(entry.sequence || entry.messageSequence || "").trim();
+  const client = String(entry.clientMessageId || entry.client_message_id || "").trim();
+  return {
+    canonical: String(entry.canonicalMessageId || "").trim(),
+    sdkId: String(entry.rawMessage?.ID || entry.sdkId || "").trim(),
+    id: /^(?:tim-c2c:|web-message:|local-)/.test(id) || id === sequence || id === "0" ? "" : id,
+    key: /^(?:tim-c2c:|web-message:)/.test(key) || key === sequence || key === "0" ? "" : key,
+    client: client.startsWith("web-message:") || client === "0" ? "" : client,
+    sequence: sequence === "0" ? "" : sequence,
+  };
+}
+
+function voiceRecordToken(entry) {
+  const ref = voiceReference(entry);
+  if (ref.canonical || ref.id || ref.key) return "id:" + (ref.canonical || ref.id || ref.key);
+  if (ref.client) return "client:" + ref.client;
+  if (ref.sequence) return "sequence:" + ref.sequence;
+  const attachment = nativeMediaAttachmentId(entry);
+  if (attachment) return "attachment:" + attachment;
+  return String(entry.id || "").startsWith("tim-c2c:") ? "archive:" + entry.id : "";
+}
+
+function voiceAnchor(entry) {
+  const token = voiceAnchors.get(entry) || voiceRecordToken(entry);
+  if (token) return token;
+  // Anonymous rows may play, but must never share state or save a guessed ID.
+  const temporary = "instance:" + ++voiceInstance;
+  voiceAnchors.set(entry, temporary);
+  return temporary;
+}
+
+function scopedVoiceKey(entry, token = voiceAnchor(entry)) {
+  return JSON.stringify([messageSyncAccountId(), String(entry.peer || ""), entry.type === "mine", token]);
+}
+
+// Called only after a confirmed merge/ack. Preserve the existing player and any
+// pending task across local ID -> server ID and history -> SDK replacements.
+// The alias is in-memory only; it cannot leak into a quote, archive, or search.
+function carryVoiceIdentity(previous, next) {
+  if (previous?.kind === "audio" && next.kind === "audio" && previous.peer === next.peer &&
+      (previous.type === "mine") === (next.type === "mine")) {
+    const anchor = voiceAnchor(previous);
+    if (anchor !== voiceRecordToken(next)) voiceAnchors.set(next, anchor);
+  }
+  return next;
+}
+
+// The SDK and roaming history encode the same time/random pair in two
+// distinct formats. The pair is an alias between formats, never within one.
+function timVoiceProjection(ref) {
+  // A history echo may replace the visible ID but keep the original SDK
+  // object. Prefer that exact wire ID over its less specific history alias.
+  for (const value of [ref.sdkId, ref.id, ref.key]) {
+    if (!value) continue;
+    const sdk = /^\d{12,}-(\d{9,13})-(\d{1,20})$/.exec(value);
+    if (sdk && sdk[2] !== "0") return { source: "sdk", id: value, pair: sdk[1] + ":" + sdk[2] };
+    const history = /^\d{1,20}_(\d{1,20})_(\d{9,13})$/.exec(value);
+    if (history && history[1] !== "0") return { source: "history", id: value, pair: history[2] + ":" + history[1] };
+  }
+  return null;
+}
+
+function sameVoiceReference(left, right) {
+  const a = voiceReference(left);
+  const b = voiceReference(right);
+  if (a.canonical && b.canonical) return a.canonical === b.canonical;
+  if (a.id && a.id === b.id) return true;
+  if (a.sequence && b.sequence && a.sequence !== b.sequence) return false;
+  if ((a.sequence && a.sequence === b.id) || (b.sequence && b.sequence === a.id)) return true;
+  if (a.client && a.client === b.client && (!a.id || !b.id)) return true;
+  const first = timVoiceProjection(a);
+  const second = timVoiceProjection(b);
+  if (first && second) {
+    return first.source === second.source ? first.id === second.id : first.pair === second.pair;
+  }
+  if ((a.key && (a.key === b.key || a.key === b.id)) || (b.key && b.key === a.id)) return true;
+  // A sparse recall may only name the sequence. Never let it overrule
+  // contradictory full identities of two messages.
+  if ((a.canonical || a.id || a.key) && (b.canonical || b.id || b.key)) return false;
+  return Boolean(a.sequence && a.sequence === b.sequence);
+}
+
+const PLAYED_VOICE_STORAGE = "bbw:im:audio-played";
+
 function audioPlayedStorage() {
   try {
-    const value = JSON.parse(localStorage.getItem("bbw:im:audio-played") || "[]");
+    const value = JSON.parse(localStorage.getItem(PLAYED_VOICE_STORAGE) || "[]");
     return new Set(Array.isArray(value) ? value.map(String) : []);
   } catch {
     return new Set();
   }
 }
 
-function isAudioPlayed(id) {
-  return Boolean(id) && audioPlayedStorage().has(String(id));
+function savePlayedVoice(played, key) {
+  played.delete(key);
+  played.add(key);
+  localStorage.setItem(PLAYED_VOICE_STORAGE, JSON.stringify([...played].slice(-300)));
 }
 
-function rememberAudioPlayed(id) {
-  if (!id) return;
+// Pre-player releases saved bare IDs. Only import a non-numeric message ID
+// from a known, single-account browser and an already read conversation.
+// Do not guess ownership on shared devices or match by bare sequence.
+function legacyVoiceOwner(info, played) {
+  if (!currentVoiceContextForMessage(info) || !S.imMessageLoadedPeers.has(info.peer)) return false;
+  const readKey = readConversationStorageKey(info.account);
+  const reads = JSON.parse(localStorage.getItem(readKey) || "[]");
+  if (!Array.isArray(reads) || !reads.some(row => Array.isArray(row) && row[0] === info.peer)) return false;
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (/^bbw:im:(read-conversations|notified-watermarks):/.test(key) &&
+        key !== readKey && key !== incomingNotifiedStorageKey(info.account)) return false;
+  }
+  for (const key of played) {
+    if (key.startsWith("[") && JSON.parse(key)?.[0] !== info.account) return false;
+  }
+  return true;
+}
+
+function isAudioPlayed(info) {
+  const played = audioPlayedStorage();
+  if (!info.storageKey || !info.account || !info.peer) return false;
+  if (played.has(info.storageKey)) return true;
   try {
-    const played = audioPlayedStorage();
-    played.add(String(id));
-    localStorage.setItem("bbw:im:audio-played", JSON.stringify([...played].slice(-300)));
+    let old = played.has(info.key) ? info.key : "";
+    const random = info.messageRandom;
+    if (!old && random && random !== "0") {
+      const prior = JSON.stringify([info.account, info.peer, info.mine, "random:" + random]);
+      if (played.has(prior) && S.imMessages.filter(row => row.kind === "audio" && row.peer === info.peer &&
+          (row.type === "mine") === info.mine && timMessageRandom(row) === random).length === 1) old = prior;
+    }
+    if (!old && played.has(info.id) && !/^\d+$/.test(info.id) && info.id === info.stableId &&
+        S.imMessages.filter(row => row.id === info.id).length === 1 && legacyVoiceOwner(info, played)) old = info.id;
+    if (!old) return false;
+    // A confirmed SDK and history alias may each appear first on reload.
+    // Keep the prior scoped ID, but retire raw and random-only markers.
+    if (old !== info.key) played.delete(old);
+    savePlayedVoice(played, info.storageKey);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function rememberAudioPlayed(info) {
+  if (!info.storageKey || !info.account || !info.peer || info.mine) return;
+  try {
+    savePlayedVoice(audioPlayedStorage(), info.storageKey);
   } catch {
     /* Private browsing can disable localStorage. */
   }
@@ -12390,32 +12887,46 @@ function voiceTranscriptStorage() {
 let voicePlayer = null;
 const sessionTranscripts = new Map();
 
-function voiceTranscriptEntryKey(entry) {
-  const peer = String(entry?.peer || "");
-  const token = timMessageRandom(entry);
-  const id = token && token !== "0" ? "random:" + token : entry.id ? "id:" + entry.id :
-    "sequence:" + (entry.sequence || timMessageSequence(entry) || entry.timestamp);
-  return JSON.stringify([messageSyncAccountId(), peer, entry.type === "mine", id]);
-}
-
 function voiceEntry(key) {
   if (!key || !S.authenticated || S.route !== "msg") return null;
-  return S.imMessages.find((entry) => entry.kind === "audio" && !entry.revoked &&
-    String(entry.peer) === S.activePeer && voiceTranscriptEntryKey(entry) === key);
+  let match = null;
+  for (const entry of S.imMessages) {
+    if (entry.kind !== "audio" || entry.revoked || String(entry.peer) !== S.activePeer ||
+        scopedVoiceKey(entry) !== key) continue;
+    if (match) return null;
+    match = entry;
+  }
+  return match;
 }
 
 function voiceRow(key) {
   return $("im-log")?.querySelector('.chat-audio[data-voice-key="' + CSS.escape(key) + '"]');
 }
 
+function archivedVoiceId(entry, source) {
+  if (nativeMediaAttachmentId(entry) || isWebLocalCanonicalMessage(entry)) return "";
+  const provider = String(entry.provider || "").trim().toLowerCase();
+  const origin = String(entry.source || "").trim().toLowerCase();
+  const jd = ["jd-chat", "jd_chat", "jd", "jd_live"];
+  // UUID shape is used by the timeline for ordering, not proof of a media
+  // provider. Legacy JD archive rows have provider "tim" and no provider tag.
+  const legacy = origin === "archive" && (!provider || provider === "tim") && !isTencentRichMediaUrl(source);
+  if (!jd.includes(provider) && !jd.includes(origin) && !legacy) return "";
+  return [entry.msgKey, entry.id, entry.canonicalMessageId].find(id => JD_UUID_MESSAGE_KEY_RE.test(id || "")) || "";
+}
+
 function voiceInfo(entry) {
   const source = mediaUrl(entry.media?.url);
   const duration = Number(entry.media?.duration);
-  const archiveId = !nativeMediaAttachmentId(entry) && isJdSequenceAuthoritativeMessage(entry)
-    ? [entry.msgKey, entry.id].find((id) => JD_UUID_MESSAGE_KEY_RE.test(String(id || ""))) : "";
+  const archiveId = archivedVoiceId(entry, source);
+  const token = voiceRecordToken(entry);
   return {
     archiveId, account: messageSyncAccountId(),
-    key: voiceTranscriptEntryKey(entry),
+    key: scopedVoiceKey(entry),
+    storageKey: token ? scopedVoiceKey(entry, token) : "",
+    stableId: token.startsWith("id:") ? token.slice(3) : "",
+    sdkId: entry.rawMessage?.ID,
+    canonicalMessageId: entry.canonicalMessageId, msgKey: entry.msgKey, clientMessageId: entry.clientMessageId,
     peer: String(entry.peer), id: String(entry.id || ""), mine: entry.type === "mine",
     messageRandom: timMessageRandom(entry),
     messageSequence: String(entry.sequence || timMessageSequence(entry) || ""),
@@ -12452,7 +12963,7 @@ async function archivedVoiceAudio(info, signal) {
 }
 
 function resolveVoiceSource(info, renew = false, signal) {
-  if (info.archiveId && (renew || !info.source)) return archivedVoiceAudio(info, signal);
+  if (info.archiveId && (renew || info.needsRefresh || !info.source)) return archivedVoiceAudio(info, signal);
   if (info.attachment && (!info.source || info.needsRefresh || renew)) {
     return requestNativeMediaAccess(info.attachment).then((grant) => grant.url);
   }
@@ -12462,18 +12973,22 @@ function resolveVoiceSource(info, renew = false, signal) {
   return info.source;
 }
 
+function currentVoiceContextForMessage(info) {
+  return isCurrentAuthenticatedSession(info.generation) && messageSyncAccountId() === info.account &&
+    S.route === "msg" && S.activePeer === info.peer;
+}
+
 function chatVoicePlayer() {
   if (!voicePlayer) {
     voicePlayer = createChatVoicePlayer({
-      isCurrent: (info) => isCurrentAuthenticatedSession(info.generation) &&
-        S.route === "msg" && S.activePeer === info.peer,
+      isCurrent: currentVoiceContextForMessage,
       resolveSource: resolveVoiceSource,
       mayRenew: mayRenewVoice,
       beforePlay(audio) {
         pauseVoicePreview();
         pauseOtherPlayingMedia(audio);
       },
-      heard(info) { rememberAudioPlayed(info.key); },
+      heard: rememberAudioPlayed,
       draw: syncChatAudioPlaybackUi,
     });
   }
@@ -12482,8 +12997,11 @@ function chatVoicePlayer() {
 
 function reconcileChatVoice() {
   const selected = voicePlayer?.current;
-  if (selected && !voiceEntry(selected.key)) voicePlayer.forget(selected.key);
-  else voicePlayer?.reconcile();
+  if (selected) {
+    const entry = voiceEntry(selected.key);
+    if (entry) voicePlayer.reconcile(voiceInfo(entry));
+    else voicePlayer.forget(selected.key);
+  }
   for (const [key, task] of S.imVoiceTranscriptLoading) {
     if (!voiceEntry(key)) {
       task.abort();
@@ -12494,6 +13012,7 @@ function reconcileChatVoice() {
 }
 
 function leaveChatVoice({ reset = false } = {}) {
+  S.imAudioSourceRefreshes.clear();
   if (reset) {
     voicePlayer?.reset();
     sessionTranscripts.clear();
@@ -12505,21 +13024,57 @@ function leaveChatVoice({ reset = false } = {}) {
   }
 }
 
-function storedVoiceTranscript(entry) {
-  const cached = sessionTranscripts.get(voiceTranscriptEntryKey(entry));
-  if (cached) return cached;
-  // Older versions stored transcripts on disk. Only read a legacy key if
-  // it includes the correct peer. ID-only keys can collide across chats.
+function voiceTranscriptStorageKeys(entry) {
+  // Never revive a random-only transcript: even peer + direction + random
+  // can refer to another clip. Older strong keys include all three scopes.
   const owner = messageSyncAccountId();
-  const key = messageIdentityKey(entry);
-  if (!owner || !["tim|", "key|"].some((prefix) => key.startsWith(prefix + entry.peer + "|"))) return null;
-  const stored = voiceTranscriptStorage()[owner + "|" + key];
+  if (!owner || !entry.peer) return [];
+  const token = voiceRecordToken(entry);
+  const keys = token ? [scopedVoiceKey(entry, token)] : [];
+  const key = voiceReference(entry).key;
+  const direction = timMessageDirection(entry);
+  if (key && direction) keys.push([owner, "key", entry.peer, direction, key].join("|"));
+  return keys;
+}
+
+function canUseSdkVoiceTranscript(entry) {
+  // Never forward JD media, native attachments, or local recordings to TIM,
+  // even in a mixed history with an active SDK session.
+  return Boolean(entry.rawMessage && !nativeMediaAttachmentId(entry) &&
+    ["tim", "sdk", "tim_sdk"].includes(entry.source) &&
+    ["", "tim", "sdk", "tim_sdk"].includes(String(entry.provider || "").toLowerCase()) &&
+    S.imMode === "sdk" && typeof S.chat?.convertVoiceToText === "function");
+}
+
+function storedVoiceTranscript(entry) {
+  const cached = sessionTranscripts.get(scopedVoiceKey(entry));
+  if (cached) return cached;
+  const history = voiceTranscriptStorage();
+  const stored = voiceTranscriptStorageKeys(entry).map(key => history[key]).find(Boolean);
   const text = typeof stored?.text === "string" ? stored.text.trim().slice(0, 5000) : "";
   return text ? { text, status: Number(stored.status) === 1 ? 1 : 3 } : null;
 }
 
+function forgetVoiceMessage(entry) {
+  const key = scopedVoiceKey(entry);
+  voicePlayer?.forget(key);
+  S.imVoiceTranscriptLoading.get(key)?.abort();
+  S.imVoiceTranscriptLoading.delete(key);
+  S.imAudioSourceRefreshes.delete(key);
+  sessionTranscripts.delete(key);
+  try {
+    const stored = voiceTranscriptStorage();
+    const keys = [key, ...voiceTranscriptStorageKeys(entry)].filter(k => Object.prototype.hasOwnProperty.call(stored, k));
+    if (!keys.length) return;
+    for (const k of keys) delete stored[k];
+    localStorage.setItem(VOICE_TRANSCRIPT_STORAGE_KEY, JSON.stringify(stored));
+  } catch {
+    /* Persisted history can be unavailable in a private browsing context. */
+  }
+}
+
 function rememberVoiceTranscript(entry, text, status) {
-  const key = voiceTranscriptEntryKey(entry);
+  const key = scopedVoiceKey(entry);
   sessionTranscripts.delete(key);
   sessionTranscripts.set(key, { text, status });
   if (sessionTranscripts.size > VOICE_TRANSCRIPT_STORAGE_LIMIT) {
@@ -12568,12 +13123,12 @@ function hydrateVoiceTranscript(entry, message, payload) {
 
 function voiceMessageText(entry) {
   if (!entry || entry.revoked) return "";
-  const session = entry.kind === "audio" && sessionTranscripts.get(voiceTranscriptEntryKey(entry));
+  const session = entry.kind === "audio" && sessionTranscripts.get(scopedVoiceKey(entry));
   return session?.text || (typeof entry.voiceText === "string" ? entry.voiceText.trim().slice(0, 5000) : "");
 }
 
 function voiceTextState(entry) {
-  const key = voiceTranscriptEntryKey(entry);
+  const key = scopedVoiceKey(entry);
   const task = S.imVoiceTranscriptLoading.get(key);
   const cached = sessionTranscripts.get(key);
   const text = voiceMessageText(entry);
@@ -12645,8 +13200,8 @@ async function convertChatVoiceToText(button, install = false) {
   }
 
   const task = new AbortController();
-  const current = () => !task.signal.aborted && isCurrentAuthenticatedSession(info.generation) &&
-    S.imVoiceTranscriptLoading.get(key) === task && Boolean(voiceEntry(key));
+  const current = () => !task.signal.aborted && currentVoiceContextForMessage(info) &&
+    S.imVoiceTranscriptLoading.get(key) === task && voiceEntry(key);
   const status = (label) => {
     task.label = label;
     if (current()) refreshVoiceText(key);
@@ -12655,12 +13210,7 @@ async function convertChatVoiceToText(button, install = false) {
   sessionTranscripts.delete(key);
   let text = "";
   try {
-    // Only the original IM message can go back to its existing provider.
-    // Never forward a JD/native attachment or a local recording to TIM.
-    if (!install && entry.rawMessage && S.imMode === "sdk" && !info.attachment &&
-        ["tim", "sdk", "tim_sdk"].includes(entry.source) &&
-        ["", "tim", "sdk", "tim_sdk"].includes(String(entry.provider || "").toLowerCase()) &&
-        typeof S.chat?.convertVoiceToText === "function") {
+    if (!install && canUseSdkVoiceTranscript(entry)) {
       status("正在转换…");
       try {
         const result = await withTimeout(
@@ -12687,11 +13237,12 @@ async function convertChatVoiceToText(button, install = false) {
         ? (signal) => resolveVoiceSource(info, true, signal) : null;
       text = await local.recognizeVoice({ source, recover, status, signal: task.signal, install });
     }
-    if (!current()) return;
-    if (text) rememberVoiceTranscript(entry, text.trim().slice(0, 5000), 3);
+    const live = current();
+    if (live && text) rememberVoiceTranscript(live, text.trim().slice(0, 5000), 3);
   } catch (error) {
-    if (!current()) return;
-    rememberVoiceTranscript(entry, "", 0);
+    const live = current();
+    if (!live) return;
+    rememberVoiceTranscript(live, "", 0);
     const failure = sessionTranscripts.get(key);
     failure.note = error?.voiceNote || "这条语音暂时无法转文字";
     failure.install = error?.offerInstall === true;
@@ -12861,6 +13412,7 @@ function sameTimWireId(left, right) {
 }
 
 function messageIdentityKey(entry) {
+  if (entry?.kind === "audio") return "voice|" + scopedVoiceKey(entry);
   const peer = String(entry?.peer || "");
   const direction = timMessageDirection(entry) || "unknown";
   const canonicalID = canonicalMessageID(entry);
@@ -13017,6 +13569,7 @@ function messagesShareCompatibilityProjection(left, right) {
 }
 
 function messageCompatibilityLookupKeys(entry, lookup = false) {
+  if (entry.kind === "audio") return [];
   const archive = messageIsArchiveProjection(entry);
   if (!archive && !messageIsProviderProjection(entry)) return [];
   const keys = [];
@@ -13057,6 +13610,10 @@ function messagesReferToSameMessage(left, right) {
   const rightCanonicalID = canonicalMessageID(right);
   if (leftCanonicalID && rightCanonicalID && leftCanonicalID === rightCanonicalID) return true;
   if (leftCanonicalID && rightCanonicalID) return false;
+  if (left.kind === "audio" || right.kind === "audio") {
+    if (left.kind !== right.kind && !left.revoked && !right.revoked) return false;
+    return sameVoiceReference(left, right);
+  }
   const a = nativeMessageID(left);
   const b = nativeMessageID(right);
   if (leftTransport && rightTransport && a && b && a !== b) {
@@ -13463,7 +14020,7 @@ function chatMessageReadTimeInfo(entry, sentTime = null) {
   const sentAt = Number(sentTime?.timestamp || messageTimestampMs(entry) || 0);
   const now = Date.now();
   // 部分历史接口会返回 2000-01-01 一类占位时间。已读时间必须晚于
-  // 消息发出时间，且不能明显位于未来；不满足时只保留实心已读圆点。
+  // 消息发出时间，且不能明显位于未来；不满足时只保留已读状态。
   if ((sentAt && info.timestamp < sentAt - 60_000) || info.timestamp > now + 5 * 60_000) return null;
   if (sentAt && new Date(sentAt).toDateString() === new Date(info.timestamp).toDateString()) {
     return { ...info, label: info.clock };
@@ -13551,12 +14108,11 @@ function chatVoiceHtml(entry) {
   const time = state?.time || 0;
   const phase = state?.phase || "idle";
   const { label, status } = voicePlaybackLabels(phase, time);
-  const heard = entry.type === "mine" || state?.heard || isAudioPlayed(info.key);
+  const heard = entry.type === "mine" || isAudioPlayed(info) || state?.heard;
   const view = voiceTextState(entry);
   const textButton = ["sending", "failed"].includes(entry.delivery) ? "" :
     `<button type="button" data-action="voice-to-text" class="chat-voice-text" aria-expanded="${Boolean(view.expanded || view.task || view.note)}" aria-label="${esc(view.title)}" title="${esc(view.title)}">${esc(view.label)}</button>`;
   const canPlay = info.source || info.attachment || info.archiveId;
-  const pct = duration ? Math.min(100, time * 100 / duration) : 0;
   const note = canPlay ? state?.note || "" : "语音暂不可用";
   return `<div class="chat-audio" data-playback="${phase}" data-voice-key="${esc(info.key)}" data-audio-message-id="${esc(entry.id)}">
     <div class="chat-audio-bar">
@@ -13568,7 +14124,7 @@ function chatVoiceHtml(entry) {
       </button>
       <div class="chat-audio-track">
         <input type="range" class="chat-audio-progress" aria-label="语音播放进度" min="0" max="${duration || 1}" step="0.05" value="${time}"
-          aria-valuetext="${voiceTime(time)}，共 ${voiceTime(duration)}" style="--voice-progress:${pct}%" ${duration && canPlay ? "" : "disabled"} />
+          aria-valuetext="${voiceTime(time)}，共 ${voiceTime(duration)}" ${duration && canPlay ? "" : "disabled"} />
         <div class="chat-audio-time" aria-hidden="true"><span data-audio-status>${status}</span><span data-audio-duration>${voiceTime(time)} / ${duration ? voiceTime(duration) : "–:–"}</span></div>
       </div>
       ${textButton}
@@ -13581,7 +14137,30 @@ function chatVoiceHtml(entry) {
 function chatImageDimensionAttributes(media) {
   const width = Math.min(100000, Math.max(0, Math.round(Number(media?.width || 0))));
   const height = Math.min(100000, Math.max(0, Math.round(Number(media?.height || 0))));
-  return width && height ? ` width="${width}" height="${height}"` : "";
+  if (!width || !height) return "";
+  return ` width="${width}" height="${height}"`;
+}
+
+// HTML responses disallow inline style attributes. Apply these measured,
+// numeric values before the first layout, including on pane and row redraws.
+function sizeChatMedia(root) {
+  if (!root) return;
+  for (const image of root.querySelectorAll(".chat-image-button img[width][height]")) {
+    const width = Number(image.getAttribute("width"));
+    const height = Number(image.getAttribute("height"));
+    // Match the thumbnail height cap and give the retry card the same frame.
+    const displayWidth = Math.min(width, Math.round(width * 360 / height));
+    const button = image.parentElement;
+    button.style.setProperty("--chat-photo-width", displayWidth + "px");
+    button.style.setProperty("--chat-photo-ratio", width + " / " + height);
+  }
+  for (const wrap of root.querySelectorAll("[data-chat-video-ratio]")) {
+    wrap.style.setProperty("--chat-video-ratio", wrap.dataset.chatVideoRatio);
+  }
+  for (const progress of root.querySelectorAll(".chat-audio-progress")) {
+    const pct = progress.valueAsNumber * 100 / Number(progress.max);
+    progress.style.setProperty("--voice-progress", pct + "%");
+  }
 }
 
 function nativeMediaAttachmentId(entry) {
@@ -13627,14 +14206,21 @@ function chatMessageBodyHtml(entry) {
   if (entry.kind === "audio") return chatVoiceHtml(entry);
   if (entry.kind === "video") {
     if (!media.url) return nativeMediaLoadButton(entry, "视频", "video") || `<span class="chat-message-text">视频暂不可用</span>`;
-    return `<div class="chat-video" data-playback-wrap><video controls controlslist="nodownload noremoteplayback" preload="none" playsinline referrerpolicy="no-referrer" data-media-playback data-media-source="${esc(
+    const width = Math.round(Number(media.width));
+    const height = Math.round(Number(media.height));
+    const ratio = width > 0 && height > 0 && width <= 100000 && height <= 100000
+      ? ` data-chat-video-ratio="${width} / ${height}"` : "";
+    const duration = Number.isFinite(Number(media.duration)) && media.duration > 0
+      ? formatMediaDuration(media.duration) : "";
+    return `<div class="chat-video" data-playback-wrap${ratio}><video controls data-media-peer="${esc(entry.peer || S.activePeer)}" aria-label="聊天视频${duration ? "，时长 " + duration : ""}" controlslist="nodownload noremoteplayback" preload="none" playsinline referrerpolicy="no-referrer" data-media-playback data-media-source="${esc(
       media.url
     )}" data-native-attachment-id="${esc(nativeMediaAttachmentId(entry))}" data-message-id="${esc(entry.id)}" ${
       media.poster ? `poster="${esc(media.poster)}"` : ""
-    } src="${esc(media.url)}"></video>${media.duration ? `<span>${esc(formatMediaDuration(media.duration))}</span>` : ""}<div class="chat-playback-fallback" data-playback-fallback hidden><span>视频加载失败</span><button type="button" data-action="retry-chat-playback">重试</button></div></div>`;
+    } src="${esc(media.url)}"></video>${duration ? `<span aria-hidden="true">${duration}</span>` : ""}<div class="chat-playback-fallback" data-playback-fallback hidden><span role="status">视频加载失败</span><button type="button" data-action="retry-chat-playback">重试</button></div></div>`;
   }
   if (entry.kind === "file") {
-    const body = `<strong>${esc(media.name || "文件")}</strong><span>${esc(formatFileSize(media.size))}${media.url ? " · 下载或打开" : " · 暂不可下载"}</span>`;
+    const hint = nativeMediaAttachmentId(entry) ? "点击安全加载" : media.url ? "下载或打开" : "暂不可下载";
+    const body = `<strong>${esc(media.name || "文件")}</strong><span>${esc(formatFileSize(media.size))} · ${hint}</span>${uiIcon("document")}`;
     if (nativeMediaAttachmentId(entry)) {
       return `<button type="button" class="chat-file" data-action="open-native-media" data-message-id="${esc(
         entry.id
@@ -13764,6 +14350,27 @@ function sameChatTimeGroup(entry, previous) {
     new Date(stamp).toDateString() === new Date(prior).toDateString();
 }
 
+function chatReadIndicatorHtml(state) {
+  return state?.indicator
+    ? `<span class="chat-read-indicator ${esc(state.className)}" role="img" aria-label="消息${esc(
+        state.label
+      )}" title="${esc(state.label)}"></span>`
+    : "";
+}
+
+function chatDeliveryLabelHtml(entry, state, retryReasonText = "", sentTime = null) {
+  if (!state) return "";
+  // A late receipt must never put "已读" next to a failure or a recalled message.
+  const readTime = state.className === "is-read" &&
+    chatMessageReadTimeInfo(entry, sentTime || chatMessageTimeInfo(entry.timestamp));
+  if (readTime) {
+    return `<time class="chat-message-time is-read-time"${readTime.datetime ? ` datetime="${esc(readTime.datetime)}"` : ""} title="${esc(
+      `消息已读时间：${readTime.title}`
+    )}">已读<span class="chat-read-clock">${esc(readTime.label)}</span></time>`;
+  }
+  return `<span class="chat-message-state ${esc(state.className)}"${retryReasonText ? ` title="${esc(retryReasonText)}"` : ""}>${esc(state.label)}</span>`;
+}
+
 function chatMessageRowHtml(entry, previous = null) {
   const state = chatMessageState(entry);
   const mineClass = entry.type === "mine" ? " mine" : "";
@@ -13772,13 +14379,7 @@ function chatMessageRowHtml(entry, previous = null) {
   const canEditRevoked = canEditRevokedMessage(entry);
   const canQuote = canQuoteChatMessage(entry);
   const sentTime = chatMessageTimeInfo(entry.timestamp);
-  const readTime = chatMessageReadTimeInfo(entry, sentTime);
-  const stateIndicator =
-    state?.indicator
-      ? `<span class="chat-read-indicator ${esc(state.className)}" role="img" aria-label="消息${esc(
-          state.label
-        )}" title="${esc(state.label)}"></span>`
-      : "";
+  const stateIndicator = chatReadIndicatorHtml(state);
   const contextualActionsHtml = `${
     entry.kind === "audio" && !entry.revoked && (entry.media?.url || nativeMediaAttachmentId(entry))
       ? `<button type="button" class="chat-message-action" data-action="voice-speed">倍速 ${voicePlayer?.speed || 1}×</button>`
@@ -13805,19 +14406,12 @@ function chatMessageRowHtml(entry, previous = null) {
   const showRetryReason = Boolean(
     retryReasonText && !["发送失败", "消息发送失败", "媒体发送失败"].includes(retryReasonText)
   );
-  const showStateText = Boolean(state && !(state.className === "is-read" && readTime));
   const sentLabel = sentTime
     ? `<time class="chat-message-time chat-sent-time"${sentTime.datetime ? ` datetime="${esc(sentTime.datetime)}"` : ""} title="${esc(
         `消息发出时间：${sentTime.title}`
       )}">${esc(sentTime.label)}</time>`
     : "";
-  const metaHtml = `${
-    readTime
-      ? `<time class="chat-message-time is-read-time"${readTime.datetime ? ` datetime="${esc(readTime.datetime)}"` : ""} title="${esc(
-          `消息已读时间：${readTime.title}`
-        )}">已读<span class="chat-read-clock">${esc(readTime.label)}</span></time>`
-      : ""
-  }${showStateText ? `<span class="chat-message-state ${esc(state.className)}"${retryReasonText ? ` title="${esc(retryReasonText)}"` : ""}>${esc(state.label)}</span>` : ""}${
+  const metaHtml = `${chatDeliveryLabelHtml(entry, state, retryReasonText, sentTime)}${
     showRetryReason ? `<span class="chat-retry-reason" title="${esc(retryReasonText)}">${esc(retryReasonText)}</span>` : ""
   }${
     canRetry
@@ -13836,7 +14430,8 @@ function chatMessageRowHtml(entry, previous = null) {
       : ""
   }`;
   const hasContextActions = Boolean(contextualActionsHtml);
-  return `<div class="chat-message-row${mineClass}${hasContextActions ? " has-context-actions" : ""}${sameChatTimeGroup(entry, previous) ? " same-time-group" : ""}" data-message-id="${esc(
+  const textRow = !entry.revoked && (entry.kind || "text") === "text" ? " chat-text-row" : "";
+  return `<div class="chat-message-row${mineClass}${textRow}${hasContextActions ? " has-context-actions" : ""}${sameChatTimeGroup(entry, previous) ? " same-time-group" : ""}" role="group" aria-label="${mineClass ? "我" : "对方"}的消息" data-message-id="${esc(
     entry.id
   )}" data-message-random="${esc(
     entry.messageRandom || timMessageRandom(entry)
@@ -14003,26 +14598,64 @@ function chatMediaNodeIdentity(image) {
   return messageIdentity && source ? `${messageIdentity}\u001f${source}` : "";
 }
 
+// Unlike decorative thumbnails, two copies of a video can be at different
+// playback positions. A URL alone is never enough to borrow a player.
+function chatVideoPlayerKey(video) {
+  const row = video.closest(".chat-message-row");
+  const identity = row?.dataset.messageIdentity;
+  const { mediaPeer, mediaSource, messageId, nativeAttachmentId } = video.dataset;
+  return identity && mediaPeer && mediaSource
+    ? JSON.stringify([mediaPeer, row.classList.contains("mine"), identity, messageId, nativeAttachmentId, mediaSource])
+    : "";
+}
+
 function captureReusableChatMedia(root) {
-  if (!root) return [];
-  return [...root.querySelectorAll("img[data-media-source]")].map((image) => {
+  if (!root) return null;
+  const images = [...root.querySelectorAll("img[data-media-source]")].map((image) => {
     const fallback = image.parentElement?.querySelector("[data-media-fallback]");
     return {
       image,
       identity: chatMediaNodeIdentity(image),
       source: String(image.dataset.mediaSource || "").trim(),
       fallbackHidden: fallback ? fallback.hidden : true,
-      fallbackText: String(fallback?.textContent || ""),
     };
   });
+  const videos = new Map();
+  for (const video of root.querySelectorAll(".chat-video video[data-media-source]")) {
+    const key = chatVideoPlayerKey(video);
+    if (key) videos.set(key, video);
+  }
+  return { images, videos };
 }
 
 function restoreReusableChatMedia(root, captured) {
-  if (!root || !captured?.length) return;
+  if (!root || !captured) return;
+  if (captured.videos.size) {
+    for (const next of root.querySelectorAll(".chat-video video[data-media-source]")) {
+      const key = chatVideoPlayerKey(next);
+      const player = captured.videos.get(key);
+      if (!player) continue;
+      captured.videos.delete(key);
+      const fallback = player.parentElement.querySelector("[data-playback-fallback]");
+      if (player.getAttribute("poster") !== next.getAttribute("poster")) {
+        if (next.hasAttribute("poster")) player.setAttribute("poster", next.getAttribute("poster"));
+        else player.removeAttribute("poster");
+      }
+      player.setAttribute("aria-label", next.getAttribute("aria-label"));
+      // Do not call load() or play(): preserve the user's pause, seek and retry state.
+      next.replaceWith(player);
+      if (fallback && !fallback.hidden) {
+        setChatPlaybackFallback(player, fallback.querySelector("span")?.textContent, true, {
+          slow: fallback.classList.contains("is-slow"),
+        });
+      }
+    }
+  }
+  if (!captured.images.length) return;
   const used = new Set();
   const byIdentity = new Map();
   const bySource = new Map();
-  captured.forEach((item) => {
+  captured.images.forEach((item) => {
     const sourceKey = `${item.source}\u001f${item.image.getAttribute("src") || ""}`;
     if (!bySource.has(sourceKey)) bySource.set(sourceKey, []);
     bySource.get(sourceKey).push(item);
@@ -14047,7 +14680,7 @@ function restoreReusableChatMedia(root, captured) {
     if (!reusable) return;
     used.add(reusable);
     const previousImage = reusable.image;
-    for (const attribute of ["width", "height", "style"]) {
+    for (const attribute of ["width", "height"]) {
       if (nextImage.hasAttribute(attribute)) previousImage.setAttribute(attribute, nextImage.getAttribute(attribute));
       else previousImage.removeAttribute(attribute);
     }
@@ -14056,12 +14689,8 @@ function restoreReusableChatMedia(root, captured) {
     previousImage.loading = nextImage.loading;
     previousImage.decoding = nextImage.decoding;
     previousImage.referrerPolicy = nextImage.referrerPolicy;
-    const fallback = nextImage.parentElement?.querySelector("[data-media-fallback]");
-    if (fallback) {
-      fallback.hidden = reusable.fallbackHidden;
-      if (reusable.fallbackText) fallback.textContent = reusable.fallbackText;
-    }
     nextImage.replaceWith(previousImage);
+    if (!reusable.fallbackHidden) setChatMediaFallback(previousImage, true);
   });
 }
 
@@ -14073,6 +14702,8 @@ function chatMessageNodeAliases(entry) {
   const sequence = String(entry?.sequence || timMessageSequence(entry) || "").trim();
   const messageKey = String(entry?.msgKey || "").trim();
   if (identity) aliases.add(`identity|${identity}`);
+  // Never replace a neighbouring voice row through a shared random/sequence.
+  if (identity.startsWith("voice|")) return [...aliases];
   if (messageRandom) aliases.add(`random|${messageRandom}`);
   if (messageKey) aliases.add(`message-key|${messageKey}`);
   if (id) aliases.add(`id-sequence|${id}`);
@@ -14106,6 +14737,7 @@ function registerChatMessageNode(log, row) {
 function unregisterChatMessageNode(log, row) {
   const index = log && CHAT_LOG_MESSAGE_NODES.get(log);
   if (!index || !row) return;
+  if (row.classList.contains("is-actions-open")) clearChatMessageActionAnchor(log);
   (CHAT_LOG_NODE_ALIASES.get(row) || []).forEach((alias) => {
     if (index.get(alias) === row) index.delete(alias);
   });
@@ -14133,6 +14765,7 @@ function findRenderedChatMessageNode(log, entry) {
 function createChatMessageNode(entry, previousRow) {
   const template = document.createElement("template");
   template.innerHTML = chatMessageRowHtml(entry, renderedChatMessageOrderEntry(previousRow));
+  if (["image", "video", "audio"].includes(entry.kind)) sizeChatMedia(template.content);
   return template.content.firstElementChild;
 }
 
@@ -14206,6 +14839,94 @@ function chatMessageFitsRenderedOrder(entry, row) {
   return !nextRow || compareMessageOrder(entry, renderedChatMessageOrderEntry(nextRow)) <= 0;
 }
 
+// A history response can replace the whole transcript while the user is
+// copying a sentence. Keep the range only if it lies inside one unchanged
+// message body; never rebuild removed text or transfer it to another row.
+function rememberChatSelection(log, replacement) {
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed || !log.contains(selection.anchorNode)) return null;
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  const start = anchorNode.nodeType === Node.ELEMENT_NODE ? anchorNode : anchorNode.parentElement;
+  const text = start?.closest(".chat-message-text");
+  if (!text?.contains(focusNode) || text.classList.contains("chat-message-revoked")) return null;
+  const source = text.closest(".chat-message-row");
+  const identity = source?.dataset.messageIdentity;
+  if (!identity || (replacement && replacement !== source)) return null;
+  const peer = S.activePeer;
+  return (currentLog = log) => {
+    if (peer !== S.activePeer || !currentLog?.isConnected || !selection.isCollapsed) return;
+    const row = CHAT_LOG_MESSAGE_NODES.get(currentLog)?.get(`identity|${identity}`);
+    const next = row?.querySelector(".chat-message-text");
+    if (!next?.isEqualNode(text) || row.classList.contains("mine") !== source.classList.contains("mine")) return;
+    next.replaceWith(text);
+    selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+  };
+}
+
+// A jump near the top can load older history immediately. Transfer the
+// transient cue across row, log or pane replacement without restarting it.
+function rememberChatInteraction(log, replacement = null) {
+  const restore = rememberChatFocusOrSelection(log, replacement);
+  const mark = highlightedQuote;
+  if (!mark || (replacement ? replacement !== mark.row : !log.contains(mark.row))) return restore;
+  const key = mark.row.dataset.messageIdentity;
+  return (currentLog = log) => {
+    if (key && mark === highlightedQuote && mark.peer === S.activePeer) {
+      const row = CHAT_LOG_MESSAGE_NODES.get(currentLog)?.get(`identity|${key}`);
+      if (row && row.classList.contains("mine") === mark.row.classList.contains("mine")) {
+        mark.row = row;
+        row.classList.add("is-quote-target");
+      }
+    }
+    restore?.(currentLog);
+  };
+}
+
+// A keyboard user focuses the menu. A tap can leave focus in the composer
+// on purpose, to keep the keyboard and caret. In both cases restore only the
+// same action on the same message, never a neighbour after a recall.
+function rememberChatFocusOrSelection(log, replacement = null) {
+  const active = document.activeElement;
+  const focused = active?.closest?.(".chat-message-row");
+  const openRow = !focused && CHAT_LOG_ACTIONS_SCROLL_TOP.has(log)
+    ? (replacement || log.querySelector(".chat-message-row.is-actions-open"))
+    : null;
+  const source = focused || openRow;
+  if (!source || (replacement && replacement !== source) || !log.contains(source) ||
+      (!focused && !source.classList.contains("is-actions-open"))) {
+    return rememberChatSelection(log, replacement);
+  }
+  const identity = source.dataset.messageIdentity;
+  const action = focused && active.dataset.action;
+  if (!identity || action === "flash-hold") return null;
+  const selector = action ? "[data-action]" : focused && [
+    "[data-chat-actions-toggle]", ".chat-audio-progress", "a.chat-file", "video", "audio",
+  ].find((match) => active.matches(match));
+  if (focused && !selector && focused !== active) return null;
+  const peer = S.activePeer;
+  const open = source.classList.contains("is-actions-open");
+  return (currentLog = log) => {
+    if (peer !== S.activePeer || !currentLog?.isConnected || document.activeElement !== (focused ? document.body : active)) return;
+    const row = CHAT_LOG_MESSAGE_NODES.get(currentLog)?.get(`identity|${identity}`);
+    if (!row || !row.isConnected || row.classList.contains("mine") !== source.classList.contains("mine")) return;
+    if (!focused) {
+      toggleChatMessageActions(row);
+      return;
+    }
+    if (active === source) {
+      row.tabIndex = -1;
+      row.focus({ preventScroll: true });
+      return;
+    }
+    const target = action
+      ? Array.from(row.querySelectorAll(selector)).find((el) => el.dataset.action === action)
+      : row.querySelector(selector);
+    if (!target || target.disabled) return;
+    if (open) toggleChatMessageActions(row);
+    if (target.getClientRects().length) target.focus({ preventScroll: true });
+  };
+}
+
 function renderChatMessageIncrementally(log, entry, previousEntry = null) {
   if (
     !log ||
@@ -14238,6 +14959,7 @@ function renderChatMessageIncrementally(log, entry, previousEntry = null) {
   const nextRow = createChatMessageNode(entry, precedingRow);
   if (!nextRow) return false;
   if (previousRow) {
+    const restoreInteraction = rememberChatInteraction(log, previousRow);
     const reusableMedia = captureReusableChatMedia(previousRow);
     unregisterChatMessageNode(log, previousRow);
     previousRow.replaceWith(nextRow);
@@ -14247,6 +14969,7 @@ function renderChatMessageIncrementally(log, entry, previousEntry = null) {
     restoreReusableChatMedia(nextRow, reusableMedia);
     registerChatMessageNode(log, nextRow);
     if (entry.kind === "audio" || entry.revoked) reconcileChatVoice();
+    restoreInteraction?.();
     return true;
   }
 
@@ -14266,12 +14989,52 @@ function renderChatMessageIncrementally(log, entry, previousEntry = null) {
   return true;
 }
 
+// When history is prepended or a message changes, keep the matching text
+// rows on both sides. Compare the complete markup (identity, direction,
+// time grouping, receipts and actions) without caching message contents.
+function updateChatTranscript(log, html, captured) {
+  if (!log.lastElementChild?.classList.contains("chat-text-row") ||
+      captured?.images.length || captured?.videos.size || S.messageSearchReturn ||
+      $("im-live-status")?.dataset.peer !== String(S.activePeer)) {
+    log.innerHTML = html;
+    return;
+  }
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const next = template.content;
+  const unchanged = (row, fresh) =>
+    (row?.classList?.contains("chat-text-row") || row?.classList?.contains("chat-history-status")) &&
+    row.isEqualNode(fresh);
+  let keepFrom = null;
+  for (let row = log.lastChild; unchanged(row, next.lastChild); row = row.previousSibling) {
+    keepFrom = row;
+    next.lastChild.remove();
+  }
+  let start = log.firstChild;
+  while (start !== keepFrom && unchanged(start, next.firstChild)) {
+    start = start.nextSibling;
+    next.firstChild.remove();
+  }
+  if (start !== keepFrom) {
+    const middle = document.createRange();
+    middle.setStartBefore(start);
+    if (keepFrom) middle.setEndBefore(keepFrom);
+    else middle.setEndAfter(log.lastChild);
+    middle.deleteContents();
+  }
+  if (next.firstChild) log.insertBefore(next, keepFrom);
+}
+
 function renderChatLog(log, html = chatLogHtml(), captured = captureReusableChatMedia(log)) {
   if (!log) return;
-  log.innerHTML = html;
+  const restoreInteraction = rememberChatInteraction(log);
+  clearChatMessageActionAnchor(log);
+  updateChatTranscript(log, html, captured);
+  sizeChatMedia(log);
   restoreReusableChatMedia(log, captured);
   rebuildChatMessageNodeIndex(log);
   reconcileChatVoice();
+  restoreInteraction?.();
   const origin = S.messageSearchReturn;
   if (origin?.identity && origin.target === S.activePeer) {
     highlightSearchTargetMessage(origin.identity, { scroll: origin.followMatch, behavior: "auto" });
@@ -14303,11 +15066,23 @@ function cancelChatLogAutoScroll(log = $("im-log"), { preserveUserIntent = false
   return true;
 }
 
+// A transcript can be rebuilt for history, search or a receipt. Exposing the
+// whole thing as a live region would queue old messages on every such update.
+function announceChatUpdate(peer, text) {
+  if (!peer || S.route !== "msg" || peer !== S.activePeer || document.hidden) return;
+  const status = $("im-live-status");
+  if (!status || status.dataset.peer !== peer || hasOpenDialogSurface()) return;
+  // Signal the event without retaining another copy of private message text.
+  const line = document.createTextNode(text);
+  status.replaceChildren(line);
+  setTimeout(() => line.remove(), 5000);
+}
+
 function syncChatJumpLatestUi(log = $("im-log")) {
   const button = document.querySelector("[data-chat-jump-latest]");
   if (!button) return;
   const peer = String(S.activePeer || "");
-  if (!peer || !log || chatLogIsNearBottom(log, 120)) {
+  if (!peer || !log || chatLogIsNearBottom(log)) {
     if (peer) S.pendingChatScrollUnread.delete(peer);
     button.hidden = true;
     button.classList.remove("has-unread");
@@ -14358,7 +15133,9 @@ function scrollChatLogToBottom(log = $("im-log")) {
   CHAT_LOG_SCROLL_TIMERS.set(log, timers);
 }
 
-function chatLogIsNearBottom(log = $("im-log"), threshold = 96) {
+// The same tolerance drives follow mode, read receipts and the jump button.
+// Leave room for rounding, not for one or two completely hidden messages.
+function chatLogIsNearBottom(log = $("im-log"), threshold = 8) {
   if (!log) return true;
   return log.scrollHeight - log.scrollTop - log.clientHeight <= threshold;
 }
@@ -14425,8 +15202,11 @@ function addImMessage(text, type = "system", peer = "", meta = {}) {
   entry.preview = entry.preview || messagePreview(entry);
   let changed = true;
   let renderedEntry = entry;
+  let inserted = false;
   if (entry.peer) {
-    changed = mergePeerMessages(entry.peer, [entry]);
+    changed = mergePeerMessages(entry.peer, [entry], (_, merged, previous) => {
+      inserted = !previous && !merged.revoked;
+    });
     renderedEntry =
       findChatMessageByIdentity(
         entry.id,
@@ -14443,16 +15223,20 @@ function addImMessage(text, type = "system", peer = "", meta = {}) {
   // log for another conversation disrupts scroll position and audio playback.
   if (log && changed && (!entry.peer || entry.peer === String(S.activePeer || ""))) {
     const shouldStickToBottom = type === "mine" || chatLogShouldFollowBottom(log);
+    const restore = shouldStickToBottom ? null : chatViewportAnchor(log, 1);
     if (!renderChatMessageIncrementally(log, renderedEntry)) renderChatLog(log);
+    restore?.();
+    if (inserted && type !== "mine") announceChatUpdate(entry.peer, "收到 1 条新消息");
     if (shouldStickToBottom) {
       scrollChatLogToBottom(log);
-    } else if (type !== "mine" && entry.peer && entry.peer === String(S.activePeer || "")) {
+    } else if (inserted && entry.peer === String(S.activePeer || "")) {
       S.pendingChatScrollUnread.set(
         entry.peer,
         Number(S.pendingChatScrollUnread.get(entry.peer) || 0) + 1
       );
       syncChatJumpLatestUi(log);
     }
+    repositionChatMessageActions(log);
   }
   return renderedEntry;
 }
@@ -14513,6 +15297,12 @@ function evictChatMessages(removed) {
   });
 }
 
+// Prepending a reply can hide the timestamp above the old first bubble.
+// Anchor to the bubble, not the outside of its row, when that happens.
+function chatReadingTop(row) {
+  return (row.querySelector(".chat-message-main") || row).getBoundingClientRect().top;
+}
+
 // Snapshot the row the reader is actually looking at, immediately before
 // changing the DOM. New arrivals, a keyboard resize or a scroll can all have
 // happened since the request started. A height delta alone also counts rows
@@ -14529,10 +15319,13 @@ function chatViewportPosition(log, keepRow = false) {
   }
   const row = rows[low];
   const aliases = chatMessageRowAliases(row);
-  const offset = row ? row.getBoundingClientRect().top - top : 0;
+  const offset = row ? chatReadingTop(row) - top : 0;
   const previousTop = log.scrollTop;
   const previousHeight = log.scrollHeight;
-  return { row: keepRow ? row : null, aliases, offset, previousTop, previousHeight };
+  return {
+    row: keepRow ? row : null, aliases, offset, previousTop, previousHeight,
+    rowsFromHere: rows.length - low, hasPrevious: low > 0,
+  };
 }
 
 function restoreChatViewportPosition(log, position) {
@@ -14542,14 +15335,36 @@ function restoreChatViewportPosition(log, position) {
   const index = CHAT_LOG_MESSAGE_NODES.get(log);
   const current = row?.isConnected ? row : aliases.map((key) => index.get(key)).find((node) => node?.isConnected);
   const nextTop = current
-    ? log.scrollTop + current.getBoundingClientRect().top - log.getBoundingClientRect().top - offset
+    ? log.scrollTop + chatReadingTop(current) - log.getBoundingClientRect().top - offset
     : previousTop + log.scrollHeight - previousHeight;
   log.scrollTop = Math.max(0, nextTop);
   CHAT_LOG_LAST_SCROLL_TOP.set(log, log.scrollTop);
 }
 
-function chatViewportAnchor(log) {
+// An offset can't restore an evicted bubble. If a batch could displace
+// the first visible message, retain it and its previous neighbour. Without
+// that neighbour a new time label could shift the bubble by a whole line.
+function keepChatReadingRow(position, maxAdded) {
+  if (!maxAdded || !position.row) return;
+  const limit = chatMessageRenderLimit();
+  if (position.rowsFromHere + maxAdded < limit || S.imMessages.length <= limit) return;
+  const identity = position.row.dataset.messageIdentity;
+  if (!identity) return;
+  const entries = peerChatMessageEntries();
+  const hidden = entries.length - limit;
+  if (hidden <= 0) return;
+  // No room is reserved for a row that wasn't already displayed.
+  const context = position.hasPrevious ? 1 : 0;
+  for (let i = hidden - 1 + context; i >= Math.max(0, hidden - maxAdded); i--) {
+    if (messageIdentityKey(entries[i]) !== identity) continue;
+    expandChatMessageRenderLimit(S.activePeer, Math.min(maxAdded, hidden - i + context));
+    break;
+  }
+}
+
+function chatViewportAnchor(log, maxAdded = 0) {
   const position = chatViewportPosition(log, true);
+  keepChatReadingRow(position, maxAdded);
   return () => restoreChatViewportPosition(log, position);
 }
 
@@ -14564,15 +15379,34 @@ function refreshChatLog({ forceBottom = false, suppressBottom = false } = {}) {
   if (hit) ensureChatMessageRenderWindowIncludes(hit);
   if (suppressBottom || hit) cancelChatLogAutoScroll(log);
   const shouldStickToBottom = !suppressBottom && (forceBottom || chatLogShouldFollowBottom(log));
-  const restore = shouldStickToBottom || hit ? null : chatViewportAnchor(log);
+  const restore = shouldStickToBottom || hit ? null : chatViewportAnchor(log, CHAT_MESSAGE_CACHE_LIMIT);
   renderChatLog(log);
   if (shouldStickToBottom) scrollChatLogToBottom(log);
   else restore?.();
+  repositionChatMessageActions(log);
+}
+
+// A receipt changes only two small labels, never the bubble, selection, player
+// or an action under a finger. Messages outside the DOM window render from state.
+function patchChatReadReceipt(log, entry) {
+  if (!CHAT_LOG_MESSAGE_NODES.has(log)) rebuildChatMessageNodeIndex(log);
+  const row = findRenderedChatMessageNode(log, entry);
+  if (!row) return true;
+  if (!row.classList.contains("mine") || row.dataset.messageIdentity !== messageIdentityKey(entry)) return false;
+  const state = chatMessageState(entry);
+  if (state?.className !== "is-read") return true;
+  const label = row.querySelector(".chat-message-meta > :is(.is-read-time, .is-read, .is-unread, .is-sent)");
+  if (!label) return false;
+  label.outerHTML = chatDeliveryLabelHtml(entry, state);
+  const indicator = row.querySelector(".chat-read-indicator");
+  if (indicator) indicator.outerHTML = chatReadIndicatorHtml(state);
+  else row.querySelector(".chat-message-main").insertAdjacentHTML("afterbegin", chatReadIndicatorHtml(state));
+  return true;
 }
 
 function refreshChatMessageEntries(
   entries,
-  { forceBottom = false, incrementalLimit = 24, previousEntries = [] } = {}
+  { forceBottom = false, incrementalLimit = 24, previousEntries = [], receiptsOnly = false } = {}
 ) {
   const log = $("im-log");
   if (!log) return false;
@@ -14582,12 +15416,12 @@ function refreshChatMessageEntries(
     .filter(({ entry }) => entry && String(entry.peer || "") === activePeer);
   if (!activeEntries.length) return false;
   const shouldStickToBottom = forceBottom || chatLogShouldFollowBottom(log);
-  const restore = shouldStickToBottom ? null : chatViewportAnchor(log);
-  const incrementallyRendered =
-    activeEntries.length <= incrementalLimit &&
-    activeEntries.every(({ entry, previousEntry }) =>
-      renderChatMessageIncrementally(log, entry, previousEntry)
-    );
+  const restore = shouldStickToBottom ? null : chatViewportAnchor(log, receiptsOnly ? 0 : activeEntries.length);
+  const incrementallyRendered = receiptsOnly
+    ? activeEntries.every(({ entry }) => patchChatReadReceipt(log, entry))
+    : activeEntries.length <= incrementalLimit && activeEntries.every(({ entry, previousEntry }) =>
+        renderChatMessageIncrementally(log, entry, previousEntry)
+      );
   if (!incrementallyRendered && !forceBottom && chatSearchAnchor()) {
     refreshChatLog({ suppressBottom: true });
     return true;
@@ -14595,6 +15429,7 @@ function refreshChatMessageEntries(
   if (!incrementallyRendered) renderChatLog(log);
   if (shouldStickToBottom) scrollChatLogToBottom(log);
   else restore();
+  repositionChatMessageActions(log);
   return true;
 }
 
@@ -14608,11 +15443,27 @@ function refreshChatMessageEntry(entry, options = {}) {
 function setChatMessageActions(row, expanded) {
   row.classList.toggle("is-actions-open", expanded);
   row.querySelector("[data-chat-actions-toggle]")?.setAttribute("aria-expanded", String(expanded));
+  if (!expanded) {
+    // Placement belongs to an open menu. A stale offset would otherwise
+    // make a second press look like a different message during a refresh.
+    const menu = row.querySelector(".chat-message-actions.contextual");
+    menu?.removeAttribute("data-side");
+    // Sync lazy CSSOM writes first; otherwise an empty style can reappear.
+    if (menu?.hasAttribute("style")) menu.removeAttribute("style");
+  }
+}
+
+// Clear on eviction as well as dismissal. A matching replacement may
+// restore its own menu, but a removed or revoked message must not hide Jump.
+function clearChatMessageActionAnchor(log) {
+  if (!CHAT_LOG_ACTIONS_SCROLL_TOP.delete(log)) return false;
+  log.classList.remove("has-message-actions");
+  return true;
 }
 
 function closeChatMessageActions() {
   const log = $("im-log");
-  if (!CHAT_LOG_ACTIONS_SCROLL_TOP.delete(log)) return;
+  if (!clearChatMessageActionAnchor(log)) return;
   const row = log.querySelector(".chat-message-row.is-actions-open");
   if (row) setChatMessageActions(row, false);
 }
@@ -14621,6 +15472,21 @@ function chatMessageActionTarget(target) {
   const bubble = target.closest?.("[data-chat-message-bubble]");
   if (!bubble || target.closest("button, a, input, textarea, select, audio, video, [data-action]")) return null;
   return bubble.closest(".chat-message-row.has-context-actions");
+}
+
+// Recalculate after automatic height changes (e.g. an older hidden sent
+// label becomes read). A subsequent actual user scroll still dismisses it.
+function repositionChatMessageActions(log) {
+  if (!CHAT_LOG_ACTIONS_SCROLL_TOP.has(log)) return;
+  const row = log.querySelector(".chat-message-row.is-actions-open");
+  if (!row) {
+    clearChatMessageActionAnchor(log);
+    return;
+  }
+  const bubble = row.querySelector("[data-chat-message-bubble]").getBoundingClientRect();
+  const bounds = log.getBoundingClientRect();
+  if (bubble.bottom <= bounds.top || bubble.top >= bounds.bottom) closeChatMessageActions();
+  else positionChatMessageActions(row, log);
 }
 
 function positionChatMessageActions(row, log) {
@@ -14639,9 +15505,13 @@ function positionChatMessageActions(row, log) {
 
   // Prefer the empty space beside short messages. Never cover the jump/unread control.
   let x = mine ? bubble.left - gap - width : bubble.right + gap;
-  let y = bubble.top + (bubble.height - height) / 2;
+  const sideLimit = bottomAt(x) - height;
+  let y = Math.min(sideLimit, Math.max(top, bubble.top + (bubble.height - height) / 2));
   let side = mine ? "left" : "right";
-  if (x < track.left || x + width > track.right || y < top || y + height > bottomAt(x)) {
+  // When the keyboard clips one end of a bubble, the side arrow can
+  // still point at its visible part instead of covering the text.
+  const arrow = y + height / 2;
+  if (x < track.left || x + width > track.right || y < top || arrow < bubble.top || arrow > bubble.bottom) {
     x = mine ? track.right - width : track.left;
     const bottom = bottomAt(x);
     const above = bubble.top - gap - height;
@@ -14685,8 +15555,9 @@ function toggleChatMessageActions(row) {
         return false;
       }
     }
-    if (!chatLogIsNearBottom(log, 8)) cancelChatLogAutoScroll(log, { preserveUserIntent: true });
+    if (!chatLogIsNearBottom(log)) cancelChatLogAutoScroll(log, { preserveUserIntent: true });
     setChatMessageActions(row, true);
+    log.classList.add("has-message-actions");
     positionChatMessageActions(row, log);
   }
   return shouldOpen;
@@ -14724,12 +15595,27 @@ function messageIdentityLookupKeys(entry) {
     if (stamp) keys.add(`tim-wire|${timMessageDirection(entry)}|${stamp}`);
   }
   const canonicalID = canonicalMessageID(entry);
+  if (canonicalID) keys.add(`canonical|${canonicalID}`);
+  if (entry.kind === "audio" || entry.revoked) {
+    const ref = voiceReference(entry);
+    const wire = timVoiceProjection(ref);
+    if (wire) keys.add(`voice-wire|${wire.pair}`);
+    if (entry.kind === "audio") {
+      // A random or a browser key derived from it is not even a lookup
+      // candidate. Reused values otherwise turn a page into an all-pairs scan.
+      if (ref.client) keys.add(`client-message|${ref.client}`);
+      if (ref.key) keys.add(`message-key|${ref.key}`);
+      for (const alias of [ref.id, ref.key, ref.sequence]) {
+        if (alias) keys.add(`id-sequence|${alias}`);
+      }
+      return [...keys];
+    }
+  }
   const clientMessageID = String(entry?.clientMessageId || entry?.client_message_id || "").trim();
   const messageRandom = String(entry?.messageRandom || timMessageRandom(entry) || "").trim();
   const messageKey = String(entry?.msgKey || "").trim();
   const id = String(entry?.id || "").trim();
   const sequence = String(entry?.sequence || timMessageSequence(entry) || "").trim();
-  if (canonicalID) keys.add(`canonical|${canonicalID}`);
   if (clientMessageID) keys.add(`client-message|${clientMessageID}`);
   if (messageRandom) keys.add(`random|${messageRandom}`);
   if (messageKey) keys.add(`message-key|${messageKey}`);
@@ -14979,6 +15865,11 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
                 : Number(previous.voiceTextStatus || 0),
           }
         : entry;
+    if (previous?.kind === "audio") {
+      // A recall event can omit the media type, but must clear that clip's state.
+      if (merged.revoked) merged.kind = previous.kind;
+      carryVoiceIdentity(previous, merged);
+    }
     if (previous && messageTransport(merged) === "tim") {
       // Keep both forms even when an echo replaces the displayed ID.
       const oldWire = timWireIds(previous), newWire = timWireIds(entry);
@@ -15022,6 +15913,7 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
         const pending = byKey.get(alias);
         if (!pending || !chatMessageAwaitingDelivery(pending) || pending.kind !== merged.kind) continue;
         optimistic = pending;
+        if (pending.kind === "audio" && !merged.revoked && !previous) carryVoiceIdentity(pending, merged);
         merged.localSendOrder = pending.localSendOrder;
         merged.localSequenceFloor = pending.localSequenceFloor;
         if (!merged.revoked && merged.kind === "image" && !merged.media?.url) {
@@ -15452,8 +16344,12 @@ function revealOlderRenderedMessages(
 
 function syncChatHistoryStatus(log) {
   const restore = log.scrollTop > 0 ? chatViewportAnchor(log) : null;
-  log.querySelector(".chat-history-status:not([data-chat-context-gap])")?.remove();
+  const previous = log.querySelector(".chat-history-status:not([data-chat-context-gap])");
+  const useTimeSlot = !previous && S.imMessageOlderLoadingPeers.has(S.activePeer) &&
+    log.firstElementChild?.querySelector(":scope > .chat-sent-time");
+  previous?.remove();
   log.insertAdjacentHTML("afterbegin", chatHistoryStatusHtml());
+  if (useTimeSlot) log.firstElementChild.classList.add("in-time-slot");
   restore?.();
 }
 
@@ -15489,6 +16385,7 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
   }
   S.imMessageOlderLoadingPeers.add(target);
   syncChatHistoryStatus(log);
+  let refreshed = false;
 
   const tasks = [];
   if (providerReady && !pages.provider.done) {
@@ -15568,7 +16465,11 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
     }
     if (String(S.activePeer || "") === target && log.isConnected && changed) {
       expandChatMessageRenderLimit(target, newCount);
+      // Render the final header once. Correcting the reading offset twice
+      // accumulates rounding error on browsers with integer scrollTop.
+      S.imMessageOlderLoadingPeers.delete(target);
       refreshChatLog();
+      refreshed = true;
     }
     return newCount > 0;
   } catch (error) {
@@ -15576,7 +16477,7 @@ async function loadOlderConversationMessages(peer, log = $("im-log")) {
     return false;
   } finally {
     if (generation === S.sessionGeneration) S.imMessageOlderLoadingPeers.delete(target);
-    if (generation === S.sessionGeneration && String(S.activePeer || "") === target && $("im-log")) {
+    if (!refreshed && generation === S.sessionGeneration && String(S.activePeer || "") === target && $("im-log")) {
       syncChatHistoryStatus($("im-log"));
     }
   }
@@ -15750,14 +16651,16 @@ function conversationListHtml() {
   const visible = visibleConversations();
   if (visible.length) return visible.map(conversationCard).join("");
   if (S.conversationBatchMode) return emptyState("列表已更新", "退出管理后可查看最新会话");
-  const noUnread = '<div class="empty-state" role="status"><div><strong>没有未读消息</strong><span>取消筛选即可回到会话列表。</span></div></div>';
+  const noUnread = '<div class="empty-state" role="status"><div><strong>没有未读消息</strong><button type="button" class="btn secondary" data-action="toggle-unread-only">取消筛选</button></div></div>';
   if (S.unreadOnly && S.conversations.length) return noUnread;
   if (S.conversationNextRefreshAt) {
     if (S.conversationRefreshPromise) {
       return '<div class="loading-state" role="status"><span>正在重新同步聊天列表…</span></div>';
     }
     const waiting = Date.now() < S.conversationRetryAfterAt;
-    return `<div class="empty-state" role="status"><div><strong>聊天列表暂时无法加载</strong><span>稍后会自动重试</span><button type="button" class="btn secondary small" data-action="retry-conversation-list" ${waiting ? "disabled" : ""}>立即重试</button></div></div>`;
+    return `<div class="empty-state" role="status"><div><strong>聊天列表<wbr>暂时无法加载</strong>
+      <span>稍后会自动重试。</span>
+      ${waiting ? "" : '<button type="button" class="btn soft small" data-action="retry-conversation-list">立即重试</button>'}</div></div>`;
   }
   // Web Locks may grant the live request after the archive already resolved.
   // No in-flight promise does not prove that the first summary was empty.
@@ -15765,7 +16668,7 @@ function conversationListHtml() {
     return `<div class="loading-state" role="status"><span>正在加载聊天列表…</span></div>`;
   }
   if (S.conversationArchiveFailed) {
-    return `<div class="empty-state" role="status"><div><strong>历史会话暂时无法加载</strong>
+    return `<div class="empty-state" role="status"><div><strong>历史会话<wbr>暂时无法加载</strong>
       <span>列表可能不完整，请稍后重试。</span>
       <button type="button" class="btn soft" data-action="retry-conversation-list">立即重试</button></div></div>`;
   }
@@ -15811,7 +16714,7 @@ function conversationCollapseButtonHtml() {
     !S.conversationListCollapsed
   )}" aria-label="${S.conversationListCollapsed ? "横向展开聊天列表" : "横向收起聊天列表"}" title="${
     S.conversationListCollapsed ? "横向展开聊天列表" : "横向收起聊天列表"
-  }">${S.conversationListCollapsed ? "展开" : "收起"}</button>`;
+  }">${S.conversationListCollapsed ? "展开聊天列表" : "收起聊天列表"}</button>`;
 }
 
 function conversationSummary(total, selected) {
@@ -15824,6 +16727,7 @@ function conversationListControlsHtml() {
   const selected = selectedConversationCount();
   const allSelected = total > 0 && selected === total;
   const summary = conversationSummary(total, selected);
+  const count = `<p class="${S.conversationBatchMode || (S.unreadOnly && total) ? "" : "sr-only"}" data-conversation-count aria-live="polite">${esc(summary)}</p>`;
   const actions = S.conversationBatchMode
     ? '<button type="button" class="btn soft small" data-action="finish-conversation-batch">完成</button>'
     : `<button type="button" class="utility-btn" data-action="open-contacts" aria-describedby="application-notice visitor-notice">${uiIcon("contacts")}通讯录</button>
@@ -15857,7 +16761,8 @@ function conversationListControlsHtml() {
     ? ""
     : `<div class="conversation-search-row">
         <button type="button" class="message-search-trigger" data-action="open-global-message-search" aria-label="搜索聊天记录">${uiIcon("search")}搜索<span>聊天记录</span></button>
-        <button type="button" class="btn quiet small unread-filter" data-action="toggle-unread-only" aria-pressed="${S.unreadOnly}">${S.unreadOnly ? "取消未读筛选" : "只看未读"}</button>
+        <button type="button" class="btn quiet small unread-filter" data-action="toggle-unread-only" aria-pressed="${S.unreadOnly}"
+          aria-label="${S.unreadOnly ? "只看未读，取消未读筛选" : "只看未读"}">${uiIcon(S.unreadOnly ? "check" : "sliders")}只看未读</button>
       </div>`;
   const range = S.previewAllConversations && !S.conversationBatchMode
     ? '<div class="conversation-range"><span>临时显示全部会话</span><button type="button" class="btn quiet" data-action="return-recent-conversations">返回近 7 天</button></div>'
@@ -15870,9 +16775,9 @@ function conversationListControlsHtml() {
     <button type="button" class="btn secondary small" data-action="retry-conversation-list" ${retrying || waiting ? "disabled" : ""}>重试</button></div>`;
   return `<div class="pane-head"><div class="pane-head-copy"><h2>${
     S.conversationBatchMode ? "批量管理" : "消息"
-  }</h2><p class="${S.conversationBatchMode || S.unreadOnly ? "" : "sr-only"}" data-conversation-count aria-live="polite">${esc(
-    summary
-  )}</p></div><div class="pane-head-actions">${actions}</div></div>${searchTrigger}${range}${batchToolbar}${warning}`;
+  }</h2>${S.conversationBatchMode ? count : ""}</div><div class="pane-head-actions">${actions}</div></div>${searchTrigger}${
+    S.conversationBatchMode ? "" : count
+  }${range}${batchToolbar}${warning}`;
 }
 
 function renderConversationListControls(controls) {
@@ -16086,15 +16991,17 @@ function messageSearchFilterHtml() {
 
 function messageSearchViewHtml() {
   const title = messageSearchTitle();
+  const scope = S.messageSearchPeer ? "当前聊天" : "全部聊天";
   const back = S.messageSearchParent ? "返回全部结果" : "取消";
-  return `<section class="message-search-view" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+  return `<section class="message-search-view" role="dialog" aria-modal="true" aria-labelledby="message-search-title">
     <div class="message-search-pane">
+      <h2 class="sr-only" id="message-search-title">${esc(title)}</h2>
       <header class="message-search-head">
         <form class="message-search-form" role="search" data-form="message-search">
           <button type="submit" aria-label="搜索" title="搜索">${uiIcon("search")}</button>
           <input id="message-search-input" name="query" type="search" maxlength="120" autocomplete="off" spellcheck="false"
-            enterkeyhint="search" aria-label="搜索聊天记录" aria-controls="message-search-results"
-            placeholder="${esc(S.messageSearchPeer ? `搜索与 ${S.messageSearchPeerName} 的聊天记录` : "搜索聊天记录")}"
+            enterkeyhint="search" aria-label="搜索${scope}记录" aria-controls="message-search-results"
+            placeholder="${scope}" title="${esc(title)}"
             value="${esc(S.messageSearchQuery)}" />
           <button type="button" class="message-search-erase" data-action="erase-message-query"
             aria-label="清空关键词" title="清空关键词" ${S.messageSearchQuery ? "" : "hidden"}>${uiIcon("close")}</button>
@@ -16264,7 +17171,7 @@ function showMessageCalendar(value = S.messageSearchDate, focus = "day") {
       <button type="button" class="utility-btn" data-action="change-search-month" data-date="${shiftSearchDay(first, end)}"
         aria-label="下个月" ${shiftSearchDay(first, end) > today ? "disabled" : ""}>${uiIcon("back")}</button>
     </div>
-    <div class="search-month-days" role="group" aria-label="选择日期（北京时间）" style="--start:${offset + 1}">
+    <div class="search-month-days" role="group" aria-label="选择日期（北京时间）">
       ${[..."一二三四五六日"].map((name) => `<span aria-hidden="true">${name}</span>`).join("")}${days}
     </div>
     <div class="search-month-shortcuts">
@@ -16273,6 +17180,7 @@ function showMessageCalendar(value = S.messageSearchDate, focus = "day") {
       <button type="button" class="btn soft small" data-action="pick-message-date" data-date="${today}">今天</button>
     </div>
   </div>`;
+  calendar.querySelector(".search-month-days").style.setProperty("--start", String(offset + 1));
   $("message-search-results").hidden = true;
   document.querySelector(".message-search-date").setAttribute("aria-expanded", "true");
   calendar.hidden = false;
@@ -16500,10 +17408,11 @@ function messageSearchSnippet(value, query = S.messageSearchQuery, maxLength = 1
   const text = String(value || "").replace(/\s+/g, " ").trim();
   const term = String(query || "").replace(/\s+/g, " ").trim().toLocaleLowerCase("zh-CN");
   const hit = term ? text.toLocaleLowerCase("zh-CN").indexOf(term) : -1;
-  // Keep a late match in the first visible line, even on a narrow phone.
-  let start = hit > 12 && text.length > 18 ? hit - 6 : 0;
+  // Leave room for the match itself beside the group count on a narrow screen.
+  let start = hit > 7 ? hit - 4 : 0;
   if (start && /[\uDC00-\uDFFF]/.test(text[start])) start--;
-  const end = Math.min(text.length, start + Math.max(maxLength, term.length + 8));
+  let end = Math.min(text.length, start + Math.max(maxLength, term.length + 8));
+  if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end])) end--;
   return `${start ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
 }
 
@@ -16621,6 +17530,7 @@ function messageSearchGroupHtml(group) {
       <span class="message-search-excerpt">
         <span class="message-search-result-preview">${messageSearchHighlightedHtml(preview)}</span>
         ${direct ? "" : `<span class="message-search-group-count">${esc(group.count)} 条${uiIcon("back")}</span>`}
+        <span class="sr-only">${direct ? "定位到这条消息" : "查看该聊天的搜索结果"}</span>
       </span>
     </span>
   </button>`;
@@ -16823,9 +17733,10 @@ async function openPrivateConversation(
   if (!seedMessages.length) leaveMessageSearchContext();
   const hadActivePeer = Boolean(S.activePeer);
   if (uid !== S.activePeer) {
+    cancelChatUploadReview();
     leaveChatVoice();
     closeChatComposerPanelForKeyboard();
-    setChatComposerDraft($("im-text")?.value ?? S.imComposerDraft);
+    saveChatEditorForLater();
     resetVoiceComposer();
     closeFlashViewer();
   }
@@ -16874,16 +17785,19 @@ function chatMessageRowByIdentity({ id = "", msgKey = "", messageRandom = "", se
   const targetSequence = String(sequence || "");
   const rows = [...document.querySelectorAll("#im-log .chat-message-row")]
     .filter((row) => mine === undefined || row.classList.contains("mine") === mine);
-  return (
+  const exact =
     (targetId && rows.find((row) => row.dataset.messageId === targetId)) ||
     (msgKey && rows.find((row) => row.dataset.messageKey === msgKey)) ||
-    (targetSequence && rows.find((row) => row.dataset.messageSequence === targetSequence)) ||
-    (targetRandom && rows.find((row) => row.dataset.messageRandom === targetRandom)) ||
-    null
-  );
+    (targetSequence && targetSequence !== "0" && rows.find((row) => row.dataset.messageSequence === targetSequence));
+  if (exact) return exact;
+  if (!targetRandom || targetRandom === "0") return null;
+  const randomRows = rows.filter(row => row.dataset.messageRandom === targetRandom);
+  if (randomRows.length !== 1) return null;
+  if ((targetId || msgKey || targetSequence) && randomRows[0].dataset.messageIdentity?.startsWith("voice|")) return null;
+  return randomRows[0];
 }
 
-function highlightSearchTargetMessage(identity, { scroll = S.messageSearchReturn?.followMatch ?? true, behavior = "smooth" } = {}) {
+function highlightSearchTargetMessage(identity, { scroll = S.messageSearchReturn?.followMatch ?? true, behavior = "auto" } = {}) {
   const target = chatMessageRowByIdentity(identity);
   if (!target) return false;
   document.querySelector("#im-log .is-search-target")?.classList.remove("is-search-target");
@@ -17351,12 +18265,13 @@ function closeActiveConversationForRemoval() {
   if (!S.activePeer) return;
   const previousPeer = String(S.activePeer || "");
   S.pendingChatScrollUnread.delete(previousPeer);
+  cancelChatUploadReview();
   leaveChatVoice();
   resetVoiceComposer();
   closeFlashViewer();
   closeChatMediaViewer();
   closeChatComposerPanelForKeyboard();
-  setChatComposerDraft($("im-text")?.value ?? S.imComposerDraft);
+  saveChatEditorForLater();
   S.activePeer = "";
   restoreChatComposerDraft("");
   restoreChatMessageQuote("");
@@ -17565,10 +18480,13 @@ function stickerGroupsFromEnvelope(envelope) {
 
 async function loadChatStickers({ force = false } = {}) {
   if (S.imStickersLoading || (S.imStickersLoaded && !force)) return;
+  const generation = S.sessionGeneration;
+  const visible = () => S.route === "msg" && S.activePeer && S.imComposerPanel === "sticker";
   S.imStickersLoading = true;
-  if (S.route === "msg" && S.activePeer) refreshMessageConversationRegion({ refreshList: false, refreshPane: true });
+  if (visible()) refreshChatToolsPanel();
   try {
     const { data } = await api("/api/im/stickers", { timeout: 12000 });
+    if (!isCurrentAuthenticatedSession(generation)) return;
     if (data?.ok === false) throw new Error(errorInfo(data, "表情包加载失败").title);
     S.imStickerGroups = stickerGroupsFromEnvelope(data);
     S.imStickers = S.imStickerGroups.flatMap((group) => group.stickers);
@@ -17578,14 +18496,14 @@ async function loadChatStickers({ force = false } = {}) {
     if (!activeStillExists) S.imStickerActiveGroup = TUI_EMOJI_STICKER_GROUP_ID;
     S.imStickersLoaded = true;
   } catch (error) {
-    S.imStickersLoaded = true;
-    S.imStickerGroups = [];
-    S.imStickers = [];
-    S.imStickerActiveGroup = TUI_EMOJI_STICKER_GROUP_ID;
-    toast(error?.message || "表情包加载失败", "error");
+    // Keep the last usable groups. A failed refresh is not an empty list.
+    if (!isCurrentAuthenticatedSession(generation)) return;
+    if (visible()) toast("未能更新表情包，可重新加载。", "error");
   } finally {
-    S.imStickersLoading = false;
-    if (S.route === "msg" && S.activePeer) refreshMessageConversationRegion({ refreshList: false, refreshPane: true });
+    if (isCurrentAuthenticatedSession(generation)) {
+      S.imStickersLoading = false;
+      if (visible()) refreshChatToolsPanel();
+    }
   }
 }
 
@@ -17639,7 +18557,7 @@ function chatTuiEmojiItemHtml(emoji) {
     emoji?.token
   )}" title="${esc(name)}" aria-label="插入内置表情：${esc(name)}"><img src="${esc(
     emoji?.url
-  )}" alt="" loading="lazy" decoding="async" /><span class="chat-sticker-item-name">${esc(name)}</span></button>`;
+  )}" alt="" loading="lazy" decoding="async" data-sticker-image /><span class="chat-sticker-item-name">${esc(name)}</span></button>`;
 }
 
 function chatComposerPanelHtml() {
@@ -17652,19 +18570,20 @@ function chatComposerPanelHtml() {
               const active = String(group.id) === String(activeGroup.id);
               return `<button type="button" role="tab" class="chat-sticker-tab${active ? " on" : ""}" aria-selected="${
                 active ? "true" : "false"
-              }" data-action="select-sticker-group" data-group-id="${esc(group.id)}" title="${esc(
+              }" aria-controls="chat-sticker-items" tabindex="${active ? 0 : -1}" data-action="select-sticker-group" data-group-id="${esc(group.id)}" title="${esc(
                 group.name
               )}"><span>${esc(group.name)}</span><small>${group.stickers.length}</small></button>`;
             }
-          ).join("")}</div><section class="chat-sticker-group ui-scrollbar" role="tabpanel" aria-label="${esc(
+          ).join("")}</div><section class="chat-sticker-group ui-scrollbar" id="chat-sticker-items" role="tabpanel" aria-label="${esc(
             activeGroup.name
           )}"><div class="chat-sticker-grid">${activeGroup.stickers
             .map(activeGroup.kind === "emoji" ? chatTuiEmojiItemHtml : chatStickerItemHtml)
             .join("")}</div></section>`
       : `<div class="chat-panel-empty">暂无可用表情包</div>`;
-    return `<section class="chat-composer-panel chat-sticker-panel ui-scrollbar" aria-label="表情包"><div class="chat-panel-head"><strong>表情包</strong><button type="button" data-action="reload-chat-stickers" ${
-      S.imStickersLoading ? "disabled" : ""
-    }>${S.imStickersLoading ? "正在加载" : "重新加载"}</button></div>${body}</section>`;
+    const reload = S.imStickersLoading ? "正在加载" : "重新加载";
+    return `<section class="chat-composer-panel chat-sticker-panel ui-scrollbar" aria-label="表情包">
+      <div class="chat-panel-head"><button type="button" data-action="reload-chat-stickers" aria-label="${reload}表情包"
+        title="${reload}" ${S.imStickersLoading ? 'aria-busy="true" disabled' : ""}>${uiIcon("refresh")}</button></div>${body}</section>`;
   }
   if (S.imComposerPanel === "more") {
     const directMediaActions = S.messagePolicyReady ? [
@@ -17689,9 +18608,9 @@ function chatComposerPanelHtml() {
 function chatComposerQuoteHtml() {
   const quote = normalizeMessageQuote(S.imQuote);
   if (!quote) return "";
-  return `<div class="chat-compose-quote"><div class="chat-compose-quote-content"><strong>正在引用 ${esc(
+  return `<div class="chat-compose-quote"><div class="chat-compose-quote-content"><strong>引用 <bdi>${esc(
     messageQuoteAuthorLabel(quote)
-  )}</strong><span>${esc(messageQuoteDisplayText(quote))}</span></div><button type="button" data-action="cancel-chat-quote">取消引用</button></div>`;
+  )}</bdi></strong><span>${esc(messageQuoteDisplayText(quote))}</span></div><button type="button" data-action="cancel-chat-quote" aria-label="取消引用" title="取消引用">${uiIcon("close")}<span>取消引用</span></button></div>`;
 }
 
 const CHAT_ASSIST_STAGE_LABELS = Object.freeze({
@@ -17726,7 +18645,8 @@ function chatAssistSuggestion(peer = S.activePeer) {
 function invalidateChatAssistSuggestion(peer) {
   const target = String(peer || "").trim();
   if (!target) return false;
-  const removed = S.chatAssistSuggestions.delete(target);
+  const pending = S.chatAssistGeneratingPeers.delete(target);
+  const removed = S.chatAssistSuggestions.delete(target) || pending;
   if (removed && target === String(S.activePeer || "")) {
     refreshChatAgentAssistRegion();
   }
@@ -17814,7 +18734,18 @@ function refreshChatAgentAssistRegion() {
     region.remove();
     return true;
   }
-  region.innerHTML = chatAgentAssistContentHtml();
+  const expanded = region.querySelector('[aria-controls="chat-agent-info"]')?.getAttribute("aria-expanded") === "true";
+  const focused = region.contains(document.activeElement) ? document.activeElement.dataset.action : "";
+  const log = $("im-log");
+  const follow = log && chatLogShouldFollowBottom(log);
+  const preview = region.querySelector(".chat-agent-preview span")?.textContent;
+  region.innerHTML = chatAgentAssistContentHtml(expanded);
+  if (preview !== region.querySelector(".chat-agent-preview span")?.textContent) region.scrollTop = 0;
+  if (focused) {
+    const next = [...region.querySelectorAll("button:enabled")].find((el) => el.dataset.action === focused);
+    (next || region.querySelector("button:enabled"))?.focus({ preventScroll: true });
+  }
+  if (follow) scrollChatLogToBottom(log);
   return true;
 }
 
@@ -17879,46 +18810,48 @@ async function loadChatAssistStatus(peer, { force = false } = {}) {
   }
 }
 
-function chatAgentAssistContentHtml() {
+function chatAgentAssistContentHtml(expanded = false) {
   const peer = String(S.activePeer || "");
   const loading = S.chatAssistLoadingPeers.has(peer);
   const generating = S.chatAssistGeneratingPeers.has(peer);
-  const busy = loading || generating;
   const status = chatAssistEntry(peer);
   const suggestion = chatAssistSuggestion(peer);
-  if (!status) {
-    return `<div class="chat-agent-assist-loading">${loading ? "正在读取聊天建议状态" : "聊天建议状态尚未加载"}<button type="button" data-action="reload-chat-agent-assist">重新加载</button></div>`;
-  }
-  if (status.error) {
-    return `<div class="chat-agent-assist-loading is-error"><span>${esc(status.error)}</span><button type="button" data-action="reload-chat-agent-assist">重试</button></div>`;
+  if (!status || status.error) {
+    if (loading) return '<div class="chat-agent-assist-loading" role="status">正在检查聊天建议…</div>';
+    return '<div class="chat-agent-assist-loading"><span>聊天建议暂时不可用</span><button type="button" data-action="reload-chat-agent-assist">重试</button></div>';
   }
   const policy = status.policy || {};
   const capabilities = status.capabilities || {};
   const stage = String(status.relationship_stage || "new");
   const risk = String(status.risk_boundary || "");
   const addressTerms = Array.isArray(policy.allow_address_terms) ? policy.allow_address_terms : [];
-  const canSuggest = capabilities.can_suggest === true && !busy;
-  const suggestionReady = Boolean(suggestion?.text);
-  const suggestionState = suggestionReady
-    ? suggestion.accepted
-      ? "建议已采用，可继续修改后发送"
-      : suggestion.applied
-        ? "建议已写入输入框，请检查或修改后再发送"
-        : "建议已生成，点击采用后写入输入框"
-    : risk
-      ? `当前消息涉及${CHAT_ASSIST_RISK_LABELS[risk] || "人工处理边界"}，不会自动发送`
-      : capabilities.runner_ready
-        ? "建议只会写入输入框，不会直接发送"
-        : "请先在社交助手中启用并测试模型连接";
-  return `<div class="chat-agent-assist-head"><div><strong>聊天建议</strong><span>关系阶段：${esc(
-    CHAT_ASSIST_STAGE_LABELS[stage] || stage
-  )} · 上下文 ${Math.max(0, Number(status.context_message_count || 0))} 条</span></div></div>
-    <div class="chat-agent-assist-meta"><span>称呼白名单：${esc(addressTerms.join("、") || "无")}</span><span>${esc(suggestionState)}</span></div>
-    <div class="chat-agent-assist-actions" role="group" aria-label="聊天建议操作">
-      <button type="button" data-action="generate-chat-agent-suggestion" ${canSuggest ? "" : "disabled"}>${generating ? "正在生成" : "生成建议"}</button>
-      <button type="button" data-action="rewrite-chat-agent-suggestion" ${canSuggest && suggestionReady ? "" : "disabled"}>换一种表达</button>
-      <button type="button" data-action="adopt-chat-agent-suggestion" ${suggestionReady && !suggestion.accepted ? "" : "disabled"}>采用</button>
-      <button type="button" data-action="dismiss-chat-agent-suggestion" ${suggestionReady ? "" : "disabled"}>不回复</button>
+  const canSuggest = capabilities.can_suggest === true;
+  const disabled = loading || generating ? "disabled" : "";
+  const preview = suggestion?.text && !suggestion.applied;
+  const warning = risk
+    ? `涉及${CHAT_ASSIST_RISK_LABELS[risk] || "需人工处理的内容"}，请自行回复。`
+    : !canSuggest && !capabilities.runner_ready ? "请先在社交助手中启用并测试模型连接。"
+      : !canSuggest ? "当前消息暂不支持生成建议。" : "";
+  const action = suggestion?.text ? "rewrite" : "generate";
+  const label = generating ? "正在生成…" : suggestion?.text ? "换一种表达" : "生成建议";
+  const count = Math.max(0, Number(status.context_message_count) || 0);
+  return `${warning ? `<p class="chat-agent-note" role="status">${esc(warning)}</p>` : ""}
+    ${preview ? `<div class="chat-agent-preview" role="status"><span dir="auto">${esc(suggestion.text)}</span>
+      <small>采用后写入输入框，可撤销。不会自动发送。</small></div>` : ""}
+    <div class="chat-agent-assist-head">
+      <button type="button" data-action="toggle-chat-agent-info" aria-expanded="${expanded}"
+        aria-controls="chat-agent-info">聊天建议${uiIcon("expand")}</button>
+      <div class="chat-agent-assist-actions">${
+        canSuggest ? `<button type="button" data-action="${action}-chat-agent-suggestion" ${disabled}>${label}</button>` : ""
+      }${suggestion?.text ? `
+        <button type="button" data-action="dismiss-chat-agent-suggestion" ${disabled}>${preview ? "不回复" : "撤销建议"}</button>
+        ${!suggestion.accepted ? `<button type="button" data-action="adopt-chat-agent-suggestion" ${disabled}>采用</button>` : ""}` : ""}
+      </div>
+    </div>
+    <div class="chat-agent-assist-meta" id="chat-agent-info" ${expanded ? "" : "hidden"}>
+      <span>关系阶段：${esc(CHAT_ASSIST_STAGE_LABELS[stage] || stage)} · 上下文 ${count} 条</span>
+      <span>称呼白名单：${esc(addressTerms.join("、") || "无")}</span>
+      <span>建议仅供参考，请自行检查、修改和发送。</span>
     </div>`;
 }
 
@@ -17938,6 +18871,11 @@ async function generateChatAgentSuggestion(peer, { rewrite = false } = {}) {
   const target = String(peer || "").trim();
   if (!target) throw new Error("当前会话不可用");
   if (!S.aiAgentChatSuggestionsEnabled) throw new Error("聊天建议已关闭");
+  if (S.chatAssistGeneratingPeers.has(target) || !canStartPrivateChat(target)) return "";
+  const generation = S.sessionGeneration;
+  const token = {};
+  const current = () => S.chatAssistGeneratingPeers.get(target) === token &&
+    isCurrentAuthenticatedSession(generation) && S.aiAgentChatSuggestionsEnabled && canStartPrivateChat(target);
   const previous = chatAssistSuggestion(target);
   const activeAtStart = target === String(S.activePeer || "");
   const inputAtStart = activeAtStart ? $("im-text") : null;
@@ -17949,7 +18887,7 @@ async function generateChatAgentSuggestion(peer, { rewrite = false } = {}) {
   const previousDraft = rewrite
     ? String(previous?.previousDraft ?? sourceDraft)
     : sourceDraft;
-  S.chatAssistGeneratingPeers.add(target);
+  S.chatAssistGeneratingPeers.set(target, token);
   if (target === String(S.activePeer || "")) refreshChatAgentAssistRegion();
   try {
     const { data, ok } = await api(
@@ -17965,10 +18903,10 @@ async function generateChatAgentSuggestion(peer, { rewrite = false } = {}) {
         timeout: 90000,
       }
     );
+    if (!current()) return "";
     if (!ok || data?.ok === false) {
       throw new Error(errorInfo(data, "回复建议生成失败").title);
     }
-    if (!S.aiAgentChatSuggestionsEnabled) return "";
     const draft = String(data?.draft || "").trim();
     if (!draft) throw new Error("模型没有生成可用建议");
     if (data?.assist_status && typeof data.assist_status === "object") {
@@ -17988,25 +18926,31 @@ async function generateChatAgentSuggestion(peer, { rewrite = false } = {}) {
       Number(S.imComposerDraftRevisions.get(target) || 0) === sourceDraftRevision &&
       String(S.imComposerDrafts.get(target) || "") === sourceDraft &&
       String(visibleInput?.value ?? S.imComposerDraft) === sourceDraft;
-    if (sourceDraftUnchanged) {
+    // Auto-fill only an empty field or the exact earlier suggestion. An
+    // existing or newly edited draft needs an explicit, reversible choice.
+    const replaceable = !sourceDraft || (previous?.applied && previous.text === sourceDraft);
+    if (sourceDraftUnchanged && replaceable && visibleInput && !S.imVoicePreview && !S.imRecordingState) {
       setChatComposerDraft(draft);
       S.chatAssistSuggestions.set(target, {
         ...generatedSuggestion,
         applied: true,
       });
-      if (visibleInput) {
-        visibleInput.value = draft;
-        syncChatComposerInput(visibleInput);
-        if (!S.imVoicePreview && !S.imRecordingState) visibleInput.focus({ preventScroll: true });
-      }
+      visibleInput.value = draft;
+      syncChatComposerInput(visibleInput);
+      visibleInput.focus({ preventScroll: true });
     }
     if (rewrite && previous?.runId) {
       void reportChatAgentSuggestionFeedback(target, previous, "rewritten");
     }
     return draft;
+  } catch (error) {
+    if (!current()) return "";
+    throw error;
   } finally {
-    S.chatAssistGeneratingPeers.delete(target);
-    if (target === String(S.activePeer || "")) refreshChatAgentAssistRegion();
+    if (S.chatAssistGeneratingPeers.get(target) === token) {
+      S.chatAssistGeneratingPeers.delete(target);
+      if (target === String(S.activePeer || "")) refreshChatAgentAssistRegion();
+    }
   }
 }
 
@@ -18020,13 +18964,13 @@ function chatComposerHtml() {
     S.activePeer
   )}" />${chatAgentAssistHtml()}${chatComposerQuoteHtml()}<div class="chat-compose-main">
       ${richMessageActionsAvailable
-        ? `<button type="button" class="chat-tool-button chat-more-toggle${S.imComposerPanel ? " on" : ""}" data-action="toggle-chat-panel" data-panel="more" aria-expanded="${Boolean(S.imComposerPanel)}" aria-label="更多" title="更多聊天工具">${uiIcon("add")}</button>`
+        ? `<button type="button" class="chat-tool-button chat-more-toggle${S.imComposerPanel ? " on" : ""}" data-action="toggle-chat-panel" data-panel="more" aria-expanded="${Boolean(S.imComposerPanel)}" aria-label="${S.imComposerPanel ? "收起聊天工具" : "更多"}" title="${S.imComposerPanel ? "收起聊天工具" : "更多聊天工具"}">${uiIcon("add")}</button>`
         : ""}
       <div class="chat-compose-field">
         <label class="sr-only" for="im-text">消息</label>
         <textarea class="ui-scrollbar" id="im-text" name="text" rows="1" autocomplete="off" enterkeyhint="enter"
           placeholder="${canRecord ? "输入消息，长按录音" : "输入消息"}" ${canRecord ? "data-hold-to-record" : ""}
-          aria-keyshortcuts="Control+Enter Meta+Enter" required ${voiceActive ? "readonly" : ""}>${esc(S.imComposerDraft)}</textarea>
+          aria-keyshortcuts="Control+Enter Meta+Enter" required ${voiceActive ? "readonly" : ""}></textarea>
       </div>
       <button type="submit" class="btn primary chat-send-button" title="按 Ctrl+回车 或 Cmd+回车 发送" ${
         S.imConnecting || !S.imComposerDraft.trim() ? "disabled" : ""
@@ -18042,9 +18986,9 @@ function chatComposerHtml() {
 }
 
 function chatPaneHtml() {
-  const expandListButton = S.conversationListCollapsed
-    ? '<button type="button" class="utility-btn conversation-expand-toggle" data-action="toggle-conversation-list" aria-expanded="false" aria-label="横向展开聊天列表" title="横向展开聊天列表">展开聊天列表</button>'
-    : "";
+  const expandListButton = `<button type="button" class="utility-btn conversation-expand-toggle" data-action="toggle-conversation-list"
+    aria-controls="conversation-list" aria-expanded="false" aria-label="横向展开聊天列表" title="横向展开聊天列表"
+    ${S.conversationListCollapsed ? "" : "hidden"}>展开聊天列表</button>`;
   if (!S.activePeer) {
     return `<div class="chat-placeholder"><div><strong>选择一段对话</strong>
       <span>${S.conversationListCollapsed ? "展开列表查看最近消息" : "在左侧打开会话，聊天内容会显示在这里。"}</span>
@@ -18052,7 +18996,6 @@ function chatPaneHtml() {
     </div></div>`;
   }
   const conversation = activeConversation() || {};
-  const canSendPrivateMessage = canStartPrivateChat(S.activePeer);
   const displayName = esc(S.friendRemarks?.get?.(S.activePeer) || S.activePeerName || `用户 ${S.activePeer}`);
   return `<div class="chat-head"><button type="button" class="utility-btn chat-results-back" data-action="return-to-results"
       aria-label="返回结果" title="返回结果" ${S.messageSearchReturn ? "" : "hidden"}>${uiIcon("back")}<span>返回结果</span></button>
@@ -18075,19 +19018,57 @@ function chatPaneHtml() {
       </details>
     </div></div>
     ${chatStatusBannerHtml()}
-    <div class="chat-log ui-scrollbar" id="im-log" aria-live="polite">${chatLogHtml()}</div>
+    <div class="chat-log ui-scrollbar" id="im-log" role="region" aria-label="聊天记录">${chatLogHtml()}</div>
+    <span class="sr-only" id="im-live-status" role="status" aria-atomic="true" data-peer="${esc(S.activePeer)}"></span>
     <div class="chat-jump-anchor">
       <button type="button" class="chat-jump-latest" data-chat-jump-latest data-action="scroll-chat-bottom" hidden>${uiIcon("expand")}<span>回到底部</span></button>
     </div>
-    ${
-      isSystemCustomerServicePeer(S.activePeer)
-        ? '<div class="chat-readonly-notice">系统客服消息无需回复</div>'
-        : canSendPrivateMessage
-          ? chatComposerHtml()
-          : S.blockedPrivateMessagePeers.has(S.activePeer)
-            ? '<div class="chat-readonly-notice">当前无法与对方私聊</div>'
-            : '<div class="chat-readonly-notice">该私信入口需要管理员授权；成为好友或匹配成功后可以继续聊天</div>'
-    }`;
+    ${chatComposeRegionHtml()}`;
+}
+
+function chatComposeRegionHtml() {
+  if (canStartPrivateChat(S.activePeer)) return chatComposerHtml();
+  const reason = isSystemCustomerServicePeer(S.activePeer)
+    ? "系统客服消息无需回复"
+    : S.blockedPrivateMessagePeers.has(S.activePeer)
+      ? "当前无法与对方私聊"
+      : !S.messagePolicyReady
+        ? "暂时无法确认私聊权限，请稍后再试"
+        : "该私信入口需要管理员授权；成为好友或匹配成功后可以继续聊天";
+  return `<div class="chat-readonly-notice" role="status">${reason}</div>`;
+}
+
+function syncChatAccessRegion() {
+  const pane = document.querySelector(".chat-pane");
+  const previous = pane?.querySelector(".chat-composer, .chat-readonly-notice");
+  if (!previous) return;
+  const peer = S.activePeer;
+  const blocked = S.blockedPrivateMessagePeers.has(peer);
+  const block = pane.querySelector('[data-action="manage-user-block"]');
+  if (block) block.textContent = blocked ? "黑名单设置" : "加入黑名单";
+  const field = previous.querySelector("#im-text");
+  const allowed = canStartPrivateChat(peer);
+  // A policy poll for another peer must not rebuild the transcript, steal
+  // focus, interrupt IME composition or move the reader back to the end.
+  if (field && allowed) return;
+  if (!field && !allowed) {
+    const notice = chatComposeRegionHtml();
+    if (previous.outerHTML !== notice) previous.outerHTML = notice;
+    return;
+  }
+  const log = pane.querySelector("#im-log");
+  const follow = log && chatLogShouldFollowBottom(log);
+  if (field) {
+    saveChatEditorForLater(field);
+    cancelChatUploadReview();
+    closeChatComposerPanelForKeyboard();
+    invalidateChatAssistSuggestion(peer);
+    if (blocked) resetVoiceComposer();
+  }
+  previous.outerHTML = chatComposeRegionHtml();
+  if (allowed) mountChatEditor();
+  if (follow) scrollChatLogToBottom(log);
+  if (log) syncChatJumpLatestUi(log);
 }
 
 function resetConversationListScroll() {
@@ -18231,17 +19212,17 @@ function refreshMessageConversationRegion({
   const previousInput = refreshPane ? pane.querySelector("#im-text") : null;
   const previousPeer = String(previousInput?.closest('form[data-form="im-send"]')?.elements?.peer?.value || "");
   const preserveComposer = Boolean(previousInput && previousPeer === String(S.activePeer || ""));
-  const previousSelectionStart = preserveComposer && Number.isInteger(previousInput.selectionStart)
-    ? previousInput.selectionStart
-    : null;
-  const previousSelectionEnd = preserveComposer && Number.isInteger(previousInput.selectionEnd)
-    ? previousInput.selectionEnd
-    : previousSelectionStart;
+  const selection = preserveComposer && previousInput.value ? chatEditorPosition(previousInput) : null;
   const restoreComposerFocus = preserveComposer && document.activeElement === previousInput;
   const search = refreshPane && S.messageSearchReturn?.target === S.activePeer && S.messageSearchReturn;
-  const previousLog = search && !search.followMatch && pane.querySelector("#im-log");
-  const reading = previousLog ? chatViewportPosition(previousLog) : null;
-  const reusableChatMedia = refreshPane ? captureReusableChatMedia(pane.querySelector("#im-log")) : [];
+  // A late connection result is not a new chat. Never inherit a previous
+  // correspondent's scroll position, text selection or focused message.
+  const keepThread = refreshPane && !search?.followMatch && pane.querySelector("#im-live-status")?.dataset.peer === S.activePeer;
+  const previousLog = keepThread && pane.querySelector("#im-log");
+  const reading = previousLog && (search || !chatLogShouldFollowBottom(previousLog))
+    ? chatViewportPosition(previousLog) : null;
+  const restoreInteraction = previousLog ? rememberChatInteraction(previousLog) : null;
+  const reusableChatMedia = refreshPane ? captureReusableChatMedia(pane.querySelector("#im-log")) : null;
   if (preserveComposer) setChatComposerDraft(previousInput.value);
   page.classList.toggle("conversation-open", Boolean(S.activePeer));
   layout.classList.toggle("has-active", Boolean(S.activePeer));
@@ -18255,38 +19236,40 @@ function refreshMessageConversationRegion({
     list.querySelectorAll(".conversation-card").forEach((card) => {
       const active = String(card.dataset.uid || "") === String(S.activePeer || "");
       card.classList.toggle("on", active);
+      if (active && !S.conversationBatchMode) card.setAttribute("aria-current", "true");
+      else card.removeAttribute("aria-current");
     });
   }
   if (refreshPane) {
     pane.innerHTML = chatPaneHtml();
+    sizeChatMedia(pane.querySelector("#im-log"));
     restoreReusableChatMedia(pane.querySelector("#im-log"), reusableChatMedia);
     reconcileChatVoice();
     const nextInput = $("im-text");
-    syncChatComposerInput(nextInput);
-    if (nextInput && preserveComposer && previousSelectionStart !== null) {
-      nextInput.setSelectionRange(
-        Math.min(previousSelectionStart, nextInput.value.length),
-        Math.min(previousSelectionEnd ?? previousSelectionStart, nextInput.value.length)
-      );
-      if (restoreComposerFocus && !S.imVoicePreview && !S.imRecordingState) nextInput.focus({ preventScroll: true });
-    }
+    mountChatEditor(nextInput, selection);
+    if (restoreComposerFocus && !S.imVoicePreview && !S.imRecordingState) nextInput?.focus({ preventScroll: true });
     const log = pane.querySelector("#im-log");
-    if (log && search?.identity) {
+    if (log && (reading || restoreInteraction || search?.identity)) rebuildChatMessageNodeIndex(log);
+    if (log && (reading || search?.identity)) {
       cancelChatLogAutoScroll(log);
-      rebuildChatMessageNodeIndex(log);
-      highlightSearchTargetMessage(search.identity, { scroll: search.followMatch, behavior: "auto" });
+      if (search?.identity) highlightSearchTargetMessage(search.identity, { scroll: search.followMatch, behavior: "auto" });
       if (reading) restoreChatViewportPosition(log, reading);
       syncChatJumpLatestUi(log);
     } else {
       scrollChatLogToBottom(log);
     }
+    restoreInteraction?.(log);
   }
   const count = document.querySelector("[data-conversation-count]");
   if (count) count.textContent = conversationSummary(visibleConversations().length, selectedConversationCount());
-  const collapseToggle = document.querySelector('[data-action="toggle-conversation-list"]');
+  const expandToggle = pane.querySelector(".conversation-expand-toggle");
+  if (expandToggle && expandToggle.hidden === S.conversationListCollapsed) {
+    expandToggle.hidden = !S.conversationListCollapsed;
+  }
+  const collapseToggle = controls.querySelector(".conversation-collapse-toggle");
   if (collapseToggle) {
     const expanded = !S.conversationListCollapsed;
-    collapseToggle.textContent = expanded ? "收起" : "展开";
+    collapseToggle.textContent = expanded ? "收起聊天列表" : "展开聊天列表";
     collapseToggle.setAttribute("aria-expanded", String(expanded));
     collapseToggle.setAttribute("aria-label", expanded ? "横向收起聊天列表" : "横向展开聊天列表");
     collapseToggle.title = expanded ? "横向收起聊天列表" : "横向展开聊天列表";
@@ -18296,8 +19279,38 @@ function refreshMessageConversationRegion({
   return true;
 }
 
-function syncChatComposerInput(input = $("im-text")) {
+const observedChatEditors = new WeakSet();
+
+function watchChatEditorWidth(input) {
+  if (typeof ResizeObserver !== "function" || observedChatEditors.has(input)) return;
+  observedChatEditors.add(input);
+  // The input can narrow without a viewport resize (quote, split view or
+  // safe-area inset). Ignore height changes made by the autosizer itself.
+  let width = input.offsetWidth;
+  const observer = new ResizeObserver(([entry]) => {
+    const field = entry.target;
+    if (!field.isConnected) {
+      observer.disconnect();
+      observedChatEditors.delete(field);
+      return;
+    }
+    if (!field.offsetWidth || field.offsetWidth === width) return;
+    width = field.offsetWidth;
+    // Height writes in a ResizeObserver callback cause a second observation
+    // within the same delivery cycle in WebKit.
+    requestAnimationFrame(() => {
+      if (!field.isConnected || !field.offsetWidth) return;
+      if (syncChatComposerInput(field, { revealEnd: document.activeElement === field })) {
+        scheduleChatLogBottomMaintenance();
+      }
+    });
+  });
+  observer.observe(input);
+}
+
+function syncChatComposerInput(input = $("im-text"), { revealEnd = false } = {}) {
   if (!input) return false;
+  watchChatEditorWidth(input);
   const composer = input.closest(".chat-composer");
   const hasText = Boolean(String(input.value || "").trim());
   const sendButton = composer?.querySelector(".chat-send-button");
@@ -18305,11 +19318,29 @@ function syncChatComposerInput(input = $("im-text")) {
   syncVoiceInputHint(input, document.activeElement === input);
   const previousHeight = input.getBoundingClientRect().height;
   input.style.height = "auto";
-  const computedMaxHeight = Number.parseFloat(window.getComputedStyle(input).maxHeight);
-  const maxHeight = Number.isFinite(computedMaxHeight) ? computedMaxHeight : 120;
-  const nextHeight = Math.min(Math.max(input.scrollHeight, 44), maxHeight);
+  // With no draft, rows="1" is already the right intrinsic height. Leaving
+  // an old pixel height here clips the placeholder after a text-size change
+  // and shifts the log when the width observer runs a frame later.
+  if (!input.value) {
+    input.style.overflowY = "hidden";
+    return Math.abs(previousHeight - input.getBoundingClientRect().height) > 1;
+  }
+  // The keyboard caps the available space; fit a whole number of actual
+  // text lines in that space, including at enlarged system font sizes.
+  const style = window.getComputedStyle(input);
+  const cap = Number.parseFloat(style.maxHeight) || 120;
+  const line = Number.parseFloat(style.lineHeight);
+  const frame = (Number.parseFloat(style.borderTopWidth) || 0) + (Number.parseFloat(style.borderBottomWidth) || 0);
+  const lines = Math.floor((cap - frame) / line);
+  const maxHeight = lines > 0 ? Math.max(44, Math.round(lines * line + frame)) : cap;
+  const nextHeight = Math.min(Math.max(input.scrollHeight + frame, 44), maxHeight);
   input.style.height = `${nextHeight}px`;
-  input.style.overflowY = input.scrollHeight > maxHeight ? "auto" : "hidden";
+  input.style.overflowY = input.scrollHeight > input.clientHeight ? "auto" : "hidden";
+  // A paste or a newly opened keyboard can shorten the field after WebKit
+  // has positioned the caret. Don't move a selection or a mid-text edit.
+  if (revealEnd && input.selectionStart === input.value.length && input.style.overflowY === "auto") {
+    input.scrollTop = input.scrollHeight;
+  }
   return Math.abs(previousHeight - nextHeight) > 1;
 }
 
@@ -18327,6 +19358,40 @@ function syncConversationDraftLabel(peer, hasDraft) {
   CONVERSATION_LIST_RENDER_HTML.delete($("conversation-list"));
 }
 
+function chatEditorPosition(input) {
+  const range = input.scrollHeight - input.clientHeight;
+  return {
+    start: input.selectionStart,
+    end: input.selectionEnd,
+    direction: input.selectionDirection,
+    scrollFraction: range > 0 ? input.scrollTop / range : null,
+  };
+}
+
+function saveChatEditorForLater(input = $("im-text")) {
+  const peer = String(S.activePeer || "");
+  if (!peer || input?.form?.elements?.peer?.value !== peer) return;
+  setChatComposerDraft(input.value);
+  if (!input.value) return;
+  // A deliberate return to a chat should not let typing overwrite a selection
+  // from an earlier visit. Only remember the insertion point, never the text.
+  const { end, scrollFraction } = chatEditorPosition(input);
+  S.imComposerDraftPositions.set(peer, { start: end, end, scrollFraction });
+}
+
+function mountChatEditor(input = $("im-text"), selection = null) {
+  if (!input) return;
+  // HTML parsing removes the first newline after <textarea>. Set the draft
+  // as a value on the new field instead; never replace a live IME buffer.
+  input.value = S.imComposerDraft;
+  const position = selection || S.imComposerDraftPositions.get(String(S.activePeer || ""));
+  if (position) input.setSelectionRange(position.start, position.end, position.direction || "none");
+  syncChatComposerInput(input, { revealEnd: selection?.scrollFraction == null });
+  if (position?.scrollFraction != null && (selection || position.end < input.value.length)) {
+    input.scrollTop = position.scrollFraction * (input.scrollHeight - input.clientHeight);
+  }
+}
+
 function setChatComposerDraft(value) {
   const next = String(value ?? "");
   if (next !== S.imComposerDraft) {
@@ -18339,6 +19404,7 @@ function setChatComposerDraft(value) {
     if (next) S.imComposerDrafts.set(peer, next);
     else S.imComposerDrafts.delete(peer);
     if (next !== previousPeerDraft) {
+      S.imComposerDraftPositions.delete(peer);
       S.imComposerDraftRevisions.set(peer, Number(S.imComposerDraftRevisions.get(peer) || 0) + 1);
       if (Boolean(next.trim()) !== Boolean(previousPeerDraft.trim())) {
         syncConversationDraftLabel(peer, Boolean(next.trim()));
@@ -18372,6 +19438,7 @@ function consumeSubmittedChatDraft(
     setChatComposerDraft("");
   } else if (storedPeerDraftUnchanged) {
     S.imComposerDrafts.delete(peer);
+    S.imComposerDraftPositions.delete(peer);
     S.imComposerDraftRevisions.set(peer, submittedPeerDraftRevision + 1);
     syncConversationDraftLabel(peer, false);
   }
@@ -18872,20 +19939,27 @@ function markConversationRead(peer, liveUnread = 0) {
   return true;
 }
 
-function refreshChatComposerKeepingText({ focus = false } = {}) {
-  const previousInput = $("im-text");
-  const value = previousInput?.value ?? S.imComposerDraft;
-  setChatComposerDraft(value);
-  const selectionStart = Number.isInteger(previousInput?.selectionStart) ? previousInput.selectionStart : value.length;
-  const selectionEnd = Number.isInteger(previousInput?.selectionEnd) ? previousInput.selectionEnd : selectionStart;
-  refreshMessageConversationRegion({ refreshList: false, refreshPane: true });
-  const input = $("im-text");
-  if (input) {
-    input.value = value;
-    input.setSelectionRange(Math.min(selectionStart, value.length), Math.min(selectionEnd, value.length));
-    syncChatComposerInput(input);
-    if (focus) input.focus({ preventScroll: true });
+// Changing the width of the list must not replace the transcript/editor
+// or acknowledge arrivals the reader hasn't reached.
+function toggleConversationList() {
+  const log = $("im-log");
+  const restore = log && !chatLogShouldFollowBottom(log) ? chatViewportAnchor(log) : null;
+  S.conversationListCollapsed = !S.conversationListCollapsed;
+  refreshMessageConversationRegion({ refreshList: false, refreshPane: !log });
+  if (log) {
+    if (restore) {
+      restore();
+      syncChatJumpLatestUi(log);
+    } else {
+      scrollChatLogToBottom(log);
+    }
+    repositionChatMessageActions(log);
   }
+  const target = S.conversationListCollapsed
+    ? document.querySelector(".conversation-expand-toggle")
+    : document.querySelector(".conversation-manage summary");
+  const visible = target?.getClientRects().length ? target : document.querySelector(".chat-results-back:not([hidden])");
+  visible?.focus({ preventScroll: true });
 }
 
 function refreshChatComposerQuote({ focus = false } = {}) {
@@ -18904,16 +19978,57 @@ function refreshChatComposerQuote({ focus = false } = {}) {
   return true;
 }
 
+// Attachment tools do not own the transcript, composer selection or draft.
+// In particular, a late sticker response must never reopen a panel.
+function refreshChatToolsPanel({ focusTab = false } = {}) {
+  const form = document.querySelector(".chat-composer");
+  const toggle = form?.querySelector(".chat-more-toggle");
+  if (!toggle || !S.activePeer) return;
+  const log = $("im-log");
+  const follow = log && chatLogShouldFollowBottom(log);
+  const old = form.querySelector(".chat-composer-panel");
+  const scrollLeft = old?.querySelector(".chat-sticker-tabs")?.scrollLeft || 0;
+  const scrollTop = old?.querySelector(".chat-sticker-group")?.scrollTop || 0;
+  const keepTabFocus = focusTab || document.activeElement?.matches(".chat-sticker-tab");
+  const previousFocus = old?.contains(document.activeElement) ? document.activeElement : null;
+  const open = Boolean(S.imComposerPanel);
+  form.classList.toggle("panel-open", open);
+  toggle.classList.toggle("on", open);
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.setAttribute("aria-label", open ? "收起聊天工具" : "更多");
+  toggle.title = open ? "收起聊天工具" : "更多聊天工具";
+  old?.remove();
+  if (open) form.querySelector("#im-voice-tools")?.insertAdjacentHTML("afterend", chatComposerPanelHtml());
+  const tabs = form.querySelector(".chat-sticker-tabs");
+  if (tabs) {
+    tabs.scrollLeft = scrollLeft;
+    const tab = tabs.querySelector('[aria-selected="true"]');
+    revealTab(tab);
+    if (keepTabFocus) tab?.focus({ preventScroll: true });
+    const grid = form.querySelector(".chat-sticker-group");
+    if (grid && !focusTab) grid.scrollTop = scrollTop;
+  }
+  if (previousFocus && !keepTabFocus) {
+    const replacement = form.querySelector(".chat-composer-panel button:enabled");
+    (replacement || toggle).focus({ preventScroll: true });
+  }
+  if (follow) scrollChatLogToBottom(log);
+  if (log) syncChatJumpLatestUi(log);
+}
+
 function closeChatComposerPanelForKeyboard() {
   if (!S.imComposerPanel) return false;
   finishScreenLayer("chat-tools");
   S.imComposerPanel = "";
   document.querySelector(".chat-composer")?.classList.remove("panel-open");
   document.querySelector(".chat-composer-panel")?.remove();
-  document.querySelectorAll('[data-action="toggle-chat-panel"]').forEach((button) => {
-    button.classList.remove("on");
-    button.setAttribute("aria-expanded", "false");
-  });
+  const toggle = document.querySelector(".chat-more-toggle");
+  if (toggle) {
+    toggle.classList.remove("on");
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.setAttribute("aria-label", "更多");
+    toggle.title = "更多聊天工具";
+  }
   return true;
 }
 
@@ -18934,6 +20049,7 @@ function updateLocalMessage(id, patch) {
   if (index < 0) return null;
   const current = S.imMessages[index];
   const next = typeof patch === "function" ? patch(current) : { ...current, ...patch };
+  if (current.kind === "audio") carryVoiceIdentity(current, next);
   S.imMessages[index] = next;
   if (next.peer) mergePeerMessages(next.peer, []);
   const merged =
@@ -18958,6 +20074,10 @@ function updateLocalMessage(id, patch) {
   }
   if ((!merged.peer || merged.peer === S.activePeer) && !refreshChatMessageEntry(merged, { previousEntry: current })) {
     refreshChatLog();
+  }
+  if (current.delivery !== merged.delivery && !merged.revoked && merged.type === "mine" &&
+      merged.delivery === "sent" && merged.kind !== "flash") {
+    announceChatUpdate(merged.peer, "消息已发送");
   }
   return merged;
 }
@@ -19040,11 +20160,7 @@ function originalRecalledText(value) {
 
 function redactRevokedContent(entry) {
   if (entry.kind === "audio") {
-    const key = voiceTranscriptEntryKey(entry);
-    voicePlayer?.forget(key);
-    S.imVoiceTranscriptLoading.get(key)?.abort();
-    S.imVoiceTranscriptLoading.delete(key);
-    sessionTranscripts.delete(key);
+    forgetVoiceMessage(entry);
     entry.voiceText = "";
     entry.voiceTextStatus = 0;
   }
@@ -19217,16 +20333,19 @@ function updateConversationPreviewFromMessages(peer) {
 function markLocalMessageRevoked(entry, serverEntry = null) {
   if (!entry) return null;
   // A history merge can replace the object while the revoke request is in flight.
-  const index = S.imMessages.findIndex(item => item === entry || (
-    item.peer === entry.peer && item.type === entry.type &&
-    ((entry.id && item.id === entry.id) || (entry.msgKey && item.msgKey === entry.msgKey))
-  ));
+  const index = S.imMessages.findIndex(item => {
+    if (item === entry) return true;
+    if (item.peer !== entry.peer || item.type !== entry.type) return false;
+    if (entry.kind === "audio") return item.kind === "audio" && sameVoiceReference(item, entry);
+    return (entry.id && item.id === entry.id) || (entry.msgKey && item.msgKey === entry.msgKey);
+  });
   const current = S.imMessages[index] || entry;
   cancelWithdrawnNotice(entry.peer, entry.id);
   releaseMessageLocalMedia(current);
-  const next = redactRevokedContent({
+  const next = redactRevokedContent(carryVoiceIdentity(current, {
     ...current,
     ...(serverEntry || {}),
+    kind: current.kind,
     recalledText:
       serverEntry?.recalledText ||
       current.recalledText ||
@@ -19234,7 +20353,7 @@ function markLocalMessageRevoked(entry, serverEntry = null) {
       (entry.kind === "text" ? String(entry.text || "") : ""),
     delivery: "sent",
     progress: 1,
-  });
+  }));
   if (index >= 0) S.imMessages[index] = next;
   updateConversationPreviewFromMessages(next.peer);
   if (next.peer === S.activePeer && !refreshChatMessageEntry(next)) refreshChatLog();
@@ -19265,19 +20384,37 @@ function findChatMessage(id, peer = S.activePeer) {
   );
 }
 
-function findChatMessageByIdentity(id, messageRandom, messageSequence = "", peer = S.activePeer) {
+function findChatMessageByIdentity(id, messageRandom, messageSequence = "", peer = S.activePeer, sender = "") {
   const messageID = String(id || "").trim();
   const random = String(messageRandom || "").trim();
   const sequence = String(messageSequence || "").trim();
   const target = String(peer || "");
-  return (
-    S.imMessages.find((entry) => {
-      if (String(entry.peer || "") !== target) return false;
-      if (messageID && String(entry.id || "") === messageID) return true;
-      if (random && String(entry.messageRandom || timMessageRandom(entry) || "") === random) return true;
-      return Boolean(sequence && String(entry.sequence || timMessageSequence(entry) || "") === sequence);
-    }) || null
-  );
+  const reference = { id: messageID, sequence };
+  const me = messageSyncAccountId();
+  let sequenceMatch = null;
+  let ambiguousSequence = false;
+  let randomMatch = null;
+  let ambiguous = false;
+  for (const entry of S.imMessages) {
+    if (String(entry.peer || "") !== target) continue;
+    if (sender && (sender === me || sender === target) && (entry.type === "mine") !== (sender === me)) continue;
+    const audio = entry.kind === "audio";
+    if (messageID && (!audio || messageID !== "0") && String(entry.id || "") === messageID) return entry;
+    const matches = audio
+      ? (messageID || sequence) && sameVoiceReference(entry, reference)
+      : sequence && sequence !== "0" && String(entry.sequence || timMessageSequence(entry)) === sequence;
+    if (matches) {
+      if (sequenceMatch && (audio || sequenceMatch.kind === "audio")) ambiguousSequence = true;
+      sequenceMatch ||= entry;
+    }
+    if (random && random !== "0" && String(entry.messageRandom || timMessageRandom(entry)) === random) {
+      if (randomMatch) ambiguous = true;
+      randomMatch = entry;
+    }
+  }
+  if (sequenceMatch) return ambiguousSequence ? null : sequenceMatch;
+  if (ambiguous || ((messageID || sequence) && randomMatch?.kind === "audio")) return null;
+  return randomMatch;
 }
 
 function findChatMessageByClientMessageId(clientMessageId, peer = S.activePeer) {
@@ -19312,17 +20449,26 @@ function findQuotedMessage(quote, peer = S.activePeer) {
     normalized.message_id,
     normalized.message_random,
     normalized.message_sequence,
-    peer
+    peer,
+    normalized.sender_uid
   );
 }
+
+let quoteJumpSeq = 0;
+let highlightedQuote = null;
 
 async function jumpToQuotedMessage(quote) {
   const normalized = normalizeMessageQuote(quote);
   if (!normalized) throw new Error("引用信息不完整");
-  let entry = findQuotedMessage(normalized);
-  if (!entry && S.activePeer) {
-    await loadConversationMessages(S.activePeer, { force: true });
-    entry = findQuotedMessage(normalized);
+  const request = ++quoteJumpSeq;
+  const peer = S.activePeer;
+  let entry = findQuotedMessage(normalized, peer);
+  if (!entry && peer) {
+    const { sessionGeneration, chatOpenSeq, routeSeq } = S;
+    await loadConversationMessages(peer, { force: true });
+    if (request !== quoteJumpSeq || chatOpenSeq !== S.chatOpenSeq || routeSeq !== S.routeSeq ||
+        peer !== S.activePeer || !isCurrentAuthenticatedSession(sessionGeneration)) return null;
+    entry = findQuotedMessage(normalized, peer);
   }
   if (!entry) {
     toast("原消息不在当前已加载的记录中", "error", 3200);
@@ -19331,20 +20477,43 @@ async function jumpToQuotedMessage(quote) {
   if (ensureChatMessageRenderWindowIncludes(entry)) {
     refreshChatLog({ suppressBottom: true });
   }
-  const rows = [...document.querySelectorAll("#im-log .chat-message-row")];
-  const target = rows.find((row) => {
-    if (normalized.message_id && row.dataset.messageId === normalized.message_id) return true;
-    if (normalized.message_random && row.dataset.messageRandom === normalized.message_random) return true;
-    return Boolean(normalized.message_sequence && row.dataset.messageSequence === normalized.message_sequence);
-  });
-  if (!target) return false;
+  const log = $("im-log");
+  if (!log) return false;
+  const target = entry.kind === "audio"
+    ? findRenderedChatMessageNode(log, entry)
+    : chatMessageRowByIdentity({
+        id: entry.id, msgKey: entry.msgKey, messageRandom: entry.messageRandom,
+        sequence: entry.sequence, mine: entry.type === "mine",
+      });
+  if (!target) {
+    toast("当前未显示原消息，可在聊天记录中查找", "error", 3200);
+    return false;
+  }
+  // A smooth jump starts inside the bottom tolerance. A pending keyboard
+  // resize can then re-enable bottom follow and undo the jump on frame two.
   cancelChatLogAutoScroll(target.closest("#im-log"));
-  target.classList.remove("is-quote-target");
-  void target.offsetWidth;
+  noteChatLogUserScrollIntent(log);
+  const view = log.getBoundingClientRect();
+  const line = (target.querySelector(".chat-line") || target).getBoundingClientRect();
+  // Keep the first line of a long quote, not its middle. On a short pane
+  // reserve the bottom 64px for the 44px return button and its clearance.
+  const free = view.height - line.height;
+  const offset = Math.max(6, Math.min(free / 2, free - 64));
+  log.scrollBy({ top: line.top - view.top - offset, behavior: "instant" });
+  syncChatJumpLatestUi(log);
+
+  if (highlightedQuote) {
+    clearTimeout(highlightedQuote.timer);
+    highlightedQuote.row.classList.remove("is-quote-target");
+  }
   target.classList.add("is-quote-target");
-  target.scrollIntoView({ behavior: "smooth", block: "center" });
-  setTimeout(() => target.classList.remove("is-quote-target"), 1800);
-  return true;
+  const mark = { row: target, peer };
+  highlightedQuote = mark;
+  mark.timer = setTimeout(() => {
+    mark.row.classList.remove("is-quote-target");
+    if (highlightedQuote === mark) highlightedQuote = null;
+  }, 1800);
+  return target;
 }
 
 async function retryFailedChatMessage(id) {
@@ -19458,7 +20627,7 @@ function editRevokedMessage(id) {
   syncChatComposerInput(input);
   input.focus({ preventScroll: true });
   input.setSelectionRange(input.value.length, input.value.length);
-  input.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  input.scrollIntoView({ block: "nearest", behavior: preferredScrollBehavior() });
   toast("已放回输入框，可修改后重新发送");
   return true;
 }
@@ -19798,14 +20967,11 @@ async function handleChatComposerPaste(event) {
     toast("请先选择聊天对象", "error", 3600);
     return true;
   }
-  const promptText =
-    files.length > 1
-      ? `确认向当前会话发送剪贴板中的 ${files.length} 张图片？`
-      : "确认向当前会话发送剪贴板中的图片？";
-  if (typeof window.confirm === "function" && !window.confirm(promptText)) {
-    return true;
+  const generation = S.sessionGeneration;
+  const selected = await reviewChatUploads("image", files, peer);
+  if (selected.length && isCurrentAuthenticatedSession(generation) && S.activePeer === peer) {
+    await sendChatUploadBatch("image", selected, peer, generation);
   }
-  await sendChatUploadBatch("image", files, peer, S.sessionGeneration);
   return true;
 }
 
@@ -20347,6 +21513,69 @@ async function sendFlashPhoto(file, { retryMessageId = "", peer: requestedPeer =
   }
 }
 
+let activeChatUploadReview = null;
+
+function cancelChatUploadReview({ discard = false } = {}) {
+  if (!activeChatUploadReview) return;
+  activeChatUploadReview.abort();
+  activeChatUploadReview = null;
+  // Leaving the document or resetting a session must not navigate back.
+  if (topScreenLayer()?.name !== "chat-upload") return;
+  if (discard) screenLayers.pop();
+  else finishScreenLayer("chat-upload");
+}
+
+async function reviewChatUploads(kind, files, peer) {
+  const recipient = String(S.friendRemarks?.get?.(peer) || S.activePeerName || `用户 ${peer}`);
+  if (typeof HTMLDialogElement === "undefined" || !HTMLDialogElement.prototype.showModal) {
+    const hint = kind === "flash" ? "闪图仅显示 5 秒，但无法阻止截图。" : "";
+    const prompt = `${hint}确认将 ${files.length} 个附件发送给 ${recipient}？`;
+    return typeof window.confirm === "function" && window.confirm(prompt) ? files : [];
+  }
+  if (activeChatUploadReview || hasOpenDialogSurface()) return [];
+  const generation = S.sessionGeneration;
+  const review = activeChatUploadReview = new AbortController();
+  const current = () => !review.signal.aborted && isCurrentAuthenticatedSession(generation) &&
+    S.route === "msg" && S.activePeer === peer && !S.messageSearchOpen;
+  let tools;
+  try {
+    // Back during a slow module fetch must cancel the selection, not open it later.
+    pushScreenLayer("chat-upload", cancelChatUploadReview);
+    tools = await import("/static/chat-attachment-review.js?v=679df9f777aed7fd");
+    if (!current() || hasOpenDialogSurface()) return [];
+    const items = files.map((source) => {
+      try {
+        const file = normalizeChatPickerFile(kind, source);
+        validateChatFile(kind, file);
+        return { file };
+      } catch (error) {
+        return { file: source, error: error?.message || "文件不可用" };
+      }
+    });
+    const selected = await tools.reviewAttachments({
+      kind, items, recipient, formatSize: formatFileSize, signal: review.signal,
+    });
+    if (!current()) return [];
+    cancelChatUploadReview();
+    if (selected.length && closeChatComposerPanelForKeyboard()) {
+      document.querySelector(".chat-more-toggle")?.focus({ preventScroll: true });
+    }
+    // The dialog is removed immediately, before its close event reaches the document.
+    if (isCurrentAuthenticatedSession(generation) && S.activePeer === peer) acknowledgeVisibleChat();
+    return selected;
+  } catch {
+    if (current()) {
+      const message = tools ? "无法打开预览，附件未发送。请重新选择。" :
+        S.imComposerDrafts.size ? "预览加载失败，附件未发送。请先复制草稿，再刷新页面。" :
+        "预览加载失败，附件未发送。请刷新后重试。";
+      toast(message, "error", 5500);
+    }
+    return [];
+  } finally {
+    if (activeChatUploadReview === review) cancelChatUploadReview();
+  }
+}
+
 async function handleChatUploadInput(input) {
   const generation = S.sessionGeneration;
   const kind = String(input.dataset.chatUpload || "file");
@@ -20355,15 +21584,20 @@ async function handleChatUploadInput(input) {
   input.value = "";
   if (!files.length) return;
   if (!peer) throw new Error("请先选择聊天对象");
+  if (input.dataset.pickPeer && (input.dataset.pickPeer !== peer ||
+    input.dataset.pickSession !== String(generation))) return;
   if (kind === "flash") {
     const file = normalizeChatPickerFile("flash", files[0]);
     validateChatFile("flash", file);
     const confirmed = await confirmFlashPhoto(file);
-    if (!confirmed || !isCurrentAuthenticatedSession(generation)) return;
+    if (!confirmed || !isCurrentAuthenticatedSession(generation) || S.activePeer !== peer) return;
     await sendFlashPhoto(file, { peer });
     return;
   }
-  await sendChatUploadBatch(kind, files, peer, generation);
+  const selected = await reviewChatUploads(kind, files, peer);
+  if (selected.length && isCurrentAuthenticatedSession(generation) && S.activePeer === peer) {
+    await sendChatUploadBatch(kind, selected, peer, generation);
+  }
 }
 
 async function sendChatUploadBatch(kind, files, peer, generation) {
@@ -20869,17 +22103,7 @@ function finishVoiceRecording(pointer, cancel = false) {
 function chatAudioEntryMatchesIdentity(entry, identity) {
   if (!entry || entry.kind !== "audio" || entry.revoked || String(entry.peer || "") !== identity.peer ||
       (entry.type === "mine") !== identity.mine) return false;
-  if (identity.id && String(entry.id || "") === identity.id) return true;
-  if (
-    identity.messageRandom && identity.messageRandom !== "0" &&
-    timMessageRandom(entry) === identity.messageRandom
-  ) {
-    return true;
-  }
-  return Boolean(
-    identity.messageSequence && identity.messageSequence !== "0" &&
-      String(entry.sequence || timMessageSequence(entry) || "") === identity.messageSequence
-  );
+  return sameVoiceReference(entry, identity);
 }
 
 function chatAudioEntryHasRefreshedSource(entry, identity) {
@@ -20893,12 +22117,12 @@ function chatAudioEntryHasRefreshedSource(entry, identity) {
   );
 }
 
-async function findSdkAudioMessage(identity) {
+async function findSdkAudioMessage(identity, current) {
   const conversationID = `C2C${identity.peer}`;
   const me = String(S.user?.uid || S.user?.id || "");
   const deadline = Date.now() + CHAT_AUDIO_REFRESH_MAX_MS;
   const matchingMessage = (message) => {
-    if (!message) return null;
+    if (!message || !current()) return null;
     const peer = timMessagePeer(message, me);
     if ((peer && peer !== identity.peer) || (message.conversationID && message.conversationID !== conversationID)) return null;
     const entry = timMessageEntry(message, identity.peer, me);
@@ -20944,6 +22168,7 @@ async function findSdkAudioMessage(identity) {
   const seenCursors = new Set();
   let nextReqMessageID = "";
   for (let page = 0; page < CHAT_AUDIO_REFRESH_MAX_PAGES; page += 1) {
+    if (!current()) return null;
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) return null;
     const options = { conversationID, count: CHAT_AUDIO_REFRESH_PAGE_SIZE };
@@ -20970,7 +22195,10 @@ async function findSdkAudioMessage(identity) {
 
 function updateRefreshedChatAudioEntry(identity, sdkMessage, sdkEntry) {
   const current = voiceEntry(identity.key);
-  if (!current) throw new Error("这条语音已不在当前聊天记录中");
+  if (!current || !currentVoiceContextForMessage(identity) ||
+      !chatAudioEntryMatchesIdentity(sdkEntry, voiceInfo(current))) {
+    throw new Error("这条语音已不在当前聊天记录中");
+  }
   const refreshedUrl = mediaUrl(sdkEntry?.media?.url);
   if (!chatAudioEntryHasRefreshedSource(sdkEntry, identity)) {
     throw new Error("语音播放地址仍未更新，请稍后重试");
@@ -20982,7 +22210,7 @@ function updateRefreshedChatAudioEntry(identity, sdkMessage, sdkEntry) {
   };
   const index = S.imMessages.indexOf(current);
   if (index < 0) throw new Error("这条语音已不在当前聊天记录中");
-  S.imMessages[index] = next;
+  S.imMessages[index] = carryVoiceIdentity(current, next);
   archiveMessageBestEffort(next, next.type === "mine" ? "outgoing" : "incoming");
   return next;
 }
@@ -20999,29 +22227,33 @@ function canRefreshChatAudioSourceFromSdk() {
 }
 
 async function refreshChatAudioSource(identity) {
-  if (!identity.peer || (!identity.id && !identity.messageRandom && !identity.messageSequence)) {
+  if (!identity.peer || !voiceRecordToken(identity)) {
     throw new Error("无法定位这条语音消息");
   }
   if (!canRefreshChatAudioSourceFromSdk()) throw new Error("语音播放地址已失效，请等待实时消息连接后重试");
   const key = identity.key;
   let pending = S.imAudioSourceRefreshes.get(key);
   if (!pending) {
-    const generation = S.sessionGeneration;
     const chat = S.chat;
-    pending = (async () => {
+    const current = () => currentVoiceContextForMessage(identity) && chat === S.chat &&
+      S.imAudioSourceRefreshes.get(key) === pending;
+    // Register before touching the SDK; a return to this same conversation
+    // may already have its own request when this lookup eventually resolves.
+    pending = Promise.resolve().then(async () => {
+      if (!current()) throw new Error("实时消息连接已变化，请重新尝试播放");
       let found;
       try {
-        found = await findSdkAudioMessage(identity);
+        found = await findSdkAudioMessage(identity, current);
       } catch (error) {
         if (error instanceof AuthExpiredError) throw error;
         throw new Error("语音播放地址刷新失败，请稍后重试");
       }
-      if (generation !== S.sessionGeneration || chat !== S.chat) {
+      if (!current()) {
         throw new Error("实时消息连接已变化，请重新尝试播放");
       }
       if (!found) throw new Error("未能从实时消息记录中找到这条语音，请稍后重试");
       return updateRefreshedChatAudioEntry(identity, found.message, found.entry);
-    })().finally(() => {
+    }).finally(() => {
       if (S.imAudioSourceRefreshes.get(key) === pending) S.imAudioSourceRefreshes.delete(key);
     });
     S.imAudioSourceRefreshes.set(key, pending);
@@ -21105,12 +22337,8 @@ const mediaViewerZoomState = {
   scale: 1,
   tx: 0,
   ty: 0,
-  pointerId: null,
-  startX: 0,
-  startY: 0,
-  originTx: 0,
-  originTy: 0,
-  moved: false,
+  pointers: new Map(),
+  pinch: null,
   suppressBackdropClickUntil: 0,
 };
 
@@ -21124,8 +22352,8 @@ function ensureChatMediaViewer() {
   dialog.innerHTML = `<div class="chat-viewer-bar">
     <strong id="media-viewer-title" data-viewer-title aria-live="polite" aria-atomic="true">媒体预览</strong>
     <div class="chat-viewer-actions">
-      <button type="button" data-action="zoom-viewer-media" hidden>放大</button>
-      <button type="button" data-action="close-chat-media" autofocus>关闭</button>
+      <button type="button" data-action="zoom-viewer-media" aria-label="放大" title="放大" hidden>${uiIcon("zoom")}<span>放大</span></button>
+      <button type="button" data-action="close-chat-media" aria-label="关闭" title="关闭" autofocus>${uiIcon("close")}<span>关闭</span></button>
     </div>
   </div>
   <div class="chat-viewer-body" data-viewer-body></div>
@@ -21148,6 +22376,15 @@ function ensureChatMediaViewer() {
     }
   });
   dialog.addEventListener("keydown", (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+    const zoom = mediaViewerZoomState;
+    if (zoom.scale > 1 && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
+      event.preventDefault();
+      zoom.tx += event.key === "ArrowLeft" ? 48 : event.key === "ArrowRight" ? -48 : 0;
+      zoom.ty += event.key === "ArrowUp" ? 48 : event.key === "ArrowDown" ? -48 : 0;
+      applyMediaViewerZoomDom(dialog);
+      return;
+    }
     if (event.key === "ArrowLeft" && activeMediaGallery && activeMediaGallery.urls.length > 1) {
       event.preventDefault();
       stepMediaGalleryViewer(-1);
@@ -21175,10 +22412,11 @@ function ensureChatMediaViewer() {
     "wheel",
     (event) => {
       const img = dialog.querySelector("[data-viewer-image]");
-      if (!img || img.hidden) return;
+      if (event.ctrlKey || event.metaKey || !event.deltaY || !img?.classList.contains("is-loaded") ||
+          !event.target?.closest?.("[data-viewer-stage]")) return;
       event.preventDefault();
       const delta = event.deltaY < 0 ? 0.25 : -0.25;
-      setMediaViewerZoom(mediaViewerZoomState.scale + delta);
+      setMediaViewerZoom(mediaViewerZoomState.scale + delta, dialog, { x: event.clientX, y: event.clientY });
     },
     { passive: false }
   );
@@ -21186,47 +22424,60 @@ function ensureChatMediaViewer() {
     const img = event.target?.closest?.("[data-viewer-image]");
     if (!img || img.hidden) return;
     event.preventDefault();
-    toggleMediaViewerZoom();
+    toggleMediaViewerZoom(dialog, { x: event.clientX, y: event.clientY });
   });
+  const zoom = mediaViewerZoomState;
+  const midpoint = () => {
+    const [a, b] = zoom.pointers.values();
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)) };
+  };
   dialog.addEventListener("pointerdown", (event) => {
-    const img = event.target?.closest?.("[data-viewer-image]");
-    if (!img || mediaViewerZoomState.scale <= 1.02 || event.button > 0) return;
-    event.preventDefault();
-    mediaViewerZoomState.pointerId = event.pointerId;
-    mediaViewerZoomState.startX = event.clientX;
-    mediaViewerZoomState.startY = event.clientY;
-    mediaViewerZoomState.originTx = mediaViewerZoomState.tx;
-    mediaViewerZoomState.originTy = mediaViewerZoomState.ty;
-    mediaViewerZoomState.moved = false;
+    const img = event.target?.closest?.("[data-viewer-stage]")?.querySelector("img.is-loaded");
+    if (!img || event.button > 0 || zoom.pointers.size >= 2) return;
+    if (event.pointerType !== "touch" && zoom.scale === 1) return;
+    if (zoom.scale > 1) event.preventDefault();
+    zoom.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (zoom.pointers.size === 2) zoom.pinch = midpoint();
     try {
       img.setPointerCapture?.(event.pointerId);
     } catch {
-      /* Pointer capture is optional on synthetic events. */
+      // Synthetic events and older WebViews may not support capture.
     }
-    img.classList.add("is-panning");
+    if (zoom.scale > 1 || zoom.pinch) img.classList.add("is-panning");
   });
   dialog.addEventListener("pointermove", (event) => {
-    if (mediaViewerZoomState.pointerId === null || event.pointerId !== mediaViewerZoomState.pointerId) return;
-    const dx = event.clientX - mediaViewerZoomState.startX;
-    const dy = event.clientY - mediaViewerZoomState.startY;
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) mediaViewerZoomState.moved = true;
-    const maxPan = Math.max(160, (mediaViewerZoomState.scale - 1) * 320);
-    mediaViewerZoomState.tx = Math.max(-maxPan, Math.min(maxPan, mediaViewerZoomState.originTx + dx));
-    mediaViewerZoomState.ty = Math.max(-maxPan, Math.min(maxPan, mediaViewerZoomState.originTy + dy));
-    applyMediaViewerZoomDom(dialog);
+    const point = zoom.pointers.get(event.pointerId);
+    if (!point) return;
+    const dx = event.clientX - point.x;
+    const dy = event.clientY - point.y;
+    point.x = event.clientX;
+    point.y = event.clientY;
+    if (zoom.pinch) {
+      const from = zoom.pinch;
+      zoom.pinch = midpoint();
+      setMediaViewerZoom(zoom.scale * zoom.pinch.distance / from.distance, dialog, from, zoom.pinch);
+    } else if (zoom.scale > 1) {
+      zoom.tx += dx;
+      zoom.ty += dy;
+      applyMediaViewerZoomDom(dialog);
+    } else {
+      return;
+    }
+    zoom.suppressBackdropClickUntil = Date.now() + 240;
   });
   const finishViewerPan = (event) => {
-    if (mediaViewerZoomState.pointerId === null || event.pointerId !== mediaViewerZoomState.pointerId) return;
-    const img = dialog.querySelector("[data-viewer-image]");
-    img?.classList.remove("is-panning");
-    if (mediaViewerZoomState.moved) {
-      mediaViewerZoomState.suppressBackdropClickUntil = Date.now() + 240;
-    }
-    mediaViewerZoomState.pointerId = null;
-    mediaViewerZoomState.moved = false;
+    if (!zoom.pointers.delete(event.pointerId)) return;
+    zoom.pinch = null;
+    if (!zoom.pointers.size) dialog.querySelector("[data-viewer-image]")?.classList.remove("is-panning");
   };
-  dialog.addEventListener("pointerup", finishViewerPan);
-  dialog.addEventListener("pointercancel", finishViewerPan);
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    dialog.addEventListener(type, finishViewerPan);
+  }
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => {
+      if (dialog.open && zoom.scale > 1) applyMediaViewerZoomDom(dialog);
+    }).observe(dialog.querySelector("[data-viewer-body]"));
+  }
   let touchStartX = 0;
   let touchStartY = 0;
   let multiTouchGesture = false;
@@ -21250,7 +22501,7 @@ function ensureChatMediaViewer() {
     (event) => {
       if (
         multiTouchGesture ||
-        mediaViewerZoomState.scale > 1.02 ||
+        mediaViewerZoomState.scale > 1 ||
         !activeMediaGallery ||
         activeMediaGallery.urls.length <= 1
       ) {
@@ -21274,8 +22525,17 @@ function applyMediaViewerZoomDom(dialog = $("chat-media-viewer")) {
   if (!dialog) return;
   const img = dialog.querySelector("[data-viewer-image]");
   const zoomBtn = dialog.querySelector('[data-action="zoom-viewer-media"]');
-  const zoomed = mediaViewerZoomState.scale > 1.02;
+  const zoomed = mediaViewerZoomState.scale > 1;
   if (img) {
+    // Clamp using the untransformed photo and stage, not the viewport or a
+    // fixed distance. A wide photo should never disappear vertically.
+    const state = mediaViewerZoomState;
+    if (zoomed) {
+      const limitX = Math.max(0, (img.offsetWidth * state.scale - img.parentElement.clientWidth) / 2);
+      const limitY = Math.max(0, (img.offsetHeight * state.scale - img.parentElement.clientHeight) / 2);
+      state.tx = Math.max(-limitX, Math.min(limitX, state.tx));
+      state.ty = Math.max(-limitY, Math.min(limitY, state.ty));
+    }
     img.style.transform = zoomed
       ? `translate3d(${Math.round(mediaViewerZoomState.tx)}px, ${Math.round(
           mediaViewerZoomState.ty
@@ -21284,8 +22544,14 @@ function applyMediaViewerZoomDom(dialog = $("chat-media-viewer")) {
     img.classList.toggle("is-zoomed", zoomed);
   }
   if (zoomBtn) {
-    zoomBtn.textContent = zoomed ? "还原" : "放大";
-    zoomBtn.setAttribute("aria-pressed", zoomed ? "true" : "false");
+    const label = zoomed ? "还原" : "放大";
+    if (zoomBtn.title !== label || !zoomBtn.hasAttribute("aria-pressed")) {
+      zoomBtn.setAttribute("aria-pressed", String(zoomed));
+      zoomBtn.title = label;
+      zoomBtn.setAttribute("aria-label", label);
+      zoomBtn.querySelector("span").textContent = label;
+      zoomBtn.classList.toggle("is-zoomed", zoomed);
+    }
   }
 }
 
@@ -21293,24 +22559,34 @@ function resetMediaViewerZoom(dialog = $("chat-media-viewer")) {
   mediaViewerZoomState.scale = 1;
   mediaViewerZoomState.tx = 0;
   mediaViewerZoomState.ty = 0;
-  mediaViewerZoomState.pointerId = null;
-  mediaViewerZoomState.moved = false;
+  mediaViewerZoomState.pointers.clear();
+  mediaViewerZoomState.pinch = null;
+  dialog?.querySelector("[data-viewer-image]")?.classList.remove("is-panning");
   applyMediaViewerZoomDom(dialog);
 }
 
-function setMediaViewerZoom(nextScale, dialog = $("chat-media-viewer")) {
+function setMediaViewerZoom(nextScale, dialog = $("chat-media-viewer"), from = null, to = from) {
+  const state = mediaViewerZoomState;
   const clamped = Math.max(1, Math.min(3.5, Number(nextScale) || 1));
-  mediaViewerZoomState.scale = clamped <= 1.04 ? 1 : clamped;
-  if (mediaViewerZoomState.scale === 1) {
-    mediaViewerZoomState.tx = 0;
-    mediaViewerZoomState.ty = 0;
+  const scale = clamped <= 1.01 ? 1 : clamped;
+  const stage = dialog?.querySelector("[data-viewer-stage]");
+  if (scale === 1) {
+    state.tx = state.ty = 0;
+  } else if (stage && from) {
+    // Keep the pixel between the fingers (or under the pointer) fixed.
+    const box = stage.getBoundingClientRect();
+    const x = from.x - box.left - box.width / 2;
+    const y = from.y - box.top - box.height / 2;
+    state.tx = x + (state.tx - x) * scale / state.scale + to.x - from.x;
+    state.ty = y + (state.ty - y) * scale / state.scale + to.y - from.y;
   }
+  state.scale = scale;
   applyMediaViewerZoomDom(dialog);
 }
 
-function toggleMediaViewerZoom(dialog = $("chat-media-viewer")) {
-  if (mediaViewerZoomState.scale > 1.02) resetMediaViewerZoom(dialog);
-  else setMediaViewerZoom(2, dialog);
+function toggleMediaViewerZoom(dialog = $("chat-media-viewer"), anchor = null) {
+  if (mediaViewerZoomState.scale > 1) resetMediaViewerZoom(dialog);
+  else setMediaViewerZoom(2, dialog, anchor);
 }
 
 function preloadMediaGalleryUrl(url) {
@@ -21351,38 +22627,89 @@ function clearChatMediaRetryState(source) {
   if (key) S.imMediaRetryState.delete(key);
 }
 
-function setChatMediaFallback(image, text = "", visible = false) {
-  const fallback = image?.parentElement?.querySelector("[data-media-fallback]");
+// The URL can be shared by several messages, but a retry only belongs to
+// one element. An older timer must never restart a recovered player.
+function cancelChatMediaRetry(element) {
+  const timer = CHAT_MEDIA_RETRY_TIMERS.get(element);
+  if (timer === undefined) return;
+  CHAT_MEDIA_RETRY_TIMERS.delete(element);
+  clearTimeout(timer);
+}
+
+function scheduleChatMediaCheck(element, delay, task) {
+  cancelChatMediaRetry(element);
+  const source = element.dataset.mediaSource;
+  const timer = setTimeout(() => {
+    if (CHAT_MEDIA_RETRY_TIMERS.get(element) !== timer) return;
+    CHAT_MEDIA_RETRY_TIMERS.delete(element);
+    if (element.isConnected && element.dataset.mediaSource === source) task();
+  }, delay);
+  CHAT_MEDIA_RETRY_TIMERS.set(element, timer);
+}
+
+function scheduleChatMediaRetry(element, attempt, reload) {
+  scheduleChatMediaCheck(element, CHAT_MEDIA_RETRY_DELAYS_MS[attempt], () => {
+    if (element.dataset.mediaRetryPending !== "1") return;
+    element.dataset.mediaRetryPending = "0";
+    reload(element);
+  });
+}
+
+// A native player can accept play() without producing metadata or an error.
+// Offer a way out, but do not cancel a slow download or force another play.
+function watchChatVideoStart(video) {
+  if (video.readyState || video.paused || video.error || video.hidden || CHAT_MEDIA_RETRY_TIMERS.has(video)) return;
+  scheduleChatMediaCheck(video, CHAT_VIDEO_SLOW_START_MS, () => {
+    if (video.readyState || video.paused || video.error || video.hidden) return;
+    setChatPlaybackFallback(video, "加载较慢", true, { slow: true });
+  });
+}
+
+function setChatMediaFallback(image, visible) {
+  const button = image.parentElement;
+  const fallback = button?.querySelector("[data-media-fallback]");
   if (!fallback) return;
-  if (text) fallback.textContent = text;
+  const normal = button.classList.contains("chat-face-button") ? "查看表情包" : "查看原图";
+  const pending = image.dataset.mediaRetryPending === "1";
+  const failed = image.dataset.mediaFailed === "1";
+  const native = Boolean(button.dataset.nativeAttachmentId);
+  button.classList.toggle("is-media-failed", visible);
   fallback.hidden = !visible;
+  if (!visible || native) {
+    button.setAttribute("aria-label", normal);
+    if (visible) fallback.textContent = normal;
+    return;
+  }
+  fallback.textContent = failed ? "点击重试" : pending ? "立即重试" : "加载中…";
+  button.setAttribute("aria-label", failed ? "图片加载失败，点击重试" :
+    pending ? "图片即将自动重试，点击立即重试" : "图片加载中，点击重新加载");
 }
 
 function reloadChatMediaImage(image, { manual = false } = {}) {
   if (!image?.isConnected) return;
   const source = String(image.dataset.mediaSource || "").trim();
   if (!source) return;
+  cancelChatMediaRetry(image);
   chatMediaRetryState(source, { reset: manual });
   if (manual) image.dataset.mediaRetryCount = "0";
   image.dataset.mediaFailed = "0";
   image.dataset.mediaRetryPending = "0";
-  image.hidden = true;
-  setChatMediaFallback(image, manual ? "正在重新加载图片…" : "图片加载中，正在重试…", true);
+  setChatMediaFallback(image, true);
   image.removeAttribute("src");
   requestAnimationFrame(() => {
-    if (!image.isConnected) return;
-    image.hidden = false;
+    if (!image.isConnected || image.dataset.mediaSource?.trim() !== source || image.hasAttribute("src")) return;
     image.src = source;
   });
 }
 
 function handleChatMediaLoad(image) {
+  cancelChatMediaRetry(image);
   clearChatMediaRetryState(image.dataset.mediaSource);
   image.dataset.mediaRetryCount = "0";
   image.dataset.mediaRetryPending = "0";
   image.dataset.mediaFailed = "0";
   image.hidden = false;
-  setChatMediaFallback(image, "", false);
+  setChatMediaFallback(image, false);
   scheduleChatLogBottomMaintenance(image);
 }
 
@@ -21401,34 +22728,41 @@ function handleChatMediaError(image) {
   }
   const retryState = chatMediaRetryState(source);
   const attempt = Math.max(0, Number(retryState.attempt || 0));
-  image.hidden = true;
   if (attempt >= CHAT_MEDIA_RETRY_DELAYS_MS.length) {
     retryState.failed = true;
     image.dataset.mediaFailed = "1";
-    setChatMediaFallback(image, "图片加载失败，点击重试", true);
+    setChatMediaFallback(image, true);
     return;
   }
   image.dataset.mediaRetryPending = "1";
   retryState.attempt = attempt + 1;
   retryState.failed = false;
   image.dataset.mediaRetryCount = String(attempt + 1);
-  setChatMediaFallback(image, `图片加载中，正在重试（${attempt + 1}/${CHAT_MEDIA_RETRY_DELAYS_MS.length}）`, true);
+  setChatMediaFallback(image, true);
   if (attempt === 0 && S.activePeer) schedulePeerMediaReconcile(S.activePeer);
-  setTimeout(() => {
-    if (!image.isConnected) return;
-    image.dataset.mediaRetryPending = "0";
-    reloadChatMediaImage(image);
-  }, CHAT_MEDIA_RETRY_DELAYS_MS[attempt]);
+  scheduleChatMediaRetry(image, attempt, reloadChatMediaImage);
 }
 
-function setChatPlaybackFallback(media, text = "", visible = false) {
+function setChatPlaybackFallback(media, text = "", visible = false, { slow = false } = {}) {
   const wrap = media?.closest?.("[data-playback-wrap]");
   const fallback = wrap?.querySelector("[data-playback-fallback]");
   if (!fallback) return;
+  const chatVideo = wrap.matches?.(".chat-video");
+  const focused = chatVideo && document.activeElement;
   wrap.classList.toggle("is-media-failed", visible);
   const label = fallback.querySelector("span");
   if (label && text) label.textContent = text;
   fallback.hidden = !visible;
+  if (!chatVideo) return;
+  fallback.classList.toggle("is-slow", slow);
+  media.hidden = visible && !slow;
+  const button = fallback.querySelector("button");
+  const pending = media.dataset.mediaRetryPending === "1";
+  button.textContent = pending ? "立即重试" : "重试";
+  button.hidden = pending && Boolean(media.dataset.nativeAttachmentId);
+  button.setAttribute("aria-label", pending ? "立即重试加载视频" : "重试加载视频");
+  if (visible && !slow && !button.hidden && focused === media) button.focus({ preventScroll: true });
+  if (!visible && focused === button) media.focus({ preventScroll: true });
 }
 
 function momentImageRetryState(source, { reset = false } = {}) {
@@ -21533,6 +22867,7 @@ function reloadChatPlayback(media, { manual = false } = {}) {
   if (!media?.isConnected) return;
   const source = String(media.dataset.mediaSource || "").trim();
   if (!source) return;
+  cancelChatMediaRetry(media);
   chatMediaRetryState(source, { reset: manual });
   if (manual) media.dataset.mediaRetryCount = "0";
   media.dataset.mediaFailed = "0";
@@ -21550,9 +22885,12 @@ function reloadChatPlayback(media, { manual = false } = {}) {
     /* Resetting the media element is best effort. */
   }
   requestAnimationFrame(() => {
-    if (!media.isConnected) return;
+    if (!media.isConnected || media.dataset.mediaRetryPending !== "1" || media.dataset.mediaSource?.trim() !== source) return;
     media.dataset.mediaRetryPending = "0";
     media.hidden = false;
+    // Once the request starts the native player owns buffering and controls.
+    // Do not render a second full-height retry card below it.
+    if (media.matches?.(".chat-video video")) setChatPlaybackFallback(media, "", false);
     if (media.matches?.("video")) media.preload = "auto";
     media.src = source;
     try {
@@ -21565,7 +22903,11 @@ function reloadChatPlayback(media, { manual = false } = {}) {
 
 function handleChatPlaybackLoaded(media) {
   if (isMomentVideo(media) && media.dataset.compatPending === "1") return;
+  cancelChatMediaRetry(media);
   clearChatMediaRetryState(media.dataset.mediaSource);
+  // Once native controls have the duration, the poster label must not
+  // cover the picture or compete with a second playback clock.
+  if (media.matches?.(".chat-video video")) media.dataset.metadataReady = "true";
   media.dataset.mediaRetryCount = "0";
   media.dataset.mediaRetryPending = "0";
   media.dataset.mediaFailed = "0";
@@ -22189,7 +23531,7 @@ function handleChatPlaybackError(media) {
   }
   const retryState = chatMediaRetryState(source);
   const attempt = Math.max(0, Number(retryState.attempt || 0));
-  media.hidden = true;
+  if (!media.matches(".chat-video video")) media.hidden = true;
   if (attempt >= CHAT_MEDIA_RETRY_DELAYS_MS.length) {
     retryState.failed = true;
     if (isMomentVideo(media) && media.dataset.mediaMode !== "compat") {
@@ -22212,17 +23554,14 @@ function handleChatPlaybackError(media) {
   retryState.attempt = attempt + 1;
   retryState.failed = false;
   media.dataset.mediaRetryCount = String(attempt + 1);
-  setChatPlaybackFallback(media, `媒体加载中，正在重试（${attempt + 1}/${CHAT_MEDIA_RETRY_DELAYS_MS.length}）`, true);
+  const progress = `${attempt + 1}/${CHAT_MEDIA_RETRY_DELAYS_MS.length}`;
+  setChatPlaybackFallback(media, isMomentVideo(media) ? `媒体加载中，正在重试（${progress}）` : `自动重试 ${progress}`, true);
   if (isMomentVideo(media)) {
     const retryButton = media.closest("[data-playback-wrap]")?.querySelector('[data-action="retry-chat-playback"]');
     if (retryButton) retryButton.hidden = true;
   }
   if (attempt === 0 && S.activePeer) schedulePeerMediaReconcile(S.activePeer);
-  setTimeout(() => {
-    if (!media.isConnected) return;
-    media.dataset.mediaRetryPending = "0";
-    reloadChatPlayback(media);
-  }, CHAT_MEDIA_RETRY_DELAYS_MS[attempt]);
+  scheduleChatMediaRetry(media, attempt, reloadChatPlayback);
 }
 
 function renderMediaViewerImageStage(dialog, imageUrl, altText) {
@@ -22331,7 +23670,14 @@ function renderActiveMediaGallery({ cacheBust = false } = {}) {
     currentUrl = `${base}${base.includes("?") ? "&" : "?"}_retry=${Date.now()}${hash}`;
   }
   const titleEl = dialog.querySelector("[data-viewer-title]");
-  if (titleEl) titleEl.textContent = total > 1 ? `${title} (${index + 1} / ${total})` : title;
+  if (titleEl) {
+    titleEl.textContent = title;
+    if (total > 1) {
+      const count = document.createElement("span");
+      count.textContent = `(${index + 1} / ${total})`;
+      titleEl.append(" ", count);
+    }
+  }
   const prevBtn = dialog.querySelector('[data-action="prev-viewer-media"]');
   const nextBtn = dialog.querySelector('[data-action="next-viewer-media"]');
   if (prevBtn) prevBtn.hidden = total <= 1;
@@ -22434,39 +23780,9 @@ function closeChatMediaViewer() {
   if (dialog.open) dialog.close();
 }
 
-function confirmFlashPhoto(file) {
-  const url = URL.createObjectURL(file);
-  return new Promise((resolve) => {
-    let dialog = $("chat-flash-confirm");
-    if (!dialog) {
-      dialog = document.createElement("dialog");
-      dialog.id = "chat-flash-confirm";
-      dialog.className = "chat-flash-confirm";
-      dialog.setAttribute("aria-label", "确认发送闪图");
-      document.body.appendChild(dialog);
-    }
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      URL.revokeObjectURL(url);
-      dialog.removeEventListener("cancel", onCancel);
-      if (dialog.open) dialog.close();
-      dialog.innerHTML = "";
-      resolve(value);
-    };
-    const onCancel = (event) => {
-      event.preventDefault();
-      finish(false);
-    };
-    dialog.innerHTML = `<div class="chat-flash-confirm-body"><div><strong>确认发送闪图</strong><span>对方按住后仅显示 5 秒。网页版会在页面失焦或松手时立即隐藏，但无法阻止系统级截图。</span></div><img src="${esc(
-      url
-    )}" alt="待发送闪图预览" /><div class="chat-flash-confirm-actions"><button type="button" class="btn secondary" data-flash-cancel>取消</button><button type="button" class="btn primary" data-flash-send>发送闪图</button></div></div>`;
-    dialog.querySelector("[data-flash-cancel]").addEventListener("click", () => finish(false), { once: true });
-    dialog.querySelector("[data-flash-send]").addEventListener("click", () => finish(true), { once: true });
-    dialog.addEventListener("cancel", onCancel);
-    dialog.showModal();
-  });
+async function confirmFlashPhoto(file) {
+  const selected = await reviewChatUploads("flash", [file], S.activePeer);
+  return selected.length === 1;
 }
 
 function ensureFlashViewer() {
@@ -22972,7 +24288,7 @@ function discoveryFilterFormHtml(activeTab, filters, { count, location, loading 
       <span class="visit-hint">查看资料<wbr>可能留下访客记录</span>
     </div>
     <details class="discovery-filters">
-      <summary class="utility-btn">${uiIcon("settings")}<span class="collapse-filter">收起</span>筛选</summary>
+      <summary class="utility-btn">${uiIcon("sliders")}<span class="collapse-filter">收起</span><span class="expand-filter">筛选</span></summary>
       <form class="discovery-filter-form${showCity ? " has-city-field" : ""}" data-form="nearby-filter" data-tab="${activeTab}">
         ${field("gender", "性别", MATCH_GENDERS)}
         ${field("property", "属性", ["不限", ...MATCH_PROPERTIES])}
@@ -22987,7 +24303,9 @@ function discoveryFilterFormHtml(activeTab, filters, { count, location, loading 
       </form>
     </details>
     <button type="button" class="btn quiet" data-action="nearby-refresh">${uiIcon("refresh")}刷新</button>
-    ${summary ? `<span class="filter-summary">${esc(summary)}</span>` : ""}
+    ${summary ? `<div class="filter-summary"><span>${esc(summary)}</span>
+      <button type="button" class="utility-btn" data-action="nearby-reset-filters" data-tab="${activeTab}" aria-label="清除已应用的筛选" title="清除筛选">清除</button>
+    </div>` : ""}
   </div>`;
 }
 
@@ -23292,12 +24610,22 @@ async function loadMoreDiscoveryPeople(button, keyboard = false) {
   persistLiveDiscoveryPanelSnapshot(activeTab);
 }
 
-async function loadDiscoveryPanel(tab, { force = false, previousCacheKey = discoveryPanelCacheKey(S.nearbyTab) } = {}) {
+async function reloadDiscoveryFilters(tab, previousCacheKey) {
+  await loadDiscoveryPanel(tab, { previousCacheKey, closeFilters: true });
+  if (S.route === "nearby" && S.nearbyTab === tab &&
+      (document.activeElement === document.body || document.activeElement === root())) {
+    root().querySelector(".discovery-filters summary")?.focus({ preventScroll: true });
+  }
+}
+
+async function loadDiscoveryPanel(tab, {
+  force = false, previousCacheKey = discoveryPanelCacheKey(S.nearbyTab), closeFilters = false,
+} = {}) {
   const activeTab = normalizeDiscoveryTab(tab);
   const panel = $("discovery-panel");
   if (!panel || S.route !== "nearby") return;
   const details = panel.querySelector("details.discovery-filters");
-  if (details) {
+  if (details && (closeFilters || activeTab !== S.nearbyTab)) {
     details.open = false;
     details.querySelector("form")?.reset();
   }
@@ -23310,14 +24638,11 @@ async function loadDiscoveryPanel(tab, { force = false, previousCacheKey = disco
   const controller = new AbortController();
   S.nearbyController = controller;
   syncDiscoveryTabs(activeTab);
-  let cacheKey = discoveryPanelCacheKey(activeTab);
-  let cached = reusableCacheEntry(S.panelCache, cacheKey);
-  let panelDom = reusablePanelDomEntry(cacheKey, cached);
-  let panelDomRestored = panelDom
-    ? previousCacheKey === cacheKey
-      ? true
-      : restorePanelDomSnapshot(panel, panelDom)
-    : false;
+  const cacheKey = discoveryPanelCacheKey(activeTab);
+  const cached = reusableCacheEntry(S.panelCache, cacheKey);
+  const panelDom = reusablePanelDomEntry(cacheKey, cached);
+  const panelDomRestored = panelDom && (panelDom.nodes.every((node) => node.parentNode === panel)
+    || restorePanelDomSnapshot(panel, panelDom));
   if (cached) {
     if (!panelDomRestored) panel.innerHTML = cached.html;
     if (!force && cached.fresh) {
@@ -23327,19 +24652,11 @@ async function loadDiscoveryPanel(tab, { force = false, previousCacheKey = disco
       return;
     }
   } else {
-    const existingForm = panel.querySelector(`form.discovery-filter-form[data-tab="${activeTab}"]`);
-    const resultsBox = panel.querySelector(".discovery-results");
-    if (existingForm && resultsBox) {
-      const loadingLabel = `正在加载${activeTab === "nearby" ? "附近的人" : "在线列表"}…`;
-      resultsBox.innerHTML = discoverySkeletonGridHtml(loadingLabel);
-      const countPill = panel.querySelector(".discovery-result-head .discovery-stat-pill");
-      if (countPill) {
-        countPill.textContent = loadingLabel;
-        countPill.classList.add("is-loading");
-      }
-    } else {
-      panel.innerHTML = discoveryLoadingPanelHtml(activeTab);
-    }
+    // leaveTabPanel retains live nodes (including prior pages of results).
+    // Replacing their contents with a skeleton would also overwrite the
+    // saved list when the user clears or revisits this filter.
+    const skeleton = discoveryLoadingPanelHtml(activeTab);
+    if (closeFilters || !refreshOpenTabTools(panel, skeleton)) panel.innerHTML = skeleton;
   }
   panel.setAttribute("aria-busy", "true");
   if (cached) panel.classList.add("is-refreshing");
@@ -23349,7 +24666,9 @@ async function loadDiscoveryPanel(tab, { force = false, previousCacheKey = disco
     if (seq !== S.nearbyLoadSeq || controller.signal.aborted || S.route !== "nearby") return;
     applyCapabilities(data?.capabilities);
     const nextHtml = discoveryPanelHtml(data, activeTab);
-    if (force || !panelDomRestored || cached?.html !== nextHtml) panel.innerHTML = nextHtml;
+    if (force || !panelDomRestored || cached?.html !== nextHtml) {
+      if (!refreshOpenTabTools(panel, nextHtml)) panel.innerHTML = nextHtml;
+    }
     clearViewProgress(panel);
     rememberPanelSnapshot(cacheKey, nextHtml);
     rememberPanelDomSnapshot(cacheKey, panel);
@@ -23365,13 +24684,14 @@ async function loadDiscoveryPanel(tab, { force = false, previousCacheKey = disco
       }
       rememberPanelDomSnapshot(cacheKey, panel);
       rememberCurrentPageSnapshot(routeCacheKey("nearby"));
-      toast("已显示缓存列表，最新数据暂时无法更新", "error", 3600);
+      toast("刷新失败，已保留原列表", "error", 3600);
       return;
     }
     const filters = discoveryFilterState(activeTab);
-    panel.innerHTML = `<section class="discovery-content">${discoveryFilterFormHtml(activeTab, filters)}<div class="discovery-results"><div class="error-state"><div><strong>列表加载失败</strong><span>${esc(
+    const errorHtml = `<section class="discovery-content">${discoveryFilterFormHtml(activeTab, filters)}<div class="discovery-results"><div class="error-state" role="status"><div><strong>列表加载失败</strong><span>${esc(
       error.message || String(error)
     )}</span><div class="discovery-empty-actions"><button type="button" class="btn secondary small" data-action="nearby-refresh">重新加载</button></div></div></div></div></section>`;
+    if (!refreshOpenTabTools(panel, errorHtml)) panel.innerHTML = errorHtml;
   } finally {
     if (S.nearbyController === controller) S.nearbyController = null;
     if (seq === S.nearbyLoadSeq && panel.isConnected) {
@@ -23381,6 +24701,9 @@ async function loadDiscoveryPanel(tab, { force = false, previousCacheKey = disco
 }
 
 async function pageNearby(signal, { force = false } = {}) {
+  // A cached page can still change tabs or filters during this read.
+  // Its panel has an independent controller and supersedes this result.
+  const revision = S.nearbyLoadSeq;
   const activeTab = normalizeDiscoveryTab(S.nearbyTab);
   const cacheKey = discoveryPanelCacheKey(activeTab);
   const cached = reusableCacheEntry(S.panelCache, cacheKey);
@@ -23390,7 +24713,7 @@ async function pageNearby(signal, { force = false } = {}) {
         if (S.route === "nearby" && S.nearbyTab === activeTab) void loadDiscoveryPanel(activeTab);
       }, 0);
     }
-    return `<div class="discovery-page">${discoveryTabsHtml(activeTab)}<div id="discovery-panel" class="discovery-panel" role="tabpanel" aria-labelledby="discovery-tab-${activeTab}">${cached.html}</div></div>`;
+    return tabbedRouteHtml("nearby", activeTab, cached.html);
   }
   let peopleData;
   try {
@@ -23399,11 +24722,11 @@ async function pageNearby(signal, { force = false } = {}) {
     if (error?.name === "AbortError") throw error;
     peopleData = { ok: false, error: error.message || String(error), items: [], count: 0 };
   }
-  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  if (signal?.aborted || revision !== S.nearbyLoadSeq) throw new DOMException("Aborted", "AbortError");
   applyCapabilities(peopleData?.capabilities);
   const html = discoveryPanelHtml(peopleData, activeTab);
   rememberPanelSnapshot(cacheKey, html);
-  return `<div class="discovery-page">${discoveryTabsHtml(activeTab)}<div id="discovery-panel" class="discovery-panel" role="tabpanel" aria-labelledby="discovery-tab-${activeTab}">${html}</div></div>`;
+  return tabbedRouteHtml("nearby", activeTab, html);
 }
 
 async function pageMessages(signal) {
@@ -23426,6 +24749,7 @@ async function pageMessages(signal) {
   return `<div class="message-page${S.activePeer ? " conversation-open" : ""}"><section class="conversation-layout${S.activePeer ? " has-active" : ""}${S.conversationListCollapsed ? " is-list-collapsed" : ""}"${S.messageSearchOpen ? ' inert aria-hidden="true"' : ""}>
       <aside class="conversation-list-pane" aria-label="聊天列表">
         <div data-conversation-list-controls>${conversationListControlsHtml()}</div>
+        <div class="chat-status-banner is-warn" data-conversation-offline role="status"${typeof navigator !== "undefined" && navigator.onLine === false ? "" : " hidden"}>网络连接已断开，恢复后将自动同步</div>
         <div class="conversation-list ui-scrollbar" id="conversation-list">${conversationListHtml()}</div>
       </aside>
       <div class="chat-pane">${chatPaneHtml()}</div>
@@ -23630,7 +24954,7 @@ async function pageMatching(signal) {
             </div>
           </details>
           <details id="match-stats" class="match-balance" name="match-tools">
-            <summary class="btn quiet small">次数与余额</summary>
+            <summary class="btn quiet small" title="次数与余额">${matchBalanceSummary(data)}</summary>
             <div class="match-overview" id="match-quota-panel">${matchStatsHtml(data)}</div>
           </details>
           <div class="match-filter-actions">
@@ -23813,6 +25137,10 @@ function personalMomentsAction(tab) {
   return layer?.name === "community-personal" && layer.origin?.route === "me" ? "返回我的" : "返回社区";
 }
 
+function personalMomentsLabel(tab) {
+  return `${uiIcon(tab === "我的" ? "back" : "me")}<span>${personalMomentsAction(tab)}</span>`;
+}
+
 async function pageMoments(signal, { force = false } = {}) {
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
   S.momentsFeedSeq += 1;
@@ -23824,20 +25152,22 @@ async function pageMoments(signal, { force = false } = {}) {
       <h2 id="community-title">${tab === "我的" ? "我的动态" : "社区"}</h2>
       <div class="community-tools">
         <button type="button" class="btn quiet" data-action="moment-search-toggle" aria-label="搜索动态" title="搜索动态" aria-controls="community-search" aria-expanded="${Boolean(S.momentsSearch)}" ${tab === "我的" ? "hidden" : ""}>${uiIcon("search")}</button>
-        <button type="button" class="btn quiet" data-action="community-personal">${personalMomentsAction(tab)}</button>
+        <button type="button" class="btn quiet" data-action="community-personal"
+          aria-label="${personalMomentsAction(tab)}" title="${personalMomentsAction(tab)}" ${tab === "我的" ? "data-back" : ""}>${personalMomentsLabel(tab)}</button>
       </div>
       <details class="moment-compose"><summary class="btn primary">${uiIcon("write")}<span data-compose-title>发布动态</span><span class="compose-collapse">收起编辑</span></summary><form data-form="moment-publish" autocomplete="off">
         <textarea class="ui-scrollbar" name="text" rows="4" maxlength="2000" aria-label="动态内容" placeholder="分享此刻的想法" required></textarea>
         <div class="moment-compose-hint">
           <div class="moment-file-tools">
-            <button type="button" class="btn secondary small" data-action="add-moment-attachment" data-pick-moment="image" title="最多 9 张照片，每张不超过 8 MB，合计 20 MB">照片</button>
-            <button type="button" class="btn secondary small" data-action="add-moment-attachment" data-pick-moment="video" title="1 至 60 秒，20 MB 以内">视频</button>
+            <button type="button" class="btn secondary small" data-action="add-moment-attachment" data-pick-moment="image" aria-describedby="moment-selection-error moment-media-note" title="最多 9 张照片，每张不超过 8 MB，合计 20 MB">${uiIcon("picture")}照片</button>
+            <button type="button" class="btn secondary small" data-action="add-moment-attachment" data-pick-moment="video" aria-describedby="moment-selection-error moment-media-note" title="1 至 60 秒，20 MB 以内">${uiIcon("film")}视频</button>
             <button type="button" class="btn secondary small" data-action="order-moment-photos" aria-haspopup="dialog" hidden>调整顺序</button>
             <input type="file" data-moment-media="image" accept="image/jpeg,image/png,image/webp" multiple hidden />
             <input type="file" data-moment-media="video" accept="video/mp4,video/quicktime,.mov" hidden />
           </div>
           <output data-moment-compose-count>0 / 2000</output>
         </div>
+        <p id="moment-selection-error" role="alert"></p>
         <div class="moment-compose-preview-grid" hidden></div>
         <p role="status" id="moment-media-note" data-moment-media-note></p>
         <button type="button" class="btn secondary small" data-action="check-moment-publish" hidden>查看我的动态</button>
@@ -23848,13 +25178,13 @@ async function pageMoments(signal, { force = false } = {}) {
         </div>
         <div class="moment-compose-submit-row">
           <button type="button" class="btn soft" data-action="clear-moment-draft" hidden>清空草稿</button>
-          <button type="submit" class="btn primary full" aria-describedby="moment-media-note" disabled>发布</button>
+          <button type="submit" class="btn primary full" aria-describedby="moment-selection-error moment-media-note" disabled>发布</button>
         </div>
       </form></details>
     </section>
     <form class="moment-search" id="community-search" data-form="moment-search" role="search" ${S.momentsSearch && tab !== "我的" ? "" : "hidden"}>
       <input name="query" type="search" aria-label="搜索动态内容" value="${esc(S.momentsSearch)}" placeholder="搜索动态" enterkeyhint="search" />
-      <button type="submit" class="btn secondary small">搜索</button>
+      <button type="submit" class="btn secondary small" aria-label="搜索" title="搜索">${uiIcon("search")}<span>搜索</span></button>
       <button type="button" class="btn soft small" data-action="moment-clear-search">取消</button>
     </form>
     <nav class="moment-tabs ui-scrollbar ui-scrollbar--compact" role="tablist" aria-label="动态分类" ${tab === "我的" ? "hidden" : ""}>${momentsTabsHtml(tab)}</nav>
@@ -23887,7 +25217,12 @@ function syncMomentsTabUI(tab, data = null) {
   const title = $("community-title");
   if (title) title.textContent = personal ? "我的动态" : "社区";
   const personalButton = root().querySelector('[data-action="community-personal"]');
-  if (personalButton) personalButton.textContent = personalMomentsAction(activeTab);
+  if (personalButton && personalButton.title !== personalMomentsAction(activeTab)) {
+    personalButton.title = personalMomentsAction(activeTab);
+    personalButton.setAttribute("aria-label", personalButton.title);
+    personalButton.toggleAttribute("data-back", personal);
+    personalButton.innerHTML = personalMomentsLabel(activeTab);
+  }
   showCommunitySearch(!personal && Boolean(S.momentsSearch));
   const tabs = root().querySelector(".moment-tabs");
   if (tabs) tabs.hidden = personal;
@@ -23898,6 +25233,10 @@ function syncMomentsTabUI(tab, data = null) {
     item.tabIndex = active ? 0 : -1;
   });
   $("moments-tab-panel")?.setAttribute("aria-label", `${activeTab}动态`);
+  syncMomentsSubtitle(activeTab, data);
+}
+
+function syncMomentsSubtitle(activeTab, data) {
   const subtitle = $("moment-page-subtitle");
   if (subtitle) {
     subtitle.hidden = activeTab !== "附近";
@@ -23979,7 +25318,8 @@ async function switchMomentsTab(tab, { force = false, search = S.momentsSearch }
     go("moments", { force: true });
     return;
   }
-  if (S.momentsTab === activeTab && S.momentsSearch === search && !force) return;
+  const sameView = S.momentsTab === activeTab && S.momentsSearch === search;
+  if (sameView && !force) return;
 
   const previousTab = tabPanelReady(panel) && panel.querySelector("#moment-feed") ? S.momentsTab : null;
   const previousSearch = S.momentsSearch;
@@ -23995,7 +25335,7 @@ async function switchMomentsTab(tab, { force = false, search = S.momentsSearch }
   S.momentsTab = activeTab;
   S.momentsSearch = search;
   if (window.scrollY > panel.offsetTop) root().querySelector(".moment-tabs")?.scrollIntoView({ block: "start" });
-  syncMomentsTabUI(activeTab);
+  if (!sameView) syncMomentsTabUI(activeTab);
   const cacheKey = routeCacheKey("moments");
   const cached = reusableCacheEntry(S.panelCache, cacheKey);
   const panelDom = reusablePanelDomEntry(cacheKey, cached);
@@ -24006,7 +25346,7 @@ async function switchMomentsTab(tab, { force = false, search = S.momentsSearch }
     : false;
   if (cached) {
     if (!panelDomRestored) panel.innerHTML = cached.html;
-    syncMomentsTabUI(activeTab, cached.metadata?.view?.data);
+    syncMomentsSubtitle(activeTab, cached.metadata?.view?.data);
     observeMomentCards(panel);
     if (!force && cached.fresh) {
       rememberPanelDomSnapshot(cacheKey, panel);
@@ -24014,10 +25354,15 @@ async function switchMomentsTab(tab, { force = false, search = S.momentsSearch }
       return;
     }
   }
+  // Do not expose the previous feed (or its keyboard actions) under
+  // the new category. Keep the original nodes for a failed tab switch.
+  const previousFeed = previousTab && !sameView && !cached ? [...panel.childNodes] : null;
   panel.setAttribute("aria-busy", "true");
-  if (cached) panel.classList.add("is-refreshing");
-  else if (previousTab) panel.classList.add("is-loading");
-  else panel.innerHTML = loadingState("正在加载动态…");
+  if (cached || (sameView && previousTab)) panel.classList.add("is-refreshing");
+  else {
+    panel.classList.add("is-loading");
+    panel.innerHTML = loadingState(search ? "正在搜索动态…" : `正在加载${activeTab}动态…`);
+  }
 
   try {
     const view = await loadMomentsTab(activeTab, controller.signal);
@@ -24028,7 +25373,8 @@ async function switchMomentsTab(tab, { force = false, search = S.momentsSearch }
     clearViewProgress(panel);
     rememberPanelSnapshot(cacheKey, html, { view });
     rememberPanelDomSnapshot(cacheKey, panel);
-    syncMomentsTabUI(activeTab, view.data);
+    // A list response must not close search or replace a newer query.
+    syncMomentsSubtitle(activeTab, view.data);
     observeMomentCards(panel);
     rememberCurrentPageSnapshot(cacheKey);
   } catch (error) {
@@ -24039,16 +25385,19 @@ async function switchMomentsTab(tab, { force = false, search = S.momentsSearch }
       observeMomentCards(panel);
       rememberPanelDomSnapshot(cacheKey, panel);
       rememberCurrentPageSnapshot(cacheKey);
-      toast("已显示缓存动态，最新内容暂时无法更新", "error", 3600);
+      toast("刷新失败，已保留原动态", "error", 3600);
       return;
     }
-    if (!previousTab) {
+    if (!previousTab || (search && search !== previousSearch)) {
+      // Keep a failed search editable and retryable. Cancel still returns
+      // through the original history layer, including an open profile.
       panel.innerHTML = errorState(error?.message || String(error), "moments");
       return;
     }
+    if (previousFeed) panel.replaceChildren(...previousFeed);
     S.momentsTab = previousTab;
     S.momentsSearch = previousSearch;
-    syncMomentsTabUI(previousTab);
+    if (!sameView) syncMomentsTabUI(previousTab);
     syncVisibleTabs();
     observeMomentCards(panel);
     const origin = topScreenLayer()?.origin;
@@ -24286,7 +25635,9 @@ async function loadMoreRelationships(button, keyboard) {
     visitors ? visitorCard(item, type) : socialCardForTab(item, tab))).join(""));
   surface.dataset.listTotal = total ?? "";
   button.closest(".relationship-pagination").outerHTML = relationshipMoreHtml(next, visitors);
-  scheduleFriendFilter(surface.querySelector("[data-social-filter]"));
+  // Batch keystrokes, not page commits. New rows must already match the
+  // current query when focus moves or this page is saved in the cache.
+  applyFriendFilter(surface.querySelector("[data-social-filter]"));
   if (keyboard) requestAnimationFrame(() => {
     if (signal.aborted || !surface.isConnected || document.activeElement !== document.body) return;
     const target = list.querySelector(`[data-friend-row]:nth-child(n+${firstNewRow}):not([hidden]) [data-action="open-profile"]`)
@@ -24375,7 +25726,7 @@ function socialTabsHtml(tab, applyCount = 0, applyHasMore = false) {
   return RELATIONSHIP_SECTIONS
     .map(([id, label]) => {
       const text = id === "apply" ? applicationTabLabel(applyCount, applyHasMore) : label;
-      return `<button type="button" class="tab-chip${tab === id ? " on" : ""}" data-action="social-tab" data-tab="${id}" role="tab"${socialNoticeAttribute(id)} tabindex="${tab === id ? 0 : -1}" aria-controls="social-tab-panel" aria-selected="${
+      return `<button type="button" class="tab-chip${tab === id ? " on" : ""}" data-action="social-tab" id="social-tab-${id}" data-tab="${id}" role="tab"${socialNoticeAttribute(id)} tabindex="${tab === id ? 0 : -1}" aria-controls="social-tab-panel" aria-selected="${
         tab === id
       }">${text}</button>`;
     })
@@ -24392,23 +25743,14 @@ async function pageSocial(signal, { force = false } = {}) {
         if (S.route === "social") void switchSocialTab(S.socialTab, { visitorTab: S.visitorTab, force: true });
       }, 0);
     }
-    const metadata = cached.metadata || {};
-    return `<nav class="tab-row relationship-tabs ui-scrollbar ui-scrollbar--compact" role="tablist" aria-label="关系中心分类">${socialTabsHtml(
-      S.socialTab,
-      metadata.applyCount,
-      metadata.applyHasMore
-    )}</nav>${profileVisitHintHtml()}<div id="social-tab-panel" class="social-tab-panel" role="tabpanel">${cached.html}</div>`;
+    return tabbedRouteHtml("social", S.socialTab, cached.html, cached.metadata || {});
   }
   const view = await loadSocialTab(S.socialTab, signal);
   rememberPanelSnapshot(cacheKey, view.body, {
     applyCount: view.applyCount,
     applyHasMore: view.applyHasMore,
   });
-  return `<nav class="tab-row relationship-tabs ui-scrollbar ui-scrollbar--compact" role="tablist" aria-label="关系中心分类">${socialTabsHtml(
-      view.tab,
-      view.applyCount,
-      view.applyHasMore
-    )}</nav>${profileVisitHintHtml()}<div id="social-tab-panel" class="social-tab-panel" role="tabpanel">${view.body}</div>`;
+  return tabbedRouteHtml("social", view.tab, view.body, view);
 }
 
 function syncSocialTabUI(tab) {
@@ -24420,6 +25762,7 @@ function syncSocialTabUI(tab) {
     item.setAttribute("aria-selected", String(active));
     item.tabIndex = active ? 0 : -1;
   });
+  $("social-tab-panel")?.setAttribute("aria-labelledby", `social-tab-${activeTab}`);
   syncVisibleTabs();
 }
 
@@ -24442,6 +25785,9 @@ async function switchSocialTab(tab, { visitorTab = S.visitorTab, force = false }
   }
   if (sameView && !force) return;
 
+  panel.removeAttribute("data-route-pending");
+  panel.closest("[data-route-frame]")?.removeAttribute("data-route-frame");
+  clearViewProgress($("mine-tab-panel"));
   const previousCacheKey = routeCacheKey("social");
   leaveTabPanel(previousCacheKey, panel);
   discardCurrentMinePanelDomSnapshot();
@@ -24477,7 +25823,7 @@ async function switchSocialTab(tab, { visitorTab = S.visitorTab, force = false }
       return;
     }
   } else {
-    panel.innerHTML = `<div class="tab-panel-loading"><span>正在切换内容…</span></div>`;
+    panel.innerHTML = `<div class="tab-panel-loading" role="status"><span>${esc(socialLoadingLabel(activeTab))}</span></div>`;
   }
   panel.setAttribute("aria-busy", "true");
   if (cached) panel.classList.add("is-refreshing");
@@ -24486,7 +25832,9 @@ async function switchSocialTab(tab, { visitorTab = S.visitorTab, force = false }
   try {
     const view = await loadSocialTab(activeTab, controller.signal);
     if (controller.signal.aborted || seq !== S.routeSeq || S.route !== "social" || S.socialTab !== activeTab) return;
-    if (!panelDomRestored || cached?.html !== view.body) panel.innerHTML = view.body;
+    if (!panelDomRestored || cached?.html !== view.body) {
+      if (!refreshOpenTabTools(panel, view.body)) panel.innerHTML = view.body;
+    }
     clearViewProgress(panel);
     rememberPanelSnapshot(cacheKey, view.body, {
       applyCount: view.applyCount,
@@ -24505,7 +25853,7 @@ async function switchSocialTab(tab, { visitorTab = S.visitorTab, force = false }
       rememberPanelDomSnapshot(cacheKey, panel);
       rememberPanelElementSnapshot(minePanelCacheKey("social"), $("mine-tab-panel"));
       rememberCurrentPageSnapshot(cacheKey);
-      toast("已显示缓存列表，最新数据暂时无法更新", "error", 3600);
+      toast("刷新失败，已保留原列表", "error", 3600);
       return;
     }
     panel.innerHTML = errorState(error?.message || String(error), "social");
@@ -24544,7 +25892,7 @@ async function pageMatch(signal, { force = false } = {}) {
     content = await loadMatchHubTab(tab, signal);
     rememberPanelSnapshot(cacheKey, content);
   }
-  return `<div class="match-hub">${matchHubHeader(tab)}<div id="match-hub-panel" class="match-hub-panel" role="tabpanel" aria-labelledby="match-hub-tab-${tab}">${content}</div></div>`;
+  return tabbedRouteHtml("match", tab, content);
 }
 
 function syncMatchHubTabUI(tab) {
@@ -24603,7 +25951,7 @@ async function switchMatchHubTab(tab) {
       return;
     }
   } else {
-    panel.innerHTML = `<div class="match-panel-loading"><span>正在切换到${matchTabLoadingLabel(activeTab)}…</span></div>`;
+    panel.innerHTML = `<div class="match-panel-loading" role="status"><span>正在加载${matchTabLoadingLabel(activeTab)}…</span></div>`;
   }
   panel.setAttribute("aria-busy", "true");
   if (cached) panel.classList.add("is-refreshing");
@@ -24613,7 +25961,9 @@ async function switchMatchHubTab(tab) {
     const content = await loadMatchHubTab(activeTab, controller.signal);
     if (controller.signal.aborted || seq !== S.routeSeq || S.route !== "match" || S.matchTab !== activeTab) return;
     if (activeTab === "match" && resultRevision !== S.matchResultRevision) return;
-    if (!panelDomRestored || cached?.html !== content) panel.innerHTML = content;
+    if (!panelDomRestored || cached?.html !== content) {
+      if (!refreshOpenTabTools(panel, content)) panel.innerHTML = content;
+    }
     clearViewProgress(panel);
     rememberPanelSnapshot(cacheKey, content);
     rememberPanelDomSnapshot(cacheKey, panel);
@@ -24627,7 +25977,7 @@ async function switchMatchHubTab(tab) {
     if (cached) {
       rememberPanelDomSnapshot(cacheKey, panel);
       rememberCurrentPageSnapshot(cacheKey);
-      toast("已显示缓存状态，最新数据暂时无法更新", "error", 3600);
+      toast("刷新失败，沿用上次状态", "error", 3600);
       return;
     }
     panel.innerHTML = errorState(error?.message || String(error), "match");
@@ -24649,6 +25999,36 @@ function withdrawalStatusText() {
   return "";
 }
 
+function walletGiftsHtml(envelope) {
+  const gifts = envelope?.ok === false ? null : itemsOf(envelope, null);
+  if (!gifts) return `<div class="error-state"><div>
+    <strong>礼物暂时无法加载</strong><span>可以单独重试，不影响已填的提现信息。</span>
+    <button type="button" class="btn secondary small" data-action="reload-wallet-gifts">重新加载礼物</button>
+  </div></div>`;
+  return gifts.length
+    ? `<div class="gift-grid">${gifts.map(giftCard).join("")}</div>`
+    : emptyState("还没有礼物", "收到的礼物会出现在这里");
+}
+
+async function reloadWalletGifts(button) {
+  const list = button.closest("[data-wallet-gifts]");
+  if (!list || S.route !== "wallet") return;
+  const signal = S.routeController?.signal;
+  const { data } = requireApiSuccess(
+    await api("/api/wallet", { signal, cache: "no-store" }), "礼物暂时无法加载"
+  );
+  // Never rebuild the withdrawal form or change its review when retrying a read.
+  if (signal?.aborted || S.route !== "wallet" || !button.isConnected) return;
+  if (data.my_gifts?.ok === false || !itemsOf(data.my_gifts, null)) {
+    toast("礼物仍未加载，请稍后重试", "info");
+    return;
+  }
+  list.innerHTML = walletGiftsHtml(data.my_gifts);
+  if (document.activeElement === document.body || document.activeElement === button) {
+    $("wallet-gifts-title")?.focus({ preventScroll: true });
+  }
+}
+
 async function pageWallet(signal) {
   const revision = S.profileRevision;
   const { data } = requireApiSuccess(await api("/api/wallet", { signal }), "资产信息暂时无法加载");
@@ -24657,11 +26037,23 @@ async function pageWallet(signal) {
   const user = data.user || {};
   if (data.user && revision === S.profileRevision) applyUser({ ...S.user, ...user });
   const membership = data.membership || user;
-  const gifts = itemsOf(data.my_gifts);
-  const giftsUnavailable = !data.my_gifts || data.my_gifts.ok === false;
-  const balance = String(user.money ?? "").trim() || "暂未获取";
-  return `<div class="stats-grid">${statCard(balance, "乐园币余额")}${statCard(membershipText(membership.vip), "普通会员")}
-      ${statCard(membershipText(membership.svip), "高级会员")}${statCard(realNameStatus(user.is_realname), "实名认证")}</div>
+  const balance = String(user.money ?? "").trim();
+  const benefits = [
+    ["普通会员", membershipText(membership.vip)],
+    ["高级会员", membershipText(membership.svip)],
+    ["实名认证", realNameStatus(user.is_realname)],
+  ];
+  return `<section class="stats-grid wallet-overview" aria-label="账户余额与权益">
+      <div class="wallet-balance">
+        <h2>乐园币余额</h2>
+        ${balance ? `<strong>${esc(balance)}</strong>` : "<span>暂未获取</span>"}
+      </div>
+      ${benefits.every(([, value]) => value === "暂未获取")
+        ? '<p class="wallet-unavailable">会员与实名信息暂未获取</p>'
+        : `<dl class="wallet-benefits">${benefits.map(([label, value]) =>
+          `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`
+        ).join("")}</dl>`}
+    </section>
     <details class="section surface-card service-disclosure wallet-withdraw">
       <summary>提现</summary>
       <form data-form="wallet-withdraw" autocomplete="off" aria-describedby="wallet-result" ${S.withdrawalState ? "hidden" : ""}>
@@ -24676,11 +26068,10 @@ async function pageWallet(signal) {
       </form>
       <p id="wallet-result" role="status" aria-live="polite">${esc(withdrawalStatusText())}</p>
     </details>
-    <section class="section"><div class="section-head"><h2>我的礼物</h2></div>${
-      giftsUnavailable ? emptyState("礼物暂时无法加载", "请稍后再试", "wallet")
-        : gifts.length ? `<div class="gift-scroll ui-scrollbar ui-scrollbar--compact">${gifts.map(giftCard).join("")}</div>`
-        : emptyState("还没有礼物", "收到的礼物会出现在这里")
-    }</section>`;
+    <section class="section" aria-labelledby="wallet-gifts-title">
+      <div class="section-head"><h2 id="wallet-gifts-title" tabindex="-1">我的礼物</h2></div>
+      <div data-wallet-gifts>${walletGiftsHtml(data.my_gifts)}</div>
+    </section>`;
 }
 
 // Do not put payout details in HTML attributes, history, or a cached route.
@@ -24783,7 +26174,7 @@ async function pageTasks(signal) {
   if (data.moment_view_task) S.momentViewTaskEnabled = data.moment_view_task.state !== "disabled";
   return `<section class="task-list"><div class="section-head">
     <span>${tasks.length ? `共 ${tasks.length} 项` : "任务进度"}</span>
-    <button type="button" class="btn secondary" data-action="refresh-route">更新进度</button></div>${
+    <button type="button" class="btn secondary" data-action="refresh-route">${uiIcon("refresh")}更新进度</button></div>${
       tasks.length ? `<div class="stack">${tasks.map(taskCard).join("")}</div>` : emptyState("暂无任务", "稍后再来看看")
     }</section><div id="task-result" class="result-panel" role="status"></div>`;
 }
@@ -24792,7 +26183,7 @@ async function pageTasks(signal) {
 // region data, an image editor, or the upstream privacy lists.
 async function accountTools() {
   try {
-    return await import("/static/account-tools.js?v=0ab736f551d2b8a8");
+    return await import("/static/account-tools.js?v=f87aaecb75969f6e");
   } catch {
     throw new Error("编辑工具暂时无法加载，请刷新后再试");
   }
@@ -24835,7 +26226,8 @@ function accountToolContext() {
       if (!trigger) return;
       trigger.disabled = busy;
       trigger.setAttribute("aria-label", busy ? "正在保存头像" : "更换头像");
-      trigger.querySelector(".portrait-label").textContent = busy ? "保存中" : "换头像";
+      trigger.setAttribute("aria-busy", String(busy));
+      trigger.querySelector(".portrait-label").textContent = busy ? "保存中" : "";
     },
     saved(patch, returnFocus) {
       if (!current()) return;
@@ -24957,10 +26349,10 @@ function profileHeadingHtml(user, editing = false) {
     user.is_realname != null && user.is_realname !== "" ? realNameStatus(user.is_realname) : "",
     user.uid || user.id ? `编号 ${user.uid || user.id}` : "",
   ].filter(Boolean).map((v) => `<span>${esc(v)}</span>`).join("");
-  return `<div class="profile-head"><button type="button" class="portrait-action" data-action="change-portrait" aria-label="${S.portraitUploading ? "正在保存头像" : "更换头像"}" aria-haspopup="dialog"${S.portraitUploading ? " disabled" : ""}>${avatarHtml(
+  return `<div class="profile-head"><button type="button" class="portrait-action" data-action="change-portrait" title="更换头像" aria-busy="${S.portraitUploading}" aria-label="${S.portraitUploading ? "正在保存头像" : "更换头像"}" aria-haspopup="dialog"${S.portraitUploading ? " disabled" : ""}>${avatarHtml(
     user.avatar || user.portrait,
     user.avatar_fallback || user.avatarFallback
-  )}<span class="portrait-label">${S.portraitUploading ? "保存中" : "换头像"}</span></button><div><h2 title="${esc(name)}">${esc(
+  )}<span class="portrait-badge" aria-hidden="true">${uiIcon("camera")}</span><span class="portrait-label">${S.portraitUploading ? "保存中" : ""}</span></button><div><h2 title="${esc(name)}"${Array.from(String(name)).length > 8 ? " data-long-name" : ""}>${esc(
     name
   )}</h2>${details ? `<p class="account-facts">${details}</p>` : ""}</div><button type="button" class="btn secondary small profile-edit-button" data-action="focus-profile-editor" aria-controls="profile-editor" aria-expanded="${editing}">${!editing && S.profileDraft ? "继续编辑" : "编辑资料"}</button></div>
     ${user.signature ? `<p id="profile-signature-text" class="profile-signature">${esc(user.signature)}</p><button type="button" class="utility-btn signature-toggle" id="profile-signature-toggle" data-action="toggle-profile-signature" aria-controls="profile-signature-text" aria-expanded="false" hidden>展开签名</button>` : ""}`;
@@ -24976,7 +26368,7 @@ async function pageMe(signal) {
   const user = { ...(S.user || {}), ...(data.user || {}) };
   if (revision !== S.profileRevision) Object.assign(user, S.user);
   if (data.user) applyUser(user);
-  return `<section class="profile-summary-card"><div data-profile-heading>${profileHeadingHtml(user)}</div>
+  return `<section class="profile-summary-card" aria-label="我的资料"><div data-profile-heading>${profileHeadingHtml(user)}</div>
     <div class="profile-stats ui-scrollbar ui-scrollbar--compact">
       <button type="button" data-action="social-open-tab" data-tab="friends"><strong data-me-stat="friends">${esc(meStatText("friends"))}</strong><span>好友</span></button>
       <button type="button" data-action="social-open-tab" data-tab="follows"><strong data-me-stat="follows">${esc(meStatText("follows"))}</strong><span>关注</span></button>
@@ -24985,9 +26377,9 @@ async function pageMe(signal) {
     </div><div id="me-stats-retry" role="status" hidden><span>部分数据未更新</span><button type="button" class="utility-btn" data-action="retry-me-stats">重新获取</button></div></section>
     <section class="section" id="profile-editor" hidden>
       <div class="profile-quick-links" aria-label="个性展示" role="group">
-        <button type="button" class="btn secondary" data-action="account-showcase" data-tool="album" aria-haspopup="dialog">个人相册</button>
-        <button type="button" class="btn secondary" data-action="account-showcase" data-tool="intro" aria-haspopup="dialog">语音介绍</button>
-        <button type="button" class="btn secondary" data-action="account-showcase" data-tool="tags" aria-haspopup="dialog">个人标签</button>
+        <button type="button" class="btn secondary" data-action="account-showcase" data-tool="album" aria-haspopup="dialog">${uiIcon("picture")}个人相册</button>
+        <button type="button" class="btn secondary" data-action="account-showcase" data-tool="intro" aria-haspopup="dialog">${uiIcon("mic")}语音介绍</button>
+        <button type="button" class="btn secondary" data-action="account-showcase" data-tool="tags" aria-haspopup="dialog">${uiIcon("topic")}个人标签</button>
       </div>
       <form class="profile-details-editor" data-form="profile-details">
         <h2>基本资料</h2>
@@ -25051,13 +26443,19 @@ async function pageMe(signal) {
       })}</details>
     </section>
     <nav class="profile-shortcuts" aria-label="常用服务">
-      <button type="button" data-action="open-own-moments">${uiIcon("moments")}<strong>我的动态</strong><span>查看与管理</span></button>
-      <button type="button" data-action="mine-tab" id="mine-tab-social" data-tab="social">${uiIcon("contacts")}<strong>关系中心</strong><span>通讯录、申请与黑名单</span></button>
-      <button type="button" data-action="mine-tab" id="mine-tab-wallet" data-tab="wallet">${uiIcon("wallet")}<strong>我的钱包</strong><span>${user.money == null || user.money === "" ? "余额与权益" : `乐园币 ${esc(user.money)}`}</span></button>
-      <button type="button" data-action="mine-tab" id="mine-tab-tasks" data-tab="tasks">${uiIcon("tasks")}<strong>任务奖励</strong><span>进度与领取</span></button>
-      <button type="button" data-action="personal-plan" aria-haspopup="dialog">${uiIcon("calendar")}<strong>自律计划</strong><span>每日计划与专注统计</span></button>
-      <button type="button" data-action="account-privacy" aria-haspopup="dialog">${uiIcon("settings")}<strong>隐私设置</strong><span>好友申请与可见范围</span></button>
-      <div data-mine-extra>${optionalMineLinks()}</div>
+      <div class="account-group" role="group" aria-label="动态与关系">
+        <button type="button" data-action="open-own-moments">${uiIcon("moments")}<strong>我的动态</strong></button>
+        <button type="button" data-action="mine-tab" id="mine-tab-social" data-tab="social">${uiIcon("contacts")}<strong>关系中心</strong><span>好友申请与黑名单</span></button>
+      </div>
+      <div class="account-group" role="group" aria-label="钱包与计划">
+        <button type="button" data-action="mine-tab" id="mine-tab-wallet" data-tab="wallet">${uiIcon("wallet")}<strong>我的钱包</strong>${user.money == null || user.money === "" ? "" : `<span>乐园币 ${esc(user.money)}</span>`}</button>
+        <button type="button" data-action="mine-tab" id="mine-tab-tasks" data-tab="tasks">${uiIcon("tasks")}<strong>任务奖励</strong></button>
+        <button type="button" data-action="personal-plan" aria-haspopup="dialog">${uiIcon("calendar")}<strong>自律计划</strong><span>每日计划与统计</span></button>
+      </div>
+      <div class="account-group" role="group" aria-label="隐私与工具">
+        <button type="button" data-action="account-privacy" aria-haspopup="dialog">${uiIcon("settings")}<strong>隐私设置</strong><span>好友申请与可见范围</span></button>
+        <div data-mine-extra>${optionalMineLinks()}</div>
+      </div>
     </nav>
     <details class="section surface-card profile-service-card service-disclosure">
       <summary>${uiIcon("verified")}资料与礼仪</summary>
@@ -25065,18 +26463,22 @@ async function pageMe(signal) {
 }
 
 async function pageSettings() {
-  return `<button type="button" class="account-setting-link" data-action="account-privacy" aria-haspopup="dialog"><strong>隐私设置</strong><span>好友申请与可见范围</span></button>
-    <button type="button" class="account-setting-link" data-action="account-showcase" data-tool="feedback" aria-haspopup="dialog"><strong>意见反馈</strong><span>提交给小贝乐园</span></button>
-    <section class="surface-card" id="message-reminders">${messageReminderHtml()}</section>
-    <section class="section surface-card">
+  return `<div class="settings-list">
+    <div class="account-group" role="group" aria-label="隐私与反馈">
+      <button type="button" class="account-setting-link" data-action="account-privacy" aria-haspopup="dialog"><strong>隐私设置</strong><span>好友申请与可见范围</span></button>
+      <button type="button" class="account-setting-link" data-action="account-showcase" data-tool="feedback" aria-haspopup="dialog"><strong>意见反馈</strong><span>提交给小贝乐园</span></button>
+    </div>
+    <section class="account-group settings-conversations" aria-label="消息与会话">
+      <div id="message-reminders">${messageReminderHtml()}</div>
       <label class="check-line setting-range"><input type="checkbox" role="switch" aria-labelledby="conversation-range-title" aria-describedby="conversation-range-help" data-setting="show-all-conversations" ${
         S.showAllConversations ? "checked" : ""
       } /><span><strong id="conversation-range-title">显示全部会话</strong><small class="field-help" id="conversation-range-help">关闭时只显示最近 7 天有消息的会话，不会删除聊天记录。</small></span></label>
     </section>
-    <section class="section surface-card sign-out-section"><div><strong>当前账号</strong>
+    <section class="account-group sign-out-section"><div><strong>当前账号</strong>
       <p class="field-help">退出后，当前页面的未发送内容不会保留。</p></div>
       <button type="button" class="btn danger" data-action="logout">退出登录</button>
-    </section>`;
+    </section>
+  </div>`;
 }
 
 function profileFieldBaseline(field) {
@@ -25421,7 +26823,7 @@ async function stageAiAgentExecution({ kind, action, target = "", content = "", 
     serverSummary,
   });
   renderAiAgentExecutionConfirmation();
-  $("agent-execution-confirmation")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  $("agent-execution-confirmation")?.scrollIntoView({ behavior: preferredScrollBehavior(), block: "nearest" });
 }
 
 async function executeAiAgentPendingExecution() {
@@ -25608,7 +27010,7 @@ function agentAutonomyRecentTasksHtml(tasks) {
   if (!tasks.length) {
     return `<p class="agent-activity-empty">暂无执行记录</p>`;
   }
-  return `<div class="stack agent-autonomy-task-list">${tasks
+  return `<div class="stack agent-autonomy-task-list" role="list" aria-label="最近动作" tabindex="0">${tasks
     .map((task) => {
       const status = String(task.status || "").trim();
       const outcomeUnknown = task.outcome_unknown === true || status === "manual_review";
@@ -25620,7 +27022,7 @@ function agentAutonomyRecentTasksHtml(tasks) {
       ]
         .filter(Boolean)
         .join(" · ");
-      return `<div class="notice${outcomeUnknown || status === "failed" ? " warn" : ""}"><strong>${esc(
+      return `<div class="agent-activity-row${outcomeUnknown || status === "failed" ? " warn" : ""}" role="listitem"><strong>${esc(
         aiAgentAutonomyTaskTypeLabel(task)
       )} · ${esc(aiAgentAutonomyTaskStatusLabel(task))}</strong>${
         detail ? `<div>${esc(detail)}</div>` : ""
@@ -25677,6 +27079,8 @@ function switchAiAgentTab(tab) {
   root().querySelectorAll("[data-agent-tab-panel]").forEach((panel) => {
     panel.hidden = panel.dataset.agentTabPanel !== activeTab;
   });
+  const page = root().querySelector(".agent-page");
+  if (page && page.getBoundingClientRect().top < 0) page.scrollIntoView({ block: "start" });
 }
 
 function syncAgentAutonomySettingsForm(form) {
@@ -25702,6 +27106,9 @@ function syncAgentAutonomySettingsForm(form) {
     // must put Save back after the settings, including in keyboard order.
     const note = form.querySelector("[data-agent-close-note]");
     if (note) {
+      form.querySelector(".agent-primary-toggle input")?.setAttribute(
+        "aria-describedby", closing ? "agent-autonomy-help agent-close-note" : "agent-autonomy-help"
+      );
       note.hidden = !closing;
       const anchor = closing ? note : form.querySelector(".agent-cadence-group");
       if (anchor && anchor.nextElementSibling !== submit) anchor.after(submit);
@@ -25715,6 +27122,9 @@ function agentAutonomySectionHtml(autonomy) {
   const configurable =
     autonomy.user_authorized === true && S.aiAgentExecutionStatus?.available === true;
   const controlDisabled = configurable ? "" : "disabled";
+  const settingsHelp = configurable
+    ? "选择允许助手执行的操作，保存后生效。"
+    : "当前账号没有调整助手运行设置的权限。";
   const haltedReason = autonomy.halted_reason
     ? `<div>暂停原因：${esc(autonomy.halted_reason)}</div>`
     : "";
@@ -25788,7 +27198,7 @@ function agentAutonomySectionHtml(autonomy) {
         <button type="button" class="btn secondary" data-action="agent-open-settings" aria-controls="agent-tab-panel-capabilities">${configurable && autonomy.user_enabled ? "调整或关闭" : "查看运行设置"}</button>
       </div>
       <div class="agent-social-overview-grid">
-        <section class="surface-card agent-social-summary"><div class="section-head"><div><h2>今日统计</h2><p>${usage ? "仅展示已完成动作，不提供预算设置" : "暂时没有取得今日数据"}</p></div></div><div class="agent-social-stats" aria-label="今日动作统计">${stats}</div>${
+        <section class="surface-card agent-social-summary"><div class="section-head"><div><h2>今日统计</h2><p>${usage ? "仅展示已完成动作，不提供预算设置" : "暂时没有取得今日数据"}</p></div></div><div class="agent-social-stats" role="group" aria-label="今日动作统计">${stats}</div>${
           errorStats ? `<div class="agent-social-stat-note">今日异常：${esc(errorStats)}</div>` : ""
         }</section>
         <section class="surface-card agent-social-activity"><div class="section-head"><h2>最近动作</h2><button type="button" class="btn quiet small" data-action="agent-refresh-autonomy-tasks">刷新</button></div><div id="agent-autonomy-tasks">${agentAutonomyRecentTasksHtml(
@@ -25801,11 +27211,11 @@ function agentAutonomySectionHtml(autonomy) {
       "capabilities"
     )}>
       <form class="surface-card agent-social-form" data-form="agent-autonomy-settings" autocomplete="off">
-        <div class="section-head"><div><h2>自动社交能力</h2><p>选择允许助手执行的操作，保存后生效。</p></div></div>
-        <label class="check-line agent-primary-toggle"><input name="user_enabled" type="checkbox" role="switch" ${
+        <div class="section-head"><div><h2>自动社交能力</h2><p id="agent-autonomy-help">${settingsHelp}</p></div></div>
+        <label class="check-line agent-primary-toggle"><input aria-describedby="agent-autonomy-help" name="user_enabled" type="checkbox" role="switch" ${
           autonomy.user_enabled ? "checked" : ""
         } ${controlDisabled} /><span>运行自动社交助手</span></label>
-        <p class="field-help" data-agent-close-note hidden>确认关闭后，已选的自动社交能力也会一并取消。</p>
+        <p class="field-help" id="agent-close-note" data-agent-close-note role="status" hidden>确认关闭后，已选的自动社交能力也会一并取消。</p>
         <div class="agent-capability-groups">${capabilityGroups}</div>
         <div class="agent-form-section agent-communication-section"><div class="section-head"><div><h3>交流原则</h3><p>只控制聊天目标和表达边界，不会替代发送前安全检查</p></div></div><div class="field agent-communication-field"><label for="agent-autonomy-brief">表达要求</label><textarea id="agent-autonomy-brief" name="operation_brief" rows="4" maxlength="4000" placeholder="例如：表达自然直接，少用语气词，不连续使用哈哈，不乱用称呼；不要索取联系方式" ${controlDisabled}>${esc(
           autonomy.operation_brief
@@ -25830,11 +27240,6 @@ function agentAutonomySectionHtml(autonomy) {
         <button type="submit" class="btn primary full mt-sm" ${controlDisabled}>${
           autonomy.user_enabled ? "保存运行设置" : "开始运行"
         }</button>
-        ${
-          configurable
-            ? ""
-            : `<p class="field-help">当前账号没有调整助手运行设置的权限。</p>`
-        }
       </form>
     </div>
   </section>`;
@@ -25928,11 +27333,11 @@ async function pageAgent(signal, { data: prefetchedData = null } = {}) {
   const ready = settings.ready === true;
   const autonomy = S.aiAgentAutonomyStatus;
   const connectionState = !connection
-    ? { label: "尚未配置", tone: "neutral", detail: "填写服务地址、模型名和密钥" }
+    ? { label: agentConnectionStatusText(connection), tone: "neutral", detail: "填写服务地址、模型名和密钥" }
     : connection.enabled === false
       ? { label: "已停用", tone: "neutral", detail: "可在其他连接设置中启用" }
       : connection.last_test_status === "ok"
-        ? { label: "可用", tone: "success", detail: connection.model || "模型连接已通过测试" }
+        ? { label: "可用", tone: "success", detail: connection.model || agentConnectionStatusText(connection) }
         : connection.last_test_status === "failed"
           ? { label: "测试失败", tone: "danger", detail: "更新密钥或连接信息后重新测试" }
           : { label: "等待测试", tone: "warning", detail: connection.model || "保存后完成一次连接测试" };
@@ -25942,7 +27347,7 @@ async function pageAgent(signal, { data: prefetchedData = null } = {}) {
       ? { label: "等待连接", tone: "warning", detail: "模型连接通过测试后可用" }
       : { label: "未开启", tone: "neutral", detail: "测试通过后可手动开启" };
   const connectionFailure = connection?.last_test_status === "failed"
-    ? `<div class="notice error agent-inline-notice"><strong>最近一次连接测试失败</strong><div>请重新填写该模型服务签发的 API Key，并确认模型名称可用。留空会继续使用已保存的旧密钥。</div></div>`
+    ? `<div class="notice error agent-inline-notice" data-connection-error><strong>${esc(agentConnectionStatusText(connection))}</strong><div>请核对服务地址、模型名和 API Key。留空会继续使用已保存的密钥。</div></div>`
     : "";
   const styleContent = data.style_profile
     ? `<details class="agent-inline-details agent-style-details"><summary>查看已分析的语言风格</summary><div class="agent-details-body">${agentStyleProfileHtml(
@@ -25953,7 +27358,7 @@ async function pageAgent(signal, { data: prefetchedData = null } = {}) {
   S.aiAgentTab = activeTab;
   const autonomySection = agentAutonomySectionHtml(autonomy);
   const modelStatus = `<section class="agent-overview">
-      <div class="agent-status-grid" aria-label="社交助手状态">
+      <div class="agent-status-grid" role="status" aria-label="社交助手状态">
         <div class="agent-status-item" data-agent-status="connection" data-tone="${connectionState.tone}"><span>模型连接</span><strong>${esc(
           connectionState.label
         )}</strong><small>${esc(connectionState.detail)}</small></div>
@@ -25973,25 +27378,20 @@ async function pageAgent(signal, { data: prefetchedData = null } = {}) {
           "model"
         )}>
           ${modelStatus}
-          <div class="agent-panel-heading"><h2>模型连接与语言风格</h2><span class="agent-capability-state">${
-            ready ? "已就绪" : "需要设置"
-          }</span></div>
           <div class="agent-tools-body">
     <section class="agent-settings-grid" aria-label="模型与表达设置">
         <form class="surface-card agent-card" data-form="agent-connection" autocomplete="off">
-          <div class="section-head"><div><h2>模型连接</h2><p>${esc(
-            agentConnectionStatusText(connection)
-          )}。保存后不再显示完整密钥。</p></div></div>
+          <div class="section-head"><h2>模型连接</h2></div>
           ${connectionFailure}
-          <div class="field"><label for="agent-base-url">服务地址</label><input id="agent-base-url" name="base_url" type="url" inputmode="url" maxlength="512" value="${esc(
+          <div class="field"><label for="agent-base-url">服务地址</label><input id="agent-base-url" name="base_url" type="url" inputmode="url" aria-describedby="agent-base-url-help" autocapitalize="none" spellcheck="false" maxlength="512" value="${esc(
             connection?.base_url || ""
-          )}" placeholder="https://example.com/v1" required /><p class="field-help">填写兼容 OpenAI 接口的服务地址，通常以 /v1 结尾。</p></div>
-          <div class="field"><label for="agent-model">模型名称</label><input id="agent-model" name="model" maxlength="160" value="${esc(
+          )}" placeholder="https://example.com/v1" required /><p class="field-help" id="agent-base-url-help">填写兼容 OpenAI 接口的服务地址，通常以 /v1 结尾。</p></div>
+          <div class="field"><label for="agent-model">模型名称</label><input id="agent-model" name="model" autocapitalize="none" spellcheck="false" maxlength="160" value="${esc(
             connection?.model || ""
           )}" placeholder="填写服务商提供的模型名" required /></div>
-          <div class="field"><label for="agent-api-key">API Key</label><input id="agent-api-key" name="api_key" type="password" autocomplete="off" maxlength="8192" placeholder="${
+          <div class="field"><label for="agent-api-key">API Key</label><input id="agent-api-key" name="api_key" type="password" aria-describedby="agent-key-help" autocomplete="off" maxlength="8192" placeholder="${
             connection?.key_configured ? "留空表示保留已保存的密钥" : "首次配置必须填写"
-          }" ${connection?.key_configured ? "" : "required"} /><p class="field-help">更换密钥时请重新填写；留空不会清除已有密钥。</p></div>
+          }" ${connection?.key_configured ? "" : "required"} /><p class="field-help" id="agent-key-help">保存后不再显示完整密钥。更换时才需重新填写。</p></div>
           <details class="agent-inline-details" ${connection?.enabled === false ? "open" : ""}><summary>其他连接设置</summary><div class="agent-details-body">
             <div class="field"><label for="agent-connection-label">连接名称</label><input id="agent-connection-label" name="label" maxlength="120" value="${esc(
               connection?.label || "默认连接"
@@ -26091,7 +27491,7 @@ function profileMomentsHtml(data, uid, displayName) {
 
 function requireProfileMomentsEnvelope(data, uid) {
   if (data?.feed_type !== "user" || String(data?.target_uid || "") !== String(uid || "")) {
-    throw new Error("动态服务尚未更新，请重启 Web 服务后重试");
+    throw new Error("无法确认动态属于这位用户，已停止显示。请稍后重试。");
   }
   return data;
 }
@@ -26135,9 +27535,13 @@ async function toggleProfileMoments(button) {
   } catch (error) {
     if (error.name === "AbortError") return;
     if (!button.isConnected || section.dataset.uid !== uid) return;
-    section.innerHTML = errorState(error?.message || "动态读取失败");
+    // This section already has a retry control. Don't obscure it with
+    // a second, identical dialog toast or a generic full-page error.
+    const message = localizedSystemText(error?.message, "请稍后重试。");
+    section.innerHTML = `<div class="error-state" role="status"><div><strong>个人动态暂时无法加载</strong>
+      <span>${esc(message === "动态暂时无法加载" ? "请稍后重试。" : message)}</span></div></div>`;
     setToggle("重试", true);
-    throw error;
+    button.scrollIntoView({ block: "nearest" });
   }
 }
 
@@ -26298,7 +27702,7 @@ function publicAlbumHtml(photos) {
   const urls = photos.slice(0, 9).map((photo) => mediaUrl(photo)).filter(Boolean);
   if (!urls.length) return "";
   return `<div role="group" aria-label="公开相册" class="profile-public-album ui-scrollbar ui-scrollbar--compact">${urls.map((url, i) =>
-    `<button type="button" data-action="profile-album-view" aria-label="查看相册照片 ${i + 1}" aria-haspopup="dialog">
+    `<button type="button" data-action="profile-album-view" aria-label="查看相册照片 ${i + 1}，共 ${urls.length} 张" aria-haspopup="dialog">
       <img src="${esc(url)}" loading="lazy" alt="" referrerpolicy="no-referrer" />
     </button>`
   ).join("")}</div>`;
@@ -26338,11 +27742,11 @@ async function openProfile(uid, { chatOrigin = "", momentExcerpt = "" } = {}) {
   const current = () => !controller.signal.aborted && seq === S.profileSeq && S.authenticated;
   // Policy updates already resync the chat button. It stays disabled until
   // allowed, without delaying the rest of the profile behind a second API.
-  if (!canStartPrivateChat(target) && target !== currentUid) void refreshMessagePolicy();
+  const chatPolicy = !canStartPrivateChat(target) && target !== currentUid ? refreshMessagePolicy() : null;
   const renderProfileRetryError = (reason) => {
     const message = localizedSystemText(reason, "用户资料暂时无法加载");
-    body.innerHTML = `<div class="error-state"><div><strong>用户资料暂时没有加载成功</strong><span>${esc(
-      message
+    body.innerHTML = `<div class="error-state" role="status"><div><strong>用户资料暂时没有加载成功</strong><span>${esc(
+      message === "用户资料暂时无法加载" ? "请稍后再试，或返回列表。" : message
     )}</span><button type="button" class="btn secondary small" data-action="retry-profile" data-uid="${esc(
       target
     )}" data-moment-excerpt="${esc(momentExcerpt)}"${chatOrigin ? ` data-chat-origin="${esc(chatOrigin)}"` : ""}>重新加载</button></div></div>`;
@@ -26425,13 +27829,20 @@ async function openProfile(uid, { chatOrigin = "", momentExcerpt = "" } = {}) {
       )}" data-name="${esc(name)}" aria-controls="profile-moments" aria-expanded="false" aria-label="查看个人动态">
         个人动态<span class="profile-toggle-label"><span>查看</span>${uiIcon("expand")}</span>
       </button>
-      ${momentExcerpt ? `<blockquote class="profile-source-moment" aria-label="你刚才看到的动态">${esc(momentExcerpt)}</blockquote>` : ""}
+      ${momentExcerpt ? `<figure class="profile-source"><figcaption class="sr-only">你刚才看到的动态</figcaption><blockquote class="profile-source-moment">${esc(momentExcerpt)}</blockquote></figure>` : ""}
       <div class="profile-moments-section" id="profile-moments" data-uid="${esc(profileUid)}" hidden></div>
     </section>`;
   $("profile-actions").innerHTML = isSelf
     ? `<button type="button" class="btn primary" data-route="me">返回我的页面</button>`
-    : friendAction + chatAction;
+    : friendAction + chatAction + '<span class="profile-chat-note" data-policy-status role="status">暂时无法私聊</span>';
   if (!isSelf) {
+    // Keep the original action in place. Only settle the note belonging to
+    // this profile, never the one opened while the check was in flight.
+    if (chatPolicy && S.messagePolicyRefreshPromise === chatPolicy && !S.messagePolicyReady) {
+      const note = $("profile-actions").querySelector("[data-policy-status]");
+      note.textContent = "正在确认私聊权限";
+      void chatPolicy.then(() => { note.textContent = "暂时无法私聊"; });
+    }
     // A failed or obsolete profile request is not a visit. This optional
     // accounting write must not block rendering or race the profile GET.
     clearRelationshipCache("visitors");
@@ -27484,16 +28895,17 @@ function applyPeerReadEvent(event, { conversationLevel = false } = {}) {
     const readAt = readAtCandidates.length ? Math.max(...readAtCandidates) : observedAt;
     if (entry.peerRead === true && Number(entry.readAt || 0) === readAt) return entry;
     const next = { ...entry, peerRead: true, readState: "read", readAt };
+    if (entry.kind === "audio") carryVoiceIdentity(entry, next);
     changedEntries.push(next);
     return next;
   });
-  if (changedEntries.length && !refreshChatMessageEntries(changedEntries)) refreshChatLog();
+  if (changedEntries.length && !refreshChatMessageEntries(changedEntries, { receiptsOnly: true })) refreshChatLog();
 }
 
 function mergeRevokedMessage(previous, revoked) {
   if (!shouldApplyCompatibilityRevocation(previous, revoked) || !mergedMessageRevoked(previous, revoked)) return previous;
   const authority = preferredCanonicalMessageAuthority(previous, revoked);
-  return redactRevokedContent({
+  return redactRevokedContent(carryVoiceIdentity(previous, {
     ...previous,
     ...revoked,
     id: revoked.id || previous.id || "",
@@ -27518,7 +28930,7 @@ function mergeRevokedMessage(previous, revoked) {
       previous.recalledText ||
       (previous.kind === "text" ? String(previous.text || "") : "") ||
       revoked.recalledText,
-  });
+  }));
 }
 
 function queuePendingMessageRevocation(revoked) {
@@ -27625,9 +29037,16 @@ function applyMessageRevokedEvent(event, me = String(S.user?.uid || S.user?.id |
 
 function attachTimHandlers(chat, TIM, credential) {
   S.imHandler = (event) => {
+    // The compatibility SDK delivers a batch, but merges one row at a
+    // time. Correct fractional scroll rounding once against its first frame.
+    let restoreBatch = null;
     (event.data || []).forEach((message) => {
       const peer = timMessagePeer(message, String(credential.userID));
       if (!peer) return;
+      if (!restoreBatch && event.data.length > 1 && peer === S.activePeer) {
+        const log = $("im-log");
+        if (log && !chatLogShouldFollowBottom(log)) restoreBatch = chatViewportAnchor(log);
+      }
       const active = isVisibleActiveConversation(peer);
       const current = S.conversations.find((item) => conversationPeer(item) === peer);
       const entry = timMessageEntry(message, peer, String(credential.userID));
@@ -27703,6 +29122,10 @@ function attachTimHandlers(chat, TIM, credential) {
       }
       refreshMessageConversationRegion({ refreshList: true, refreshPane: false });
     });
+    if (restoreBatch && !chatLogShouldFollowBottom()) {
+      restoreBatch();
+      repositionChatMessageActions($("im-log"));
+    }
   };
   if (TIM.EVENT?.MESSAGE_RECEIVED) chat.on(TIM.EVENT.MESSAGE_RECEIVED, S.imHandler);
 
@@ -28375,6 +29798,7 @@ function updatePresence(active) {
 }
 
 function resetMessageSession(restoredUser = null) {
+  cancelChatUploadReview({ discard: true });
   leaveChatVoice({ reset: true });
   S.profileDraft = null;
   S.profileSavingForm = null;
@@ -28433,6 +29857,7 @@ function resetMessageSession(restoredUser = null) {
   S.imComposerPanel = "";
   setChatComposerDraft("");
   S.imComposerDrafts.clear();
+  S.imComposerDraftPositions.clear();
   S.imComposerDraftRevisions.clear();
   S.imQuote = null;
   S.imQuoteDrafts.clear();
@@ -28687,9 +30112,9 @@ async function loadMomentComments(card, { force = false, more = false } = {}) {
     }
     delete panel.dataset.loaded;
     const detail = localizedSystemText(error?.message || String(error), "请稍后重试");
-    panel.innerHTML = `<div class="error-state"><div><strong>评论暂时无法加载</strong><span>${esc(
-      detail
-    )}</span><button type="button" class="btn secondary small" data-action="moment-reload-comments">重新加载评论</button></div></div>`;
+    panel.innerHTML = `<div class="error-state" role="status"><div><strong>评论暂时无法加载</strong>${
+      detail === "评论暂时无法加载" ? "" : `<span>${esc(detail)}</span>`
+    }<button type="button" class="btn secondary small" data-action="moment-reload-comments">重新加载评论</button></div></div>`;
   } finally {
     if (panel.dataset.loadSeq === seq) panel.removeAttribute("aria-busy");
   }
@@ -28750,6 +30175,7 @@ function syncMomentComposeCounter(textarea) {
 function clearMomentAttachments() {
   S.momentAttachments?.dispose();
   S.momentAttachments = null;
+  S.momentSelectionError = "";
   S.momentPreparing = false;
   S.momentNeedsCheck = false;
 }
@@ -28769,6 +30195,8 @@ function syncAttachmentControls(form) {
   order.hidden = !hasFiles || media.kind !== "image" || media.count < 2;
   order.disabled = busy || check;
   form.querySelector("[data-pick-moment=video]").hidden = !order.hidden;
+  const error = form.querySelector("#moment-selection-error");
+  if (error.textContent !== S.momentSelectionError) error.textContent = S.momentSelectionError;
   const note = form.querySelector("[data-moment-media-note]");
   note.textContent = check ? "发布结果待确认，请先核对我的动态。" :
     S.momentPreparing ? "正在准备预览…" :
@@ -28794,16 +30222,19 @@ async function selectMomentAttachments(input) {
   const generation = S.sessionGeneration;
   S.momentDraft = formValues(form);
   S.momentPreparing = true;
+  S.momentSelectionError = "";
   hydrateMomentComposer();
+  let tools;
   try {
-    const tools = await import("/static/moment-attachments.js?v=313b9b7671cae64b");
+    tools = await import("/static/moment-attachments.js?v=7f3d2dd7235716b5");
     if (!isCurrentAuthenticatedSession(generation)) return;
     const media = S.momentAttachments || (S.momentAttachments = tools.createAttachments(kind));
     await media.add(files);
   } catch (error) {
     if (isCurrentAuthenticatedSession(generation)) {
       if (!S.momentAttachments?.count) clearMomentAttachments();
-      toast(error instanceof TypeError ? "预览加载失败，请刷新后重试" : error.message, "error");
+      S.momentSelectionError = !tools ? "预览加载失败，请刷新后重试" :
+        error instanceof tools.AttachmentSelectionError ? `未添加：${error.message}` : "附件读取失败，请重新选择";
     }
   } finally {
     if (isCurrentAuthenticatedSession(generation)) {
@@ -28836,6 +30267,7 @@ function rememberMomentDraft(event) {
     if (event.type === "change") void selectMomentAttachments(event.target);
     return;
   }
+  if (event.target.name === "visibility_scope") S.momentSelectionError = "";
   // Keep text and its visibility together, in this signed-in tab's memory only.
   S.momentDraft = formValues(form);
   syncMomentComposeTitle();
@@ -29048,10 +30480,11 @@ async function requestFriendMessage(button) {
   const excerpt = socialExcerpt(source || intro);
   $("friend-request-title").textContent = `向${name}发送好友申请`;
   $("friend-request-uid").textContent = `用户编号 ${button.dataset.uid}`;
-  $("friend-request-context").hidden = !excerpt;
+  const context = $("friend-request-context");
+  context.hidden = !excerpt;
   $("friend-request-source").textContent = excerpt ? (source ? "对方的动态" : "对方的介绍") : "";
   $("friend-request-excerpt").textContent = excerpt;
-  input.placeholder = source ? "这条动态让你想到了什么？" : "简单介绍自己，打个招呼吧";
+  input.placeholder = source ? "聊聊这条动态" : "打个招呼吧";
   input.value = "";
   const updateCount = () => {
     $("friend-request-count").textContent = input.value.length + " / 100";
@@ -29060,17 +30493,32 @@ async function requestFriendMessage(button) {
   };
   updateCount();
   input.addEventListener("input", updateCount);
+  // The quote scrolls independently only at high text zoom. Don't add a
+  // tab stop to a short greeting, or retain a previous person's offset.
+  let firstLayout = true;
+  const syncQuoteFocus = () => {
+    if (!dialog.open || !context.clientHeight) return;
+    if (firstLayout) context.scrollTop = 0;
+    firstLayout = false;
+    if (context.scrollHeight > context.clientHeight + 1) context.tabIndex = 0;
+    else context.removeAttribute("tabindex");
+  };
+  const observer = excerpt && typeof ResizeObserver === "function" ? new ResizeObserver(syncQuoteFocus) : null;
   try {
+    if (observer) observer.observe(context);
+    else if (excerpt) context.tabIndex = 0;
     const answer = await showRelationshipDialog(dialog, button);
     return answer === "send" ? input.value.trim() || null : null;
   } finally {
+    observer?.disconnect();
+    context.removeAttribute("tabindex");
     input.removeEventListener("input", updateCount);
     input.value = "";
     updateCount();
     $("friend-request-title").textContent = "发送好友申请";
     $("friend-request-uid").textContent = "";
     $("friend-request-excerpt").textContent = "";
-    $("friend-request-context").hidden = true;
+    context.hidden = true;
   }
 }
 
@@ -29091,6 +30539,7 @@ async function handleAction(action, button, activation = null) {
     if (S.route === "moments" && $("moments-tab-panel")) return switchMomentsTab(S.momentsTab, { force: true });
     return isMineRoute(S.route) ? switchMineTab(S.route, { force: true }) : go(S.route, { force: true });
   }
+  if (action === "reload-wallet-gifts") return reloadWalletGifts(button);
   if (action === "withdraw-edit") return S.withdrawalState ? undefined : editWithdrawal(button.form);
   if (action === "withdraw-confirm") return confirmWithdrawal(button.form);
   if (action === "mine-return") {
@@ -29188,9 +30637,15 @@ async function handleAction(action, button, activation = null) {
       S.nearbyTab = nextTab;
       return go("nearby");
     }
+    if (nextTab !== S.nearbyTab && $("discovery-panel")?.hasAttribute("data-route-pending")) {
+      // The first load uses the route controller, unlike subsequent tab
+      // reads. Supersede it so a late online list cannot replace Nearby.
+      S.nearbyTab = nextTab;
+      return activateRoute("nearby", { force: true });
+    }
     if (nextTab !== S.nearbyTab) return loadDiscoveryPanel(nextTab);
     if (typeof window.scrollY === "number" && window.scrollY > 48) {
-      window.scrollTo({ top: 0, behavior: "smooth" });
+      window.scrollTo({ top: 0, behavior: preferredScrollBehavior() });
       return;
     }
     if ($("discovery-panel")?.getAttribute("aria-busy") !== "true") {
@@ -29210,7 +30665,7 @@ async function handleAction(action, button, activation = null) {
     const tab = normalizeDiscoveryTab(button.dataset.tab || S.nearbyTab);
     const previousCacheKey = discoveryPanelCacheKey(tab);
     resetDiscoveryFilters(tab);
-    return loadDiscoveryPanel(tab, { previousCacheKey });
+    return reloadDiscoveryFilters(tab, previousCacheKey);
   }
   if (action === "nearby-load-more") return loadMoreDiscoveryPeople(button, activation?.detail === 0);
   if (action === "nearby-focus-city") {
@@ -29225,7 +30680,7 @@ async function handleAction(action, button, activation = null) {
   if (action === "moment-tab") {
     const tab = normalizeMomentsTab(button.dataset.tab);
     const reselect = tab === S.momentsTab && !S.momentsSearch;
-    if (reselect && window.scrollY > 60) return window.scrollTo({ top: 0, behavior: "smooth" });
+    if (reselect && window.scrollY > 60) return window.scrollTo({ top: 0, behavior: preferredScrollBehavior() });
     return switchMomentsTab(tab, { force: reselect });
   }
   if (action === "community-personal") {
@@ -29322,6 +30777,7 @@ async function handleAction(action, button, activation = null) {
     if (S.momentPreparing || S.momentPublishing || S.momentNeedsCheck || !button.isConnected) return;
     const form = button.form;
     const kind = S.momentAttachments?.kind;
+    S.momentSelectionError = "";
     S.momentAttachments?.remove(Number(button.dataset.index));
     if (!S.momentAttachments?.count) clearMomentAttachments();
     hydrateMomentComposer();
@@ -29552,6 +31008,17 @@ async function handleAction(action, button, activation = null) {
       momentExcerpt: action === "retry-profile" ? button.dataset.momentExcerpt : profileMomentExcerpt(button),
     });
   }
+  if (action === "toggle-chat-agent-info") {
+    const info = $("chat-agent-info");
+    if (info) {
+      const log = $("im-log");
+      const follow = log && chatLogShouldFollowBottom(log);
+      info.hidden = !info.hidden;
+      button.setAttribute("aria-expanded", String(!info.hidden));
+      if (follow) scrollChatLogToBottom(log);
+    }
+    return;
+  }
   if (action === "reload-chat-agent-assist") {
     await loadChatAssistStatus(S.activePeer, { force: true });
     return;
@@ -29567,16 +31034,19 @@ async function handleAction(action, button, activation = null) {
   if (action === "adopt-chat-agent-suggestion") {
     const peer = String(S.activePeer || "");
     const suggestion = chatAssistSuggestion(peer);
-    if (!suggestion?.text) return;
-    setChatComposerDraft(suggestion.text);
     const input = $("im-text");
-    if (input) {
+    if (!suggestion?.text || !input || !canStartPrivateChat(peer) || S.imVoicePreview || S.imRecordingState) return;
+    // Adopting an already applied suggestion must not undo manual editing.
+    const previousDraft = suggestion.applied ? suggestion.previousDraft : input.value;
+    if (!suggestion.applied) {
+      setChatComposerDraft(suggestion.text);
       input.value = suggestion.text;
       syncChatComposerInput(input);
-      if (!S.imVoicePreview && !S.imRecordingState) input.focus({ preventScroll: true });
     }
+    input.focus({ preventScroll: true });
     S.chatAssistSuggestions.set(peer, {
       ...suggestion,
+      previousDraft,
       accepted: true,
       applied: true,
     });
@@ -29588,7 +31058,7 @@ async function handleAction(action, button, activation = null) {
     const peer = String(S.activePeer || "");
     const suggestion = chatAssistSuggestion(peer);
     const input = $("im-text");
-    if (suggestion?.text && String(input?.value ?? S.imComposerDraft) === suggestion.text) {
+    if (suggestion?.applied && String(input?.value ?? S.imComposerDraft) === suggestion.text) {
       const restoredDraft = String(suggestion.previousDraft || "");
       setChatComposerDraft(restoredDraft);
       if (input) {
@@ -29628,11 +31098,29 @@ async function handleAction(action, button, activation = null) {
     return;
   }
   if (action === "jump-to-quoted-message") {
-    await jumpToQuotedMessage({
+    const keyboard = activation?.detail === 0;
+    const origin = keyboard && button.closest(".chat-message-row")?.dataset.messageIdentity;
+    const target = await jumpToQuotedMessage({
       message_id: button.dataset.quoteMessageId,
       message_random: button.dataset.quoteMessageRandom,
       message_sequence: button.dataset.quoteMessageSequence,
     });
+    if (!keyboard || target === null) return;
+    // Expanding the transcript can replace the focused link before the
+    // jump completes. Don't steal focus from a different, newer action.
+    const active = document.activeElement;
+    const restoredLink = origin && active?.matches(".chat-message-quote") &&
+      active.closest(".chat-message-row")?.dataset.messageIdentity === origin;
+    if (active !== button && active !== document.body && !restoredLink) return;
+    if (target) {
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+    } else {
+      // withPending re-enables the original button after this handler.
+      requestAnimationFrame(() => {
+        if (button.isConnected && document.activeElement === document.body) button.focus({ preventScroll: true });
+      });
+    }
     return;
   }
   if (action === "edit-revoked-message") {
@@ -29728,6 +31216,8 @@ async function handleAction(action, button, activation = null) {
     const kind = String(button.dataset.kind || "file");
     const input = $(`im-file-${kind}`);
     if (!input) throw new Error("文件选择器不可用");
+    input.dataset.pickPeer = S.activePeer;
+    input.dataset.pickSession = String(S.sessionGeneration);
     input.click();
     return;
   }
@@ -29747,7 +31237,7 @@ async function handleAction(action, button, activation = null) {
   if (action === "send-voice-note") return sendVoicePreview();
   if (action === "toggle-chat-panel") {
     const panel = String(button.dataset.panel || "");
-    const nextPanel = S.imComposerPanel === panel ? "" : panel;
+    const nextPanel = S.imComposerPanel && (panel === "more" || S.imComposerPanel === panel) ? "" : panel;
     const openingOnTouch = Boolean(nextPanel) && usesCoarsePointer();
     const viewportHeight = Number(window.visualViewport?.height || window.innerHeight || 0);
     const viewportLooksCompressed = stableVisualViewportHeight - viewportHeight > 120;
@@ -29772,7 +31262,7 @@ async function handleAction(action, button, activation = null) {
     if (nextPanel) pushScreenLayer("chat-tools", closeChatComposerPanelForKeyboard);
     else finishScreenLayer("chat-tools");
     if (openingOnTouch && !keyboardWasOpen) $("im-text")?.blur();
-    refreshChatComposerKeepingText();
+    refreshChatToolsPanel({ focusTab: nextPanel === "sticker" });
     if (S.imComposerPanel === "sticker") {
       if (!S.imStickerActiveGroup) S.imStickerActiveGroup = TUI_EMOJI_STICKER_GROUP_ID;
       if (!S.imStickersLoaded) void loadChatStickers();
@@ -29798,14 +31288,8 @@ async function handleAction(action, button, activation = null) {
   if (action === "select-sticker-group") {
     const groupID = String(button.dataset.groupId || "");
     if (!chatStickerGroups().some((group) => String(group.id) === groupID)) return;
-    const tabScrollLeft = button.closest(".chat-sticker-tabs")?.scrollLeft || 0;
     S.imStickerActiveGroup = groupID;
-    refreshChatComposerKeepingText();
-    const tabs = document.querySelector(".chat-sticker-tabs");
-    if (tabs) {
-      tabs.scrollLeft = tabScrollLeft;
-      tabs.querySelector(".chat-sticker-tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    }
+    refreshChatToolsPanel({ focusTab: true });
     return;
   }
   if (action === "send-chat-sticker") {
@@ -29830,7 +31314,7 @@ async function handleAction(action, button, activation = null) {
       return;
     }
     const image = button.querySelector("img[data-media-source]");
-    if (image && (image.dataset.mediaFailed === "1" || image.hidden)) {
+    if (image && button.classList.contains("is-media-failed")) {
       reloadChatMediaImage(image, { manual: true });
       return;
     }
@@ -29948,8 +31432,7 @@ async function handleAction(action, button, activation = null) {
     return;
   }
   if (action === "toggle-conversation-list") {
-    S.conversationListCollapsed = !S.conversationListCollapsed;
-    refreshChatComposerKeepingText();
+    toggleConversationList();
     return;
   }
   if (action === "return-to-results") return returnToMessageResults();
@@ -30187,6 +31670,16 @@ async function handleAction(action, button, activation = null) {
     void refreshVisiblePeerPresence();
     return;
   }
+  if (action === "check-friend-application") return checkFriendApplication(button);
+  if (action === "refresh-friend-applications") {
+    if (S.route !== "social" || S.socialTab !== "apply" || !button.isConnected) return;
+    await switchSocialTab("apply", { force: true });
+    if (S.route === "social" && S.socialTab === "apply" &&
+        (document.activeElement === document.body || document.activeElement === root())) {
+      root().querySelector('[data-action="application-tab"].on')?.focus();
+    }
+    return;
+  }
   if (action === "agree-friend" || action === "reject-friend") {
     return decideFriendRequest(button, action === "reject-friend");
   }
@@ -30363,7 +31856,7 @@ async function handleAction(action, button, activation = null) {
       syncProfileEditor(editor.querySelector("form"));
       loadProfileRegions(editor.querySelector("form"));
       button.setAttribute("aria-expanded", "true");
-      editor.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+      editor.scrollIntoView({ block: "start", behavior: preferredScrollBehavior() });
       // A touch user may be here for their location or age. Don't open
       // the keyboard (or move the viewport a second time) on disclosure.
       if (activation?.detail === 0) $("profile-nickname")?.focus({ preventScroll: true });
@@ -30798,6 +32291,7 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     const feedSeq = S.momentsFeedSeq;
     const unconfirmed = "暂未确认发布结果，请先查看我的动态，避免重复发布";
     S.momentDraft = values;
+    S.momentSelectionError = "";
     S.momentPublishing = true;
     hydrateMomentComposer();
     try {
@@ -30914,11 +32408,7 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     const tab = normalizeDiscoveryTab(form.dataset.tab || S.nearbyTab);
     const previousCacheKey = discoveryPanelCacheKey(tab);
     applyDiscoveryFilterValues(tab, values);
-    await loadDiscoveryPanel(tab, { previousCacheKey });
-    if (S.route === "nearby" && S.nearbyTab === tab && document.activeElement === document.body) {
-      root().querySelector(".discovery-filters summary")?.focus({ preventScroll: true });
-    }
-    return;
+    return reloadDiscoveryFilters(tab, previousCacheKey);
   }
   if (kind === "match-filter") {
     const gender = String(values.gender || "不限");
@@ -30930,7 +32420,10 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     const cost = form.querySelector(`[data-match-cost="${mode}"]`);
     if (cost?.dataset.known !== "true") {
       const cards = mode === "online" ? 1 : 2;
-      if (!window.confirm(`暂时无法核对次数，可能消耗 ${cards} 张匹配卡。仍要继续匹配吗？`)) return;
+      const warning = cost?.dataset.shared === "true"
+        ? "暂时无法核对共用次数。仍要继续匹配吗？"
+        : `暂时无法核对次数，可能消耗 ${cards} 张匹配卡。仍要继续匹配吗？`;
+      if (!window.confirm(warning)) return;
     }
     await runMatch(path, { gender, properties });
     return;
@@ -31161,14 +32654,13 @@ async function handleProductForm(form, submitter, submittedValues = null) {
 
     const suggestion = chatAssistSuggestion(peer);
     const sendTask = sendTextMessage(peer, text, { peerName: submittedPeerName, quote: submittedQuote });
-    if (suggestion?.runId) {
+    if (suggestion?.runId && suggestion.applied) {
       void Promise.resolve(sendTask)
         .then(() => reportChatAgentSuggestionFeedback(peer, suggestion, "sent", text))
         .catch(() => false);
     }
     scheduleChatAssistRefresh(peer, 900);
-    S.chatAssistSuggestions.delete(peer);
-    if (peer === String(S.activePeer || "")) refreshChatAgentAssistRegion();
+    invalidateChatAssistSuggestion(peer);
     consumeSubmittedChatDraft(peer, submittedDraft, submittedDraftRevision, submittedPeerDraftRevision, {
       keepFocus: !usesCoarsePointer() || composerWasFocused,
     });
@@ -31328,7 +32820,7 @@ $("send-sms").addEventListener("click", (event) => {
   void withLoginPending(button, async () => {
     clearLoginFieldError();
     if (S.inviteLoginAvailable === false) {
-      throw new Error("当前启动方式不支持邀请码验证，请启动完整 Web 服务");
+      throw new Error("网页版暂时无法验证邀请码，请稍后再试或联系管理员。");
     }
     const phone = $("phone").value.trim();
     if (!/^\d{6,18}$/.test(phone)) return loginFieldError("phone", "请输入有效手机号");
@@ -31466,7 +32958,7 @@ function confirmedPhoneSession(result) {
 
 async function submitLoginCredentials() {
   if (S.inviteLoginAvailable === false) {
-    throw new Error("当前启动方式不支持邀请码验证，请启动完整 Web 服务");
+    throw new Error("网页版暂时无法验证邀请码，请稍后再试或联系管理员。");
   }
   const phone = $("phone").value.trim();
   const password = $("password").value;
@@ -31607,7 +33099,7 @@ function removeRelationshipRow(button, tab) {
   if (filter) {
     // Removing the only result of a filter must show its empty state,
     // not a blank panel with the total of the unfiltered list.
-    scheduleFriendFilter(filter);
+    applyFriendFilter(filter);
     return;
   }
   const count = surface.querySelector("[data-social-count]");
@@ -31636,46 +33128,50 @@ function contactSearchScrollTarget(input, query) {
 
 function scheduleFriendFilter(input) {
   if (S.friendFilterFrame) cancelAnimationFrame(S.friendFilterFrame);
-  const query = String(input?.value || "").trim().toLowerCase();
-  const surface = input?.closest?.(".contact-surface");
   S.friendFilterFrame = requestAnimationFrame(() => {
     S.friendFilterFrame = 0;
-    if (!surface?.isConnected) return;
-    const rows = surface.querySelectorAll("[data-friend-row]");
-    if (!rows.length) return;
-    const scrollTarget = contactSearchScrollTarget(input, query);
-    let visible = 0;
-    rows.forEach((row) => {
-      const match = !query || String(row.dataset.searchText || "").includes(query);
-      const hidden = !match;
-      if (row.hidden !== hidden) row.hidden = hidden;
-      if (match) visible += 1;
-    });
-    surface.querySelectorAll(".contact-group").forEach((group) => {
-      const hidden = !group.querySelector("[data-friend-row]:not([hidden])");
-      if (group.hidden !== hidden) group.hidden = hidden;
-    });
-    const count = surface.querySelector("[data-social-count]");
-    const type = surface.dataset.relationshipList;
-    if (count) count.textContent = query ? `找到 ${visible} 人`
-      : type ? relationshipCountLabel(type, visible, surface.dataset.listTotal) : `共 ${visible} 人`;
-    if (type && !visible) {
-      const noun = surface.dataset.visitorType ? "访客" : "用户";
-      surface.querySelector("[data-social-search-empty] strong").textContent = surface.querySelector(".relationship-pagination")
-        ? `已加载的${noun}中暂无匹配` : `没有找到匹配的${noun}`;
-    }
-    const total = surface.querySelector(".contact-total");
-    if (total) total.textContent = query ? `找到 ${visible} 位` : `${visible} 位好友`;
-    const empty = surface.querySelector("#friend-search-empty");
-    if (empty) {
-      const lookup = empty.querySelector('[data-action="lookup-friend-number"]');
-      lookup.hidden = visible > 0 || !friendLookupNumber(query);
-      if (!visible) empty.querySelector("strong").textContent = lookup.hidden ? "没有找到好友" : "通讯录中没有这个编号";
-      empty.classList.toggle("hide", visible > 0);
-    }
-    surface.querySelector("[data-social-search-empty]")?.classList.toggle("hide", visible > 0);
-    if (scrollTarget != null) window.scrollTo({ top: scrollTarget, behavior: "instant" });
+    applyFriendFilter(input);
   });
+}
+
+function applyFriendFilter(input) {
+  const query = String(input?.value || "").trim().toLowerCase();
+  const surface = input?.closest?.(".contact-surface");
+  if (!surface?.isConnected) return;
+  const rows = surface.querySelectorAll("[data-friend-row]");
+  if (!rows.length) return;
+  const scrollTarget = contactSearchScrollTarget(input, query);
+  let visible = 0;
+  rows.forEach((row) => {
+    const match = !query || String(row.dataset.searchText || "").includes(query);
+    const hidden = !match;
+    if (row.hidden !== hidden) row.hidden = hidden;
+    if (match) visible += 1;
+  });
+  surface.querySelectorAll(".contact-group").forEach((group) => {
+    const hidden = !group.querySelector("[data-friend-row]:not([hidden])");
+    if (group.hidden !== hidden) group.hidden = hidden;
+  });
+  const count = surface.querySelector("[data-social-count]");
+  const type = surface.dataset.relationshipList;
+  if (count) count.textContent = query ? `找到 ${visible} 人`
+    : type ? relationshipCountLabel(type, visible, surface.dataset.listTotal) : `共 ${visible} 人`;
+  if (type && !visible) {
+    const noun = surface.dataset.visitorType ? "访客" : "用户";
+    surface.querySelector("[data-social-search-empty] strong").textContent = surface.querySelector(".relationship-pagination")
+      ? `已加载的${noun}中暂无匹配` : `没有找到匹配的${noun}`;
+  }
+  const total = surface.querySelector(".contact-total");
+  if (total) total.textContent = query ? `找到 ${visible} 位` : `${visible} 位好友`;
+  const empty = surface.querySelector("#friend-search-empty");
+  if (empty) {
+    const lookup = empty.querySelector('[data-action="lookup-friend-number"]');
+    lookup.hidden = visible > 0 || !friendLookupNumber(query);
+    if (!visible) empty.querySelector("strong").textContent = lookup.hidden ? "没有找到好友" : "通讯录中没有这个编号";
+    empty.classList.toggle("hide", visible > 0);
+  }
+  surface.querySelector("[data-social-search-empty]")?.classList.toggle("hide", visible > 0);
+  if (scrollTarget != null) window.scrollTo({ top: scrollTarget, behavior: "instant" });
 }
 
 document.addEventListener("input", (event) => {
@@ -31690,7 +33186,7 @@ document.addEventListener("input", (event) => {
   if (composerInput) {
     closeChatMessageActions();
     setChatComposerDraft(composerInput.value);
-    const resized = syncChatComposerInput(composerInput);
+    const resized = syncChatComposerInput(composerInput, { revealEnd: !event.isComposing });
     if (usesCoarsePointer()) syncVisualViewport();
     if (resized && S.route === "msg" && S.activePeer) scheduleChatLogBottomMaintenance();
     return;
@@ -31731,10 +33227,20 @@ document.addEventListener(
     if (log?.id !== "im-log") return;
     const currentTop = Number(log.scrollTop || 0);
     const actionsTop = CHAT_LOG_ACTIONS_SCROLL_TOP.get(log);
-    if (actionsTop !== undefined && Math.abs(currentTop - actionsTop) > 1) closeChatMessageActions();
+    const hasUserIntent = chatLogHasRecentUserScrollIntent(log);
+    const keyboardSettling = Date.now() <= (CHAT_LOG_KEYBOARD_SETTLING_UNTIL.get(log) || 0);
+    if (actionsTop !== undefined && Math.abs(currentTop - actionsTop) > 1) {
+      // WebKit can move the log after a tap while it is revealing the
+      // composer. Never override a gesture or follow a message off screen.
+      if (!hasUserIntent && keyboardSettling && document.activeElement === $("im-text")) {
+        syncChatJumpLatestUi(log);
+        repositionChatMessageActions(log);
+      } else {
+        closeChatMessageActions();
+      }
+    }
     const previousTop = Number(CHAT_LOG_LAST_SCROLL_TOP.get(log));
     const hasPreviousTop = Number.isFinite(previousTop);
-    const hasUserIntent = chatLogHasRecentUserScrollIntent(log);
     const movedUp = hasPreviousTop && currentTop < previousTop - 1;
     CHAT_LOG_LAST_SCROLL_TOP.set(log, currentTop);
     if (chatSearchAnchor()) {
@@ -31747,7 +33253,7 @@ document.addEventListener(
       CHAT_LOG_BOTTOM_FOLLOW.set(log, true);
       CHAT_LOG_USER_SCROLL_INTENT_UNTIL.delete(log);
       acknowledgeVisibleChat();
-    } else if (hasUserIntent || (movedUp && Date.now() > (CHAT_LOG_KEYBOARD_SETTLING_UNTIL.get(log) || 0))) {
+    } else if (hasUserIntent || (movedUp && !keyboardSettling)) {
       cancelChatLogAutoScroll(log, { preserveUserIntent: hasUserIntent });
     } else if (movedUp) {
       // The keyboard can clamp scrollTop without a user gesture.
@@ -32052,6 +33558,39 @@ document.addEventListener("keydown", (event) => {
 });
 
 document.addEventListener("focusin", (event) => {
+  const log = event.target.closest?.("#im-log");
+  // Tabbing out of the composer may scroll an older row into view while
+  // virtual-keyboard resize frames are still trying to stick to the bottom.
+  if (log && event.target.matches(":focus-visible")) {
+    // WebKit may not pan to a newly visible row action. Media controls
+    // also need the clearance reserved for the floating "latest" button.
+    if (event.target.matches(".chat-message-toggle, .chat-audio button, .chat-audio-progress, .chat-voice-text, video, audio")) {
+      event.target.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    }
+    // Shift+Tab can reveal the very last action before a pending search
+    // alignment runs. Being at the bottom does not mean we can move focus
+    // back to an older hit. Keep the result list, release only its pin.
+    if (chatSearchAnchor() || !chatLogIsNearBottom(log)) {
+      noteChatLogUserScrollIntent(log);
+      cancelChatLogAutoScroll(log, { preserveUserIntent: true });
+    }
+  }
+  if (event.target.matches?.(".moment-comment-form textarea:focus-visible")) {
+    // Native inputs can reveal just the caret under a sticky tab strip.
+    event.target.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+  }
+  if (event.target.matches?.("dialog[open] :is(input, textarea)")) {
+    requestAnimationFrame(() => {
+      if (event.target === document.activeElement) revealDialogField(event.target);
+    });
+  }
+  if (event.target.matches?.(".profile-public-album button:focus-visible")) {
+    const photo = event.target.getBoundingClientRect();
+    const strip = event.target.parentElement.getBoundingClientRect();
+    if (photo.left < strip.left || photo.right > strip.right) {
+      event.target.scrollIntoView({ block: "nearest", inline: "center", behavior: "instant" });
+    }
+  }
   const row = $("im-log")?.querySelector(".chat-message-row.is-actions-open");
   if (row && !row.contains(event.target) && !event.target.contains(row)) closeChatMessageActions();
   document.querySelectorAll(".action-disclosure[open], .moment-menu[open]").forEach((menu) => {
@@ -32103,6 +33642,20 @@ document.addEventListener("click", (event) => {
   if (routeButton) {
     event.preventDefault();
     const target = routeButton.dataset.route;
+    if (routeButton.closest("#primary-nav, #bottom-nav") && !screenLayers.length) {
+      if (target === "msg" && S.route === "social" && history.state?.bbwMineOrigin === "msg") {
+        closeDrawer();
+        history.back();
+        return;
+      }
+      // Reselecting a tab is a local scroll, not a reload or a read receipt.
+      if (target === S.route) {
+        closeDrawer();
+        if (target === "msg") resetConversationListScroll();
+        else window.scrollTo({ top: 0, behavior: "instant" });
+        return;
+      }
+    }
     if (isMineRoute(S.route) && isMineRoute(target) && $("mine-tab-panel")) void switchMineTab(target);
     else go(target);
     return;
@@ -32158,7 +33711,14 @@ document.addEventListener("click", (event) => {
     syncVisibleTabs();
     return;
   }
+  // A local viewer or retry already has a loading state. Disabling its
+  // trigger drops the focus we must return to the image or native player.
+  const localMedia =
+    (actionButton.dataset.action === "open-chat-media" && !actionButton.dataset.nativeAttachmentId) ||
+    (actionButton.dataset.action === "retry-chat-playback" &&
+      actionButton.closest(".chat-video")?.querySelector('video[data-native-attachment-id=""]'));
   if (
+    localMedia ||
     [
       "add-friend",
       "agree-friend",
@@ -32215,6 +33775,14 @@ document.addEventListener("submit", (event) => {
   const submitter = event.submitter || form.querySelector('button[type="submit"]');
   if (form.dataset.form === "social-user" && submitter?.value === "unfollow") {
     if (!confirmInlineAction(submitter, "确认取关")) return;
+  }
+  if (form.dataset.form === "moment-search") {
+    // The feed owns the busy state. Ignore repeat submits of the same
+    // term, not a new search that should cancel and replace the old one.
+    const term = form.elements.namedItem("query").value.trim();
+    if (term && term === S.momentsSearch && $("moments-tab-panel")?.getAttribute("aria-busy") === "true") return;
+    void handleProductForm(form, submitter).catch((error) => reportAsyncError(error));
+    return;
   }
   if (form.dataset.form === "profile-details") {
     if (S.profileSavingForm || form.dataset.pending === "true") return;
@@ -32328,8 +33896,15 @@ document.addEventListener(
   (event) => {
     if (event.target?.matches?.(".profile-public-album img")) {
       const gallery = event.target.closest(".profile-public-album");
-      event.target.closest("button")?.remove();
+      const tile = event.target.closest("button");
+      const restore = tile === document.activeElement;
+      const next = tile?.nextElementSibling || tile?.previousElementSibling;
+      tile?.remove();
       if (gallery && !gallery.childElementCount) gallery.remove();
+      gallery?.querySelectorAll("button").forEach((photo, index, photos) => {
+        photo.setAttribute("aria-label", `查看相册照片 ${index + 1}，共 ${photos.length} 张`);
+      });
+      if (restore) (next || $("close-profile"))?.focus({ preventScroll: true });
       return;
     }
     if (event.target?.matches?.(".message-search-tile img")) {
@@ -32365,6 +33940,10 @@ document.addEventListener(
 document.addEventListener(
   "load",
   (event) => {
+    if (event.target?.matches?.(".message-search-tile img")) {
+      event.target.dataset.searchReady = "true";
+      return;
+    }
     if (event.target && event.target.matches && event.target.matches("img[data-avatar-image]")) {
       revealLoadedAvatar(event.target);
       return;
@@ -32413,6 +33992,13 @@ document.addEventListener(
   },
   true
 );
+
+document.addEventListener("pause", (event) => {
+  const video = event.target;
+  if (!video?.matches?.(".chat-video video") || !video.paused || video.hidden) return;
+  cancelChatMediaRetry(video);
+  if (video.parentElement.querySelector(".chat-playback-fallback.is-slow")) setChatPlaybackFallback(video);
+}, true);
 
 function pauseOtherPlayingMedia(activeMedia) {
   document.querySelectorAll("video, audio").forEach((other) => {
@@ -32464,6 +34050,7 @@ function scheduleOffscreenMediaPause() {
 document.addEventListener(
   "play",
   (event) => {
+    if (event.target?.matches?.(".chat-video video")) watchChatVideoStart(event.target);
     if (event.target?.matches?.("video, audio") && !event.target.paused) {
       if (!event.target.dataset.voiceTransport) voicePlayer?.pause();
       pauseOtherPlayingMedia(event.target);
@@ -32620,10 +34207,18 @@ window.addEventListener(
 window.visualViewport?.addEventListener("resize", syncVisualViewport, { passive: true });
 window.visualViewport?.addEventListener("scroll", syncVisualViewport, { passive: true });
 
+function hasMessageNetworkNotice() {
+  // Don't cover the chat header or repeat the same alert when the inbox
+  // already shows a persistent status. The keyboard can hide that status.
+  return S.route === "msg" && !S.messageSearchOpen && !hasOpenDialogSurface() &&
+    !(S.activePeer && document.documentElement.classList.contains("keyboard-visible")) &&
+    Boolean(document.querySelector(S.activePeer ? "[data-chat-status-banner]" : "[data-conversation-offline]"));
+}
+
 window.addEventListener("offline", () => {
   S.networkWasOffline = true;
   updateImConnectionStatus();
-  if (S.authenticated && !document.hidden) {
+  if (S.authenticated && !document.hidden && !hasMessageNetworkNotice()) {
     toast("网络连接已断开，恢复后将自动同步", "warn", 3800);
   }
 });
@@ -32634,7 +34229,7 @@ window.addEventListener("online", () => {
   updateImConnectionStatus();
   if (S.authenticated) restorePendingFlashAcknowledgements();
   if (!S.authenticated || document.hidden) return;
-  if (recoveredFromOffline) {
+  if (recoveredFromOffline && !hasMessageNetworkNotice()) {
     toast("网络已恢复，正在同步最新消息", "info", 2400);
   }
   S.failedAvatarUrls.clear();
@@ -32767,6 +34362,7 @@ window.addEventListener("pageshow", (event) => {
 });
 
 window.addEventListener("pagehide", (event) => {
+  cancelChatUploadReview({ discard: true });
   leaveChatVoice({ reset: !event.persisted });
   showPassword(false);
   clearWithdrawalDetails();
@@ -32864,18 +34460,17 @@ function setBootStatusText(text) {
 }
 
 function setSessionRecoveryMessage(text, { retryVisible = false } = {}) {
-  const message = $("login-message");
-  if (message) message.textContent = String(text || "");
-  const retry = $("session-recovery-retry");
-  if (retry) retry.classList.toggle("hide", !retryVisible);
+  // Background checks must not overwrite validation or logout feedback.
+  $("session-recovery").hidden = !text;
+  $("session-recovery-message").textContent = String(text || "");
+  $("session-recovery-retry").disabled = !retryVisible;
 }
 
 function cancelBootSessionRecovery() {
   bootSessionRecoveryToken += 1;
   if (bootSessionRecoveryWake) bootSessionRecoveryWake();
   bootSessionRecoveryWake = null;
-  const retry = $("session-recovery-retry");
-  if (retry) retry.classList.add("hide");
+  setSessionRecoveryMessage("");
 }
 
 function waitForBootSessionRecovery(delayMs, { retryOnOnline = true } = {}) {
@@ -32928,8 +34523,8 @@ function classifyBootSessionAttempt(result, error, transientFailures = 0) {
       bootText: "服务暂时不可用，您可以先使用登录页面…",
       loginText:
         transientFailures >= 2
-          ? "服务仍不可用，系统会继续在后台恢复登录状态。"
-          : "服务暂时不可用，登录页面已先显示，系统会在后台恢复登录状态。",
+          ? "服务仍不可用，将继续重试。"
+          : "暂时无法确认登录状态，稍后自动重试。",
     };
   }
   if (error instanceof ApiRequestError && ["offline", "network", "timeout"].includes(error.kind)) {
@@ -32941,8 +34536,8 @@ function classifyBootSessionAttempt(result, error, transientFailures = 0) {
       delayMs: backoff,
       bootText: offline ? "网络连接不可用，您可以先使用登录页面…" : "网络连接不稳定，您可以先使用登录页面…",
       loginText: offline
-        ? "网络连接不可用，联网后将自动恢复登录状态。"
-        : "网络连接不稳定，系统会在后台恢复登录状态。",
+        ? "网络未连接，联网后自动重试。"
+        : "网络不稳定，将自动检查登录状态。",
     };
   }
   return {

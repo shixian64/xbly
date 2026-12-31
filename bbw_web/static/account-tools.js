@@ -231,7 +231,7 @@ export async function chooseRegion(trigger, field, ui, getOptions) {
 
 export async function reportEditor() {
   try {
-    const tools = await import("/static/report-editor.js?v=be82a841083f0ef3");
+    const tools = await import("/static/report-editor.js?v=459a216cf4631874");
     return (form, target, ui) => tools.createReportEditor(form, target, ui, { loadImage, accountDialog });
   } catch {
     throw new Error("举报工具暂时无法加载，请刷新后再试");
@@ -558,7 +558,7 @@ export async function viewLikes(trigger, ui, renderCard) {
 export async function openPersonalPlan(trigger, ui) {
   let tools;
   try {
-    tools = await import("/static/personal-plan.js?v=e7c83187a2693001");
+    tools = await import("/static/personal-plan.js?v=4392bc31e67c6ca8");
   } catch {
     throw new Error("计划工具暂时无法加载，请刷新后再试");
   }
@@ -639,7 +639,7 @@ export function sortPhotos(trigger, previews, ui, apply) {
 export async function editShowcase(trigger, key, ui) {
   let tools;
   try {
-    tools = await import("/static/profile-showcase.js?v=05c3649a4c49eec0");
+    tools = await import("/static/profile-showcase.js?v=b05d488277821677");
   } catch {
     throw new Error("资料工具暂时无法加载，请刷新后再试");
   }
@@ -876,6 +876,8 @@ export async function editPrivacy(trigger, ui) {
         if (locked.includes(key)) {
           const badge = document.createElement("small");
           badge.textContent = "仅会员";
+        badge.id = "privacy-locked-" + key;
+        control.setAttribute("aria-describedby", badge.id);
           text.append(badge);
           control.dataset.locked = "true";
           control.disabled = true;

@@ -7605,7 +7605,9 @@ if (conversationEntryDisplayName(fallbackOnly, "乐园用户", "12") !== "用户
         self.assertIn(".page-root.message-route", tablet_layout)
         self.assertIn("padding: var(--safe-top) var(--safe-right) calc(var(--bottom-h) + var(--safe-bottom)) var(--safe-left)", tablet_layout)
         desktop_layout = app_css.split("@media (min-width: 961px)", 1)[1].split("@media (max-width: 640px)", 1)[0]
-        self.assertIn("--side-w: clamp(158px, 14vw, 200px)", desktop_layout)
+        # Keep the fluid rail, but allow a 99+ badge and its label to grow with text.
+        self.assertIn("--side-w: max(clamp(158px, 14vw, 200px), 68px + 5.75rem)", desktop_layout)
+        self.assertIn("--side-w: max(clamp(188px, 14vw, 220px), 68px + 5.75rem)", app_css)
         self.assertIn("@media (min-width: 961px) and (max-width: 1180px)", app_css)
         self.assertIn("min-height: 44px", app_css)
         self.assertIn("font-size: 16px", app_css)

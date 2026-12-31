@@ -40,7 +40,16 @@ class ClientLayoutTests(unittest.TestCase):
     def open_page(
         self, width=375, height=667, *, route="msg", mobile=True, login=False,
         fail=None, hold_list=None, hold_older=None, intercept=None, init_script=None, account_port=None,
+        enforce_csp=False,
     ):
+        if enforce_csp or account_port:
+            from bbw_web.api import HTML_CSP
+
+            # The loopback fixture uses plain HTTP; don't upgrade its test
+            # socket to TLS. On the HTTPS fixture apply the exact served policy.
+            csp = HTML_CSP.removesuffix("; upgrade-insecure-requests") if account_port else HTML_CSP
+        else:
+            csp = None
         origin = f"http://127.0.0.1:{int(account_port)}" if account_port else "https://xbly.test"
         host = urlsplit(origin).netloc
         context = self.browser.new_context(
@@ -68,15 +77,12 @@ class ClientLayoutTests(unittest.TestCase):
                 "/", "/static/theme.css", "/static/app.css", "/static/message-delivery.js", "/static/app.js",
                 "/static/logout-guard.js",
                 "/static/account-tools.js", "/static/profile-showcase.js", "/static/moment-attachments.js",
+                "/static/chat-attachment-review.js",
                 "/static/personal-plan.js", "/static/report-editor.js", "/static/voice-playback.js", "/static/voice-local.js",
                 "/static/favicon.svg", "/static/avatar-default.svg", "/static/riverside.svg", "/static/profile-bay.svg",
             ):
                 filename = "index.html" if path == "/" else path.rsplit("/", 1)[1]
-                if account_port and path == "/":
-                    from bbw_web.api import HTML_CSP
-                    # This fixture is plain loopback HTTP. WebKit would otherwise try
-                    # TLS on the test socket. Keep the production script/media rules.
-                    csp = HTML_CSP.removesuffix("; upgrade-insecure-requests")
+                if csp and path == "/":
                     return request.fulfill(path=STATIC / filename, headers={"Content-Security-Policy": csp})
                 return request.fulfill(path=STATIC / filename)
             if not path.startswith("/api/"):
@@ -729,6 +735,121 @@ class ClientLayoutTests(unittest.TestCase):
         }""")
         self.assertEqual(len(reads), 3)
         self.assertFalse(page.evaluate("S.imHistoryGapPeers.has('88002')"))
+
+    def test_loading_and_prepending_older_history_do_not_move_the_first_bubble(self):
+        held = []
+
+        def intercept(request, url, event, summary):
+            if url.path == "/api/im/messages" and "before=" in url.query:
+                held.append(request)
+                return True
+
+        page, event, _ = self.open_sync_fixture(intercept)
+        page.set_viewport_size({"width": 320, "height": 568})
+        page.evaluate("document.documentElement.style.fontSize = '200%'")
+        top = page.evaluate("""() => {
+          const log = $('im-log');
+          cancelChatLogAutoScroll(log);
+          window.firstBodyY = () => log.querySelector('[data-message-sequence="80"] .chat-message-text')
+            .getBoundingClientRect().top - log.getBoundingClientRect().top;
+          log.scrollTop = 0;
+          const y = firstBodyY();
+          log.dispatchEvent(new Event('scroll'));
+          return y;
+        }""")
+        self.wait_for_held(page, held)
+        progress = page.locator("#im-log .chat-history-status.is-loading")
+        progress.wait_for()
+        self.assertTrue(progress.evaluate("""node => {
+          const log = node.parentElement.getBoundingClientRect();
+          const r = node.getBoundingClientRect();
+          return r.top >= log.top && r.bottom <= log.top + firstBodyY();
+        }"""))
+        self.assertAlmostEqual(page.evaluate("firstBodyY()"), top, delta=1)
+        # The last older item belongs to the same time group even at midnight.
+        older = [event(i) for i in range(65, 80)]
+        older[-1]["timestamp"] = event(80)["timestamp"]
+        held[0].fulfill(json={"ok": True, "items": older})
+        page.wait_for_function("S.imMessageOlderLoadingPeers.size === 0")
+        self.assertEqual(len(held), 1)
+        self.assertEqual(page.locator("#im-log .chat-message-row").count(), 36)
+        # The time remains available to assistive technology, but no longer occupies a line.
+        stamp = page.locator('[data-message-sequence="80"] .chat-sent-time')
+        self.assertLessEqual(stamp.bounding_box()["height"], 1)
+        self.assertAlmostEqual(page.evaluate("firstBodyY()"), top, delta=1)
+
+    def test_expanding_cached_history_keeps_the_visible_text_and_row_index(self):
+        page, _, _ = self.open_sync_fixture()
+        kept, index_ok, line, order, delta = page.evaluate("""async () => {
+          const log = $('im-log'), peer = S.activePeer;
+          const start = new Date(2026, 3, 15, 10).getTime();
+          S.imMessages = Array.from({length: 640}, (_, i) => ({
+            id: 'cached-' + i, sequence: String(i + 1), peer, type: '', direction: 'in',
+            kind: 'text', timestamp: start + i * 1000, text: '第 ' + (i + 1) + ' 条'
+          }));
+          S.imMessageRenderLimits.delete(peer);
+          refreshChatLog({forceBottom: true});
+          cancelChatLogAutoScroll(log);
+          const rows = () => [...log.querySelectorAll('.chat-message-row')];
+          const old = rows();
+          const y = () => log.querySelector('[data-message-id="cached-240"] .chat-message-text')
+            .getBoundingClientRect().top;
+          log.scrollTop = 45;
+          const before = y();
+          const selected = old[1].querySelector('.chat-message-text').firstChild;
+          getSelection().setBaseAndExtent(selected, 0, selected, selected.length);
+          log.dispatchEvent(new Event('scroll'));
+          await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+          const next = rows(), index = CHAT_LOG_MESSAGE_NODES.get(log);
+          return [old.filter(r => r.isConnected).length,
+            next.every(r => index.get('identity|' + r.dataset.messageIdentity) === r),
+            getSelection().toString(), next.length === 600 &&
+            next.every((r, i) => r.dataset.messageId === 'cached-' + (40 + i)), y() - before];
+        }""")
+        # The first timestamp merges; the other 399 bubbles did not change.
+        self.assertGreaterEqual(kept, 399)
+        self.assertTrue(index_ok and order)
+        self.assertEqual(line, "第 242 条")
+        self.assertAlmostEqual(delta, 0, delta=1)
+
+    def test_history_refresh_during_a_press_only_operates_on_unchanged_text(self):
+        page, _, _ = self.open_sync_fixture()
+        bubble = page.locator('[data-message-sequence="90"] .chat-message-text')
+        for sequence, should_open in [(81, True), (99, True), (90, False)]:
+            with self.subTest(sequence=sequence):
+                bubble.evaluate("""node => {
+                  closeChatMessageActions();
+                  const log = $('im-log');
+                  cancelChatLogAutoScroll(log);
+                  noteChatLogUserScrollIntent(log);
+                  node.scrollIntoView({block:'center', behavior:'instant'});
+                  log.dispatchEvent(new Event('scroll'));
+                }""")
+                box = bubble.bounding_box()
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                page.mouse.down()
+                page.evaluate("""seq => {
+                  S.imMessages.find(m => Number(m.sequence) === seq).text = '改后消息 ' + seq;
+                  refreshChatLog();
+                }""", sequence)
+                page.mouse.up()
+                self.assertEqual(page.locator(".chat-message-row.is-actions-open").count(), int(should_open))
+                self.assertEqual(bubble.evaluate("n => !!n.closest('.is-actions-open')"), should_open)
+                self.assertEqual(page.get_by_text(f"改后消息 {sequence}", exact=True).count(), 1)
+
+    def test_recalled_text_is_not_retained_between_unchanged_neighbours(self):
+        page, _, _ = self.open_sync_fixture()
+        data = page.evaluate("""() => {
+          const hit = () => $('im-log').querySelector('[data-message-sequence="90"]');
+          const old = hit();
+          const entry = S.imMessages.find(m => Number(m.sequence) === 90);
+          entry.revoked = true;
+          refreshChatLog();
+          return [old.isConnected, hit().textContent.includes('同步消息 90'),
+            !!hit().querySelector('[data-action=quote-chat-message]'),
+            !!hit().querySelector('.chat-message-revoked')];
+        }""")
+        self.assertEqual(data, [False, False, False, True])
 
     def test_older_history_preserves_the_row_visible_at_delivery_not_at_request(self):
         older = []
@@ -2313,6 +2434,21 @@ class ClientLayoutTests(unittest.TestCase):
         pill = page.locator("[data-chat-jump-latest]")
         pill.wait_for()
         self.assertIn("1 条新消息", pill.inner_text())
+        status = page.locator("#im-live-status")
+        self.assertIsNone(page.locator("#im-log").get_attribute("aria-live"))
+        self.assertEqual(status.get_attribute("role"), "status")
+        self.assertEqual(status.text_content(), "收到 1 条新消息")
+        # The log itself is not a live region. History refreshes and a replay
+        # of the same envelope must not cause another announcement.
+        self.assertTrue(status.evaluate("""node => {
+          const line = node.firstChild;
+          refreshChatLog();
+          applyJdLiveMessages([{
+            from:'88002',to:'88001',type:'text',id:'live-95',sequence:95,
+            timestamp:Date.now(),text:'滚动期间的新消息',source:'jd_chat',provider:'jd-chat'
+          }]);
+          return line === node.firstChild;
+        }"""))
         self.assertEqual(receipts, [])
         self.assertEqual(page.title(), "(1) XBLY")
         with page.expect_response("**/api/im/read"):
@@ -3158,6 +3294,8 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator("#im-file-image").set_input_files({
             "name": "a.png", "mimeType": "image/png", "buffer": PIXEL_PNG,
         })
+        self.assertEqual(uploads, [])
+        page.locator("#chat-upload-review [data-send]").click()
         page.wait_for_function("S.imMessages.some(m=>m.kind==='image' && m.delivery!=='sending')")
         status = page.evaluate("S.imMessages.find(m=>m.kind==='image')")
         self.assertEqual(status["delivery"], "failed")
@@ -3191,6 +3329,8 @@ class ClientLayoutTests(unittest.TestCase):
         p.locator("#im-file-image").set_input_files([
             {"name": name, "mimeType": "image/png", "buffer": PIXEL_PNG} for name in ("one.png", "two.png")
         ])
+        self.assertEqual(uploads, [])
+        p.locator("#chat-upload-review [data-send]").click()
         p.wait_for_function("() => !document.querySelector('#im-file-image').disabled")
         self.assertEqual(len(uploads), 2)
         for body, name in zip(uploads, (b"one.png", b"two.png")):
@@ -3574,6 +3714,361 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(row.get_attribute("data-playback"), "failed")
         self.assertEqual(page.evaluate("lookups.length"), 2)
         self.assertEqual(page.evaluate("S.imAudioSourceRefreshes.size"), 0)
+
+    def test_voice_identity_duplicate_random_isolated_in_log_player_text_and_recall(self):
+        for canonical, token in ((True, "314159"), (False, "314159"), (False, "0")):
+            with self.subTest(canonical=canonical, token=token):
+                page = self.open_voice_chat()
+                page.evaluate("""([canonical, token]) => {
+                  S.imMode = "sdk";
+                  S.chat = {async convertVoiceToText({message}) {
+                    window.converted = message.ID;
+                    return {data:{result:"只属于第二条"}};
+                  }};
+                  const make = i => {
+                    const id = "clip-" + i;
+                    return timMessageEntry({ID:id, message_key:id, message_random:token, sequence:100+i,
+                      canonical_message_id:canonical ? id : "", type:"TIMSoundElem", kind:"audio",
+                      flow:"in", from:"88002", to:"88001", timestamp:Date.now()-5000+1000*i,
+                      source:"tim", provider:"tim", media:{url:voice(i).media.url,duration:18}},
+                      "88002", "88001");
+                  };
+                  const clips = [make(1),make(2)];
+                  S.imMessages = [clips[0]];
+                  refreshChatLog();
+                  mergePeerMessages("88002", [clips[1]]);
+                  refreshChatMessageEntry(clips[1]);
+                  window.recallClip = i => applyMessageRevokedEvent({data:[{
+                    ...clips[i-1].rawMessage, isRevoked:true
+                  }]}, "88001");
+                }""", [canonical, token])
+                rows = page.locator(".chat-audio")
+                self.assertEqual(page.evaluate("S.imMessages.length"), 2)
+                self.assertEqual(rows.count(), 2)
+                self.assertEqual(page.evaluate(
+                    "findChatMessageByIdentity('clip-2', S.imMessages[1].messageRandom)?.id"
+                ), "clip-2")
+                rows.nth(1).locator(".chat-audio-button").tap()
+                rows.nth(1).locator(".chat-voice-text").tap()
+                page.wait_for_function("S.imVoiceTranscriptLoading.size === 0")
+                page.evaluate("refreshChatLog()")
+                self.assertEqual(page.evaluate("[transport().dataset.audioMessageId,converted]"), ["clip-2"]*2)
+                self.assertTrue(page.evaluate("transport().src.endsWith('/voice-2.wav')"))
+                self.assertEqual(rows.first.locator(".chat-audio-unplayed").count(), 1)
+                self.assertEqual(rows.first.locator(".chat-voice-transcript").count(), 0)
+                self.assertEqual(rows.nth(1).locator(".chat-voice-transcript").inner_text(), "只属于第二条")
+                page.evaluate("recallClip(1)")
+                self.assertEqual(page.evaluate("S.imMessages.map(x=>!!x.revoked)"), [True, False])
+                self.assertTrue(page.evaluate("!transport().paused"))
+                self.assertEqual(rows.first.locator(".chat-voice-transcript").inner_text(), "只属于第二条")
+                page.evaluate("recallClip(2)")
+                self.assertTrue(page.evaluate("!transport() && !document.querySelector('.chat-audio')"))
+                self.assertFalse(page.evaluate("S.imMessages.some(x=>voiceMessageText(x))"))
+                page.close()
+
+    def test_voice_identity_enrichment_keeps_progress_heard_and_pending_transcript(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          const id = "msg-303";
+          window.base = {id, message_key:id, type:"TIMSoundElem", kind:"audio", sequence:"303",
+            flow:"in", from:"88002", to:"88001", timestamp:Date.now()-5000, media:voice().media};
+          const archive = timMessageEntry({...base,source:"archive",provider:"tim"},"88002","88001");
+          S.imMessages = [archive];
+          refreshChatLog();
+        }""")
+        row = page.locator(".chat-audio")
+        row.locator(".chat-audio-button").tap()
+        page.evaluate("""() => {
+          window.original = transport();
+          advance("timeupdate",{currentTime:4.5});
+          S.imMode = "sdk";
+          S.chat = {convertVoiceToText:()=>new Promise(r=>window.completeText=r)};
+          window.enrich = extra => {
+            const next = timMessageEntry({...base,source:"tim",provider:"tim",message_random:"43212",...extra},
+              "88002","88001");
+            mergePeerMessages("88002",[next]);
+            refreshChatLog();
+          };
+          enrich({});
+        }""")
+        self.assertTrue(page.evaluate("transport()===original && !original.paused && original.currentTime===4.5"))
+        row.locator(".chat-voice-text").tap()
+        page.wait_for_function("typeof completeText === 'function'")
+        page.evaluate("""() => {
+          enrich({canonical_message_id:"canonical-303"});
+          completeText({data:{result:"同步后仍是原消息"}});
+        }""")
+        page.wait_for_function("S.imVoiceTranscriptLoading.size===0")
+        self.assertEqual(page.evaluate("S.imMessages.length"), 1)
+        self.assertTrue(page.evaluate("transport()===original && !original.paused && original.currentTime===4.5"))
+        self.assertEqual(row.locator(".chat-audio-unplayed").count(), 0)
+        self.assertEqual(row.locator(".chat-voice-transcript").inner_text(), "同步后仍是原消息")
+        page.evaluate("""() => {
+          leaveChatVoice({reset:true});
+          S.imMessages = [timMessageEntry({...base,canonical_message_id:"canonical-303",
+            source:"archive",provider:"tim"},"88002","88001")];
+          refreshChatLog();
+        }""")
+        self.assertEqual(row.locator(".chat-audio-unplayed").count(), 0)
+
+    def test_voice_identity_late_text_does_not_follow_switch_or_recall(self):
+        for action in ("switch", "recall", "account"):
+            with self.subTest(action=action):
+                page = self.open_voice_chat()
+                page.evaluate("""() => {
+                  S.imMode="sdk";
+                  S.chat={convertVoiceToText:()=>new Promise(r=>window.completeText=r),
+                    async getMessageList(){return {data:{isCompleted:true,messageList:[]}}}};
+                  S.imMessageLoadedPeers.add("88099");
+                  S.imMessages=["88002","88099"].map((peer,i)=>timMessageEntry({
+                    ID:"clip-"+peer, message_random:"0", sequence:15+i, flow:"in", from:peer,
+                    to:"88001", type:"TIMSoundElem", source:"tim", provider:"tim", kind:"audio",
+                    timestamp:Date.now()-2000,media:voice(i+1).media},peer,"88001"));
+                  refreshChatLog();
+                }""")
+                page.locator(".chat-voice-text").first.tap()
+                page.wait_for_function("typeof completeText==='function'")
+                page.evaluate("""async action=>{
+                  if (action==="switch") {
+                    if (!await openPrivateConversation("88099",{chatOrigin:"conversation",refreshList:false}))
+                      throw Error("fixture did not switch chat");
+                  } else if (action==="recall") {
+                    applyMessageRevokedEvent({data:[{...S.imMessages[0].rawMessage,isRevoked:true}]},"88001");
+                  } else {
+                    S.sessionGeneration++;
+                    resetMessageSession();
+                    S.user={uid:"88056"};
+                  }
+                  completeText({data:{result:"不应回填"}});
+                }""", action)
+                page.wait_for_function("S.imVoiceTranscriptLoading.size===0")
+                self.assertFalse(page.evaluate("""() => S.imMessages.some(item=>voiceMessageText(item)==="不应回填") ||
+                    document.querySelector("#im-log")?.innerText.includes("不应回填") ||
+                    JSON.stringify(localStorage).includes("不应回填")"""))
+                page.close()
+
+    def test_voice_identity_sdk_transcript_only_receives_original_provider_message(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          for (const name of ["SpeechRecognition","webkitSpeechRecognition"]) {
+            Object.defineProperty(window,name,{value:undefined,configurable:true});
+          }
+          S.imMode = "sdk";
+          window.convertedClips = [];
+          S.chat = {async convertVoiceToText({message}) {
+            convertedClips.push(message.ID);
+            return {data:{result:"原消息的文字"}};
+          }};
+          S.imMessages = [["jd-chat","jd_chat"],["tim","tim","native-id"],["tim","tim"]]
+            .map(([provider,source,attachment_id],i) => timMessageEntry({
+              ID:"clip-"+i,kind:"audio",type:"TIMSoundElem",from:"88002",to:"88001",
+              attachment_id,provider,source,timestamp:Date.now()-10000+i,media:voice(i+1).media
+            },"88002","88001"));
+          refreshChatLog();
+        }""")
+        for index in range(3):
+            page.evaluate("""i => {
+              const row = voiceRow(scopedVoiceKey(S.imMessages[i])).closest(".chat-message-row");
+              row.querySelector('[data-action="voice-to-text"]')?.click();
+            }""", index)
+            page.wait_for_function("S.imVoiceTranscriptLoading.size===0")
+        self.assertEqual(page.evaluate("convertedClips"), ["clip-2"])
+
+    def test_voice_identity_tencent_uuid_renews_only_the_exact_sdk_clip(self):
+        page = self.open_voice_chat()
+        archive_reads = []
+        def missing(route):
+            archive_reads.append(route.request.post_data_json)
+            route.fulfill(status=404, json={"detail":"not archived"})
+        page.route("**/api/media/voice/playback", missing)
+        page.evaluate("""() => {
+          const signed = (id, seq, value) => ({
+            ID:id, from:"88002", to:"88001", type:"TIMSoundElem", sequence:seq, message_random:"802",
+            payload:{second:18,url:"https://imrich.qcloud.com/file?authKey="+value},
+          });
+          S.imMessages = [timMessageEntry({...signed("voice-1",111,"old"), provider:"tim",source:"tim",
+            message_key:"14d6fd9e-36b6-4346-a2d4-b43cd49f0af2"},"88002","88001")];
+          S.imMode="sdk";
+          S.imConnected=true;
+          window.lookups=0;
+          S.chat={
+            findMessage() {return signed("voice-other",112,"wrong");},
+            async getMessageListHopping() {
+              lookups++;
+              return {data:{messageList:[signed("voice-other",112,"wrong"),signed("voice-1",111,"fresh")]}};
+            },
+            async getMessageList() {return {data:{isCompleted:true}};},
+          };
+          refreshChatLog();
+        }""")
+        page.locator(".chat-audio-button").tap()
+        page.evaluate("""() => {
+          advance("timeupdate",{currentTime:5.5});
+          advance("error",{error:{code:2}});
+        }""")
+        page.wait_for_function("S.imAudioSourceRefreshes.size === 0 && document.querySelector('.chat-audio').dataset.playback!=='loading'")
+        self.assertEqual(archive_reads, [])
+        self.assertTrue(page.evaluate("lookups===1 && transport()?.src.endsWith('authKey=fresh')"))
+        self.assertEqual(page.evaluate("transport().currentTime"), 5.5)
+        self.assertTrue(page.evaluate("voice().media.url===transport().src"))
+
+    def test_voice_identity_legacy_heard_is_migrated_once_for_the_right_account(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          window.playedKey="bbw:im:audio-played";
+          localStorage.setItem(playedKey, JSON.stringify(["voice-1",JSON.stringify(["88001","88002",false,"random:333"])]));
+          voice(3).messageRandom="333";
+          refreshChatLog();
+        }""")
+        self.assertEqual(page.locator(".chat-audio-unplayed").count(), 0)
+        self.assertFalse(page.evaluate("JSON.parse(localStorage.getItem(playedKey)).includes('voice-1')"))
+        page.evaluate("""() => {
+          S.user={uid:"88056"};
+          refreshChatLog();
+        }""")
+        self.assertEqual(page.locator(".chat-audio-unplayed").count(), 2)
+
+    def test_voice_identity_never_imports_ambiguous_played_or_transcript_markers(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          const marker=JSON.stringify(["88001","88002",false,"random:444"]);
+          localStorage.setItem("bbw:im:audio-played",JSON.stringify(["voice-1",marker]));
+          localStorage.setItem(readConversationStorageKey("88056"), JSON.stringify([["88002",Date.now()]]));
+          localStorage.setItem(VOICE_TRANSCRIPT_STORAGE_KEY,JSON.stringify({
+            "88001|tim|88002|in|444":{text:"旧转写不能串行",status:3}
+          }));
+          for(const item of [voice(),voice(3)]) {
+            item.direction="in"; item.messageRandom="444"; hydrateVoiceTranscript(item,{}, {});
+          }
+          refreshChatLog();
+        }""")
+        self.assertEqual(page.locator(".chat-audio-unplayed").count(), 2)
+        self.assertEqual(page.locator(".chat-voice-transcript").count(), 0)
+        self.assertFalse(page.evaluate("S.imMessages.some(x=>voiceMessageText(x))"))
+
+    def test_voice_identity_outgoing_ack_and_read_receipt_do_not_clone_a_playing_row(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          const temp = {...voice(2), id:"local-audio-test", clientMessageId:"local-audio-test",
+            direction:"out", delivery:"sending", source:"local"};
+          S.imMessages = [temp];
+          refreshChatLog();
+        }""")
+        page.locator(".chat-audio-button").tap()
+        page.evaluate("""() => {
+          window.original = transport();
+          advance("timeupdate", {currentTime:6});
+          updateLocalMessage("local-audio-test", {id:"remote-803",clientMessageId:"local-audio-test",
+            delivery:"sent",source:"tim",messageRandom:"7000",sequence:"803"});
+          applyPeerReadEvent({data:[{ID:"remote-803",from:"88002",to:"88001"}]});
+        }""")
+        self.assertEqual(page.locator(".chat-audio").count(), 1)
+        self.assertTrue(page.evaluate("S.imMessages.length===1 && S.imMessages[0].peerRead"))
+        page.evaluate("refreshChatLog()")
+        self.assertTrue(page.evaluate("transport()===original && !original.paused && original.currentTime===6"))
+        page.evaluate("markLocalMessageRevoked(S.imMessages[0])")
+        self.assertTrue(page.evaluate("!transport() && !original.isConnected"))
+
+    def test_voice_identity_repeated_random_does_not_scan_the_page(self):
+        page = self.open_voice_chat()
+        result = page.evaluate("""() => {
+          const original = messagesReferToSameMessage;
+          const rows = Array.from({length:240}, (_,i) => ({
+            id:"recording-"+i, peer:"88002", kind:"audio", direction:"in", sequence:String(101+i),
+            messageRandom:"314159", msgKey:"web-message:shared", clientMessageId:"web-message:shared",
+            timestamp:Date.now()-50000+i, source:i%2?"archive":"tim", provider:"tim", media:voice().media
+          }));
+          S.imMessages = [];
+          let compared = 0;
+          messagesReferToSameMessage = (a,b) => {++compared; return original(a,b);};
+          try {
+            mergePeerMessages("88002", rows);
+            const keys = new Set(rows.map(item => messageArchivePayload({...item, revoked:true}).idempotency_key));
+            return [S.imMessages.length, keys.size, compared];
+          } finally {
+            messagesReferToSameMessage = original;
+          }
+        }""")
+        self.assertEqual(result[:2], [240, 240])
+        self.assertLess(result[2], 240)
+
+    def test_voice_identity_sdk_and_roaming_history_aliases_are_not_two_clips(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          const sdk = "144115244515357923-1784548811-44783465";
+          const history = "2000110001_44783465_1784548811";
+          const common = {kind:"audio",type:"TIMSoundElem",from:"88002",to:"88001",
+            timestamp:1784548811000,media:voice().media};
+          window.liveClip = timMessageEntry({...common,ID:sdk,source:"tim"},"88002","88001");
+          window.archiveClip = timMessageEntry({...common,id:"tim-c2c:sample",message_key:history,
+            message_random:"44783465",sequence:"2000110001",source:"archive",provider:"tim"},"88002","88001");
+          S.imMessages = [archiveClip];
+          refreshChatLog();
+        }""")
+        page.locator(".chat-audio-button").tap()
+        page.evaluate("""()=>{
+          window.original = transport();
+          advance("timeupdate",{currentTime:3});
+          mergePeerMessages("88002",[liveClip]);
+          mergePeerMessages("88002",[archiveClip]);
+          refreshChatLog();
+        }""")
+        self.assertEqual(page.evaluate("S.imMessages.length"), 1)
+        self.assertTrue(page.evaluate("transport()===original && !original.paused && original.currentTime===3"))
+        page.evaluate("""() => applyMessageRevokedEvent({data:[{
+          id:"2000110001", source:"tim", flow:"in", from:"88002", to:"88001", isRevoked:true
+        }]}, "88001")""")
+        self.assertTrue(page.evaluate("S.imMessages.length===1 && S.imMessages[0].revoked && !transport()"))
+
+    def test_voice_identity_sdk_id_survives_a_history_echo_and_quote_lookup(self):
+        page = self.open_voice_chat()
+        result = page.evaluate("""() => {
+          const id = "144115244515357923-1784548811-44783465";
+          const other = "144115244515357924-1784548811-44783465";
+          const common = {kind:"audio",type:"TIMSoundElem",from:"88002",to:"88001",
+            timestamp:1784548811000,media:voice().media};
+          const make = extra => timMessageEntry({...common,...extra},"88002","88001");
+          const archive = make({id:"tim-c2c:sample",message_key:"2000110001_44783465_1784548811",
+            sequence:"2000110001",source:"archive",provider:"tim"});
+          S.imMessages = [archive];
+          const target = findQuotedMessage({message_id:id,message_random:"44783465"});
+          const unrelated = findQuotedMessage({message_id:"absent",message_sequence:"2000110001"});
+          S.imMessages = [];
+          mergePeerMessages("88002", [make({ID:id}), archive, make({ID:other})]);
+          return [target === archive, !unrelated, S.imMessages.length];
+        }""")
+        self.assertEqual(result, [True, True, 2])
+
+    def test_voice_identity_renewal_cannot_overwrite_a_newer_request_after_return(self):
+        page = self.open_voice_chat()
+        page.evaluate("""() => {
+          Object.assign(voice(), {source:"tim",provider:"tim",messageRandom:"123"});
+          voice().media.url="https://imrich.qcloud.com/file?authkey=stale";
+          window.waiters=[];
+          S.imMode="sdk"; S.imConnected=true;
+          S.chat={
+            getMessageListHopping() {return new Promise(r=>waiters.push(r));},
+            async getMessageList() {throw Error("unexpected history scan");},
+          };
+          window.resolveGrant=(i,tag)=>waiters[i]({data:{messageList:[{
+            ID:"voice-1",type:"TIMSoundElem",from:"88002",to:"88001",
+            payload:{url:"https://imrich.qcloud.com/file?authkey="+tag,second:18}
+          }]}});
+          refreshChatLog();
+        }""")
+        button = page.locator(".chat-audio-button").first
+        for i in (1, 2):
+            button.tap()
+            page.evaluate("advance('error',{error:{code:2}})")
+            page.wait_for_function("n => waiters.length===n", arg=i)
+            if i == 1:
+                page.evaluate("leaveChatVoice();refreshChatLog()")
+        page.evaluate("resolveGrant(1,'current')")
+        page.wait_for_function("transport()?.src.endsWith('authkey=current')")
+        page.evaluate("resolveGrant(0,'old')")
+        page.wait_for_timeout(100)
+        self.assertTrue(page.evaluate("""()=>transport().src.endsWith('authkey=current') &&
+          voice().media.url===transport().src && !transport().paused && S.imAudioSourceRefreshes.size===0"""))
 
     def test_voice_chat_existing_and_sdk_text_survive_rerender_cancel_and_recall(self):
         page = self.open_voice_chat()
@@ -4693,6 +5188,11 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertFalse(page.locator("#screen-app").is_visible())
         self.assertIn("尚未确认退出", page.locator("#login-message").inner_text())
         self.assertIsNone(page.evaluate("S.user"))
+        page.set_viewport_size({"width": 320, "height": 568})
+        page.evaluate("document.documentElement.style.fontSize='200%'")
+        self.assertTrue(page.get_by_role("heading", name="退出账号").is_visible())
+        self.assertFalse(page.locator("#login-submit").is_visible())
+        self.assertTrue(retry.evaluate("e=>e.getBoundingClientRect().bottom <= innerHeight"))
         reads.clear()
         page.reload()
         retry.wait_for()
@@ -4706,6 +5206,7 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(len(attempts), 3)
         self.assertEqual(page.locator("#login-message").inner_text(), "")
         self.assertFalse(page.locator("#login-credentials-step").evaluate("el => el.inert"))
+        self.assertTrue(page.locator("#login-submit").is_visible())
 
     def test_sms_cooldown_uses_its_own_retry_after_limit(self):
         requests = []
@@ -5123,6 +5624,143 @@ class ClientLayoutTests(unittest.TestCase):
             return ctx.measureText(e.placeholder).width <= e.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight);
         }"""))
 
+    def _list_waiting_for_chat_policy(self, route, width=390, height=844, zoom=100):
+        pending = []
+        rows = [
+            {"uid": str(88002 + i), "user_id": str(88002 + i), "nickname": f"散步的朋友 {i + 1}",
+             "city": "杭州", "signature": "假期想去看看海。", "age": 21 + i} for i in range(9)
+        ]
+
+        if route == "social?tab=friends":
+            rows[0]["nickname"] = "周末想去天边旅行的阿明"
+
+        def intercept(request, url):
+            if url.path == "/api/im/message-policy":
+                pending.append(request)
+            elif url.path in ("/api/match/online-users", "/api/social/follows", "/api/social/friends"):
+                request.fulfill(json={"ok": True, "items": rows, "total": len(rows), "has_more": False})
+            elif url.path == "/api/profile/remarks" and url.query == "peer=88002":
+                request.fulfill(json={"ok": True, "peer": "88002", "remark": "旅行同伴"})
+            elif url.path == "/api/profile/user":
+                request.fulfill(json={"ok": True, "items": [rows[0]]})
+            else:
+                return False
+            return True
+
+        page = self.open_page(width, height, route=route, intercept=intercept)
+        page.evaluate("z => document.documentElement.style.fontSize = z + '%'", zoom)
+        page.locator(".user-card[data-uid='88002']").wait_for()
+        page.evaluate("void refreshMessagePolicy()")
+        self.wait_for_held(page, pending)
+        return page, pending[0]
+
+    def test_discovery_keeps_the_request_under_a_press_when_chat_appears(self):
+        page, held = self._list_waiting_for_chat_policy("nearby")
+        cards = page.locator(".discovery-user-card")
+        add = cards.first.locator("[data-action=add-friend]")
+        chat = cards.first.locator("[data-action=open-chat]")
+        self.assertTrue(chat.is_hidden())
+        before = add.bounding_box()
+        height = page.evaluate("document.scrollingElement.scrollHeight")
+        point = [before["x"] + before["width"] / 2, before["y"] + before["height"] / 2]
+        page.mouse.move(*point)
+        page.mouse.down()
+        held.fulfill(json={"ok": True, "allowed_peers": ["88002"], "blocked_peers": ["88003"]})
+        chat.wait_for()
+        # The press animation can scale the visual box. Check the original
+        # point before mouseup, then check what the release actually opened.
+        on_target = add.evaluate("(b, xy) => b.contains(document.elementFromPoint(...xy))", point)
+        current_height = page.evaluate("document.scrollingElement.scrollHeight")
+        page.mouse.up()
+        self.assertTrue(on_target)
+        self.assertEqual(current_height, height)
+        self.assertTrue(cards.nth(1).locator("[data-action=open-chat]").is_hidden())
+        self.assertIn("散步的朋友 1", page.locator("#friend-request-title").inner_text())
+        self.assertTrue(page.locator("#friend-request-message").is_visible())
+        self.assertTrue(page.locator("#profile-dialog").is_hidden())
+
+    def test_directory_actions_do_not_swap_targets_during_chat_permission_changes(self):
+        for width, height, zoom in ((390, 844, 100), (320, 568, 200)):
+            with self.subTest(width=width):
+                page, held = self._list_waiting_for_chat_policy("social?tab=follows", width, height, zoom)
+                row = page.locator(".directory-row[data-uid='88002']")
+                chat = row.locator("[data-action=open-chat]")
+                profile = row.locator("[data-action=open-profile]")
+                actions = row.locator(".card-actions button:not([data-action=open-chat])")
+                layout = """buttons => buttons.map(el => {
+                  const r = el.getBoundingClientRect();
+                  return [r.left, r.top + scrollY, r.width, r.height];
+                })"""
+                before = actions.evaluate_all(layout)
+                self.assertEqual(len(before), 2)
+                held.fulfill(json={"ok": True, "allowed_peers": ["88002"]})
+                chat.wait_for()
+                self.assertEqual(actions.evaluate_all(layout), before)
+                self.assertIn("散步的朋友 1", chat.get_attribute("aria-label"))
+                chat.focus()
+                page.evaluate("restrictPrivateChats(['88002'])")
+                self.assertTrue(chat.is_hidden())
+                self.assertTrue(profile.evaluate("e => document.activeElement === e"))
+                self.assertTrue(page.locator("#profile-dialog").is_hidden())
+                self.assertEqual(actions.evaluate_all(layout), before)
+
+    def test_chat_never_takes_the_pencil_position_of_a_long_contact_name(self):
+        page, held = self._list_waiting_for_chat_policy("social?tab=friends", 320, 568)
+        row = page.locator(".directory-row[data-uid='88002']")
+        pencil = row.locator(".contact-name .ui-icon")
+        box = pencil.bounding_box()
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        held.fulfill(json={"ok": True, "allowed_peers": ["88002"]})
+        row.locator("[data-action=open-chat]").wait_for()
+        self.assertEqual(pencil.bounding_box(), box)
+        page.mouse.click(x, y)
+        field = page.locator("#remark-dialog input")
+        field.wait_for()
+        self.assertEqual(field.input_value(), "旅行同伴")
+        self.assertTrue(page.locator("#im-log").is_hidden())
+
+    def test_short_landscape_contact_does_not_scroll_a_second_time_on_permission_change(self):
+        page, held = self._list_waiting_for_chat_policy("social?tab=friends", 568, 320, 200)
+        page.evaluate("""async () => {
+          scrollTo({top: (document.scrollingElement.scrollHeight - innerHeight) * 0.6, behavior: 'instant'});
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        }""")
+        start = page.evaluate("scrollY")
+        self.assertGreater(start, 320)
+        profile = page.locator(".directory-row [data-action=open-profile]").nth(4)
+        before = profile.bounding_box()
+        held.fulfill(json={"ok": True, "allowed_peers": [str(uid) for uid in range(88002, 88011, 2)]})
+        page.locator(".directory-row [data-action=open-chat]:visible").first.wait_for()
+        self.assertAlmostEqual(page.evaluate("scrollY"), start, delta=1)
+        self.assertEqual(profile.bounding_box(), before)
+
+    def test_profile_keeps_the_friend_action_and_explains_a_late_chat_decision(self):
+        for width, zoom, granted in ((390, 100, True), (320, 200, False)):
+            with self.subTest(width=width):
+                page, held = self._list_waiting_for_chat_policy("nearby", width, 680, zoom)
+                page.locator(".discovery-person").first.click()
+                footer = page.locator("#profile-actions")
+                add = footer.locator("[data-action=add-friend]")
+                chat = footer.locator("[data-action=open-chat]")
+                add.wait_for()
+                before = add.bounding_box()
+                self.assertTrue(chat.is_hidden())
+                self.assertTrue(footer.get_by_text("正在确认私聊权限").is_visible())
+                if granted:
+                    held.fulfill(json={"ok": True, "allowed_peers": ["88002"]})
+                    chat.wait_for()
+                    self.assertEqual(add.bounding_box(), before)
+                    self.assertTrue(footer.locator("[data-policy-status]").is_hidden())
+                    chat.focus()
+                    page.evaluate("restrictPrivateChats(['88002'])")
+                    self.assertTrue(add.evaluate("el => document.activeElement === el"))
+                else:
+                    held.fulfill(status=503, json={"ok": False})
+                footer.get_by_text("暂时无法私聊").wait_for()
+                self.assertTrue(chat.is_hidden())
+                self.assertEqual(add.bounding_box(), before)
+                self.assertTrue(footer.evaluate("e => e.scrollWidth <= e.clientWidth"))
+
     def test_discovery_keeps_the_bio_separate_from_profile_visits_and_drafting(self):
         visits = []
         writes = []
@@ -5175,7 +5813,14 @@ class ClientLayoutTests(unittest.TestCase):
                 return r.top >= bounds.top && r.bottom <= bounds.bottom && r.left >= 0 && r.right <= innerWidth;
               });
             }"""), percent)
+        quote = p.locator("#friend-request-context")
+        p.wait_for_function("document.getElementById('friend-request-context').tabIndex === 0")
+        self.assertTrue(quote.evaluate("el => el.scrollHeight > el.clientHeight"))
+        field.press("Shift+Tab")
+        self.assertTrue(quote.evaluate("el => el === document.activeElement"))
+        field.focus()
         p.evaluate("document.documentElement.style.fontSize='125%'")
+        p.wait_for_function("!document.getElementById('friend-request-context').hasAttribute('tabindex')")
         self.visual_viewport(p, 240, 82)
         for selector in ("#friend-request-title", "#friend-request-message", "#friend-request-form [value=send]"):
             box = p.locator(selector).bounding_box()
@@ -5733,14 +6378,24 @@ class ClientLayoutTests(unittest.TestCase):
 
     def test_chat_search_dates_types_and_large_text_share_one_surface(self):
         searches = []
+        # The general fixture is 100 seconds old. Just after midnight that
+        # would correctly match "yesterday", invalidating this empty-state test.
+        now = int(time.time())
 
         def intercept(request, url):
+            if url.path == "/api/im/messages":
+                request.fulfill(json={"ok": True, "items": [{
+                    "id": "9900", "peer": "88002", "from_user_id": "88002", "to_user_id": "88001",
+                    "type": "text", "text": "今天的消息", "timestamp": now,
+                }]})
+                return True
             if url.path == "/api/archive/search":
                 searches.append(parse_qs(url.query, keep_blank_values=True))
                 request.fulfill(json={"ok": True, "items": []})
                 return True
 
         page = self.open_page(320, 568, intercept=intercept)
+        page.clock.set_fixed_time(now)
         page.locator(".conversation-card").first.click()
         page.locator(".chat-head [data-action=open-conversation-message-search]").tap()
         page.locator(".message-search-result").first.wait_for()
@@ -5751,9 +6406,15 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(len(boxes), 4)
         self.assertTrue(all(b["y"] == boxes[0]["y"] and b["height"] >= 44 for b in boxes))
         date.tap()
-        today = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 8 * 3600))
-        yesterday = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 16 * 3600))
+        today = time.strftime("%Y-%m-%d", time.gmtime(now + 8 * 3600))
+        yesterday = time.strftime("%Y-%m-%d", time.gmtime(now - 16 * 3600))
         self.assertEqual(calendar.locator("[aria-current=date]").get_attribute("data-date"), today)
+        self.assertEqual(page.locator("#message-search-input").get_attribute("placeholder"), "当前聊天")
+        self.assertTrue(calendar.locator(".search-month-days button").evaluate_all("""days=>
+          days.length>=28 && days.every(day=>{
+            const r=day.getBoundingClientRect();
+            return r.width>=44 && r.height>=44 && r.left>=0 && r.right<=innerWidth;
+          })"""))
         self.assertTrue(page.get_by_role("button", name="下个月").is_disabled())
         page.keyboard.press("ArrowLeft")
         self.assertEqual(page.evaluate("document.activeElement.dataset.date"), yesterday)
@@ -5841,11 +6502,64 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(gallery.locator("video, audio, a").count(), 0)
         self.assertEqual(gallery.get_by_role("button", name="闪图").locator("img").count(), 0)
         self.assertTrue(gallery.locator("img").evaluate_all("imgs=>imgs.every(i=>i.src.endsWith('/favicon.svg'))"))
+        # Transparent areas in a thumbnail must not reveal the fallback label.
+        first = gallery.locator("img").first
+        first.evaluate("e => e.decode()")
+        self.assertTrue(first.evaluate("e => getComputedStyle(e.previousElementSibling).visibility === 'hidden'"))
+        first.evaluate("e => e.dispatchEvent(new Event('error'))")
+        self.assertEqual(gallery.locator("img").count(), 1)
+        self.assertEqual(gallery.locator("button:not(:has(img)) > span:visible").count(), 3)
         page.locator(".message-search-filter[data-kind=file]").tap()
         page.locator(".message-search-result").get_by_text("路线.pdf").wait_for()
         page.locator(".message-search-filter[data-kind=link]").tap()
         page.locator(".message-search-result").get_by_text("路线 https://example.org/map").wait_for()
         self.assertEqual(unexpected, [])
+
+    def test_keyboard_action_takes_over_a_queued_search_alignment_even_at_the_bottom(self):
+        rows = [self.archive_hit(i, "书店门口" if i == 12 else f"上下文第 {i} 条") for i in range(32)]
+
+        def intercept(request, url):
+            if url.path == "/api/archive/search":
+                request.fulfill(json={"ok": True, "items": [rows[12]]})
+            elif url.path == "/api/archive/messages" and "around=" in url.query:
+                request.fulfill(json={"ok": True, "items": rows})
+            else:
+                return False
+            return True
+
+        p = self.open_page(320, 568, intercept=intercept)
+        p.locator(".conversation-card").first.tap()
+        p.wait_for_function("() => S.imMessageLoadedPeers.has('88002') && !S.imMessageLoadingPeers.size")
+        p.locator(".chat-head [data-action=open-conversation-message-search]").tap()
+        field = p.locator("#message-search-input")
+        field.fill("书店")
+        field.press("Enter")
+        p.locator(".message-search-result").first.tap()
+        p.locator("#im-log .is-search-target").get_by_text("书店门口", exact=True).wait_for()
+        p.wait_for_function("() => chatSearchAnchor() && document.querySelectorAll('#im-log .chat-message-toggle').length >= 30")
+        # A resize or an image above the search hit can queue a frame just
+        # as Shift+Tab reveals the last message action. Make that race deterministic.
+        p.evaluate("""() => {
+          const log = $('im-log');
+          log.addEventListener('focusin', () => {
+            window.alignmentQueued = scheduleChatLogBottomMaintenance(log);
+          }, {capture:true, once:true});
+          $('im-text').focus();
+        }""")
+        for _ in range(6):
+            p.keyboard.press("Shift+Tab")
+            if p.evaluate("document.activeElement.matches('.chat-message-toggle')"):
+                break
+        self.assertTrue(p.evaluate("window.alignmentQueued"))
+        p.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        self.assertTrue(p.evaluate("""() => {
+          const log = $('im-log'), b = document.activeElement;
+          const a = b.getBoundingClientRect(), r = log.getBoundingClientRect();
+          return b === [...log.querySelectorAll('.chat-message-toggle')].at(-1) &&
+            a.top >= r.top - 1 && a.bottom <= r.bottom + 1 && !chatSearchAnchor();
+        }"""))
+        p.get_by_role("button", name="返回结果", exact=True).click()
+        self.assertEqual(field.input_value(), "书店")
 
     def test_chat_hit_navigation_restores_result_scroll_draft_and_original_reading_anchor(self):
         contexts = []
@@ -6580,6 +7294,93 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator("#im-log").get_by_text("一条测试消息 14", exact=True).wait_for()
         return page, page.locator("#im-text")
 
+    def test_returning_to_a_draft_preserves_initial_newlines_and_shows_the_last_line_without_focus(self):
+        page, field = self.open_mobile_chat(320, 568)
+        page.evaluate("document.documentElement.style.fontSize = '200%'")
+        draft = "\n\n" + "先选好时间和地点。\n" * 8 + "记得带相机。"
+        field.fill(draft)
+        field.evaluate("e=>{ e.setSelectionRange(e.value.length,e.value.length); e.scrollTop=e.scrollHeight }")
+        page.locator(".chat-back").tap()
+        card = page.locator('.conversation-card[data-uid="88002"]')
+        card.locator(".conversation-draft").wait_for()
+        self.assertNotIn("记得带相机", card.inner_text())
+        card.tap()
+        field.wait_for()
+        self.assertEqual(field.input_value(), draft)
+        self.assertTrue(field.evaluate("""e => document.activeElement !== e &&
+          e.selectionStart === e.value.length && e.scrollHeight > e.clientHeight &&
+          e.scrollHeight - e.clientHeight - e.scrollTop < 3"""))
+        field.focus()
+        page.keyboard.insert_text("明早见。")
+        self.assertEqual(field.input_value(), draft + "明早见。")
+        self.assertNotIn("记得带相机", page.evaluate("JSON.stringify(history.state)"))
+
+    def test_switching_chats_restores_each_caret_without_replacing_a_previous_selection(self):
+        def intercept(route, url):
+            if url.path == "/api/im/conversations":
+                route.fulfill(json={"ok": True, "items": [
+                    {"peer_id": uid, "nickname": name, "timestamp": int(time.time()) - 60}
+                    for uid, name in [("88002", NAME), ("88099", "春日")]
+                ]})
+                return True
+            if url.path == "/api/im/messages":
+                route.fulfill(json={"ok": True, "items": []})
+                return True
+
+        page = self.open_page(1280, 800, mobile=False, intercept=intercept)
+        field = page.locator("#im-text")
+
+        def open_thread(uid):
+            page.locator(f'.conversation-card[data-uid="{uid}"]').click()
+            page.wait_for_function("uid=>S.activePeer===uid && S.messagePolicyReady", arg=uid)
+            field.wait_for()
+
+        open_thread("88002")
+        field.fill("周六车站见。")
+        field.evaluate("e=>e.setSelectionRange(2,2)")
+        open_thread("88099")
+        self.assertEqual(field.input_value(), "")
+        field.fill("在河边等你。")
+        field.evaluate("e=>e.setSelectionRange(1,3)")
+        page.evaluate("refreshMessageConversationRegion({refreshList:false})")
+        self.assertEqual(field.evaluate("e=>[e.selectionStart,e.selectionEnd]"), [1, 3])
+        open_thread("88002")
+        self.assertTrue(field.evaluate("e=>e===document.activeElement"))
+        page.keyboard.insert_text("九点")
+        self.assertEqual(field.input_value(), "周六九点车站见。")
+        open_thread("88099")
+        # Switching back must not leave a live selection that the next keystroke deletes.
+        page.keyboard.insert_text("一起")
+        self.assertEqual(field.input_value(), "在河边一起等你。")
+        field.fill("")
+        open_thread("88002")
+        page.keyboard.insert_text("半")
+        self.assertEqual(field.input_value(), "周六九点半车站见。")
+        open_thread("88099")
+        self.assertEqual(field.input_value(), "")
+
+    def test_empty_editor_fits_the_first_frame_after_text_zoom_and_clearing_a_draft(self):
+        page, field = self.open_mobile_chat(320, 480)
+        field.fill("先写几行\n再清空\n下一行")
+        field.fill("")
+        frames = field.evaluate("""async input => {
+          const log = document.getElementById("im-log");
+          const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+          const measure = () => [input.clientHeight, parseFloat(getComputedStyle(input).lineHeight),
+            input.getBoundingClientRect().top, log.clientHeight];
+          const samples = [];
+          for (const size of [20, 24, 32, 16]) {
+            document.documentElement.style.fontSize = size + "px";
+            const atResize = measure();
+            await frame(); await frame(); await frame();
+            samples.push([size, atResize, measure()]);
+          }
+          return samples;
+        }""")
+        for size, first, settled in frames:
+            self.assertGreaterEqual(first[0] + 1, first[1], size)
+            self.assertEqual(first, settled, size)
+
     def test_large_text_preserves_chat_identity_and_space_to_type_at_320(self):
         page, field = self.open_mobile_chat(320, 568)
         page.evaluate("() => rememberPeerPresence([{uid:'88002',status:'online'}])")
@@ -6895,6 +7696,116 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(frames, [frames[0]] * 4)
         self.assert_action_bar(p, ["引用"])
 
+    def open_chat_with_quoted_reply(self, *, long=False, count=48):
+        p, _ = self.open_mobile_chat(390, 660)
+        p.wait_for_function("S.imMessageLoadedPeers.has(S.activePeer)")
+        p.evaluate("""([longText, count]) => {
+          stopMessageSyncTimer();
+          const peer = S.activePeer, now = Date.now();
+          S.imMessages = Array.from({length: count}, (_, i) => ({
+            id: "quote-" + i, peer, sequence: String(i + 1), type: i % 2 ? "mine" : "",
+            text: (i === 8 && longText) ? "从桥边散步到车站。".repeat(120) : "周末的消息 " + i,
+            kind: "text", delivery: "sent", source: "jd_chat", provider: "jd-chat",
+            timestamp: now - (count + 400 - i) * 1000,
+          }));
+          S.imMessages.at(-1).quote = messageQuoteSnapshot(S.imMessages[8]);
+          S.imMessageHistoryExhaustedPeers.add(peer);
+          refreshChatLog({forceBottom: true});
+        }""", [long, count])
+        trigger = p.locator('[data-action="jump-to-quoted-message"]')
+        trigger.wait_for()
+        p.wait_for_function("chatLogIsNearBottom()")
+        return p, trigger
+
+    def test_quote_jump_overrides_keyboard_bottom_follow_and_keeps_its_cue_on_refresh(self):
+        p, trigger = self.open_chat_with_quoted_reply()
+        p.emulate_media(reduced_motion="no-preference")
+        p.evaluate("""() => {
+          CHAT_LOG_KEYBOARD_SETTLING_UNTIL.set($('im-log'), Date.now() + 3000);
+          S.messageSearchReturn = {target: S.activePeer, followMatch: true, identity: {id:"quote-42"}};
+        }""")
+        trigger.tap()
+        state = p.evaluate("""async () => {
+          const frame = () => new Promise(requestAnimationFrame);
+          for (let i = 0; i < 5; i++) await frame();
+          const log = $('im-log');
+          const marker = () => log.querySelector('.is-quote-target');
+          const top = () => marker()?.getBoundingClientRect().top - log.getBoundingClientRect().top;
+          const before = top(), bottom = marker()?.getBoundingClientRect().bottom;
+          const visible = before >= 0 && bottom <= log.getBoundingClientRect().bottom;
+          refreshChatLog();
+          await frame();
+          return [visible, chatLogShouldFollowBottom(), S.messageSearchReturn?.followMatch,
+                  marker()?.dataset.messageId, top() - before, !document.querySelector('[data-chat-jump-latest]').hidden];
+        }""")
+        self.assertEqual(state[:4], [True, False, False, "quote-8"])
+        self.assertAlmostEqual(state[4], 0, delta=1)
+        self.assertTrue(state[5])
+
+    def test_keyboard_quote_enters_the_original_message_at_its_beginning(self):
+        p, trigger = self.open_chat_with_quoted_reply(long=True, count=440)
+        self.assertEqual(p.locator('[data-message-id="quote-8"]').count(), 0)
+        trigger.press("Enter")
+        self.assertTrue(p.evaluate("""async () => {
+          await new Promise(requestAnimationFrame);
+          const row = () => $('im-log').querySelector('[data-message-id="quote-8"]');
+          const current = () => row() === document.activeElement && row().tabIndex === -1;
+          const first = current();
+          refreshMessageConversationRegion({refreshList: false, refreshPane: true});
+          await new Promise(requestAnimationFrame);
+          const box = row().querySelector(".chat-line").getBoundingClientRect();
+          const view = $('im-log').getBoundingClientRect();
+          return first && current() && box.height > view.height && box.top >= view.top && box.top < view.top + 15;
+        }"""))
+        p.keyboard.press("Tab")
+        self.assertTrue(p.evaluate("""document.activeElement.closest('.chat-message-row')?.dataset.messageId === 'quote-8'"""))
+
+    def test_late_quote_lookup_cannot_replace_a_later_choice_or_jump_in_another_chat(self):
+        p, _ = self.open_chat_with_quoted_reply()
+        for leave in (False, True):
+            with self.subTest(leave=leave):
+                target = p.evaluate("""async leave => {
+                  const peer = S.activePeer;
+                  const original = loadConversationMessages;
+                  let complete;
+                  loadConversationMessages = () => new Promise(resolve => { complete = resolve; });
+                  try {
+                    await jumpToQuotedMessage({message_id: "quote-8"});
+                    const pending = jumpToQuotedMessage({message_id: "late-quote"});
+                    if (leave) S.activePeer = "88099";
+                    else await jumpToQuotedMessage({message_id: "quote-8"});
+                    const alias = S.imMessages[15];
+                    alias.id = "late-quote";
+                    alias.peer = S.activePeer;
+                    const before = $('im-log').scrollTop;
+                    complete(true);
+                    const stale = await pending;
+                    alias.id = "quote-15";
+                    alias.peer = peer;
+                    return [Boolean(stale), $('im-log').scrollTop - before,
+                            $('im-log').querySelector('.is-quote-target')?.dataset.messageId];
+                  } finally {
+                    loadConversationMessages = original;
+                    S.activePeer = peer;
+                  }
+                }""", leave)
+                self.assertEqual(target, [False, 0, "quote-8"])
+
+    def test_reselecting_a_scrolled_discovery_tab_honors_reduced_motion_immediately(self):
+        def handle(r, url):
+            if url.path == "/api/match/online-users":
+                users = [{"uid": str(89001 + i), "nickname": "同学" + str(i)} for i in range(18)]
+                r.fulfill(json={"ok": True, "items": users})
+                return True
+
+        p = self.open_page(390, 660, route="nearby", intercept=handle)
+        p.locator(".discovery-person").first.wait_for()
+        p.emulate_media(reduced_motion="reduce")
+        p.evaluate("scrollTo({top: 640, behavior: 'instant'})")
+        self.assertGreater(p.evaluate("scrollY"), 480)
+        p.locator("#discovery-tab-online").tap()
+        self.assertEqual(p.evaluate("() => new Promise(done => requestAnimationFrame(() => done(scrollY)))"), 0)
+
     def test_tapping_message_preserves_mobile_editor_keyboard_and_quote_target(self):
         p, editor = self.open_mobile_chat(390, 844)
         editor.tap()
@@ -6924,6 +7835,18 @@ class ClientLayoutTests(unittest.TestCase):
         quote.locator("button").tap()
         self.assertEqual(p.evaluate("window.inputBlurCount"), 0)
         self.assertEqual(self.chat_geometry(p), geometry)
+
+        # Actual gestures should still dismiss the menu while the keyboard settles.
+        bubble.tap()
+        bar.wait_for()
+        p.evaluate("""() => {
+          syncChatKeyboardTransition();
+          const log = document.getElementById("im-log");
+          log.dispatchEvent(new Event("touchmove", { bubbles: true }));
+          log.scrollTop -= 24;
+          log.dispatchEvent(new Event("scroll"));
+        }""")
+        self.assertTrue(bar.is_hidden())
 
     def test_jump_to_latest_never_covers_quote_when_opening_an_older_outgoing_message(self):
         page, _ = self.open_mobile_chat(320, 480)
@@ -6968,6 +7891,55 @@ class ClientLayoutTests(unittest.TestCase):
         cancel.tap()
         self.assertTrue(cancel.is_hidden())
         self.assertEqual(self.chat_geometry(page), geometry)
+
+    def test_short_chat_restores_the_jump_after_a_menu_target_changes(self):
+        page, _ = self.open_mobile_chat(568, 320)
+        page.wait_for_function("S.imMessageLoadedPeers.has('88002')")
+        page.evaluate("""() => {
+          stopMessageSyncTimer();
+          const log = document.getElementById('im-log');
+          cancelChatLogAutoScroll(log);
+          const row = log.querySelectorAll(".chat-message-row.has-context-actions")[5];
+          row.scrollIntoView({block: "center", behavior: "instant"});
+          log.dispatchEvent(new Event('scroll'));
+          syncChatJumpLatestUi(log);
+        }""")
+        jump = page.locator("[data-chat-jump-latest]")
+        menu = page.locator("#im-log .is-actions-open .chat-message-actions")
+        jump.wait_for()
+        bubble = page.locator(".chat-message-row.has-context-actions [data-chat-message-bubble]").nth(5)
+        bubble.tap()
+        menu.wait_for()
+        self.assertTrue(jump.is_hidden())
+        page.evaluate("refreshChatLog()")
+        self.assertTrue(menu.is_visible())
+        self.assertTrue(jump.is_hidden())
+
+        # A real unread count still outranks the ordinary shortcut.
+        page.evaluate("S.pendingChatScrollUnread.set(S.activePeer, 2); syncChatJumpLatestUi()")
+        self.assertTrue(jump.is_visible())
+        self.assertIn("2 条新消息", jump.inner_text())
+        page.evaluate("S.pendingChatScrollUnread.delete(S.activePeer); syncChatJumpLatestUi()")
+        self.assertTrue(jump.is_hidden())
+        page.keyboard.press("Escape")
+        self.assertTrue(menu.is_hidden())
+        self.assertTrue(jump.is_visible())
+
+        # A disappearing row must not leave the shortcut permanently hidden.
+        for full in [False, True]:
+            bubble.tap()
+            menu.wait_for()
+            self.assertTrue(jump.is_hidden())
+            page.evaluate("""full => {
+              const id = document.querySelector("#im-log .is-actions-open").dataset.messageId;
+              const current = S.imMessages.find(m => m.peer === S.activePeer && m.id === id);
+              const previous = {...current};
+              Object.assign(current, {revoked: true, text: ""});
+              if (full) refreshChatLog();
+              else refreshChatMessageEntry(current, {previousEntry: previous});
+            }""", full)
+            self.assertTrue(menu.is_hidden())
+            self.assertTrue(jump.is_visible())
 
     def test_outgoing_read_labels_jump_latest_pill_incoming_banner_and_mobile_back(self):
         page, _ = self.open_mobile_chat(393, 750)
@@ -7293,6 +8265,241 @@ class ClientLayoutTests(unittest.TestCase):
         }""")
         self.assertEqual(labels.evaluate_all("els => els.map(e => e.clientWidth > 1)"),
                          [True, False, True, False, False, True])
+
+    def test_read_receipts_leave_the_selected_text_and_reply_button_alone(self):
+        page, _ = self.open_mobile_chat()
+        page.wait_for_function("S.imMessageLoadedPeers.has('88002')")
+        page.evaluate("""() => {
+          stopMessageSyncTimer();
+          S.imMessages = ['我想复制这一句', '明天见', '先引用这句'].map((text, i) => ({
+            peer: '88002', kind: 'text', type: i === 1 ? '' : 'mine', text,
+            id: 'receipt-' + i, source: i === 0 ? 'tim' : 'jd_chat',
+            timestamp: Date.now() - 8000 + 1000 * i, delivery: 'sent', peerRead: false
+          }));
+          refreshChatLog({forceBottom:true});
+        }""")
+        log = page.get_by_role("region", name="聊天记录", exact=True)
+        outgoing = log.get_by_role("group", name="我的消息", exact=True)
+        self.assertEqual(outgoing.count(), 2)
+        self.assertEqual(log.get_by_role("group", name="对方的消息", exact=True)
+                         .filter(has_text="明天见").locator(".chat-message-text").inner_text(), "明天见")
+        # Locate and select in the same task: an in-flight history response
+        # can detach a retained element handle before selection even begins.
+        page.evaluate("""() => {
+          const e = document.querySelector('[data-message-id="receipt-0"] .chat-message-text');
+          const range = document.createRange(), selection = getSelection();
+          range.selectNodeContents(e);
+          selection.removeAllRanges();
+          selection.addRange(range);
+          if (selection.toString() !== '我想复制这一句') throw new Error("Missing initial selection");
+          applyPeerReadEvent({data: {ID: 'receipt-0'}});
+        }""")
+        self.assertEqual(page.evaluate("getSelection().toString()"), "我想复制这一句")
+        page.evaluate("refreshChatLog()")
+        self.assertEqual(page.evaluate("getSelection().toString()"), "我想复制这一句")
+        self.assertEqual(outgoing.first.locator(".is-read-time").count(), 1)
+        self.assertEqual(outgoing.last.locator(".chat-message-state.is-unread").count(), 1)
+        page.evaluate("getSelection().removeAllRanges()")
+        toggle = outgoing.last.locator("[data-chat-actions-toggle]")
+        quote = outgoing.last.locator('[data-action="quote-chat-message"]')
+        toggle.focus()
+        page.keyboard.press("Enter")
+        page.keyboard.press("Tab")
+        self.assertTrue(quote.evaluate("e => e === document.activeElement"))
+        page.evaluate("""() => applyJdLiveControls({
+          read_receipt_peers: ['88002'], read_receipt_times: {'88002': Date.now()}
+        })""")
+        self.assertEqual(log.locator(".is-read-time").count(), 2)
+        self.assertEqual(page.locator("#im-live-status").text_content(), "")
+        self.assertTrue(quote.evaluate("e => e === document.activeElement"))
+        page.evaluate("refreshChatLog()")
+        self.assertTrue(quote.evaluate("e => e === document.activeElement"))
+        self.assertEqual(toggle.get_attribute("aria-expanded"), "true")
+        page.keyboard.press("Escape")
+        self.assertTrue(toggle.evaluate("e => e === document.activeElement"))
+        self.assertEqual(toggle.get_attribute("aria-expanded"), "false")
+
+        # A stale selection must not re-insert a recalled message.
+        page.evaluate("""() => {
+          const e = document.querySelector('[data-message-id="receipt-0"] .chat-message-text');
+          const range = document.createRange(), selection = getSelection();
+          range.selectNodeContents(e);
+          selection.removeAllRanges();
+          selection.addRange(range);
+          redactRevokedContent(S.imMessages.find(item => item.id === 'receipt-0'));
+          refreshChatLog();
+        }""")
+        self.assertEqual(page.evaluate("getSelection().toString()"), "")
+        self.assertNotIn("我想复制这一句", log.inner_text())
+        self.assertEqual(outgoing.first.locator(".is-read-time").count(), 0)
+
+    def test_live_window_does_not_evict_the_selected_bubble_or_shift_its_time_group(self):
+        page, _ = self.open_mobile_chat(568, 320)
+        page.wait_for_function("S.imMessageLoadedPeers.has('88002') && !S.imMessageLoadingPeers.size")
+        results = page.evaluate("""() => {
+          stopMessageSyncTimer();
+          document.documentElement.style.fontSize = '200%';
+          const log = document.getElementById("im-log"), peer = S.activePeer, now = Date.now();
+          S.imMessageHistoryExhaustedPeers.add(peer);
+          const n = chatMessageRenderLimit(peer);
+          const run = (index, added, sdk = false) => {
+            const message = i => ({
+              id: 'edge-' + i, sequence:String(i + 1), peer, text:'周末在哪里见面 ' + i, kind:'text',
+              direction:'in', timestamp:now - (n + 60 - i) * 1000,
+              source:sdk ? 'tim' : 'jd_chat', provider:sdk ? 'tim' : 'jd-chat'
+            });
+            S.imMessageRenderLimits.delete(peer);
+            S.imMessages = Array.from({length:n}, (_, i) => message(i));
+            refreshChatLog({forceBottom:true});
+            cancelChatLogAutoScroll(log);
+            const body = () => log.querySelector('[data-message-id="edge-' + index + '"] .chat-message-text');
+            body().scrollIntoView({block:'center', behavior:'instant'});
+            const top = body().getBoundingClientRect().top, text = body().firstChild;
+            getSelection().setBaseAndExtent(text, 0, text, 4);
+            const batch = Array.from({length:added}, (_, i) => message(n + i));
+            if (sdk) {
+              attachTimHandlers({on(){}}, {EVENT:{}}, {userID:'88001'});
+              S.imHandler({data:batch.map(m => ({...m, from:peer, to:'88001', type:'TIMTextElem'}))});
+            } else {
+              mergeJdLiveBatch(peer, batch);
+            }
+            const limit = chatMessageRenderLimit(peer);
+            const measure = () => ({
+              selected:getSelection().toString(), drift:(body()?.getBoundingClientRect().top ?? -9999) - top,
+              limit:chatMessageRenderLimit(peer), rows:log.querySelectorAll('.chat-message-row').length,
+              tail:lastRenderedChatMessageRow(log)?.dataset.messageId,
+            });
+            const live = measure();
+            refreshChatLog();
+            const history = measure();
+            getSelection().removeAllRanges();
+            return {live, history, limit, n, index, added, sdk};
+          };
+          return [run(0,1), run(7,12), run(31,45), run(180,1), run(28,12,true)];
+        }""")
+        for case in results:
+            with self.subTest(index=case["index"], sdk=case["sdk"]):
+                n, added = case["n"], case["added"]
+                self.assertLessEqual(case["limit"], n + added)
+                if case["index"] > added + 10:
+                    self.assertEqual(case["limit"], n)
+                for snapshot in [case["live"], case["history"]]:
+                    self.assertEqual(snapshot["selected"], "周末在哪")
+                    self.assertLessEqual(abs(snapshot["drift"]), 1)
+                    self.assertEqual(snapshot["limit"], case["limit"])
+                    self.assertEqual(snapshot["rows"], case["limit"])
+                    self.assertEqual(snapshot["tail"], f"edge-{n + added - 1}")
+
+    def test_sidebar_toggle_preserves_reader_and_draft_then_returns_keyboard_focus(self):
+        page = self.open_page(932, 700, mobile=False)
+        page.locator(".conversation-card").first.click()
+        page.wait_for_function("S.imMessageLoadedPeers.has('88002') && !S.imMessageLoadingPeers.size")
+        top = page.evaluate("""() => {
+          stopMessageSyncTimer();
+          const log = document.getElementById('im-log'), field = document.getElementById('im-text');
+          S.imMessages.forEach(m => {m.text = '周末散步记得带相机。'.repeat(7)});
+          refreshChatLog({forceBottom:true});
+          field.value = '周六在车站见。';
+          field.dispatchEvent(new Event('input', {bubbles:true}));
+          field.setSelectionRange(2, 5, 'backward');
+          cancelChatLogAutoScroll(log);
+          const row = log.querySelectorAll('.chat-message-row')[5];
+          log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top + 4;
+          log.dispatchEvent(new Event('scroll'));
+          S.pendingChatScrollUnread.set(S.activePeer, 2);
+          syncChatJumpLatestUi(log);
+          window.sidebarProbe = () => [log.isConnected, field.isConnected, field.value, field.selectionDirection,
+            field.selectionStart, field.selectionEnd, S.pendingChatScrollUnread.get(S.activePeer),
+            row.getBoundingClientRect().top - log.getBoundingClientRect().top];
+          return sidebarProbe().at(-1);
+        }""")
+        menu = page.locator(".conversation-manage summary")
+        menu.click()
+        page.locator(".conversation-collapse-toggle").focus()
+        for selector in (".conversation-expand-toggle", ".conversation-manage summary"):
+            page.keyboard.press("Enter")
+            page.wait_for_function("sel => document.activeElement.matches(sel)", arg=selector)
+            state = page.evaluate("sidebarProbe()")
+            self.assertEqual(state[:-1], [True, True, "周六在车站见。", "backward", 2, 5, 2])
+            self.assertAlmostEqual(state[-1], top, delta=1)
+            self.assertIn("2 条新消息", page.locator("[data-chat-jump-latest]").inner_text())
+        self.assertTrue(page.locator(".conversation-list").is_visible())
+        self.assertFalse(page.locator(".conversation-expand-toggle").is_visible())
+
+    def test_same_peer_pane_refresh_keeps_the_reader_selection_and_focused_action(self):
+        page, _ = self.open_mobile_chat(390, 620)
+        page.wait_for_function("S.imMessageLoadedPeers.has('88002') && !S.imMessageLoadingPeers.size")
+        state = page.evaluate("""() => {
+          stopMessageSyncTimer();
+          const log = document.getElementById('im-log');
+          cancelChatLogAutoScroll(log);
+          log.scrollTop = 120;
+          log.dispatchEvent(new Event('scroll'));
+          S.pendingChatScrollUnread.set(S.activePeer, 2);
+          const row = () => document.querySelectorAll('#im-log .chat-message-row')[4];
+          const top = row().getBoundingClientRect().top;
+          const text = row().querySelector('.chat-message-text').firstChild;
+          getSelection().setBaseAndExtent(text, 0, text, 4);
+          refreshMessageConversationRegion({refreshPane:true});
+          const selected = getSelection().toString();
+          getSelection().removeAllRanges();
+          toggleChatMessageActions(row());
+          row().querySelector('[data-action=quote-chat-message]').focus({preventScroll:true});
+          refreshMessageConversationRegion({refreshPane:true});
+          return [selected, S.pendingChatScrollUnread.get(S.activePeer), chatLogShouldFollowBottom(),
+            document.activeElement === row().querySelector('[data-action=quote-chat-message]'),
+            row().getBoundingClientRect().top - top];
+        }""")
+        self.assertEqual(state[:4], ["一条测试", 2, False, True])
+        self.assertAlmostEqual(state[4], 0, delta=1)
+
+    def test_read_receipt_burst_keeps_the_scrolled_window_and_applies_offscreen(self):
+        page, _ = self.open_mobile_chat(390, 844)
+        page.wait_for_function("S.imMessageLoadedPeers.has('88002')")
+        result = page.evaluate("""() => {
+          stopMessageSyncTimer();
+          const log = document.getElementById("im-log"), peer = S.activePeer, now = Date.now();
+          const limit = chatMessageRenderLimit(peer), total = limit + 40;
+          S.imMessages = Array.from({length: total}, (_, i) => ({
+            id: "burst-" + i, sequence: String(i + 1), peer, kind: "text", text: "周末见。",
+            type: i % 2 ? "mine" : "", timestamp: now - (total - i + 300) * 1000,
+            source: "jd_chat", provider: "jd-chat", delivery: "sent", peerRead: i % 2 ? false : null,
+          }));
+          refreshChatLog({forceBottom: true});
+          cancelChatLogAutoScroll(log);
+          log.scrollTop = Math.round((log.scrollHeight - log.clientHeight) / 2);
+          log.dispatchEvent(new Event("scroll"));
+          const top = log.scrollTop, height = log.scrollHeight;
+          const rows = [...log.querySelectorAll(".chat-message-row")];
+          applyJdLiveControls({read_receipt_peers: [peer], read_receipt_times: {[peer]: now}});
+          return {
+            limit, total, rows: rows.length, kept: rows.every(e => e.isConnected),
+            visible: log.querySelectorAll(".is-read-time").length,
+            applied: S.imMessages.filter(e => e.peerRead === true).length,
+            drift: log.scrollTop - top, delta: log.scrollHeight - height,
+          };
+        }""")
+        self.assertGreater(result["visible"], 24)
+        self.assertEqual(result["rows"], result["limit"])
+        self.assertEqual(result["visible"], result["limit"] // 2)
+        self.assertEqual(result["applied"], result["total"] // 2)
+        self.assertTrue(result["kept"])
+        self.assertLessEqual(abs(result["drift"]), 1)
+        self.assertEqual(result["delta"], 0)
+
+    def test_history_repaint_keeps_voice_focus_but_never_moves_it_to_another_clip(self):
+        page = self.open_voice_chat()
+        slider = page.locator('[data-message-id="voice-2"] .chat-audio-progress')
+        slider.focus()
+        for change in ("refreshChatLog()", "refreshChatMessageEntry(voice(2))"):
+            page.evaluate(change)
+            self.assertTrue(slider.evaluate("e => e === document.activeElement"))
+        page.evaluate("""() => {
+          S.imMessages = S.imMessages.filter(item => item.id !== 'voice-2');
+          refreshChatLog();
+        }""")
+        self.assertEqual(page.locator("#im-log .chat-audio-progress").count(), 2)
+        self.assertFalse(page.evaluate("document.activeElement.matches('.chat-audio-progress')"))
 
     def test_chat_time_read_clock_is_only_shown_on_demand(self):
         page, _ = self.open_mobile_chat(393, 750)
@@ -7633,6 +8840,26 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(sheet.locator(".crop-percentage").inner_text(), "100%")
         self.assertEqual(canvas.evaluate("el => el.toDataURL()"), original)
         self.assertTrue(sheet.evaluate("el => el.scrollWidth <= el.clientWidth"))
+
+    def test_fast_hash_return_does_not_start_the_latest_route_twice(self):
+        page = self.open_page(390, 780)
+        page.locator(".conversation-card").first.wait_for()
+        page.evaluate("""() => {
+          window.startRouteSeq = S.routeSeq;
+          window.seenChanges = 0;
+          window.addEventListener("hashchange", () => seenChanges++);
+          // Both events arrive after the hash already points at the message list.
+          go("settings");
+          go("msg");
+        }""")
+        page.wait_for_function("seenChanges >= 2")
+        self.assertEqual(page.evaluate("[S.route, S.routeSeq - startRouteSeq]"), ["msg", 1])
+        # A navigation followed by a real browser Back is not a stale event.
+        page.evaluate("go('settings')")
+        page.wait_for_function("S.route === 'settings'")
+        page.go_back()
+        page.wait_for_function("S.route === 'msg'")
+        self.assertEqual(page.evaluate("S.routeSeq - startRouteSeq"), 3)
 
     def test_portrait_back_keeps_the_write_single_and_a_late_profile_cannot_restore_an_old_avatar(self):
         uploads, reads = [], []
@@ -9319,6 +10546,2118 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertNotIn("漂流瓶", page.locator("body").inner_text())
         self.assertEqual(retired, [])
 
+    def test_navigation_tracks_the_contacts_entry_and_reselects_without_history_loops(self):
+        for width, nav in [(390, "#bottom-nav"), (1280, "#primary-nav")]:
+            with self.subTest(width=width):
+                p = self.open_page(width, 800, mobile=width < 640)
+                p.locator(".conversation-card").first.wait_for()
+                current = p.locator(f"{nav} [aria-current=page]")
+                p.locator("[data-action=open-contacts]:visible").first.click()
+                p.locator('[data-action="social-tab"][data-tab="follows"]').click()
+                p.wait_for_function("S.socialTab === 'follows'")
+                self.assertEqual(current.count(), 1)
+                self.assertEqual(current.get_attribute("data-route"), "msg")
+                here = p.evaluate("history.length")
+                p.locator(f"{nav} [data-route=msg]").click()
+                p.locator(".conversation-card").first.wait_for()
+                self.assertEqual(p.evaluate("history.length"), here)
+                p.locator(f"{nav} [data-route=me]").click()
+                p.locator("#mine-tab-social").click()
+                p.locator("[data-action=mine-return][aria-label=返回我的]").wait_for()
+                self.assertEqual(current.count(), 1)
+                self.assertEqual(current.get_attribute("data-route"), "me" if width < 640 else "social")
+
+    def test_active_tab_returns_to_the_top_without_losing_filters_or_marking_read(self):
+        reads, lists = [], []
+
+        def handle(r, u):
+            if u.path == "/api/im/read":
+                reads.append(u.path)
+            if u.path != "/api/im/conversations":
+                return
+            lists.append(u.path)
+            r.fulfill(json={"ok": True, "items": [
+                {"peer_id": str(88002 + i), "nickname": f"小溪 {i}", "last_message": "明天见",
+                 "timestamp": int(time.time()) - 10 * i, "unread_count": 1, "unread_authoritative": True}
+                for i in range(25)]})
+            return True
+
+        p = self.open_page(360, 650, intercept=handle)
+        tab = p.locator("#bottom-nav [data-route=msg]")
+        p.locator(".conversation-card").first.wait_for()
+        p.evaluate("stopMessageSyncTimer()")
+        desc = tab.get_attribute("aria-describedby")
+        self.assertTrue(desc)
+        self.assertIn("25 条未读", p.locator("#" + desc).text_content())
+        p.locator(".unread-filter").click()
+        p.locator(".unread-filter[aria-pressed=true]").wait_for()
+        el = p.locator("#conversation-list")
+        el.evaluate("e => e.scrollTop=700")
+        self.assertGreater(el.evaluate("e => e.scrollTop"), 420)
+        before = len(lists)
+        tab.tap()
+        p.wait_for_function("document.getElementById('conversation-list').scrollTop === 0")
+        self.assertTrue(p.evaluate("S.unreadOnly && !S.activePeer"))
+        self.assertEqual(len(lists), before)
+        self.assertFalse(reads)
+
+    def test_wallet_gift_retry_is_read_only_and_does_not_reset_a_withdrawal(self):
+        calls = []
+
+        def handle(r, u):
+            if not u.path.startswith("/api/wallet"):
+                return
+            calls.append((r.request.method, u.path))
+            r.fulfill(json={"ok": True, "my_gifts": {"ok": len(calls) > 1, "items": []}})
+            return True
+
+        p = self.open_page(360, 740, route="wallet", intercept=handle)
+        p.locator(".wallet-withdraw summary").tap()
+        p.locator("#withdraw-amount").fill("12.3")
+        p.get_by_role("button", name="重新加载礼物").click()
+        p.get_by_text("还没有礼物").wait_for()
+        self.assertTrue(p.locator(".wallet-withdraw").evaluate("e=>e.open"))
+        self.assertEqual(p.locator("#withdraw-amount").input_value(), "12.3")
+        self.assertEqual(calls, [("GET", "/api/wallet")] * 2)
+
+    def test_large_draft_keeps_whole_lines_and_the_last_line_in_view(self):
+        p, field = self.open_mobile_chat(320, 568)
+        for percent in (100, 125, 150, 200):
+            with self.subTest(scale=percent):
+                p.evaluate("n => document.documentElement.style.fontSize = n + '%'", percent)
+                text = "路上看见了好多新开的花。\n" * 8 + "明天见。"
+                field.fill(text)
+                p.wait_for_function("document.querySelector('#im-text').scrollHeight > 120")
+                dims = field.evaluate("""e => {
+                  const s = getComputedStyle(e);
+                  const line = parseFloat(s.lineHeight);
+                  const h = e.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom);
+                  return [Math.abs(h - Math.round(h / line) * line),
+                    e.scrollHeight - e.clientHeight - e.scrollTop, e.clientHeight];
+                }""")
+                self.assertLessEqual(dims[0], 1, dims)
+                self.assertLessEqual(dims[1], 2, dims)
+                self.assertGreaterEqual(dims[2], 44)
+                self.assertEqual(field.input_value(), text)
+
+    def test_unread_toggle_stays_in_place_and_exposes_selection(self):
+        p = self.open_page(390, 700)
+        p.locator(".conversation-card").first.wait_for()
+        p.evaluate("stopMessageSyncTimer()")
+        button = p.locator(".unread-filter")
+        box = button.bounding_box()
+        button.click()
+        current = p.get_by_role("button", name="取消未读筛选")
+        self.assertEqual(current.get_attribute("aria-pressed"), "true")
+        for key in ("x", "y", "width", "height"):
+            self.assertAlmostEqual(current.bounding_box()[key], box[key], delta=1, msg=key)
+        current.click()
+        self.assertEqual(button.get_attribute("aria-pressed"), "false")
+
+    def test_community_toolbar_fits_on_one_line_with_enlarged_text(self):
+        p = self.open_page(320, 568, route="moments")
+        tools = p.locator(".moments-toolbar")
+        tools.wait_for()
+        for font in (16, 20, 24, 32):
+            with self.subTest(font=font):
+                p.evaluate("n => document.documentElement.style.fontSize = n + 'px'", font)
+                self.assertTrue(tools.evaluate("""t => {
+                  const boxes = [...t.querySelectorAll("h2, .community-tools button, summary")]
+                    .map(e => e.getBoundingClientRect());
+                  return t.scrollWidth <= t.clientWidth + 1 && boxes.length === 4 &&
+                    boxes.slice(1).every((b, i) => b.width >= 44 && b.height >= 44 &&
+                      b.left >= boxes[i].right && b.y < boxes[i].bottom && b.bottom > boxes[i].y);
+                }"""))
+                self.assertTrue(p.get_by_role("button", name="我的动态").is_visible())
+                self.assertTrue(tools.locator("summary").get_by_text("发布动态", exact=True).is_visible())
+
+    def test_single_landscape_photo_and_reply_author_follow_the_reading_column(self):
+        def handle(r, u):
+            if u.path == "/api/moments/posts":
+                r.fulfill(json={"ok": True, "items": [
+                    {"id": "71", "author_id": "88002", "nickname": "小舟", "content": "沿河",
+                     "pictures": ["https://xbly.test/static/riverside.svg"], "comment_count": 2}]})
+            elif u.path == "/api/moments/comments":
+                r.fulfill(json={"ok": True, "items": [
+                    {"id": "51", "author_id": "88003", "nickname": "好友", "content": "新桥？"},
+                    {"id": "52", "author_id": "88002", "nickname": "小舟", "main_id": "51", "content": "是的"}]})
+            else:
+                return
+            return True
+
+        p = self.open_page(390, 780, route="moments", intercept=handle)
+        image = p.locator(".moment-image-open:enabled img")
+        image.wait_for()
+        self.assertTrue(image.evaluate("""img => {
+          const box = img.getBoundingClientRect();
+          return box.width >= 0.85 * img.closest(".moment-media-grid").clientWidth &&
+            Math.abs(box.width / box.height - img.naturalWidth / img.naturalHeight) < 0.04;
+        }"""))
+        p.locator("[data-action=moment-toggle-comments]").tap()
+        title = p.locator(".moment-comment--reply .moment-comment-title")
+        title.wait_for()
+        self.assertTrue(title.evaluate("""t => {
+          const name = t.querySelector("button").getBoundingClientRect();
+          const tag = t.querySelector(".comment-author-tag").getBoundingClientRect();
+          return tag.left >= name.right && tag.y < name.bottom && tag.bottom > name.y;
+        }"""))
+
+    def test_discovery_filter_anchor_and_one_step_reset_preserve_the_current_list(self):
+        writes = []
+
+        def handle(r, u):
+            if u.path in ("/api/match/online", "/api/match/local", "/api/social/visit") and r.request.method == "POST":
+                writes.append(u.path)
+            if u.path != "/api/match/online-users":
+                return
+            r.fulfill(json={"ok": True, "items": [{"uid": "88002", "nickname": "小溪"}]})
+            return True
+
+        for w, font in ((320, 20), (390, 16), (1280, 16)):
+            with self.subTest(width=w):
+                p = self.open_page(w, 740, route="nearby", intercept=handle, mobile=w < 640)
+                p.evaluate("n=>document.documentElement.style.fontSize=n+'px'", font)
+                p.locator(".discovery-person").wait_for()
+                tool = p.locator(".discovery-filters summary")
+                start = tool.bounding_box()
+                tool.click()
+                self.assertTrue(p.locator(".discovery-result-head .visit-hint").is_visible())
+                for key in ("x", "y", "width", "height"):
+                    self.assertAlmostEqual(tool.bounding_box()[key], start[key], delta=1)
+                p.locator(".discovery-filter-field select[name=age]").select_option("18-24")
+                p.get_by_role("button", name="应用筛选").click()
+                clear = p.get_by_role("button", name="清除已应用的筛选")
+                clear.wait_for()
+                self.assertIn("18-24", p.locator(".filter-summary").inner_text())
+                clear.click()
+                p.locator(".filter-summary").wait_for(state="detached")
+                self.assertEqual(p.evaluate("S.nearbyFilters.online.age"), "不限")
+                self.assertEqual(p.locator(".discovery-loading-wrap").count(), 0)
+                self.assertTrue(p.locator(".discovery-person").is_visible())
+                self.assertTrue(tool.evaluate("e=>document.activeElement===e"))
+                p.close()
+        self.assertFalse(writes)
+
+    def test_profile_moments_mismatch_offers_one_local_retry_without_another_visit(self):
+        reads, visits = [], []
+
+        def handle(r, u):
+            if u.path == "/api/social/visit":
+                visits.append(u.path)
+            if u.path != "/api/moments/posts":
+                return
+            reads.append(u.query)
+            first = len(reads) == 1
+            r.fulfill(json={"ok": True, "feed_type": "user", "target_uid": "88003" if first else "88002",
+                            "has_more": False, "items": [{"id": "10", "content": "不应显示" if first else "沿河散步"}]})
+            return True
+
+        p = self.open_page(360, 690, intercept=handle)
+        p.locator(".conversation-card").first.click()
+        p.locator(".chat-details summary").click()
+        p.locator(".chat-profile").click()
+        p.get_by_role("button", name="查看个人动态").click()
+        retry = p.get_by_role("button", name="重试个人动态")
+        retry.wait_for()
+        self.assertEqual(p.locator("#profile-moments .error-state[role=status]").count(), 1)
+        self.assertFalse(p.locator("#profile-dialog .dialog-toast:visible").count())
+        self.assertNotIn("不应显示", p.locator("#profile-dialog").inner_text())
+        retry.click()
+        p.locator("#profile-moment-feed").get_by_text("沿河散步").wait_for()
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(len(visits), 1)
+
+    def test_unverified_decision_has_read_only_recovery_and_no_duplicate_submit(self):
+        reads, writes = [], []
+
+        def serve(r, u):
+            if u.path == "/api/social/friend-apply":
+                reads.append(r.request.method)
+                pending = not writes
+                r.fulfill(json={"ok": True, "pending_incoming_count": int(pending), "items": [
+                    {"id": "805", "apply_id": "18", "nickname": "小林", "direction": "incoming",
+                     "status": "pending" if pending else "accepted"}]})
+            elif u.path == "/api/social/agree-friend":
+                writes.append(r.request.post_data_json)
+                r.fulfill(json={"ok": True, "verified": False})
+            else:
+                return False
+            return True
+
+        p = self.open_page(320, 640, route="social?tab=apply", intercept=serve)
+        p.evaluate("document.documentElement.style.fontSize='125%'")
+        card = p.locator(".friend-application-card")
+        accept = card.get_by_role("button", name="同意小林的好友申请")
+        reject = card.get_by_role("button", name="拒绝小林的好友申请")
+        self.assertGreaterEqual(accept.bounding_box()["height"], 44)
+        self.assertGreaterEqual(accept.bounding_box()["x"] - reject.bounding_box()["x"]
+                                - reject.bounding_box()["width"], 6)
+        accept.tap()
+        check = card.get_by_role("button", name="核对申请状态")
+        check.wait_for()
+        box = check.bounding_box()
+        self.assertLessEqual(box["y"] + box["height"], p.locator("#bottom-nav").bounding_box()["y"])
+        self.assertIn("待确认", card.get_by_role("alert").inner_text())
+        self.assertEqual(card.get_attribute("data-application-status"), "pending")
+        self.assertTrue(card.evaluate("e=>e.scrollWidth<=e.clientWidth+1"))
+        self.assertFalse(p.evaluate("S.privateMessagePeers.has('805')"))
+        self.assertEqual(len(writes), 1)
+        latest = len(reads)
+        check.tap()
+        p.locator(".friend-application-status--accepted").wait_for()
+        self.assertEqual(reads[latest:], ["GET"])
+        self.assertEqual(len(writes), 1)
+        self.assertFalse(check.count())
+
+    def test_uncertain_application_check_stays_on_its_page_and_checks_both_ids(self):
+        first = {"id": "39", "nickname": "第一位", "apply_id": "9", "direction": "incoming", "status": "pending"}
+        more = {**first, "id": "93", "nickname": "另一位", "apply_id": "10", "source_page": "3"}
+        requests = []
+
+        def serve(r, u):
+            if u.path == "/api/social/friend-apply":
+                if "page=3" not in u.query:
+                    r.fulfill(json={"ok": True, "items": [first], "has_more": True, "next_page": "3"})
+                    return True
+                requests.append(r.request.method)
+                if len(requests) == 3:
+                    r.fulfill(json={"ok": False, "error": "暂时不可用"})
+                elif len(requests) == 4:
+                    r.fulfill(json={"ok": True, "items": [{**more, "status": "accepted", "id": "395"}]})
+                else:
+                    r.fulfill(json={"ok": True, "items": [more]})
+            elif u.path == "/api/social/agree-friend":
+                requests.append(r.request.method)
+                r.fulfill(json={"ok": True, "verified": False})
+            else:
+                return False
+            return True
+
+        p = self.open_page(390, 796, route="social?tab=apply", intercept=serve)
+        p.get_by_role("button", name="加载更多申请").tap()
+        row = p.locator('[data-friend-application-key="10"]')
+        row.locator('[data-action="agree-friend"]').tap()
+        verify = row.get_by_role("button", name="核对申请状态")
+        verify.tap()
+        row.get_by_text("暂时无法核对，请稍后重试。").wait_for()
+        verify.tap()
+        row.get_by_role("button", name="刷新申请列表").wait_for()
+        self.assertEqual(requests, ["GET", "POST", "GET", "GET"])
+        self.assertEqual(p.locator('[data-application-status="pending"]').count(), 2)
+        self.assertFalse(p.locator(".friend-application-status--accepted").count())
+        self.assertFalse(p.evaluate("S.privateMessagePeers.has('93')"))
+
+    def test_mine_keeps_identity_legible_and_separates_long_counts_at_large_type(self):
+        def serve(r, u):
+            if u.path != "/api/profile/me":
+                return False
+            r.fulfill(json={"ok": True, "user": {"nickname": "山间晴时", "city": "杭州", "uid": "88001"}})
+            return True
+
+        p = self.open_page(320, 640, route="me", intercept=serve)
+        p.locator(".profile-head h2").wait_for()
+        p.evaluate("document.documentElement.style.fontSize='125%'")
+        name = p.locator(".profile-head h2")
+        self.assertTrue(name.evaluate("e => e.clientHeight <= parseFloat(getComputedStyle(e).lineHeight)+1"))
+        self.assertGreaterEqual(p.get_by_role("button", name="更换头像").bounding_box()["width"], 44)
+        stats = p.evaluate("""() => {
+            S.meStats = {friends: 14, fans: 58336, visitors: 927510, follows: 530, followsExact: false};
+            updateMeStatsDom();
+            return [...document.querySelectorAll(".profile-stats button")].map(button => {
+                const number = button.querySelector("strong");
+                return [button.getAttribute("aria-label"), number.scrollWidth <= number.clientWidth + 1,
+                        number.clientHeight <= parseFloat(getComputedStyle(number).lineHeight) + 1];
+            });
+        }""")
+        self.assertEqual(stats[1][0], "关注，至少 530 人")
+        self.assertEqual(stats[-1][0], "谁看过我，927510 人")
+        self.assertTrue(all(fits and single for _, fits, single in stats))
+        p.locator(".profile-edit-button").tap()
+        select = p.get_by_role("button", name="选择地区")
+        self.assertGreaterEqual(select.bounding_box()["height"], 44)
+        self.assertTrue(p.locator("#profile-editor").evaluate("e => e.scrollWidth <= e.clientWidth+1"))
+
+    def test_mobile_feedback_keeps_its_privacy_notice_and_restores_focus(self):
+        p = self.open_page(320, 568, route="settings")
+        p.evaluate("document.documentElement.style.fontSize='125%'")
+        trigger = p.locator('[data-action="account-showcase"][data-tool="feedback"]')
+        trigger.tap()
+        dialog = p.get_by_role("dialog", name="意见反馈")
+        text = dialog.get_by_role("textbox", name="反馈内容")
+        text.fill("想调整字号")
+        dialog.get_by_text("5 / 500", exact=True).wait_for()
+        self.assertIn("验证码", dialog.inner_text())
+        self.assertTrue(dialog.evaluate("e => e.scrollWidth <= e.clientWidth+1"))
+        self.assertLessEqual(dialog.bounding_box()["y"] + dialog.bounding_box()["height"], 569)
+        p.evaluate("document.documentElement.style.fontSize='200%'")
+        text.focus()
+        self.visual_viewport(p, 252, 18)
+        self.assertTrue(text.evaluate("""e => {
+          const d=e.closest('dialog'), head=d.querySelector('.account-dialog-head').getBoundingClientRect();
+          const r=e.getBoundingClientRect(), b=d.getBoundingClientRect();
+          return r.top>=head.bottom-1 && r.bottom<=b.bottom+1 && b.top>=17 && b.bottom<=271 &&
+            document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===e;
+        }"""))
+        self.assertEqual(text.input_value(), "想调整字号")
+        self.visual_viewport(p, 568, 0)
+        text.fill(" ")
+        self.assertTrue(dialog.get_by_role("button", name="提交反馈").is_disabled())
+        dialog.get_by_role("button", name="关闭").tap()
+        # A closed dialog leaves the accessibility tree before its close handler
+        # restores focus and removes the actual element on the next frame.
+        p.locator("#showcase-dialog").wait_for(state="detached")
+        self.assertTrue(trigger.evaluate("e => e === document.activeElement"))
+
+    def test_login_methods_stay_in_place_and_consent_is_a_separate_target(self):
+        def serve(r, u):
+            if u.path in ("/api/features", "/api/auth/security"):
+                r.fulfill(json={"ok": True, "enabled": False, "capabilities": {"invite_login": True}})
+                return True
+            return False
+
+        p = self.open_page(390, 844, login=True, intercept=serve)
+        switch = p.get_by_role("tab", name="短信登录 / 注册")
+        start = switch.bounding_box()["y"]
+        switch.tap()
+        p.get_by_role("tabpanel", name="短信登录 / 注册").wait_for()
+        self.assertAlmostEqual(start, switch.bounding_box()["y"], delta=1)
+        for element in p.locator(".sms-consent label, .sms-consent a").all():
+            self.assertGreaterEqual(element.bounding_box()["height"], 44)
+        agreement = p.locator("#sms-accept")
+        self.assertFalse(agreement.is_checked())
+        p.locator(".sms-consent label").tap()
+        self.assertTrue(agreement.is_checked())
+        p.locator("#phone").fill("13800000000")
+        p.locator("#login-submit").tap()
+        code = p.locator("#sms-code")
+        p.locator("#login-field-error").wait_for()
+        self.assertIn("login-field-error", code.get_attribute("aria-describedby").split())
+        code.fill("1234")
+        self.assertEqual(code.get_attribute("aria-describedby"), "sms-delivery")
+        p.get_by_role("tab", name="密码登录").tap()
+        self.assertFalse(agreement.is_checked())
+
+    def test_login_challenge_fits_a_small_phone_before_any_login_submission(self):
+        attempts = []
+
+        def serve(r, u):
+            if u.path == "/api/features":
+                r.fulfill(json={"ok": True, "capabilities": {"invite_login": True}})
+            elif u.path == "/api/auth/security":
+                r.fulfill(json={"ok": True, "required": True, "enabled": True, "site_key": "offline-only"})
+            elif u.path.startswith("/api/auth/") and r.request.method == "POST":
+                attempts.append(u.path)
+                r.fulfill(status=409, json={"ok": False})
+            else:
+                return False
+            return True
+
+        # Geometry only: no external scripts, tokens or successful authentication.
+        p = self.open_page(320, 520, login=True, intercept=serve, init_script="""window.turnstile = {
+            render(box, options) {
+                const shape = document.createElement("div");
+                shape.style.width = options.size === "compact" ? "150px" : "300px";
+                shape.style.height = options.size === "compact" ? "140px" : "65px";
+                shape.id = "offline-challenge-shape";
+                box.append(shape);
+                return 1;
+            }
+        }""")
+        p.locator("#password").fill("local-only")
+        p.locator("#phone").fill("13800000000")
+        p.locator("#login-submit").tap()
+        p.locator("#login-message").filter(has_text="请先完成人机验证").wait_for()
+        self.assertEqual(attempts, [])
+        self.assertTrue(p.locator("#turnstile-widget").evaluate("e => e.scrollWidth <= e.clientWidth"))
+        box = p.locator("#offline-challenge-shape").bounding_box()
+        self.assertGreaterEqual(box["y"], 0)
+        self.assertLessEqual(box["y"] + box["height"], 521)
+
+    def test_one_unseen_row_is_not_bottom_after_scrolling_back_towards_latest(self):
+        page, event, _ = self.open_sync_fixture()
+        log = page.locator("#im-log")
+        top = log.evaluate("""log => {
+          cancelChatLogAutoScroll(log);
+          const end = log.scrollHeight - log.clientHeight;
+          for (const gap of [180, 72]) {
+            log.scrollTop = end - gap;
+            log.dispatchEvent(new Event("scroll"));
+          }
+          return log.scrollTop;
+        }""")
+        jump = page.locator("[data-chat-jump-latest]")
+        self.assertTrue(jump.is_visible())
+        self.assertEqual(jump.inner_text(), "回到底部")
+        page.evaluate("row => applyJdLiveMessages([row])", event(101))
+        self.assertIn("1 条新消息", jump.inner_text())
+        self.assertAlmostEqual(log.evaluate("log => log.scrollTop"), top, delta=1)
+        jump.tap()
+        jump.wait_for(state="hidden")
+        self.assertLessEqual(log.evaluate("log => log.scrollHeight - log.clientHeight - log.scrollTop"), 1)
+
+    def test_chat_attachment_preview_is_local_reorders_and_only_sends_the_confirmed_files(self):
+        sent = []
+
+        def handle(r, url, event, summary):
+            if url.path == "/api/im/image/send":
+                sent.append(r.request.post_data_buffer)
+                r.fulfill(status=413, json={"ok": False, "error": "图片过大"})
+                return True
+
+        p, _, _ = self.open_sync_fixture(handle)
+        field = p.locator("#im-text")
+        field.fill("这份草稿不能被附件带走")
+        p.locator(".chat-more-toggle").click()
+        with p.expect_file_chooser() as chooser:
+            p.get_by_role("button", name="图片与动图").click()
+        chooser.value.set_files([{"name": name, "mimeType": "image/png", "buffer": PIXEL_PNG}
+                                for name in ["first.png", "second.png", "third.png"]])
+        review = p.locator("#chat-upload-review")
+        review.wait_for()
+        self.assertEqual(sent, [])
+        self.assertIn(p.evaluate("S.activePeerName || S.activePeer"), review.inner_text())
+        self.assertNotIn("first.png", p.url)
+        self.assertNotIn("first.png", p.evaluate("JSON.stringify(history.state)"))
+        review.locator(".chat-review-rail button").nth(1).click()
+        review.get_by_role("button", name="移除").click()
+        review.get_by_role("button", name="前移").click()
+        self.assertIn("third.png", review.locator(".chat-review-caption").inner_text())
+        self.assertEqual(sent, [])
+        review.get_by_role("button", name="发送 2 张图片").click()
+        p.wait_for_function("!document.querySelector('#im-file-image').disabled")
+        self.assertEqual(len(sent), 2)
+        self.assertIn(b"third.png", sent[0])
+        self.assertIn(b"first.png", sent[1])
+        self.assertNotIn(b"second.png", b"".join(sent))
+        self.assertEqual(field.input_value(), "这份草稿不能被附件带走")
+
+    def test_chat_attachment_cancel_back_and_session_reset_release_the_file(self):
+        page, field = self.open_mobile_chat(320, 568)
+        field.fill("保留草稿")
+        page.evaluate("""() => {
+          window.previewReleases = [];
+          const revoke = URL.revokeObjectURL.bind(URL);
+          URL.revokeObjectURL = url => { previewReleases.push(url); revoke(url); };
+          window.sends = [];
+          window.sendChatUploadBatch = (kind, items) => sends.push([kind, items.length]);
+        }""")
+        review = page.locator("#chat-upload-review")
+        for method in ("escape", "back", "reset"):
+            page.locator("#im-file-image").set_input_files(self.portrait_fixture())
+            preview = review.locator(".chat-review-stage img")
+            preview.wait_for()
+            src = preview.get_attribute("src")
+            self.assertTrue(src.startswith("blob:"))
+            if method == "escape":
+                page.keyboard.press("Escape")
+            elif method == "back":
+                page.evaluate("history.back()")
+            else:
+                page.evaluate("resetMessageSession()")
+            review.wait_for(state="detached")
+            self.assertEqual(page.evaluate("s => previewReleases.filter(x => x === s).length", src), 1)
+            self.assertEqual(page.evaluate("sends"), [])
+            if method != "reset":
+                self.assertEqual(field.input_value(), "保留草稿")
+                self.assertEqual(page.evaluate("S.activePeer"), "88002")
+                page.wait_for_function("!pendingLayerReturns.length && !$('im-file-image').disabled")
+
+    def test_unusable_image_must_be_removed_and_preview_never_crops_the_file(self):
+        page, _ = self.open_mobile_chat(320, 568)
+        page.evaluate("document.documentElement.style.fontSize='125%'")
+        photo = self.portrait_fixture()
+        page.locator("#im-file-image").set_input_files([
+            photo, {"name": "bad.png", "mimeType": "image/png", "buffer": b""}, photo,
+        ])
+        dialog = page.locator("#chat-upload-review")
+        error = dialog.get_by_role("alert")
+        error.wait_for()
+        self.assertIn("不可读取", error.inner_text())
+        self.assertTrue(dialog.locator("[data-send]").is_disabled())
+        dialog.get_by_role("button", name="移除").click()
+        self.assertTrue(dialog.locator("[data-send]").is_enabled())
+        image = dialog.locator(".chat-review-stage img")
+        image.evaluate("i => i.decode()")
+        self.assertTrue(image.evaluate("""img => {
+          const image = img.getBoundingClientRect();
+          const stage = img.parentElement.getBoundingClientRect();
+          return image.top >= stage.top - 1 && image.bottom <= stage.bottom + 1 &&
+            image.left >= stage.left - 1 && image.right <= stage.right + 1 &&
+            getComputedStyle(img).objectFit === 'contain';
+        }"""))
+        for percent in (125, 200):
+            page.evaluate("z => document.documentElement.style.fontSize=z+'%'", percent)
+            self.assertTrue(dialog.evaluate("""d => d.scrollWidth <= d.clientWidth + 1 &&
+              d.querySelector('footer').getBoundingClientRect().bottom <= innerHeight"""))
+        dialog.get_by_role("button", name="取消").click()
+        dialog.wait_for(state="detached")
+
+    def open_policy_chat(self, width=390, height=844, *, intercept=None):
+        page = self.open_page(
+            width, height, enforce_csp=True, intercept=intercept,
+            init_script="""window.blockedStyles = [];
+                addEventListener("securitypolicyviolation", e => {
+                  if (e.effectiveDirective.startsWith("style-src")) blockedStyles.push(e.effectiveDirective);
+                })""",
+        )
+        page.locator(".conversation-card").first.tap()
+        page.locator("#im-log").get_by_text("一条测试消息 14", exact=True).wait_for()
+        page.evaluate("stopMessageSyncTimer()")
+        return page
+
+    def test_served_policy_preserves_the_weekday_for_every_history_date(self):
+        from datetime import date, timedelta
+
+        page = self.open_policy_chat()
+        page.locator(".chat-head [data-action=open-conversation-message-search]").tap()
+        page.locator(".message-search-date").tap()
+        # A discarded offset makes every month start on Monday. Check the
+        # actual columns rather than the date stored on each button.
+        columns = page.evaluate("""() => {
+          const result = {};
+          const center = e => { const r=e.getBoundingClientRect(); return r.left+r.width/2; };
+          for (const year of [2024, 2025]) for (let month=1; month<=12; month++) {
+            showMessageCalendar(year + '-' + String(month).padStart(2, '0') + '-01');
+            const grid = document.querySelector('.search-month-days');
+            const headers = [...grid.querySelectorAll('span')].map(center);
+            for (const day of grid.querySelectorAll('button')) {
+              const x = center(day);
+              result[day.dataset.date] = headers.findIndex(h => Math.abs(h-x)<1);
+            }
+          }
+          return result;
+        }""")
+        start = date(2024, 1, 1)
+        days = (start + timedelta(days=i) for i in range((date(2026, 1, 1) - start).days))
+        self.assertEqual(columns, {d.isoformat(): d.weekday() for d in days})
+        self.assertEqual(page.evaluate("blockedStyles"), [])
+
+    def test_served_policy_preserves_media_geometry_and_the_current_voice_position(self):
+        page = self.open_policy_chat()
+        samples = page.evaluate("""() => {
+          const now=Date.now(), peer='88002', frames=[];
+          const original=voicePlayer;
+          voicePlayer = { current:null, state:()=>({phase:'paused', time:5, duration:20}) };
+          const media = [
+            {peer,id:'photo',kind:'image',timestamp:now-3,media:{url:'/static/profile-bay.svg',width:1200,height:570}},
+            {peer,id:'clip',kind:'video',timestamp:now-2,media:{url:'/api/test/clip.mp4',width:230,height:96}},
+            {peer,id:'voice',kind:'audio',timestamp:now-1,media:{url:'/api/test/sample.wav',duration:20}},
+          ];
+          const take = () => {
+            const el = selector => document.querySelector('#im-log '+selector);
+            frames.push([el('.chat-image-button img').getBoundingClientRect().width,
+              el('.chat-video').getBoundingClientRect().height,
+              getComputedStyle(el('.chat-audio-progress')).getPropertyValue('--voice-progress').trim()]);
+          };
+          try {
+            S.imMessages = media;
+            refreshChatLog({forceBottom:true}); take();
+            for (const item of media) refreshChatMessageEntry(item);
+            take();
+            refreshMessageConversationRegion({refreshList:false, refreshPane:true}); take();
+            S.imMessages = []; refreshChatLog();
+            for (const item of media) { S.imMessages.push(item); refreshChatMessageEntry(item); }
+            take();
+            return frames;
+          } finally { voicePlayer=original; }
+        }""")
+        for width, height, progress in samples:
+            self.assertAlmostEqual(width, 390 * 0.72, delta=1)
+            self.assertAlmostEqual(height, 128, delta=1)
+            self.assertEqual(progress, "25%")
+        self.assertEqual(page.evaluate("blockedStyles"), [])
+
+    def test_photo_retry_holds_its_frame_and_does_not_fetch_again_after_recovery(self):
+        requests = []
+
+        def intercept(route, url):
+            if url.path == "/api/test/slow-photo.svg":
+                requests.append(route)
+                page.evaluate("n => window.imageRequests = n", len(requests))
+                return True
+
+        page = self.open_policy_chat(320, 568, intercept=intercept)
+        page.clock.install()
+        page.evaluate("""() => {
+          document.documentElement.style.fontSize='200%';
+          CHAT_MEDIA_RETRY_DELAYS_MS[0]=30000;
+          S.imMessages.push({peer:'88002', id:'photo', kind:'image', timestamp:Date.now(),
+            media:{url:'/api/test/slow-photo.svg', width:640, height:304}});
+          refreshChatLog({forceBottom:true});
+        }""")
+        button = page.locator("#im-log .chat-image-button")
+        button.wait_for()
+        initial = button.bounding_box()
+        self.assertGreater(initial["height"], 100)
+        page.wait_for_function("() => window.imageRequests === 1")
+        requests[0].fulfill(status=503, body="")
+        button.get_by_text("立即重试").wait_for()
+        self.assertAlmostEqual(button.bounding_box()["height"], initial["height"], delta=1)
+        with page.expect_request("**/api/test/slow-photo.svg"):
+            button.focus()
+            page.keyboard.press("Enter")
+        button.get_by_text("加载中…").wait_for()
+        self.assertAlmostEqual(button.bounding_box()["height"], initial["height"], delta=1)
+        page.wait_for_function("() => window.imageRequests === 2")
+        requests[1].fulfill(content_type="image/svg+xml", headers={"Cache-Control":"no-store"},
+            body='<svg xmlns="http://www.w3.org/2000/svg" width="640" height="304"/>')
+        page.wait_for_function("() => document.querySelector('#im-log .chat-image-button img').naturalWidth===640")
+        page.clock.fast_forward(31000)
+        page.evaluate("new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(button.get_attribute("aria-label"), "查看原图")
+        self.assertAlmostEqual(button.bounding_box()["height"], initial["height"], delta=1)
+        self.assertTrue(button.evaluate("el=>document.activeElement===el"))
+        page.keyboard.press("Enter")
+        viewer = page.locator("#chat-media-viewer")
+        viewer.wait_for()
+        page.keyboard.press("Escape")
+        viewer.wait_for(state="hidden")
+        self.assertTrue(button.evaluate("el=>document.activeElement===el"))
+        self.assertEqual(page.evaluate("blockedStyles"), [])
+
+    def open_retry_video(self):
+        page = self.open_policy_chat(320, 568)
+        page.clock.install()
+        page.evaluate("""() => {
+          document.documentElement.style.fontSize='200%';
+          S.imMessages.push({peer:'88002', id:'clip', kind:'video', timestamp:Date.now(),
+            media:{url:'/api/test/clip.mp4', width:230, height:96, duration:5}});
+          refreshChatLog({forceBottom:true});
+          const video=window.clip=document.querySelector('#im-log video');
+          // Drive browser events without requiring a codec or a media server.
+          window.reloads=0;
+          video.load=()=>{};
+          Object.defineProperties(video, {
+            preload:{value:'none', writable:true},
+            src:{set(){ reloads++; }},
+          });
+          video.focus({preventScroll:true});
+        }""")
+        return page, page.locator("#im-log .chat-video")
+
+    def test_early_video_retry_returns_focus_and_does_not_restart_a_recovered_player(self):
+        page, frame = self.open_retry_video()
+        height = frame.bounding_box()["height"]
+        page.evaluate("""() => {
+          CHAT_MEDIA_RETRY_DELAYS_MS[0]=30000;
+          clip.dispatchEvent(new Event('error'));
+          refreshChatLog();
+        }""")
+        retry = frame.get_by_role("button", name="立即重试加载视频")
+        self.assertTrue(retry.evaluate("el=>document.activeElement===el"))
+        self.assertAlmostEqual(frame.bounding_box()["height"], height, delta=1)
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => reloads===1")
+        self.assertTrue(retry.is_hidden())
+        self.assertAlmostEqual(frame.bounding_box()["height"], height, delta=1)
+        self.assertTrue(page.evaluate("document.activeElement===clip"))
+        page.evaluate("clip.dispatchEvent(new Event('loadedmetadata'))")
+        page.clock.fast_forward(31000)
+        page.evaluate("new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))")
+        self.assertEqual(page.evaluate("reloads"), 1)
+        self.assertTrue(frame.locator("video").evaluate("el=>el===clip && !el.hidden"))
+        self.assertEqual(page.evaluate("blockedStyles"), [])
+
+    def test_slow_video_hint_is_nonblocking_and_does_not_steal_focus_or_retry_by_itself(self):
+        page, frame = self.open_retry_video()
+        height = frame.bounding_box()["height"]
+        page.evaluate("""() => {
+          Object.defineProperty(clip,'paused',{value:false,writable:true});
+          clip.dispatchEvent(new Event('play'));
+        }""")
+        hint = frame.get_by_text("加载较慢")
+        page.clock.fast_forward(11000)
+        self.assertTrue(hint.is_hidden())
+        page.clock.fast_forward(1500)
+        self.assertTrue(hint.is_visible())
+        page.evaluate("refreshChatLog()")
+        self.assertTrue(hint.is_visible())
+        self.assertAlmostEqual(frame.bounding_box()["height"], height, delta=1)
+        self.assertTrue(frame.evaluate("""el=>{
+          const control=el.querySelector('button').getBoundingClientRect();
+          return !clip.paused && !clip.hidden && control.height>=44 &&
+            el.getBoundingClientRect().bottom-control.bottom>=44;
+        }"""))
+        page.locator("#im-text").focus()
+        page.evaluate("clip.dispatchEvent(new Event('loadedmetadata'))")
+        self.assertTrue(hint.is_hidden())
+        self.assertEqual(page.evaluate("document.activeElement.id"), "im-text")
+        self.assertEqual(page.evaluate("reloads"), 0)
+        self.assertEqual(page.evaluate("blockedStyles"), [])
+
+    def test_video_poster_leaves_space_for_controls_and_its_duration_yields_to_the_player(self):
+        page, _ = self.open_mobile_chat(390, 844)
+        page.evaluate("""() => {
+          S.imMessages = [{peer:'88002', id:'test-clip', kind:'video', timestamp:Date.now(),
+            media:{url:'/api/test/clip.mp4', poster:'/static/profile-bay.svg',
+              width:1080, height:360, duration:43}}];
+          refreshChatLog({forceBottom:true});
+        }""")
+        clip = page.locator("#im-log .chat-video")
+        video = clip.locator("video")
+        self.assertEqual(video.get_attribute("preload"), "none")
+        self.assertIn("0:43", video.get_attribute("aria-label"))
+        label = clip.get_by_text("0:43", exact=True)
+        for percent in (100, 200):
+            page.evaluate("size => document.documentElement.style.fontSize = size + '%'", percent)
+            bounds = video.bounding_box()
+            tag = label.bounding_box()
+            self.assertGreaterEqual(bounds["height"], 128)
+            self.assertGreaterEqual(bounds["y"] + bounds["height"] - tag["y"] - tag["height"], 64)
+            self.assertLessEqual(bounds["x"] + bounds["width"], 390)
+        video.evaluate("el => el.dispatchEvent(new Event('loadedmetadata'))")
+        self.assertTrue(label.is_hidden())
+        self.assertEqual(video.bounding_box()["height"], bounds["height"])
+        # A normal log/row/pane refresh must not reset a playing or manually
+        # paused video. Sharing a URL does not make two players interchangeable.
+        video.evaluate("""el => {
+          window.originalClip = el;
+          el.muted = true;
+          const clip = S.imMessages.find(entry => entry.id === 'test-clip');
+          S.imMessages = [clip, {...clip, id: 'other-clip', timestamp: clip.timestamp + 1000}];
+          refreshChatLog();
+          refreshChatMessageEntry(clip);
+          refreshMessageConversationRegion({refreshList:false, refreshPane:true});
+        }""")
+        videos = page.locator("#im-log video")
+        self.assertEqual(videos.count(), 2)
+        self.assertTrue(videos.first.evaluate("e => e === originalClip && e.muted && e.paused"))
+        self.assertFalse(videos.last.evaluate("e => e === originalClip || e.muted"))
+        page.evaluate("""() => {
+          const clip = S.imMessages.find(entry => entry.id === 'test-clip');
+          clip.media = {...clip.media, url:'/api/test/replaced.mp4'};
+          refreshChatLog();
+        }""")
+        self.assertFalse(videos.first.evaluate("e => e === originalClip || e.muted"))
+
+    def test_expired_chat_preview_keeps_the_draft_and_never_starts_an_upload(self):
+        page, editor = self.open_mobile_chat(320, 568)
+        requests = []
+        page.route("**/static/chat-attachment-review.js?*", lambda route: route.fulfill(
+            status=410, headers={"Cache-Control": "no-store"}, body="asset version expired"))
+        page.on("request", lambda r: requests.append(r.url) if r.method == "POST" else None)
+        editor.fill("我还在写这条消息")
+        page.locator("#im-file-image").set_input_files(self.portrait_fixture())
+        page.get_by_text("预览加载失败，附件未发送。请先复制草稿，再刷新页面。", exact=True).wait_for()
+        self.assertEqual(editor.input_value(), "我还在写这条消息")
+        self.assertFalse(page.locator("#chat-upload-review").count())
+        self.assertFalse(page.evaluate("Boolean(activeChatUploadReview)"))
+        self.assertFalse([url for url in requests if "upload" in url or "send" in url])
+
+    def test_flash_review_is_scrollable_by_keyboard_without_focusing_send_on_entry(self):
+        p, _ = self.open_mobile_chat(320, 568)
+        p.evaluate("document.documentElement.style.fontSize = '200%'")
+        p.locator("#im-file-flash").set_input_files(self.portrait_fixture())
+        dialog = p.locator("#chat-flash-confirm")
+        panel = dialog.get_by_role("region", name="附件预览")
+        panel.wait_for()
+        self.assertTrue(panel.evaluate("el => document.activeElement === el && el.scrollTop === 0"))
+        self.assertTrue(panel.evaluate("el => el.scrollHeight > el.clientHeight"))
+        self.assertIn("截图", panel.inner_text())
+        p.keyboard.press("End")
+        p.wait_for_function("document.querySelector('.chat-review-scroll').scrollTop > 0")
+        self.assertTrue(dialog.locator("[data-flash-cancel]").is_visible())
+        p.keyboard.press("Escape")
+        dialog.wait_for(state="hidden")
+        self.assertEqual(p.locator("#im-log .chat-flash").count(), 0)
+
+    def test_loading_chat_image_reserves_the_same_space_as_the_decoded_photo(self):
+        held = []
+
+        def serve(r, url):
+            if url.path == "/api/test/delayed-image.png":
+                held.append(r)
+                return True
+
+        p = self.open_page(390, 844, intercept=serve)
+        p.locator(".conversation-card").first.tap()
+        p.wait_for_function("S.imMessageLoadedPeers.has('88002')")
+        p.evaluate("""() => {
+          S.imMessages = [{peer:'88002', id:'img-1', kind:'image', timestamp:Date.now(),
+            media:{url:'/api/test/delayed-image.png', width:280, height:124}}];
+          refreshChatLog({forceBottom:true});
+        }""")
+        self.wait_for_held(p, held)
+        img = p.locator("#im-log .chat-image-button img")
+        before = img.bounding_box()
+        self.assertGreater(before["width"], 230)
+        held[0].fulfill(content_type="image/png", body=self.portrait_fixture()["buffer"])
+        img.evaluate("node => node.decode()")
+        after = img.bounding_box()
+        for axis in ("x", "y", "width", "height"):
+            self.assertAlmostEqual(before[axis], after[axis], delta=1, msg=axis)
+
+    def test_voice_preview_and_playback_actions_stay_reachable_at_double_text_size(self):
+        page = self.open_voice_chat(width=320)
+        self.install_voice_doubles(page)
+        page.set_viewport_size({"width": 320, "height": 568})
+        page.evaluate("document.documentElement.style.fontSize = '200%'")
+        page.evaluate("refreshChatLog({forceBottom:true})")
+
+        def check_tools(selector):
+            self.assertTrue(page.locator(selector).evaluate("""box => {
+              const buttons = [...box.querySelectorAll('button:not([hidden])')];
+              return buttons.length >= 2 && box.scrollWidth <= box.clientWidth + 1 && buttons.every(b => {
+                const r = b.getBoundingClientRect();
+                return r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= innerWidth &&
+                  r.top >= 0 && r.bottom <= innerHeight && b.scrollWidth <= b.clientWidth + 1 &&
+                  b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+              });
+            }"""))
+
+        page.locator(".chat-audio").last.evaluate("a => toggleChatMessageActions(a.closest('.chat-message-row'))")
+        check_tools(".is-actions-open .chat-message-actions")
+        page.locator(".chat-more-toggle").click()
+        page.locator("[data-action=begin-voice-note]").click()
+        page.wait_for_function("S.imRecordingState?.recorder?.state === 'recording'")
+        check_tools("#im-voice-tools")
+        page.evaluate("S.imRecordingState.startedAt -= 12500")
+        page.locator("[data-action=stop-voice-note]").click()
+        page.locator(".voice-listen").wait_for()
+        check_tools("#im-voice-tools")
+        page.locator("[data-action=discard-voice-note]").click()
+        page.locator("#im-text").wait_for()
+        self.assertEqual(page.evaluate("testVoice.calls"), [])
+
+    def test_review_recipient_and_choices_are_visible_on_entry_and_send_closes_the_tray(self):
+        for width, height, size in ((320, 568, 200), (812, 375, 100)):
+            with self.subTest(width=width):
+                p, field = self.open_mobile_chat(width, height)
+                p.evaluate("""size => {
+                  document.documentElement.style.fontSize = size + '%';
+                  window.calls = [];
+                  window.sendChatUploadBatch = (k, files, peer) => calls.push([k, files.length, peer]);
+                }""", size)
+                field.fill("保留输入")
+                p.locator(".chat-more-toggle").click()
+                p.locator("#im-file-image").set_input_files([self.portrait_fixture()] * 3)
+                dialog = p.locator("#chat-upload-review")
+                dialog.wait_for()
+                self.assertTrue(dialog.evaluate("""d => {
+                  const to = d.querySelector('#chat-review-to').getBoundingClientRect();
+                  const top = d.getBoundingClientRect().top;
+                  return to.top >= top && to.bottom <= d.querySelector('footer').getBoundingClientRect().top &&
+                    [...d.querySelectorAll('footer button')].every(button => {
+                      const r = button.getBoundingClientRect();
+                      return r.left >= 0 && r.right <= innerWidth && r.height >= 44 &&
+                        r.bottom <= innerHeight && button.scrollWidth <= button.clientWidth + 1 &&
+                        button.contains(document.elementFromPoint(r.left+r.width/2, r.top+r.height/2));
+                    });
+                }"""))
+                p.keyboard.press("Enter")
+                self.assertTrue(dialog.is_visible())
+                self.assertEqual(p.evaluate("calls"), [])
+                dialog.locator("[data-send]").evaluate("b => { b.click(); b.click(); }")
+                p.wait_for_function("calls.length && !pendingLayerReturns.length")
+                self.assertEqual(p.evaluate("calls"), [["image", 3, "88002"]])
+                self.assertFalse(p.evaluate("S.imComposerPanel || topScreenLayer()?.name === 'chat-tools'"))
+                self.assertEqual(field.input_value(), "保留输入")
+                p.close()
+
+    def test_paste_respects_text_and_switching_chat_discards_the_local_screenshot(self):
+        p, field = self.open_mobile_chat()
+        field.fill("文字草稿")
+        p.evaluate("""() => {
+          S.friendRemarks.set(S.activePeer, "我的同学");
+          window.sent = [];
+          window.sendChatUploadBatch = (...args) => sent.push(args[0]);
+          window.pasteHere = text => {
+            const event = new Event('paste', {bubbles:true, cancelable:true});
+            const image = new File(['local only'], 'shot.png', {type:'image/png'});
+            Object.defineProperty(event, 'clipboardData', {value:{getData: () => text, files:[image]}});
+            return $('im-text').dispatchEvent(event);
+          };
+        }""")
+        self.assertTrue(p.evaluate("pasteHere('文本和图片')"))
+        self.assertFalse(p.locator("#chat-upload-review").count())
+        self.assertFalse(p.evaluate("pasteHere('')"))
+        p.locator("#chat-upload-review").wait_for()
+        self.assertEqual(field.input_value(), "文字草稿")
+        self.assertEqual(p.locator("#chat-review-to bdi").inner_text(), "我的同学")
+        p.evaluate("openPrivateConversation('88099', {name:'另一位',chatOrigin:'conversation'})")
+        p.wait_for_function("S.activePeer === '88099' && !pendingLayerReturns.length")
+        self.assertFalse(p.locator("#chat-upload-review").count())
+        self.assertEqual(p.evaluate("sent"), [])
+
+    def test_back_while_review_loads_does_not_resurrect_a_dialog_or_send(self):
+        p, _ = self.open_mobile_chat()
+        held = []
+        p.route("**/static/chat-attachment-review.js*", lambda route: held.append(route))
+        p.evaluate("() => { window.sent = []; window.sendChatUploadBatch = k => sent.push(k); }")
+        p.locator("#im-file-image").set_input_files(self.portrait_fixture())
+        p.wait_for_function("topScreenLayer()?.name === 'chat-upload'")
+        p.evaluate("history.back()")
+        p.wait_for_function("!activeChatUploadReview")
+        self.assertEqual(len(held), 1)
+        held[0].fulfill(path=STATIC / "chat-attachment-review.js")
+        p.wait_for_function("!$('im-file-image').disabled")
+        self.assertEqual(p.evaluate("S.activePeer"), "88002")
+        self.assertFalse(p.locator("#chat-upload-review").count())
+        self.assertEqual(p.evaluate("sent"), [])
+
+    def test_document_never_embeds_an_arbitrary_file_and_video_preview_is_released_on_exit(self):
+        p, _ = self.open_mobile_chat()
+        p.evaluate("""() => {
+          window.sent = []; window.released = []; window.backCalls = 0;
+          window.sendChatUploadBatch = k => sent.push(k);
+          const revoke = URL.revokeObjectURL.bind(URL);
+          URL.revokeObjectURL = url => { released.push(url); revoke(url); };
+          const back = history.back.bind(history);
+          history.back = () => { backCalls++; back(); };
+        }""")
+        review = p.locator("#chat-upload-review")
+        p.locator("#im-file-file").set_input_files(
+            {"name": "本地文件.html", "mimeType": "text/html", "buffer": b"<h1>not rendered</h1>"})
+        review.wait_for()
+        self.assertIn("本地文件.html", review.inner_text())
+        self.assertFalse(review.locator("img,video,object,iframe,embed,h1").count())
+        review.locator("[data-cancel]").click()
+        p.wait_for_function("!pendingLayerReturns.length && !$('im-file-file').disabled")
+        p.locator("#im-file-video").set_input_files(
+            {"name": "本地视频.mp4", "mimeType": "video/mp4", "buffer": b"video-placeholder"})
+        review.wait_for()
+        p.wait_for_function("""() => document.querySelector('#chat-upload-review video')?.src.startsWith('blob:')
+          || document.querySelector('.chat-review-stage')?.textContent.includes('无法预览')""")
+        before = p.evaluate("backCalls")
+        p.evaluate("dispatchEvent(new Event('pagehide'))")
+        self.assertEqual(p.evaluate("backCalls"), before)
+        self.assertFalse(review.count())
+        self.assertEqual(p.evaluate("released.filter(url => url.startsWith('blob:')).length"), 1)
+        self.assertEqual(p.evaluate("sent"), [])
+
+    def test_global_search_shows_the_hit_not_only_a_clipped_prefix_at_large_sizes(self):
+        def search(request, url):
+            if url.path != "/api/archive/search":
+                return
+            rows = [self.archive_hit(i, "这一段很长的聊天内容" * i + "图书馆门口见") for i in (1, 9)]
+            request.fulfill(json={"ok": True, "items": rows})
+            return True
+
+        p = self.open_page(320, 630, intercept=search)
+        p.locator("[data-action=open-global-message-search]").tap()
+        field = p.locator("#message-search-input")
+        field.fill("图书馆")
+        field.press("Enter")
+        group = p.locator(".message-search-group")
+        group.locator(".message-search-group-count").wait_for()
+        for size in (100, 125, 200):
+            p.evaluate("s => document.documentElement.style.fontSize = s + '%'", size)
+            self.assertTrue(group.evaluate("""button => {
+              const mark = button.querySelector('mark');
+              const box = mark.parentElement.getBoundingClientRect();
+              const parts = [...mark.getClientRects()];
+              return mark.textContent === '图书馆' && parts.length > 0 &&
+                parts.every(r => r.left >= box.left-1 && r.right <= box.right+1 &&
+                  r.bottom <= box.bottom+1 && r.top >= box.top-1) &&
+                button.scrollWidth <= button.clientWidth + 1;
+            }"""), size)
+        p.get_by_role("button", name="清空关键词").tap()
+        self.assertTrue(field.evaluate("i => document.activeElement === i && !i.value"))
+
+    def test_wallet_gifts_wrap_without_cutting_the_next_name_or_making_up_a_price(self):
+        def wallet(r, url):
+            if url.path != "/api/wallet":
+                return
+            r.fulfill(json={"ok": True, "my_gifts": {"items": [
+                {"name": "风景", "price": 0}, {"name": "长礼物名称" * 10}, {"name": "相机", "price": 15},
+            ]}})
+            return True
+
+        p = self.open_page(320, 568, route="wallet", intercept=wallet)
+        cards = p.locator(".gift-card")
+        cards.first.wait_for()
+        self.assertEqual(cards.count(), 3)
+        self.assertIn("0 乐园币", cards.first.inner_text())
+        self.assertEqual(cards.nth(1).inner_text(), "长礼物名称" * 10)
+        for scale in (100, 200):
+            p.evaluate("s => document.documentElement.style.fontSize = s + '%'", scale)
+            self.assertTrue(cards.evaluate_all("""items => items.every(c => {
+              const r = c.getBoundingClientRect();
+              return r.left >= 0 && r.right <= innerWidth && c.scrollWidth <= c.clientWidth + 1 &&
+                c.scrollHeight <= c.clientHeight + 1;
+            })"""))
+
+    def test_chat_menu_and_report_feedback_are_reachable_on_short_large_text_screens(self):
+        page, _ = self.open_mobile_chat(667, 320)
+        page.evaluate("document.documentElement.style.fontSize='200%'")
+        toggle = page.locator(".chat-details summary")
+        toggle.tap()
+        panel = page.locator(".chat-details .action-popover")
+        self.assertTrue(panel.evaluate("""e => {
+          const r=e.getBoundingClientRect();
+          return r.bottom <= innerHeight && r.top >= 0 && r.height >= 140 &&
+            e.scrollWidth <= e.clientWidth+1;
+        }"""))
+        report = panel.get_by_role("button", name="举报对话")
+        report.scroll_into_view_if_needed()
+        self.assertTrue(report.evaluate("""b => {
+          const r=b.getBoundingClientRect();
+          return b.contains(document.elementFromPoint(r.left + r.width/2, r.top + r.height/2));
+        }"""))
+        report.tap()
+        insets = page.add_style_tag(content=":root{--safe-left:44px;--safe-right:44px;--safe-bottom:21px}")
+        page.locator("#relationship-dialog[open] #report-category").wait_for()
+        controls = page.locator("#relationship-dialog").locator(
+            "#report-category, #report-reason, [data-action=relationship-close]"
+        )
+        self.assertEqual(controls.count(), 3)
+        self.assertTrue(controls.evaluate_all("""items => items.every(e => {
+            const r = e.getBoundingClientRect();
+            return r.width >= 44 && r.left >= 43 && r.right <= innerWidth - 43;
+          })"""))
+        insets.evaluate("e => e.remove()")
+        page.set_viewport_size({"width": 320, "height": 568})
+        form = page.locator("[data-form=social-report]")
+        form.locator("[type=submit]").tap()
+        field = form.locator("#report-reason")
+        page.wait_for_function("document.activeElement === $('report-reason')")
+        self.assertEqual(field.get_attribute("aria-invalid"), "true")
+        self.assertIn("report-field-error", field.get_attribute("aria-describedby"))
+        self.assertTrue(field.evaluate("""f => {
+          const d=f.closest('dialog'), r=f.getBoundingClientRect();
+          const box=d.getBoundingClientRect();
+          return d.scrollWidth <= d.clientWidth + 1 &&
+            r.bottom > box.top && r.top < box.bottom;
+        }"""))
+        self.visual_viewport(page, 252, 18)
+        self.assertTrue(field.evaluate("""el=>{
+          const b=el.getBoundingClientRect(), d=el.closest("dialog").getBoundingClientRect();
+          return b.top>=d.top && b.bottom<=d.bottom+1 && b.bottom<=271;
+        }"""))
+        self.assertEqual(field.get_attribute("aria-required"), "true")
+        self.visual_viewport(page, 568, 0)
+        field.fill("明确说明")
+        self.assertIsNone(field.get_attribute("aria-invalid"))
+        form.locator("#report-category").select_option(label="垃圾广告")
+        self.assertEqual(field.get_attribute("aria-required"), "false")
+        form.locator("#report-category").select_option(label="其它")
+        self.assertEqual(field.get_attribute("aria-required"), "true")
+        self.assertEqual(field.input_value(), "明确说明")
+        self.assertIn("report-scope", field.get_attribute("aria-describedby"))
+        self.assertIn("4 / 120", form.inner_text())
+        form.locator("#report-file").set_input_files([self.portrait_fixture()] * 2)
+        form.get_by_text("已选 2 / 9 张", exact=False).wait_for()
+        form.get_by_role("button", name="移除第 1 张图片").tap()
+        self.assertIn("已选 1 / 9 张", form.inner_text())
+        page.keyboard.press("Escape")
+        form.wait_for(state="hidden")
+        form.locator("canvas").wait_for(state="detached")
+        self.assertFalse(form.locator("canvas").count())
+
+    def test_login_recovery_stays_above_the_form_and_preserves_the_phone(self):
+        checks = []
+
+        def handle(r, url):
+            if url.path != "/api/me":
+                return
+            checks.append(r)
+            if len(checks) == 1:
+                r.fulfill(status=503, headers={"Retry-After": "30"}, json={"ok": False})
+            return True
+
+        p = self.open_page(320, 568, login=True, intercept=handle)
+        retry = p.get_by_role("button", name="重新检查登录状态")
+        retry.wait_for()
+        p.evaluate("document.documentElement.style.fontSize='200%'")
+        self.assertLess(retry.bounding_box()["y"], p.locator("#phone").bounding_box()["y"])
+        self.assertFalse(p.locator("#login-message").inner_text())
+        p.locator("#phone").fill("13800000001")
+        retry.click()
+        self.wait_for_held(p, checks, 2)
+        self.assertTrue(retry.is_disabled())
+        self.assertIn("正在重新检查", p.locator("#session-recovery-message").inner_text())
+        checks[-1].fulfill(json={"ok": True, "user": {"logged_in": False}})
+        retry.wait_for(state="hidden")
+        self.assertEqual(p.locator("#phone").input_value(), "13800000001")
+        self.assertTrue(p.locator("#login-submit").is_enabled())
+        self.assertEqual(len(checks), 2)
+
+    def test_keyboard_focus_stays_clear_of_the_bottom_nav_and_does_not_follow_the_chat(self):
+        p = self.open_page(320, 568, route="me")
+        p.locator("#mine-tab-social").wait_for()
+        p.evaluate("document.documentElement.style.fontSize='125%'")
+        p.locator("#mine-tab-social").focus()
+        p.keyboard.press("Tab")
+        self.assertTrue(p.locator("#mine-tab-wallet").evaluate("""b => {
+          const r = b.getBoundingClientRect();
+          return b === document.activeElement && r.bottom <= $('bottom-nav').getBoundingClientRect().top &&
+            b.contains(document.elementFromPoint(r.left+r.width/2, r.top+r.height/2));
+        }"""))
+        p.close()
+        page, field = self.open_mobile_chat(320, 568)
+        page.evaluate("document.documentElement.style.fontSize='125%'")
+        field.focus()
+        page.locator(".chat-more-toggle").focus()
+        for _ in range(10):
+            page.keyboard.press("Shift+Tab")
+            if page.evaluate("!chatLogIsNearBottom()"):
+                break
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        self.assertTrue(page.evaluate("""() => {
+          const log=$('im-log'), target=document.activeElement, r=target.getBoundingClientRect();
+          return log.contains(target) && !chatLogShouldFollowBottom(log) &&
+            r.top >= log.getBoundingClientRect().top-1 && r.bottom <= log.getBoundingClientRect().bottom+1 &&
+            target.contains(document.elementFromPoint(r.left+r.width/2, r.top+r.height/2));
+        }"""))
+
+    def test_gallery_at_double_text_keeps_the_picture_and_all_controls_in_view(self):
+        p = self.open_page(320, 568, route="moments")
+        p.locator(".moment-tabs").wait_for()
+        p.evaluate("""() => {
+          document.documentElement.style.fontSize = '200%';
+          const url = location.origin + '/static/riverside.svg';
+          openMediaGalleryViewer(Array.from({length: 9}, (_, i) => url + '?n=' + i), 0, '公开相册');
+        }""")
+        viewer = p.get_by_role("dialog", name="公开相册", exact=False)
+        viewer.locator(".chat-viewer-image.is-loaded").wait_for()
+        for w, h in ((320, 568), (568, 320)):
+            p.set_viewport_size({"width": w, "height": h})
+            self.assertTrue(viewer.evaluate("""dialog => {
+              const img = dialog.querySelector('img').getBoundingClientRect();
+              const head = dialog.querySelector('[data-viewer-title]');
+              const actions = [...dialog.querySelectorAll('button')].filter(button => button.getClientRects().length);
+              return img.height > 90 && head.clientHeight < 104 &&
+                head.scrollWidth <= head.clientWidth + 1 && dialog.scrollWidth <= dialog.clientWidth &&
+                actions.length === 4 && actions.every(button => {
+                  const r = button.getBoundingClientRect();
+                  return r.width >= 44 && r.height >= 44 && r.top >= 0 && r.bottom <= innerHeight &&
+                    r.left >= 0 && r.right <= innerWidth && button.scrollWidth <= button.clientWidth + 1;
+                });
+            }"""))
+        viewer.get_by_role("button", name="放大").click()
+        viewer.get_by_role("button", name="还原").click()
+        viewer.get_by_role("button", name="下一张").click()
+        self.assertIn("2 / 9", viewer.locator("[data-viewer-title]").inner_text())
+        viewer.get_by_role("button", name="关闭").click()
+        viewer.wait_for(state="hidden")
+
+    def test_gallery_zoom_respects_the_actual_photo_edges_and_browser_shortcuts(self):
+        p = self.open_page(375, 667, route="moments")
+        p.locator(".moment-tabs").wait_for()
+        p.evaluate("""() => {
+          const url = location.origin + '/static/riverside.svg';
+          openMediaGalleryViewer([url, url + '?b']);
+        }""")
+        viewer = p.locator("#chat-media-viewer[open]")
+        image = viewer.locator("img.is-loaded")
+        image.wait_for()
+        self.assertTrue(viewer.evaluate("""dialog => ['+', '-', '0', 'ArrowLeft'].every(key =>
+          dialog.dispatchEvent(new KeyboardEvent('keydown', {key, ctrlKey:true, bubbles:true, cancelable:true}))
+        )"""))
+        viewer.get_by_role("button", name="放大").click()
+        # Pan a wide photo vertically and horizontally far past its valid edges.
+        self.assertTrue(image.evaluate("""img => {
+          const move = (type, x, y) => img.dispatchEvent(new PointerEvent(type, {
+            bubbles:true, pointerId:21, button:0, clientX:x, clientY:y, pointerType:'mouse'
+          }));
+          move('pointerdown', 190, 340); move('pointermove', 1100, -800); move('pointerup', 1100, -800);
+          const frame = img.parentElement.getBoundingClientRect(), r = img.getBoundingClientRect();
+          return Math.abs(r.left-frame.left) < 2 && Math.abs(r.top+r.bottom-frame.top-frame.bottom) < 3;
+        }"""))
+        p.set_viewport_size({"width": 667, "height": 375})
+        p.wait_for_function("""() => {
+          const img = document.querySelector('#chat-media-viewer img');
+          const frame = img.parentElement.getBoundingClientRect(), r = img.getBoundingClientRect();
+          return r.left < frame.left+2 && r.right > frame.right-2 && r.top <= frame.top+2 && r.bottom >= frame.bottom-2;
+        }""")
+        p.keyboard.press("0")
+        p.keyboard.press("ArrowRight")
+        image.wait_for()
+        self.assertIn("2 / 2", viewer.locator("[data-viewer-title]").inner_text())
+        # Two pointers expand the view; lifting a finger is not a gallery swipe.
+        self.assertTrue(image.evaluate("""img => {
+          const move = (type, id, x) => img.dispatchEvent(new PointerEvent(type, {
+            bubbles:true, pointerId:id, button:0, clientX:x, clientY:170, pointerType:'touch'
+          }));
+          move('pointerdown', 41, 280); move('pointerdown', 42, 360);
+          move('pointermove', 42, 455); move('pointerup', 42, 455); move('pointerup', 41, 280);
+          return img.classList.contains('is-zoomed') && !img.classList.contains('is-panning');
+        }"""))
+        self.assertIn("2 / 2", viewer.locator("[data-viewer-title]").inner_text())
+        p.keyboard.press("Escape")
+        viewer.wait_for(state="hidden")
+        self.assertEqual(p.locator("#chat-media-viewer img").count(), 0)
+
+    def test_offline_inbox_and_chat_use_one_inline_warning_and_leave_controls_visible(self):
+        p = self.open_page(375, 667)
+        p.locator(".conversation-card").first.wait_for()
+        online = """flag => {
+          Object.defineProperty(navigator, 'onLine', {configurable:true, value:flag});
+          window.dispatchEvent(new Event(flag ? 'online' : 'offline'));
+        }"""
+        p.evaluate(online, False)
+        warning = p.locator("[data-conversation-offline]")
+        warning.wait_for()
+        self.assertIn("网络连接已断开", warning.inner_text())
+        self.assertTrue(p.locator("#toast").is_hidden())
+        p.evaluate(online, True)
+        warning.wait_for(state="hidden")
+        p.locator(".conversation-card").first.click()
+        p.locator("#im-log .chat-message-text").first.wait_for()
+        p.locator("#im-text").fill("保留输入")
+        p.evaluate(online, False)
+        p.locator("[data-chat-status-banner]").filter(has_text="网络连接已断开").wait_for()
+        self.assertFalse(p.locator("#toast").is_visible())
+        insets = p.add_style_tag(content=":root{--safe-left:44px;--safe-right:44px}")
+        self.assertTrue(p.locator("[data-chat-status-banner] > span").evaluate("""e => {
+          const r = e.getBoundingClientRect();
+          return r.left >= 43 && r.right <= innerWidth - 43;
+        }"""))
+        insets.evaluate("e => e.remove()")
+        p.set_viewport_size({"width": 1366, "height": 800})
+        self.assertFalse(warning.is_visible())
+        p.evaluate(online, True)
+        p.locator("[data-chat-status-banner]").filter(has_text="网络连接已断开").wait_for(state="hidden")
+        self.assertFalse(p.locator("#toast").is_visible())
+        self.assertEqual(p.locator("#im-text").input_value(), "保留输入")
+
+    def test_active_chat_loses_send_controls_when_access_changes_even_during_editing(self):
+        p = self.open_page(1366, 840, mobile=False)
+        card = p.locator(".conversation-card").first
+        card.click()
+        p.locator("#im-log .chat-message-text").first.wait_for()
+        p.locator("#im-text").fill("未发送的想法")
+        p.evaluate("""() => {
+          stopMessageSyncTimer();
+          window.existingLog = $('im-log');
+          restrictPrivateChats(['88002']);
+        }""")
+        self.assertFalse(p.locator("#im-text").count())
+        self.assertTrue(p.locator(".chat-readonly-notice").is_visible())
+        self.assertFalse(card.is_enabled())
+        self.assertIn("无法私聊", card.inner_text())
+        self.assertNotIn("未发送的想法", card.inner_text())
+        self.assertTrue(p.evaluate("existingLog === $('im-log')"))
+        p.evaluate("""() => {
+          replaceBlockedPrivateMessagePeers([]);
+          replaceMessagePolicyAllowedPeers(['88002']);
+          setMessagePolicyReady(true, currentMessagePolicyFingerprint());
+        }""")
+        self.assertTrue(card.is_enabled())
+        self.assertNotIn("无法私聊", card.inner_text())
+        self.assertIn("有草稿", card.get_attribute("aria-label"))
+        self.assertEqual(p.locator("#im-text").input_value(), "未发送的想法")
+        self.assertTrue(p.evaluate("existingLog === $('im-log')"))
+
+    def test_no_unread_state_clears_the_filter_in_place_and_restores_focus(self):
+        p = self.open_page(320, 568)
+        p.locator(".conversation-card").first.wait_for()
+        p.locator(".unread-filter").click()
+        p.locator(".conversation-list").get_by_role("button", name="取消筛选").click()
+        p.locator(".conversation-card").first.wait_for()
+        self.assertEqual(p.locator(".unread-filter").get_attribute("aria-pressed"), "false")
+        self.assertTrue(p.locator(".unread-filter").evaluate("e => e === document.activeElement"))
+        self.assertFalse(p.evaluate("Boolean(S.activePeer)"))
+
+    def test_chat_suggestion_can_be_reviewed_without_overwriting_an_existing_or_late_draft(self):
+        requests, feedback, sent = [], [], []
+        status = {"relationship_stage": "engaged", "context_message_count": 6,
+                  "policy": {"allow_address_terms": ["同学"]},
+                  "capabilities": {"can_suggest": True, "runner_ready": True}}
+
+        def intercept(r, url):
+            if url.path == "/api/agent/status":
+                r.fulfill(json={"ok": True, "available": True,
+                                "settings": {"ready": True, "chat_suggestions_enabled": True}})
+            elif url.path.endswith("/assist-status"):
+                r.fulfill(json={"ok": True, "assist_status": status})
+            elif url.path.endswith("/suggest"):
+                requests.append(r)
+            elif url.path.endswith("/suggestion-feedback"):
+                feedback.append(r.request.post_data_json["event"])
+                r.fulfill(json={"ok": True})
+            elif url.path.startswith("/api/im/") and "send" in url.path:
+                sent.append(url.path)
+                r.fulfill(json={"ok": False})
+            else:
+                return False
+            return True
+
+        p = self.open_page(390, 844, intercept=intercept)
+        p.wait_for_function("S.aiAgentChatSuggestionsEnabled")
+        p.locator(".conversation-card").first.click()
+        field = p.locator("#im-text")
+        region = p.locator("[data-chat-agent-assist]")
+        generate = region.get_by_role("button", name="生成建议", exact=True)
+        generate.wait_for()
+        self.assertLessEqual(region.bounding_box()["height"], 60)
+        region.get_by_role("button", name="聊天建议", exact=True).click()
+        self.assertIn("上下文 6 条", region.inner_text())
+        self.assertIn("同学", region.inner_text())
+        region.get_by_role("button", name="聊天建议", exact=True).click()
+        draft = "这是我的原稿，请保留。"
+        field.fill(draft)
+        generate.click()
+        self.wait_for_held(p, requests)
+        self.assertNotIn(draft, str(requests[0].request.post_data_json))
+        suggestion = "周六去散步？<b>一起去吗</b>"
+        requests[0].fulfill(json={"ok": True, "draft": suggestion, "run_id": "preview-only"})
+        region.get_by_text(suggestion, exact=True).wait_for()
+        self.assertFalse(region.locator("b").count())
+        self.assertEqual(field.input_value(), draft)
+        field.fill("编辑后的原稿")
+        region.get_by_role("button", name="采用", exact=True).click()
+        self.assertEqual(field.input_value(), suggestion)
+        region.get_by_role("button", name="撤销建议", exact=True).click()
+        self.assertEqual(field.input_value(), "编辑后的原稿")
+        self.assertEqual(feedback, ["adopted", "dismissed"])
+
+        field.fill("")
+        generate.click()
+        self.wait_for_held(p, requests, 2)
+        field.fill("我打字时才返回")
+        requests[1].fulfill(json={"ok": True, "draft": "迟到的建议", "run_id": "delayed"})
+        region.get_by_text("迟到的建议", exact=True).wait_for()
+        self.assertEqual(field.input_value(), "我打字时才返回")
+        region.get_by_role("button", name="不回复", exact=True).click()
+        self.assertEqual(field.input_value(), "我打字时才返回")
+        field.fill("")
+        generate.click()
+        self.wait_for_held(p, requests, 3)
+        requests[2].fulfill(json={"ok": True, "draft": "在空输入框里先编辑", "run_id": "initial"})
+        p.wait_for_function("$('im-text').value === '在空输入框里先编辑'")
+        field.fill("我改过的建议")
+        region.get_by_role("button", name="采用", exact=True).click()
+        self.assertEqual(field.input_value(), "我改过的建议")
+        region.get_by_role("button", name="撤销建议", exact=True).click()
+        self.assertEqual(field.input_value(), "我改过的建议")
+        self.assertEqual(sent, [])
+
+    def test_chat_suggestion_does_not_reappear_after_invalidation_and_fits_large_type(self):
+        held = []
+
+        def handle(r, url):
+            if url.path == "/api/agent/status":
+                r.fulfill(json={"ok": True, "available": True,
+                                "settings": {"ready": True, "chat_suggestions_enabled": True}})
+            elif url.path.endswith("/assist-status"):
+                r.fulfill(json={"ok": True, "assist_status": {"context_message_count": 2,
+                    "capabilities": {"can_suggest": True, "runner_ready": True}}})
+            elif url.path.endswith("/suggest"):
+                held.append(r)
+            else:
+                return False
+            return True
+
+        p = self.open_page(320, 568, intercept=handle)
+        p.wait_for_function("S.aiAgentChatSuggestionsEnabled")
+        p.evaluate("document.documentElement.style.fontSize='200%'")
+        p.locator(".conversation-card").first.click()
+        region = p.locator("[data-chat-agent-assist]")
+        field = p.locator("#im-text")
+        generate = region.get_by_role("button", name="生成建议", exact=True)
+        generate.click()
+        self.wait_for_held(p, held)
+        p.evaluate("invalidateChatAssistSuggestion(S.activePeer)")
+        with p.expect_response("**/suggest"):
+            held[0].fulfill(json={"ok": True, "draft": "上个上下文的建议", "run_id": "stale"})
+        p.wait_for_function("!S.chatAssistGeneratingPeers.has(S.activePeer)")
+        self.assertFalse(field.input_value())
+        self.assertFalse(region.get_by_text("上个上下文的建议").count())
+        field.fill("保留这个草稿")
+        generate.click()
+        self.wait_for_held(p, held, 2)
+        held[1].fulfill(json={"ok": True, "draft": "一条很长的建议。" * 20, "run_id": "new"})
+        region.get_by_text("一条很长的建议。", exact=False).first.wait_for()
+        for size in ((320, 568), (568, 320)):
+            p.set_viewport_size({"width": size[0], "height": size[1]})
+            self.assertTrue(region.evaluate("""e => {
+              const input = $('im-text').getBoundingClientRect();
+              return e.scrollWidth <= e.clientWidth + 1 && input.bottom <= innerHeight &&
+                input.y > 0 && $('im-log').clientHeight >= 44;
+            }"""))
+        region.get_by_role("button", name="不回复", exact=True).click()
+        self.assertEqual(field.input_value(), "保留这个草稿")
+
+    def test_chat_tools_keep_the_reading_position_selection_and_a_usable_short_panel(self):
+        held, sent = [], []
+
+        def intercept(r, url):
+            if url.path == "/api/im/stickers":
+                held.append(r)
+                return True
+            if url.path.startswith("/api/im/") and "send" in url.path:
+                sent.append(url.path)
+            return False
+
+        p = self.open_page(812, 375, intercept=intercept)
+        p.locator(".conversation-card").first.click()
+        field = p.locator("#im-text")
+        field.fill("准备插入内容")
+        p.wait_for_function("S.imMessageLoadedPeers.has('88002')")
+        p.evaluate("""() => {
+          stopMessageSyncTimer();
+          S.directImCredentialsEnabled = true;
+          window.oldLog = $('im-log');
+          window.oldField = $('im-text');
+          oldField.setSelectionRange(2, 4);
+          cancelChatLogAutoScroll(oldLog);
+          oldLog.scrollTop = 120;
+        }""")
+        p.locator(".chat-more-toggle").click()
+        self.assertTrue(p.evaluate("oldField === $('im-text') && oldLog === $('im-log')"))
+        p.locator("[data-panel=sticker]").click()
+        self.wait_for_held(p, held)
+        held[0].fulfill(json={"ok": True, "items": []})
+        p.wait_for_function("S.imStickersLoaded && !S.imStickersLoading")
+        self.assertTrue(p.evaluate("""() => oldField === $('im-text') && oldLog === $('im-log') &&
+          oldField.selectionStart === 2 && oldField.selectionEnd === 4 && Math.abs(oldLog.scrollTop-120) <= 2"""))
+        self.assertTrue(p.locator(".chat-sticker-group").evaluate("""e => {
+          const r = e.getBoundingClientRect();
+          const first = e.querySelector('button').getBoundingClientRect();
+          return r.height >= 70 && first.top >= r.top && first.bottom <= r.bottom+1 && r.bottom <= innerHeight;
+        }"""))
+        # The offline fixture does not serve external sticker resources.
+        first = p.locator(".chat-sticker-item").first
+        first.locator("img").wait_for(state="hidden")
+        self.assertTrue(first.inner_text().strip())
+        p.set_viewport_size({"width": 320, "height": 568})
+        p.evaluate("document.documentElement.style.fontSize='200%'")
+        self.assertTrue(p.locator(".chat-sticker-group").evaluate("""e => e.clientHeight >= 80 &&
+          e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().bottom <= innerHeight"""))
+        p.locator(".chat-more-toggle").click()
+        self.assertFalse(p.locator(".chat-composer-panel").count())
+        self.assertEqual(field.input_value(), "准备插入内容")
+        self.assertEqual(sent, [])
+
+    def open_tab_during_read(self, route, endpoint, *, cached):
+        held, writes = [], []
+        pause = not cached
+
+        def intercept(r, url):
+            if r.request.method == "POST" and url.path in (
+                "/api/match/local", "/api/match/online", "/api/social/agree-friend", "/api/social/visit",
+            ):
+                writes.append(url.path)
+            if pause and url.path == endpoint and not held:
+                held.append(r)
+                return True
+            if url.path in ("/api/match/status", "/api/match/online-users", "/api/match/nearby-users", "/api/social/friends"):
+                name = "附近的人选" if "nearby" in url.path else "同学甲"
+                r.fulfill(json={"ok": True, "items": [{"id": "88002", "nickname": name}], "count": 1,
+                                "display": {"online": 2, "local": 1}})
+                return True
+            return False
+
+        p = self.open_page(390, 844, route=route, mobile=False, intercept=intercept)
+        if cached:
+            p.wait_for_function("() => S.pageCache.size > 0 && !root().querySelector('[data-route-pending]')")
+            pause = True
+            p.evaluate("() => { window.pendingRefresh = activateRoute(S.route, { force: true }); }")
+        self.wait_for_held(p, held)
+        return p, held[0], writes
+
+    def check_press_across_tab_response(self, route, endpoint, tab_id, *, cached=False, failed=False):
+        # Replacing the button between pointerdown and pointerup, even with
+        # focus restoration, loses that click.
+        p, response, writes = self.open_tab_during_read(route, endpoint, cached=cached)
+        tab = p.locator("#" + tab_id)
+        point = tab.evaluate("""el => {
+          window.pressedClicks = 0;
+          el.addEventListener("click", () => window.pressedClicks++);
+          const r = el.getBoundingClientRect();
+          return [r.x + r.width/2, r.y + r.height/2];
+        }""")
+        p.mouse.move(*point)
+        p.mouse.down()
+        if failed:
+            response.fulfill(status=503, json={"ok": False})
+        else:
+            response.fulfill(json={"ok": True, "items": [{"id": "88002", "nickname": "刚上线"}], "count": 1})
+        p.wait_for_function("""() => !root().classList.contains('is-refreshing') &&
+          !root().querySelector('[data-route-pending]')""")
+        if cached and failed:
+            self.assertTrue(p.locator("#toast").is_visible())
+            self.assertTrue(p.evaluate("""() => $('toast').getBoundingClientRect().bottom <
+              $('bottom-nav').getBoundingClientRect().top"""))
+        self.assertTrue(tab.evaluate("(el, xy) => el.contains(document.elementFromPoint(...xy))", point))
+        p.mouse.up()
+        p.locator(f'#{tab_id}[aria-selected="true"]').wait_for()
+        self.assertEqual(p.evaluate("window.pressedClicks"), 1)
+        self.assertEqual(writes, [])
+        p.close()
+
+    def test_first_tab_response_does_not_swallow_a_press(self):
+        self.check_press_across_tab_response("nearby", "/api/match/online-users", "match-hub-tab-match")
+        self.check_press_across_tab_response("match", "/api/match/status", "discovery-tab-nearby", failed=True)
+        self.check_press_across_tab_response("social?tab=friends", "/api/social/friends", "social-tab-apply")
+
+    def test_cached_tab_refresh_and_failure_feedback_stay_out_of_the_way(self):
+        self.check_press_across_tab_response("nearby", "/api/match/online-users", "match-hub-tab-match", cached=True)
+        self.check_press_across_tab_response("match", "/api/match/status", "discovery-tab-nearby", cached=True, failed=True)
+
+    def test_tab_switch_supersedes_a_late_page_refresh_and_its_progress(self):
+        for route, endpoint, target in (
+            ("nearby", "/api/match/online-users", "discovery-tab-nearby"),
+            ("social?tab=friends", "/api/social/friends", "social-tab-apply"),
+        ):
+            with self.subTest(route=route):
+                p, late, writes = self.open_tab_during_read(route, endpoint, cached=True)
+                p.locator("#" + target).click()
+                p.locator(f'#{target}[aria-selected="true"]').wait_for()
+                p.wait_for_function("""() => !root().hasAttribute("aria-busy") &&
+                  !root().querySelector('[role=tabpanel][aria-busy=true]')""")
+                late.fulfill(json={"ok": True, "items": [{"id": "88003", "nickname": "晚到的名单"}]})
+                p.evaluate("() => window.pendingRefresh")
+                self.assertEqual(p.locator("#" + target).get_attribute("aria-selected"), "true")
+                self.assertNotIn("晚到的名单", p.locator("#page-root").inner_text())
+                if route == "nearby":
+                    self.assertIn("附近的人选", p.locator("#discovery-panel").inner_text())
+                self.assertEqual(writes, [])
+                p.close()
+
+    def test_list_refresh_keeps_the_live_search_and_filter_but_replaces_results_and_costs(self):
+        for route, endpoint in (
+            ("nearby", "/api/match/online-users"),
+            ("social?tab=friends", "/api/social/friends"),
+            ("match", "/api/match/status"),
+        ):
+            with self.subTest(route=route):
+                p, response, writes = self.open_tab_during_read(route, endpoint, cached=True)
+                if route == "nearby":
+                    p.locator(".discovery-filters summary").click()
+                    editor = p.locator(".discovery-filters [name=gender]")
+                    editor.select_option("女")
+                elif route == "match":
+                    p.locator(".match-preferences summary").click()
+                    editor = p.get_by_role("radio", name="女")
+                    editor.check()
+                else:
+                    editor = p.locator("#friend-filter")
+                    editor.fill("同学")
+                    editor.evaluate("el => el.setSelectionRange(1, 1)")
+                editor.focus()
+                editor.evaluate("el => { window.currentEditor = el; }")
+                response.fulfill(json={"ok": True, "items": [{"id": "88004", "nickname": "同学乙"}],
+                                       "count": 1, "display": {"online": 7, "local": 2}})
+                p.evaluate("() => window.pendingRefresh")
+                self.assertTrue(editor.evaluate("el => currentEditor === el && document.activeElement === el"))
+                if route == "match":
+                    self.assertTrue(editor.is_checked())
+                    self.assertIn("7 次", p.locator('[data-match-cost="online"]').inner_text())
+                else:
+                    self.assertIn("同学乙", p.locator("#page-root").inner_text())
+                    self.assertEqual(editor.input_value(), "女" if route == "nearby" else "同学")
+                    if route != "nearby":
+                        self.assertEqual(editor.evaluate("el => el.selectionStart"), 1)
+                self.assertEqual(writes, [])
+                p.close()
+
+    def test_desktop_sidebar_keeps_the_brand_and_double_size_unread_count_on_one_line(self):
+        p = self.open_page(961, 540, mobile=False)
+        p.locator(".conversation-card").first.wait_for()
+        for w, h, scale in ((961, 540, 1), (1024, 600, 2), (1181, 640, 1.25), (1440, 900, 2)):
+            with self.subTest(w=w):
+                p.set_viewport_size({"width": w, "height": h})
+                self.assertTrue(p.evaluate("""scale => {
+                  document.documentElement.style.fontSize = (scale * 100) + '%';
+                  const sidebar = $('sidebar'), nav = sidebar.querySelector('.side-navigation');
+                  const badge = sidebar.querySelector('[data-unread-badge]');
+                  badge.classList.remove('hide');
+                  badge.textContent = '99+';
+                  const r = e => e.getBoundingClientRect();
+                  const labels = [...nav.querySelectorAll('.nav-item:not(.child) > span')];
+                  return labels.length >= 4 && labels.every(e =>
+                    r(e).height < parseFloat(getComputedStyle(e).fontSize) * 1.8) &&
+                    r(sidebar.querySelector('.side-brand strong')).right <= r(sidebar).right &&
+                    r(nav).height >= 88 && r(badge).right <= r(nav).right &&
+                    nav.scrollWidth <= nav.clientWidth + 1 && badge.scrollWidth <= badge.clientWidth + 1;
+                }""", scale))
+
+    def test_split_view_keeps_the_editor_and_send_visible_under_a_suggestion_and_quote(self):
+        def handle(request, url):
+            if url.path == "/api/agent/status":
+                request.fulfill(json={"ok": True, "available": True,
+                                      "settings": {"ready": True, "chat_suggestions_enabled": True}})
+            elif url.path.endswith("/assist-status"):
+                request.fulfill(json={"ok": True, "assist_status": {"context_message_count": 2,
+                                "capabilities": {"can_suggest": True, "runner_ready": True}}})
+            else:
+                return False
+            return True
+
+        p = self.open_page(1024, 600, mobile=False, intercept=handle)
+        p.wait_for_function("S.aiAgentChatSuggestionsEnabled")
+        p.evaluate("document.documentElement.style.fontSize='200%'")
+        p.locator(".conversation-card").first.click()
+        p.locator("#im-log").get_by_text("一条测试消息 14", exact=True).wait_for()
+        p.locator("[data-chat-agent-assist]").wait_for()
+        p.locator("#im-text").fill("今天一起去散步吧。\n" * 8 + "明天见")
+        p.evaluate("""() => {
+          S.chatAssistSuggestions.set(S.activePeer, {text:'湖边有家新店。'.repeat(12), applied:false});
+          refreshChatAgentAssistRegion();
+          document.querySelectorAll('#im-log .chat-message-text').item(12).click();
+          document.querySelector('[data-action=quote-chat-message]').click();
+        }""")
+        p.locator(".chat-compose-quote").wait_for()
+        for w, h in ((1024, 600), (1050, 350)):
+            if w != 1024:
+                p.set_viewport_size({"width": w, "height": h})
+                p.wait_for_function("() => document.querySelector('.chat-pane').clientHeight === innerHeight")
+            self.assertTrue(p.evaluate("""() => {
+              const box = s => document.querySelector(s).getBoundingClientRect();
+              const log = box('#im-log'), suggestion = box('.chat-agent-assist'), quote = box('.chat-compose-quote');
+              return log.height >= 44 && suggestion.height >= 44 && quote.height >= 44 &&
+                ['#im-text', '.chat-send-button', '.chat-more-toggle'].every(s =>
+                  box(s).top >= quote.bottom && box(s).bottom <= innerHeight + 1);
+            }"""))
+
+    def test_conversation_menu_can_reach_the_last_action_in_a_short_window(self):
+        for w, h in ((568, 320), (1050, 350)):
+            with self.subTest(width=w):
+                p = self.open_page(w, h, mobile=w < 640)
+                p.locator(".conversation-card").first.wait_for()
+                p.evaluate("""() => {
+                  const s = document.documentElement.style;
+                  s.fontSize = '200%';
+                  s.setProperty('--safe-bottom', '21px');
+                }""")
+                p.locator(".conversation-manage summary").click()
+                menu = p.locator(".conversation-manage[open] .action-popover")
+                self.assertTrue(menu.evaluate("""m => {
+                  const btns = [...m.querySelectorAll('button')].filter(b => b.offsetHeight);
+                  const b = btns.at(-1);
+                  const r = m.getBoundingClientRect(), l = m.closest('.conversation-list-pane').getBoundingClientRect();
+                  const hit = e => { const a=e.getBoundingClientRect();
+                    return e.contains(document.elementFromPoint(a.left+a.width/2, a.top+a.height/2)); };
+                  return r.bottom <= l.bottom + 1 && hit(btns[0]) && hit(b) &&
+                    btns.every(e => e.scrollWidth <= e.clientWidth + 1 && e.offsetHeight >= 44);
+                }"""))
+                p.close()
+
+    def test_split_chat_media_fit_their_bubble_instead_of_the_full_browser(self):
+        p = self.open_page(961, 540, mobile=False, enforce_csp=True)
+        p.locator(".conversation-card").first.click()
+        p.wait_for_function("() => S.imMessageLoadedPeers.has('88002') && !S.imMessageLoadingPeers.size")
+        p.evaluate("""() => {
+          const style = document.documentElement.style;
+          style.fontSize = '200%';
+          for (const side of ['left','right']) style.setProperty('--safe-'+side, '44px');
+          const item = (kind, media) => ({id:kind, peer:S.activePeer, kind, timestamp:Date.now(), media});
+          S.imMessages = [
+            item('image', {width:1200, height:570, url:'/static/profile-bay.svg'}),
+            item('file', {name:'周末散步路线.pdf', size:71322, url:'/api/test/demo.pdf'}),
+            item('video', {width:230, height:96, url:'/api/test/sample.mp4'}),
+            item('flash', {uniqueid:'offline-fixture'}),
+          ];
+          refreshChatLog({forceBottom:true});
+        }""")
+        for sel in (".chat-image-button", ".chat-image-button img", ".chat-file", ".chat-video", ".chat-flash"):
+            with self.subTest(sel=sel):
+                self.assertTrue(p.locator("#im-log " + sel).first.evaluate("""e => {
+                  const r = e.getBoundingClientRect(), bubble = e.closest('.chat-line').getBoundingClientRect();
+                  return r.width >= 110 && r.left >= bubble.left - 1 && r.right <= bubble.right + 1 &&
+                    e.scrollWidth <= e.clientWidth + 1;
+                }"""))
+
+    def test_tab_feedback_keeps_sender_and_navigation_clear_at_double_size(self):
+        for width, height, route in ((320, 568, "match"), (568, 320, "social?tab=friends"),
+                                 (640, 360, "social?tab=friends"), (568, 320, "moments")):
+            with self.subTest(route=route):
+                p = self.open_page(width, height, route=route)
+                p.locator(".discovery-tabs, .relationship-tabs, .moment-tabs").first.wait_for()
+                p.evaluate("""() => {
+                  const style = document.documentElement.style;
+                  style.fontSize = '200%';
+                  if (innerWidth > innerHeight) {
+                    style.setProperty('--safe-left', '44px');
+                    style.setProperty('--safe-right', '44px');
+                    style.setProperty('--safe-bottom', '21px');
+                  }
+                  notifyIncomingMessage({ peer:'88099', name:'新同事', preview:'刚到车站', sequence:9, messageId:'164' });
+                  toast('刷新失败，已保留原内容', 'error', 6000);
+                }""")
+                p.locator("#message-notice").wait_for()
+                self.assertTrue(p.evaluate("""() => {
+                  const toast = $('toast').getBoundingClientRect();
+                  const notice = $('message-notice').getBoundingClientRect();
+                  const bottom = $('bottom-nav').getBoundingClientRect();
+                  const tabs = root().querySelector('.discovery-tabs, .relationship-tabs, .moment-tabs');
+                  const sender = $('message-notice').querySelector('strong');
+                  return tabs.getBoundingClientRect().bottom < toast.top && toast.bottom < notice.top
+                    && notice.bottom <= (bottom.height ? bottom.top : innerHeight - 21)
+                    && sender.clientWidth >= 3 * parseFloat(getComputedStyle(sender).fontSize);
+                }"""))
+                if width > height:
+                    self.assertTrue(p.evaluate("""() => {
+                      const tab = root().querySelector('.relationship-tabs, .moment-tabs');
+                      const btn = $('message-notice').querySelector('button');
+                      const r = btn.getBoundingClientRect();
+                      toast('已显示缓存内容，最新数据暂时无法更新', 'error', 6000);
+                      const alert = $('toast').getBoundingClientRect();
+                      return alert.top >= tab.getBoundingClientRect().bottom &&
+                        alert.bottom < $('message-notice').getBoundingClientRect().top &&
+                        btn.contains(document.elementFromPoint(r.x+r.width/2, r.y+r.height/2));
+                    }"""))
+                p.locator('[data-action="dismiss-message-notice"]').click()
+                self.assertFalse(p.locator("#message-notice").is_visible())
+                self.assertTrue(p.locator("#toast").is_visible())
+                p.locator("#toast").click()
+                self.assertFalse(p.locator("#toast").is_visible())
+                p.close()
+
+    def test_relationships_from_account_keep_tabs_clickable_during_the_slow_contacts_read(self):
+        held = []
+
+        def intercept(r, url):
+            if url.path == "/api/social/friends" and not url.query and not held:
+                held.append(r)
+                return True
+
+        p = self.open_page(390, 844, route="me", intercept=intercept)
+        p.locator("#mine-tab-social").click()
+        self.wait_for_held(p, held)
+        p.locator("#social-tab-panel[aria-busy=true]").wait_for()
+        self.assertIn("加载通讯录", p.locator("#social-tab-panel").inner_text())
+        p.locator("#social-tab-apply").click()
+        p.locator(".friend-application-section").wait_for()
+        held[0].fulfill(json={"ok": True, "items": [{"id": "88004", "nickname": "晚到的名单"}]})
+        self.assertFalse(p.locator("#mine-tab-panel[aria-busy=true]").count())
+        self.assertEqual(p.locator("#social-tab-apply").get_attribute("aria-selected"), "true")
+        self.assertNotIn("晚到的名单", p.locator("#page-root").inner_text())
+
+    def test_new_feed_detaches_the_old_actions_and_restores_the_original_rows_only_on_failure(self):
+        held = []
+
+        def intercept(r, url):
+            if url.path != "/api/moments/posts":
+                return False
+            if parse_qs(url.query).get("tab") == ["最新"]:
+                held.append(r)
+            else:
+                r.fulfill(json={"ok": True, "items": [{"id": "12", "uid": "88002", "content": "原来的推荐"}], "has_more": False})
+            return True
+
+        p = self.open_page(390, 844, route="moments", intercept=intercept)
+        p.locator('#moment-feed [data-post-id="12"]').wait_for()
+        p.evaluate("() => { window.originalRow = root().querySelector('[data-post-id]'); }")
+        latest = p.locator('.moment-tabs [data-tab="最新"]')
+        latest.click()
+        self.wait_for_held(p, held)
+        panel = p.locator("#moments-tab-panel")
+        self.assertIn("正在加载最新动态", panel.get_by_role("status").inner_text())
+        self.assertFalse(p.evaluate("originalRow.isConnected"))
+        held[0].fulfill(status=503, json={"ok": False, "error": "暂时不可用"})
+        p.wait_for_function("() => originalRow.isConnected")
+        self.assertEqual(p.locator('.moment-tabs [aria-selected=true]').inner_text(), "推荐")
+        latest.click()
+        self.wait_for_held(p, held, 2)
+        self.assertFalse(panel.locator("[data-post-id]").count())
+        held[1].fulfill(json={"ok": True, "items": [{"id": "13", "uid": "88003", "content": "新内容"}], "has_more": False})
+        panel.locator('[data-post-id="13"]').wait_for()
+        self.assertIn("新内容", panel.inner_text())
+        self.assertFalse(p.evaluate("originalRow.isConnected"))
+
+    def test_moment_search_accepts_a_new_query_mid_read_and_keeps_edits_on_failure(self):
+        held, terms = [], []
+
+        def intercept(r, url):
+            if url.path != "/api/moments/posts":
+                return False
+            term = parse_qs(url.query).get("search", [""])[0]
+            if term:
+                terms.append(term)
+                held.append(r)
+            else:
+                r.fulfill(json={"ok": True, "items": [{"id": "12", "uid": "88002", "content": "推荐列表"}], "has_more": False})
+            return True
+
+        p = self.open_page(320, 568, route="moments", intercept=intercept)
+        p.locator('#moment-feed [data-post-id="12"]').wait_for()
+        p.locator("[data-action=moment-search-toggle]").click()
+        field = p.get_by_role("searchbox", name="搜索动态内容")
+        field.fill("春天")
+        before = field.bounding_box()
+        field.press("Enter")
+        self.wait_for_held(p, held)
+        self.assertEqual(field.bounding_box(), before)
+        self.assertFalse(p.locator("#moment-feed [data-post-id]").count())
+        field.press("Enter")
+        field.fill("夏天")
+        field.press("Enter")
+        self.wait_for_held(p, held, 2)
+        self.assertEqual(terms, ["春天", "夏天"])
+        field.fill("秋天")
+        held[1].fulfill(json={"ok": True, "items": [{"id": "18", "uid": "88003", "content": "夏天的结果"}], "has_more": False})
+        p.locator('#moment-feed [data-post-id="18"]').wait_for()
+        held[0].fulfill(json={"ok": True, "items": [{"id": "13", "uid": "88003", "content": "旧结果"}], "has_more": False})
+        self.assertEqual(field.input_value(), "秋天")
+        self.assertNotIn("旧结果", p.locator("#moment-feed").inner_text())
+        field.press("Enter")
+        self.wait_for_held(p, held, 3)
+        held[2].fulfill(status=503, json={"ok": False, "error": "暂时不可用"})
+        p.locator('#moments-tab-panel [data-action="refresh-route"]').wait_for()
+        self.assertEqual(field.input_value(), "秋天")
+        self.assertFalse(p.locator("#moment-feed [data-post-id]").count())
+        p.locator("[data-action=moment-clear-search]").click()
+        p.locator('#moment-feed [data-post-id="12"]').wait_for()
+        self.assertTrue(p.locator("#community-search").is_hidden())
+        self.assertEqual(terms, ["春天", "夏天", "秋天"])
+
+    def test_slow_discovery_can_switch_tabs_before_the_first_result_and_never_restores_loading(self):
+        pending, writes = [], []
+
+        def intercept(r, url):
+            if r.request.method == "POST" and url.path in {"/api/social/visit", "/api/match/local", "/api/match/online"}:
+                writes.append(url.path)
+            if url.path == "/api/match/online-users" and not pending:
+                pending.append(r)
+                return True
+            if url.path in ("/api/match/online-users", "/api/match/nearby-users"):
+                person = "附近的同学" if "nearby" in url.path else "刚刚上线"
+                r.fulfill(json={"ok": True, "items": [{"id": "88002", "nickname": person}], "count": 1})
+                return True
+            return False
+
+        p = self.open_page(320, 568, route="nearby", intercept=intercept)
+        self.wait_for_held(p, pending)
+        self.assertTrue(p.locator("#discovery-tab-nearby").is_visible())
+        self.assertEqual(p.locator("#discovery-panel").get_attribute("aria-busy"), "true")
+        p.locator("#discovery-tab-online").focus()
+        p.keyboard.press("ArrowRight")
+        p.keyboard.press("Enter")
+        p.get_by_text("附近的同学", exact=True).first.wait_for()
+        pending[0].fulfill(json={"ok": True, "items": [{"id": "88007", "nickname": "迟到的名单"}]})
+        self.assertEqual(p.locator("#discovery-tab-nearby").get_attribute("aria-selected"), "true")
+        self.assertTrue(p.locator("#discovery-tab-nearby").evaluate("e => document.activeElement === e"))
+        self.assertNotIn("迟到的名单", p.locator("#discovery-panel").inner_text())
+        p.locator("#discovery-tab-online").click()
+        p.get_by_text("刚刚上线", exact=True).first.wait_for()
+        self.assertNotIn("正在加载", p.locator("#discovery-panel").inner_text())
+        self.assertEqual(writes, [])
+
+    def test_unavailable_match_and_pending_applications_leave_other_sections_navigable(self):
+        writes, held = [], []
+
+        def intercept(r, url):
+            if r.request.method == "POST" and url.path in (
+                    "/api/match/local", "/api/match/online", "/api/social/agree-friend", "/api/social/visit"):
+                writes.append(url.path)
+            if url.path == "/api/match/status":
+                r.fulfill(status=503, json={"ok": False})
+            elif url.path == "/api/social/friend-apply" and not url.query and not held:
+                held.append(r)
+            elif url.path == "/api/social/friend-apply" and not url.query:
+                r.fulfill(status=503, json={"ok": False})
+            elif url.path == "/api/social/friends":
+                r.fulfill(json={"ok": True, "items": [{"id": "88003", "nickname": "测试联系人"}]})
+            else:
+                return False
+            return True
+
+        p = self.open_page(route="match", intercept=intercept)
+        p.locator(".error-state").first.wait_for()
+        self.assertTrue(p.locator("#match-hub-panel [data-action=refresh-route]").is_visible())
+        self.assertFalse(p.locator(".match-submit").count())
+        p.locator("#discovery-tab-online").click()
+        p.locator("details.discovery-filters").first.wait_for()
+        p.close()
+
+        p = self.open_page(route="social?tab=apply", intercept=intercept)
+        self.wait_for_held(p, held)
+        p.locator(".relationship-tabs [data-tab=friends]").click()
+        p.locator("#social-tab-panel").get_by_text("测试联系人", exact=True).first.wait_for()
+        held[0].fulfill(json={"ok": True, "items": [], "pending_incoming_count": 0})
+        p.locator(".relationship-tabs [data-tab=apply]").click()
+        p.locator("#social-tab-panel [data-action=refresh-route]").wait_for()
+        self.assertFalse(p.locator("#social-tab-panel [data-action=agree-friend]").count())
+        p.locator(".relationship-tabs [data-tab=friends]").click()
+        p.locator("#social-tab-panel").get_by_text("测试联系人", exact=True).first.wait_for()
+        self.assertFalse(p.locator("#mine-tab-panel[aria-busy=true]").count())
+        self.assertEqual(writes, [])
+
+    def test_shared_text_match_quota_is_one_rolling_window_not_two_card_prices(self):
+        writes = []
+        rate = {"limit": 10, "window_seconds": 60, "remaining": 0, "retry_after_seconds": 30}
+        display = {"online": "0", "local": "0", "card": "—", "money": "12"}
+        status = {"ok": True, "status": {
+            "rate_limit_scope": "shared_text_match", "rate_limit": rate, "display": display,
+        }, "display": display}
+
+        def intercept(r, url):
+            if url.path == "/api/match/status":
+                r.fulfill(json=status)
+                return True
+            if url.path in ("/api/match/online", "/api/match/local"):
+                writes.append(url.path)
+                r.fulfill(json={"ok": True})
+                return True
+            return False
+
+        page = self.open_page(320, 568, route="match", intercept=intercept)
+        form = page.locator(".match-filter-form")
+        online = form.locator('[data-match-cost="online"]')
+        local = form.locator('[data-match-cost="local"]')
+        summary = form.locator(".match-balance summary")
+        remaining = summary.locator("#match-shared-left")
+        remaining.wait_for()
+        self.assertEqual(remaining.text_content(), "在线和同城共用，次数已用完")
+        self.assertTrue(online.is_hidden() and local.is_hidden())
+        self.assertEqual(form.locator('.match-submit[aria-describedby="match-shared-left"]').count(), 2)
+        self.assertEqual(form.locator('.match-submit').all_inner_texts(), ["在线匹配", "同城匹配"])
+        self.assertNotIn("匹配卡", form.inner_text())
+        summary.click()
+        self.assertTrue(remaining.is_hidden())
+        self.assertEqual(summary.inner_text(), "次数与余额")
+        self.assertIn("在线和同城共用次数，60 秒内最多 10 次", form.inner_text())
+        self.assertNotIn("部分数据未更新", form.inner_text())
+        self.assertEqual(form.locator(".match-stats-grid .stat-card").count(), 2)
+        page.evaluate("document.documentElement.style.fontSize='200%'")
+        self.assertTrue(form.evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
+        rate.update(remaining=3, retry_after_seconds=0)
+        display.update(online="3", local="3")
+        retry = form.locator('[data-action="match-stats-refresh"]')
+        retry.click()
+        form.locator("#match-quota-panel").get_by_text("3 次", exact=True).wait_for()
+        summary.click()
+        self.assertIn("剩余 3 次", remaining.inner_text())
+        self.assertEqual(form.inner_text().count("3 次"), 1)
+        self.assertTrue(online.is_hidden() and local.is_hidden())
+        summary.click()
+        del rate["remaining"]
+        retry.click()
+        form.get_by_text("部分数据未更新", exact=True).wait_for()
+        summary.click()
+        self.assertIn("次数待核对", remaining.inner_text())
+        summary.click()
+        warnings = []
+
+        def cancel(d):
+            warnings.append(d.message)
+            d.dismiss()
+
+        page.on("dialog", cancel)
+        form.locator(".match-submit[value=local]").click()
+        self.assertEqual(len(warnings), 1)
+        self.assertNotIn("匹配卡", warnings[0])
+        status.clear()
+        status.update(ok=True, display={"online": 0, "local": 0, "card": 1})
+        retry.click()
+        page.get_by_text("需 2 张卡 · 余 1 张").wait_for()
+        self.assertFalse(remaining.count())
+        self.assertEqual(form.locator('.match-submit[aria-describedby="match-shared-left"]').count(), 0)
+        self.assertTrue(online.is_visible() and local.is_visible())
+        self.assertEqual(online.inner_text(), "消耗 1 张匹配卡")
+        status["cards_ok"] = False
+        retry.click()
+        page.get_by_text("消耗 2 张匹配卡").wait_for()
+        self.assertNotIn("共用", form.inner_text())
+        self.assertFalse(writes)
+
+    def test_invalid_post_media_explains_the_problem_inline_and_preserves_the_last_good_selection(self):
+        sent = []
+
+        def intercept(r, url):
+            if url.path.startswith("/api/moments/publish"):
+                sent.append(url.path)
+                r.fulfill(json={"ok": True, "outcome": "review"})
+                return True
+            return False
+
+        page = self.open_page(812, 375, route="moments", intercept=intercept)
+        page.locator(".moment-compose > summary").click()
+        form = page.locator('form[data-form="moment-publish"]')
+        form.locator("textarea").fill("待发布的草稿")
+        error = form.locator("#moment-selection-error")
+        form.locator("[data-moment-media=video]").set_input_files({
+            "name": "bad.mp4", "mimeType": "video/mp4", "buffer": b"not-an-mp4",
+        })
+        error.wait_for()
+        self.assertIn("MP4 或 MOV", error.inner_text())
+        self.assertNotIn("bad.mp4", error.inner_text())
+        self.assertEqual(form.locator("textarea").input_value(), "待发布的草稿")
+        self.assertIn("moment-selection-error", form.locator("[data-pick-moment=video]").get_attribute("aria-describedby"))
+        photos = form.locator("[data-moment-media=image]")
+        photos.set_input_files(self.portrait_fixture())
+        preview = form.locator(".moment-compose-preview-item img")
+        preview.wait_for()
+        url = preview.get_attribute("src")
+        self.assertTrue(error.is_hidden())
+        photos.set_input_files([self.portrait_fixture()] * 9)
+        page.get_by_text("未添加：最多选择 9 张照片", exact=True).wait_for()
+        self.assertEqual(preview.count(), 1)
+        self.assertEqual(preview.get_attribute("src"), url)
+        self.assertTrue(form.evaluate("el=>el.scrollWidth<=el.clientWidth + 1"))
+        form.locator("[data-action=remove-moment-attachment]").click()
+        self.assertTrue(error.is_hidden())
+        self.assertEqual(form.locator("textarea").input_value(), "待发布的草稿")
+        self.assertFalse(sent)
+
+    def test_short_keyboard_preserves_quote_editor_and_draft_above_the_fold(self):
+        def intercept(r, url):
+            if url.path == "/api/agent/status":
+                r.fulfill(json={"ok": True, "available": True,
+                                "settings": {"ready": True, "chat_suggestions_enabled": True}})
+                return True
+            if url.path.endswith("/assist-status"):
+                r.fulfill(json={"ok": True, "assist_status": {
+                    "capabilities": {"can_suggest": True, "runner_ready": True},
+                }})
+                return True
+            return False
+
+        p = self.open_page(568, 320, intercept=intercept)
+        p.wait_for_function("S.aiAgentChatSuggestionsEnabled")
+        p.evaluate("document.documentElement.style.fontSize='200%'")
+        p.locator(".conversation-card").first.click()
+        field = p.locator("#im-text")
+        region = p.locator("[data-chat-agent-assist]")
+        region.get_by_role("button", name="生成建议", exact=True).wait_for()
+        text = "我们周末去爬山，记得带相机。\n" * 7 + "明天见。"
+        field.fill(text)
+        # A width-only safe-area change reflows the last line without
+        # dispatching an input or a resize on window.
+        p.add_style_tag(content=":root{--safe-left:44px;--safe-right:44px;--safe-bottom:21px}")
+        p.wait_for_function("""() => {
+          const t = document.getElementById('im-text');
+          return t.scrollHeight - t.scrollTop - t.clientHeight < 3;
+        }""")
+        p.locator("#im-log [data-chat-message-bubble]").last.tap()
+        # A history response must not close a touch-opened menu while the
+        # editor still owns focus. Keep the action out of the text if it fits.
+        p.evaluate("""() => {
+          refreshChatLog();
+          // A late keyboard relayout can move the transcript with no gesture.
+          syncChatKeyboardTransition();
+          const log = document.getElementById("im-log");
+          log.scrollTop = log.scrollHeight - log.clientHeight - 48;
+          log.dispatchEvent(new Event("scroll"));
+        }""")
+        action = p.locator('.chat-message-actions:visible [data-action="quote-chat-message"]')
+        action.wait_for()
+        self.assertEqual(p.evaluate("document.activeElement.id"), "im-text")
+        self.assertTrue(action.evaluate("""e => {
+          const row = e.closest(".chat-message-row");
+          const bubble = row.querySelector("[data-chat-message-bubble]").getBoundingClientRect();
+          const bar = e.parentElement.getBoundingClientRect();
+          return bubble.right <= bar.left || bubble.bottom <= bar.top || bubble.top >= bar.bottom;
+        }"""))
+        action.tap()
+        quote = p.get_by_role("button", name="取消引用")
+        quote.wait_for()
+        field.focus()
+        self.visual_viewport(p, 154, 12)
+        self.assertTrue(region.is_hidden())
+        p.wait_for_function("""() => {
+          const t = document.getElementById('im-text');
+          const bounds = ['.chat-send-button', '#im-text', '[data-action=cancel-chat-quote]']
+            .map(s=>document.querySelector(s).getBoundingClientRect());
+          return bounds.every(b=>b.top>=12 && b.bottom<=167 && b.left>=43 && b.right<=525 &&
+            b.height>=44 && b.width>=44) &&
+            t.scrollHeight-t.clientHeight-t.scrollTop<3 &&
+            t.clientHeight>=parseFloat(getComputedStyle(t).lineHeight)-1 &&
+            document.getElementById('im-log').clientHeight>=24;
+        }""")
+        self.assertEqual(field.input_value(), text)
+        quote.tap()
+        self.assertTrue(quote.is_hidden())
+        self.assertEqual(field.input_value(), text)
+        self.visual_viewport(p, 320, 0)
+        region.get_by_role("button", name="生成建议", exact=True).wait_for()
+        self.assertEqual(p.evaluate("document.activeElement.id"), "im-text")
+        self.assertEqual(field.input_value(), text)
+
     def test_private_chat_draft_returns_to_the_same_peer_but_not_to_the_list_preview(self):
         page = self.open_page(390, 844, route="msg")
         card = page.locator(".conversation-card").first
@@ -9667,6 +13006,7 @@ class ClientLayoutTests(unittest.TestCase):
         page.locator(".moment-author").first.click()
         page.locator(".profile-source-moment").wait_for()
         self.assertEqual(page.locator(".profile-source-moment").inner_text(), text)
+        self.assertEqual(page.locator(".profile-source > figcaption").text_content(), "你刚才看到的动态")
         self.assertEqual(len(posts), 1)
         self.assertNotIn("uid", parse_qs(posts[0]))
         page.evaluate("document.documentElement.style.fontSize='125%'")
@@ -9757,6 +13097,8 @@ class ClientLayoutTests(unittest.TestCase):
         page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
         self.assertIsNotNone(audio.get_attribute("src"))
         self.assertEqual(page.evaluate("window.testVoice.plays"), 2)
+        self.assertEqual(audio.get_attribute("src"), "https://oss.banghua.xin/audio/fixture.mp3")
+        self.assertEqual(profile.locator(".profile-public-intro [role=status]").inner_text(), "")
         page.go_back()
         profile.wait_for(state="hidden")
         self.assertEqual(page.evaluate("window.testVoice.stops"), 1)
@@ -9807,6 +13149,12 @@ class ClientLayoutTests(unittest.TestCase):
         gallery.wait_for()
         self.assertEqual(gallery.locator("button").count(), 9)
         self.assertTrue(profile.evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
+        gallery.locator("button").nth(2).focus()
+        page.keyboard.press("Tab")
+        self.assertTrue(gallery.locator("button").nth(3).evaluate("""b => {
+          const r=b.getBoundingClientRect(), rail=b.parentElement.getBoundingClientRect();
+          return b === document.activeElement && r.left >= rail.left-1 && r.right <= rail.right+1;
+        }"""))
         gallery.get_by_role("button", name="查看相册照片 2").tap()
         viewer = page.locator("#chat-media-viewer")
         viewer.wait_for()
@@ -9817,6 +13165,63 @@ class ClientLayoutTests(unittest.TestCase):
         viewer.wait_for(state="hidden")
         self.assertTrue(profile.is_visible())
         self.assertEqual(requests, ["/api/profile/user", "/api/social/visit"])
+
+    def test_landscape_profile_shows_identity_before_contact_actions_and_respects_insets(self):
+        def intercept(route, url):
+            if url.path != "/api/profile/user":
+                return False
+            route.fulfill(json={"ok": True, "items": [{
+                "uid": "88002", "nickname": "小舟", "avatar": "https://xbly.test/static/profile-bay.svg",
+                "sex": "女", "age": 22, "signature": "周末一起去看海。",
+            }]})
+            return True
+
+        page = self.open_page(568, 320, intercept=intercept)
+        page.locator(".conversation-card").first.click()
+        page.add_style_tag(content="""
+            :root {font-size:200%; --safe-left:44px; --safe-right:44px; --safe-bottom:21px}
+        """)
+        page.locator(".chat-details summary").click()
+        page.locator(".chat-profile").click()
+        profile = page.locator("#profile-dialog[open]")
+        name = profile.get_by_role("heading", name="小舟")
+        name.wait_for()
+        profile.locator(".profile-portrait [data-action=profile-photo]").wait_for()
+        self.assertTrue(name.evaluate("""heading => {
+          const box = e => e.getBoundingClientRect();
+          const scroller = document.getElementById("profile-dialog-body");
+          return scroller.scrollTop === 0 && scroller.scrollWidth <= scroller.clientWidth &&
+            box(heading).top >= box(document.querySelector(".profile-dialog-bar")).bottom &&
+            box(heading).bottom <= box(document.getElementById("profile-actions")).top;
+        }"""))
+
+        def assert_accessible(selector, count):
+            buttons = profile.locator(selector)
+            self.assertEqual(buttons.count(), count)
+            self.assertTrue(buttons.evaluate_all("""items => items.every(button => {
+              const r = button.getBoundingClientRect();
+              return r.left >= 43 && r.right <= 525 && r.top >= 0 && r.bottom <= 300 &&
+                r.width >= 44 && r.height >= 44 &&
+                button.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+            })"""))
+
+        assert_accessible("#close-profile, .profile-options summary, .profile-portrait button, "
+                          ".profile-relations button, #profile-actions button", 6)
+        profile.locator(".profile-options summary").tap()
+        assert_accessible(".profile-options .profile-report", 1)
+        page.keyboard.press("Escape")
+        self.assertTrue(profile.is_visible())
+        self.assertTrue(profile.locator(".profile-report").is_hidden())
+        profile.locator("#profile-actions [data-action=add-friend]").tap()
+        page.locator("#friend-request-message").wait_for()
+        self.assertTrue(page.locator("#friend-request-dialog").evaluate("""dialog => {
+          const bounds = dialog.getBoundingClientRect();
+          const controls = dialog.querySelectorAll("h2, textarea, #friend-request-uid, button");
+          return dialog.scrollWidth <= dialog.clientWidth && [...controls].every(e => {
+            const r = e.getBoundingClientRect();
+            return r.left >= 43 && r.right <= 525 && r.top >= bounds.top && r.bottom <= 300;
+          });
+        }"""))
 
     def test_profile_photo_requires_a_loaded_image_and_menu_targets_the_visible_person(self):
         profile = {"uid": "88002", "nickname": NAME, "avatar": "https://xbly.test/missing.svg"}
@@ -10545,9 +13950,23 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertGreaterEqual(more.bounding_box()["height"], 44)
         search.fill("厦门")
         page.locator("[data-social-search-empty]").wait_for()
+        # Sample the append itself, before a subsequent frame can hide unrelated visitors.
+        page.evaluate("""() => {
+          const list = document.querySelector('[data-visitor-type="seen_me"]');
+          const observer = new MutationObserver(() => {
+            if (!list.querySelector('[data-friend-row] .user-card[data-uid="22"]')) return;
+            observer.disconnect();
+            window.visitorAppendState = [
+              list.querySelectorAll('[data-friend-row]:not([hidden])').length,
+              list.querySelector('[data-social-count]').textContent.trim(),
+            ];
+          });
+          observer.observe(list, {childList: true, subtree: true});
+        }""")
         more.tap()
         page.locator('[data-friend-row] .user-card[data-uid="22"]').wait_for()
         self.assertEqual(rows.count(), 23)
+        self.assertEqual(page.evaluate("window.visitorAppendState"), [1, "找到 1 人"])
         self.assertEqual(page.locator("[data-friend-row]:visible").count(), 1)
         self.assertEqual(count.inner_text(), "找到 1 人")
         more.tap()
@@ -10753,6 +14172,20 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.locator("[data-friend-row]:visible").count(), 2)
         page.locator("[data-action=relationship-find]").click()
         self.assertEqual(number.input_value(), "")
+        # On rotation the action must not be visible without the visit warning.
+        page.add_style_tag(content=":root{--safe-left:44px;--safe-right:44px;--safe-bottom:21px}")
+        page.set_viewport_size({"width": 568, "height": 320})
+        page.wait_for_function("""() => {
+          const dialog = document.getElementById("relationship-dialog");
+          const hint = dialog.querySelector("#lookup-visit-hint").getBoundingClientRect();
+          const action = dialog.querySelector('[value="view"]').getBoundingClientRect();
+          return hint.height > 0 && hint.top > 0 && hint.bottom <= action.top &&
+            action.bottom <= 300 && dialog.scrollWidth <= dialog.clientWidth &&
+            [...dialog.querySelectorAll("input, button:not([hidden])")].every(e => {
+              const r = e.getBoundingClientRect();
+              return r.left >= 43 && r.right <= 525 && r.height >= 44;
+            });
+        }""")
         self.assertEqual(profile_requests, [])
 
     def test_sticky_directory_search_starts_at_the_first_result_and_clear_returns_to_reading(self):

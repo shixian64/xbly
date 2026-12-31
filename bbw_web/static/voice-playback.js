@@ -311,9 +311,15 @@ function createChatVoicePlayer({ isCurrent, resolveSource, mayRenew, draw, heard
     return rate;
   }
 
-  function reconcile() {
+  function reconcile(info) {
     if (!selected) return;
     if (!owns(selected)) { leave(); return; }
+    // A confirmed echo can supply a canonical ID or a renewable source.
+    // Keep the decoder, playback position and the original user's intent.
+    if (info && info.key === selected.info.key) {
+      selected.info = info;
+      if (selected.audio) selected.audio.dataset.audioMessageId = info.id;
+    }
     // Replacing the log can detach a range input mid-gesture, before change.
     if (selected.dragging) {
       selected.dragging = false;

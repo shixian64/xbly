@@ -8,20 +8,23 @@
   <title>XBLY</title>
   <link rel="icon" href="/static/favicon.svg?v=be8601900dea3508" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/theme.css?v=be0bce2af26656a4" />
-  <link rel="stylesheet" href="/static/app.css?v=eb7c2c9b765c0eaa" />
+  <link rel="stylesheet" href="/static/app.css?v=733b66776bf232e6" />
   <script defer src="/static/logout-guard.js?v=9e2207fcfda6a250"></script>
   <script defer src="/static/message-delivery.js?v=cec06f89ca641a0e"></script>
-  <script defer src="/static/voice-playback.js?v=ab107c628ee0aa70"></script>
-  <script defer src="/static/app.js?v=4e87cc17dfe76524"></script>
+  <script defer src="/static/voice-playback.js?v=0cc7554fc0a1bdeb"></script>
+  <script defer src="/static/app.js?v=f4ed0e1f6ed3cd65"></script>
 </head>
 <body>
-  <div id="toast" class="toast hide" role="status" aria-live="polite" aria-atomic="true"></div>
-  <div id="message-notice" class="message-notice hide" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div class="feedback-stack">
+    <div id="toast" class="toast hide" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="message-notice" class="message-notice hide" role="status" aria-live="polite" aria-atomic="true"></div>
+  </div>
+  <span id="unread-notice" hidden></span>
   <span id="application-notice" hidden></span>
   <span id="visitor-notice" hidden></span>
 
-  <main id="screen-boot" class="boot-screen" role="status" aria-live="polite" aria-busy="true">
-    <div class="boot-status">
+  <main id="screen-boot" class="boot-screen" aria-busy="true">
+    <div class="boot-status" role="status" aria-live="polite">
       <strong>XBLY</strong>
       <span id="boot-status-text">正在恢复登录状态…</span>
     </div>
@@ -32,68 +35,75 @@
       <div class="login-brand">
         <div>
           <p class="eyebrow" id="login-eyebrow">XBLY</p>
-          <h1 id="login-title">欢迎回来</h1>
+          <h1 id="login-title"><span id="login-stage-title">欢迎回来</span><span class="logout-title">退出账号</span></h1>
         </div>
       </div>
 
       <form id="login-form" class="login-form" novalidate>
+        <div class="login-recovery" id="session-recovery" hidden>
+          <p id="session-recovery-message" role="status"></p>
+          <button type="button" class="btn secondary small" id="session-recovery-retry"
+            aria-label="重新检查登录状态" aria-describedby="session-recovery-message">重新检查</button>
+        </div>
         <div id="login-credentials-step">
           <div class="segmented" id="login-tabs" role="tablist" aria-label="登录方式">
-            <button type="button" class="on" role="tab" aria-selected="true" data-mode="password">密码登录</button>
-            <button type="button" role="tab" aria-selected="false" data-mode="sms">短信登录 / 注册</button>
+            <button type="button" class="on" role="tab" id="login-password-tab" aria-controls="login-fields" aria-selected="true" data-mode="password">密码登录</button>
+            <button type="button" role="tab" id="login-sms-tab" aria-controls="login-fields" aria-selected="false" tabindex="-1" data-mode="sms">短信登录 / 注册</button>
           </div>
-          <p class="sms-intro hide" id="sms-intro">已有账号直接登录，新号码验证后申请注册。首次使用网页可能需要邀请码。</p>
+          <div role="tabpanel" id="login-fields" aria-labelledby="login-password-tab">
+            <p class="sms-intro hide" id="sms-intro">已有账号直接登录，新用户验证后可申请注册。首次登录网页版可能需要邀请码。</p>
 
-          <div class="field">
-            <label for="phone">手机号</label>
-            <input id="phone" name="phone" type="tel" inputmode="numeric" enterkeyhint="next" autocomplete="username" maxlength="64" placeholder="请输入手机号" required />
-          </div>
-
-          <div class="field" id="password-field">
-            <label for="password">密码</label>
-            <div class="input-action login-password-row">
-              <input id="password" name="password" type="password" enterkeyhint="go" autocomplete="current-password" autocapitalize="off" spellcheck="false" placeholder="请输入登录密码" />
-              <button type="button" class="btn secondary small" id="toggle-password" aria-controls="password" aria-label="显示密码">显示</button>
+            <div class="field">
+              <label for="phone">手机号</label>
+              <input id="phone" name="phone" type="tel" inputmode="numeric" enterkeyhint="next" autocomplete="username" maxlength="64" placeholder="请输入手机号" required />
             </div>
-          </div>
 
-          <div class="field hide" id="sms-field">
-            <label for="sms-code">短信验证码</label>
-            <div class="input-action">
-              <input id="sms-code" name="code" inputmode="numeric" enterkeyhint="go" autocomplete="one-time-code" maxlength="32" placeholder="请输入验证码" />
-              <button type="button" class="btn secondary" id="send-sms">获取验证码</button>
+            <div class="field" id="password-field">
+              <label for="password">密码</label>
+              <div class="input-action login-password-row">
+                <input id="password" name="password" type="password" enterkeyhint="go" autocomplete="current-password" autocapitalize="off" spellcheck="false" placeholder="请输入登录密码" />
+                <button type="button" class="btn secondary small" id="toggle-password" aria-controls="password" aria-label="显示密码">显示</button>
+              </div>
             </div>
-            <p id="sms-delivery" class="field-help" role="status"></p>
-          </div>
 
-          <div class="field hide" id="sms-agreement">
-            <div class="sms-consent">
-              <input id="sms-accept" type="checkbox" aria-label="同意用户协议和隐私政策" />
-              <span><label for="sms-accept">我已阅读并同意</label><a href="https://applet.banghua.xin/useragreement0.html" target="_blank" rel="noopener noreferrer">用户协议</a>和<a href="https://home.xiaobei.love/privacypolicy.html" target="_blank" rel="noopener noreferrer">隐私政策</a></span>
+            <div class="field hide" id="sms-field">
+              <label for="sms-code">短信验证码</label>
+              <div class="input-action">
+                <input id="sms-code" name="code" aria-describedby="sms-delivery" inputmode="numeric" enterkeyhint="go" autocomplete="one-time-code" maxlength="32" placeholder="请输入验证码" />
+                <button type="button" class="btn secondary" id="send-sms">获取验证码</button>
+              </div>
+              <p id="sms-delivery" class="field-help" role="status"></p>
             </div>
-          </div>
 
-          <div class="field hide" id="turnstile-field">
-            <label>安全验证</label>
-            <div id="turnstile-widget"></div>
-            <p class="field-help">请完成人机验证后继续登录。</p>
+            <div class="field hide" id="sms-agreement">
+              <div class="sms-consent">
+                <label for="sms-accept"><input id="sms-accept" type="checkbox" aria-label="同意用户协议和隐私政策" />我已阅读并同意</label>
+                <span class="sms-documents"><a href="https://applet.banghua.xin/useragreement0.html" target="_blank" rel="noopener noreferrer">用户协议</a>和<a href="https://home.xiaobei.love/privacypolicy.html" target="_blank" rel="noopener noreferrer">隐私政策</a></span>
+              </div>
+            </div>
+
+            <div class="field hide" id="turnstile-field" role="group" tabindex="-1" aria-labelledby="turnstile-label">
+              <span id="turnstile-label">安全验证</span>
+              <div id="turnstile-widget"></div>
+              <p class="field-help">请完成人机验证后继续登录。</p>
+            </div>
           </div>
         </div>
 
         <div id="login-invite-step" class="hide">
           <div class="field">
             <label for="invite-code">邀请码</label>
-            <input id="invite-code" name="invite_code" type="text" enterkeyhint="go" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="64" placeholder="请输入邀请码" />
+            <input id="invite-code" aria-describedby="invite-code-help" name="invite_code" type="text" enterkeyhint="go" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="64" placeholder="请输入邀请码" />
+            <p class="field-help" id="invite-code-help">网页版邀请码不同于短信验证码和推荐码。</p>
           </div>
         </div>
 
         <div class="login-actions">
-          <button type="button" class="btn secondary hide" id="login-back">返回修改账号</button>
           <button type="submit" class="btn primary full login-submit" id="login-submit">登录</button>
+          <button type="button" class="btn secondary hide" id="login-back">返回修改账号</button>
         </div>
         <p id="login-message" class="form-message" role="alert"></p>
-        <button type="button" class="btn secondary full" id="logout-retry" hidden>重试退出</button>
-        <button type="button" class="btn secondary login-recovery-retry hide" id="session-recovery-retry">重新检查登录状态</button>
+        <button type="button" class="btn primary full" id="logout-retry" aria-describedby="login-message" hidden>重试退出</button>
       </form>
       <span id="login-progress" class="sr-only" role="status" aria-atomic="true"></span>
       <p class="login-note">登录即表示你同意遵守社区礼仪。</p>
@@ -200,7 +210,7 @@
         <p id="friend-request-excerpt"></p>
       </blockquote>
       <label for="friend-request-message">申请留言</label>
-      <textarea id="friend-request-message" name="leave_word" maxlength="100" rows="3" required autofocus aria-describedby="friend-request-context friend-request-count" placeholder="简单介绍自己，打个招呼吧"></textarea>
+      <textarea id="friend-request-message" name="leave_word" maxlength="100" rows="3" required autofocus aria-describedby="friend-request-context friend-request-count" placeholder="打个招呼吧"></textarea>
       <div class="friend-request-hint">
         <span id="friend-request-peer"><span id="friend-request-uid"></span> <span>需对方同意</span></span>
         <output id="friend-request-count" for="friend-request-message">0 / 100</output>

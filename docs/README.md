@@ -24,6 +24,7 @@
 14. [v162 页面清单、注册及个人资料对照](./25_APK_WEB_PARITY.md)
 15. [语音交互与本机识别](./26_VOICE_EXPERIENCE.md)
 16. [本轮审查、回归和升级检查](./27_REVIEW_FIXES.md)
+17. [界面与交互细节审查](./28_UI_UX_REVIEW.md)
 
 ---
 
@@ -53,6 +54,7 @@
 | [25_APK_WEB_PARITY.md](./25_APK_WEB_PARITY.md) | APK 页面分组、Web 等效入口、账号注册与资料编辑、联调缺口 |
 | [26_VOICE_EXPERIENCE.md](./26_VOICE_EXPERIENCE.md) | 语音播放、兼容读取、离线转写实验与验收范围 |
 | [27_REVIEW_FIXES.md](./27_REVIEW_FIXES.md) | 45 项审查结果、回归入口、迁移检查与未决回执处理 |
+| [28_UI_UX_REVIEW.md](./28_UI_UX_REVIEW.md) | 消息、动态、匹配、账号与工作台的设计取舍、前后实测、键盘与无障碍检查、真机复验清单 |
 | [14_PRODUCTION_DEPLOYMENT.md](./14_PRODUCTION_DEPLOYMENT.md) | Docker、PostgreSQL、Redis、R2、管理端、安全与运维 |
 | [15_APK_SECURITY_AUDIT.md](./15_APK_SECURITY_AUDIT.md) | APK 安全审计补充记录 |
 | [16_PERFORMANCE_OPTIMIZATION.md](./16_PERFORMANCE_OPTIMIZATION.md) | Web 首屏、数据链路、后台任务与流畅度优化 |

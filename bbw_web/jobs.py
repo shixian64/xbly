@@ -885,6 +885,64 @@ def _tim_stamp(native: str) -> str:
     return ""
 
 
+def _voice_wire_identity(metadata: Mapping[str, Any]) -> tuple[str, str]:
+    """Return the exact voice ID and its cross-format TIM alias, if any."""
+    # A later history echo may have replaced raw_upstream_message_id. An
+    # already observed SDK ID is stronger evidence than a time/random pair.
+    aliases = metadata.get("raw_upstream_message_ids")
+    values = (
+        metadata.get("raw_upstream_message_id"), metadata.get("message_key"),
+        *(aliases if isinstance(aliases, list) else ()),
+    )
+    preferred = ("", "")
+    for raw in values:
+        value = str(raw or "").strip()
+        if (
+            not value or value in ("0", metadata.get("message_sequence"))
+            or value.startswith(("web-message:", "tim-c2c:"))
+        ):
+            continue
+        sdk = _TIM_SDK_MESSAGE_ID.fullmatch(value)
+        if sdk and sdk[2] != "0":
+            return value, f"tim:{sdk[1]}:{sdk[2]}"
+        history = _TIM_HISTORY_MESSAGE_ID.fullmatch(value)
+        if history and history[1] != "0":
+            preferred = value, f"tim:{history[2]}:{history[1]}"
+        elif not preferred[0]:
+            preferred = value, ""
+    return preferred
+
+
+def _voice_conflict(
+    row: Message, incoming: Mapping[str, Any], kind: str, conversation_id: uuid.UUID, direction: str
+) -> bool:
+    """Keep old DB keys, but never attach a different voice to a random match."""
+    if kind != "audio" and row.message_type != "audio":
+        return False
+    if row.conversation_id != conversation_id:
+        return True
+    if direction != "unknown" and row.direction not in (direction, "unknown"):
+        return True
+    previous = row.extra_data if isinstance(row.extra_data, Mapping) else {}
+    if kind != row.message_type and not (incoming.get("revoked") or previous.get("revoked")):
+        return True
+    left, right = previous.get("canonical_message_id"), incoming.get("canonical_message_id")
+    if left and right:
+        return left != right
+    a, b = previous.get("message_sequence"), incoming.get("message_sequence")
+    if a and b and a != "0" and b != "0" and str(a) != str(b):
+        return True
+    old, old_alias = _voice_wire_identity(previous)
+    new, new_alias = _voice_wire_identity(incoming)
+    if not old or not new or old == new:
+        return False
+    if old_alias and old_alias == new_alias:
+        # An alias only connects SDK and history. Two different IDs in
+        # the same namespace still refer to different messages.
+        return bool(_TIM_SDK_MESSAGE_ID.fullmatch(old)) == bool(_TIM_SDK_MESSAGE_ID.fullmatch(new))
+    return True
+
+
 def _message_identifier(
     report: Mapping[str, Any],
     peer_uid: str,
@@ -893,6 +951,29 @@ def _message_identifier(
     recipient_uid: str = "",
 ) -> str:
     message_random = _tim_message_random(report)
+    if _normal_message_type(report.get("message_type") or report.get("type")) == "audio":
+        # JD compatibility playback addresses the verified copy by its UUID.
+        # Provider/ownership checks still happen independently in voice_playback.
+        raw = str(report.get("upstream_message_id") or "").strip()
+        key = str(report.get("message_key") or report.get("upstream_message_key") or "").strip()
+        strong = next((v for v in (raw, key) if v and v != "0" and not v.startswith("web-message:")), "")
+        if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", strong):
+            return strong
+        if not strong:
+            # No wire ID: scope a valid sequence to the parties, otherwise
+            # deduplicate only equivalent reports, never the random alone.
+            sequence = _tim_message_sequence(report)
+            reference = report.get("canonical_message_id") or report.get("client_message_id")
+            if not reference:
+                reference = (
+                    ["sequence", sequence] if sequence and sequence != "0"
+                    else ["anonymous", report.get("sent_at"), message_random, report.get("media")]
+                )
+            return "tim-c2c:" + _stable_json_digest(
+                ["audio", peer_uid, report.get("direction"), sender_uid, recipient_uid, reference]
+            )
+        if not message_random or message_random == "0" or not sender_uid or not recipient_uid:
+            return _stable_identifier(strong, prefix="message:")
     sender = str(sender_uid or "").strip()
     recipient = str(recipient_uid or "").strip()
     if message_random and sender and recipient:
@@ -1174,6 +1255,8 @@ def _ingest_message(
     raw_upstream_message_id = _bounded(report.get("upstream_message_id"), 512)
     message_random = _tim_message_random(report)
     message_sequence = _tim_message_sequence(report)
+    if message_type == "audio" and message_sequence == "0":
+        message_sequence = ""
     metadata = {
         "schema_version": _as_int(report.get("schema_version"), 1, minimum=1, maximum=10),
         "source": _bounded(report.get("source"), 64) or "browser",
@@ -1241,7 +1324,11 @@ def _ingest_message(
                 ) == upstream_message_id for alias in aliases):
                     row = old
                     upstream_message_id = legacy_id
-    if row is not None and not metadata["revoked"] and row.upstream_message_id != upstream_message_id:
+    if row is not None and (message_type == "audio" or row.message_type == "audio"):
+        # Never re-key a sequence match to another clip's random-based ID.
+        if _voice_conflict(row, metadata, message_type, conversation.id, direction):
+            row = None
+    elif row is not None and not metadata["revoked"] and row.upstream_message_id != upstream_message_id:
         canonical = repository.get_by_upstream(user.id, CHAT_PROVIDER, upstream_message_id, **scope)
         if canonical is not None:
             row = canonical
@@ -1272,6 +1359,20 @@ def _ingest_message(
             # under the exact native ID before merging status or content.
             values["upstream_message_id"] = _stable_identifier(raw_upstream_message_id, prefix="message:")
             row, created = repository.insert_idempotent(**values)
+        if not created and _voice_conflict(row, metadata, message_type, conversation.id, direction):
+            # The unique index can return an older clip with a reused random.
+            # Retry once under a deterministic, participant-scoped wire identity
+            # before applying metadata or scheduling any media download.
+            raw, alias = _voice_wire_identity(metadata)
+            wire = raw or alias or message_sequence or metadata["canonical_message_id"]
+            if not wire:
+                raise ValueError("ambiguous voice archive identity")
+            values["upstream_message_id"] = "tim-c2c:" + _stable_json_digest(
+                ["voice", peer_uid, direction, sender_uid, recipient_uid, wire]
+            )
+            row, created = repository.insert_idempotent(**values)
+            if not created and _voice_conflict(row, metadata, message_type, conversation.id, direction):
+                raise ValueError("conflicting voice archive identity")
     if not created:
         # Idempotency must not discard later delivery/read/revoke information.
         incoming_status = _message_status(report, direction)

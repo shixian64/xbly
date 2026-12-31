@@ -168,6 +168,7 @@ class AdminLayoutTests(unittest.TestCase):
         f = self.fixture(320, 568)
         f.authenticated = False
         p = f.open("users")
+        self.assertTrue(p.locator(".admin-skip-link").is_hidden())
         submit = p.locator("#admin-login-submit")
         box = submit.bounding_box()
         self.assertLessEqual(box["y"] + box["height"], 568)
@@ -476,6 +477,12 @@ class AdminLayoutTests(unittest.TestCase):
         retry = p.locator("#admin-logout-retry:enabled")
         retry.wait_for()
         self.assertIn("尚未确认退出", p.locator("#admin-login-message").inner_text())
+        self.assertTrue(p.locator(".admin-skip-link").is_hidden())
+        p.set_viewport_size({"width": 320, "height": 568})
+        p.evaluate("document.documentElement.style.fontSize='200%'")
+        self.assertFalse(p.locator("#admin-login-submit").is_visible())
+        self.assertTrue(p.get_by_role("heading", name="退出管理端").is_visible())
+        self.assertTrue(retry.evaluate("b => b.getBoundingClientRect().bottom <= innerHeight"))
         other.locator("#admin-logout-retry").wait_for()
         self.assertFalse(other.locator("#admin-shell").is_visible())
         f.requests.clear()
@@ -490,6 +497,7 @@ class AdminLayoutTests(unittest.TestCase):
         other.locator("#admin-logout-retry").wait_for(state="hidden")
         self.assertEqual(f.requests, [("POST", "logout", {})])
         self.assertFalse(p.locator("#admin-login-submit").evaluate("el => el.inert"))
+        self.assertTrue(p.locator("#admin-login-submit").is_visible())
 
     def test_invite_policy_conflicting_ack_requires_a_fresh_read(self):
         f = self.fixture()
@@ -881,6 +889,112 @@ class AdminLayoutTests(unittest.TestCase):
         p.locator("#admin-user-detail-content table").wait_for()
         return p
 
+    def test_reading_archive_wraps_translates_and_never_previews_revoked_text(self):
+        f = self.fixture(390, 844)
+        long_body = "第一段\n第二段\n" + "一条比较长的本地消息。" * 40 + "结束。"
+        f.responses["GET", "messages"] = {"items": [
+            {"direction": "incoming", "message_type": "text", "status": "delivered",
+             "body": long_body, "body_truncated": True, "occurred_at": USER["created_at"]},
+            {"direction": "outgoing", "message_type": "image", "status": "revoked",
+             "body": "撤回前正文不应展示"},
+            {"message_type": "unknown-format", "status": "pending", "body": "第一行\n第二行"},
+        ], "total": 3}
+        p = self.open_conversation(f)
+        messages = p.locator(".admin-message-list")
+        rows = messages.locator("tbody tr")
+        self.assertEqual(rows.count(), 3)
+        self.assertIn("已送达", rows.first.inner_text())
+        self.assertIn("图片", rows.nth(1).inner_text())
+        self.assertIn("已撤回", rows.nth(1).inner_text())
+        self.assertNotIn("撤回前", messages.text_content())
+        self.assertIn("unknown-format", rows.last.inner_text())
+        self.assertIn("第一行\n第二行", rows.last.inner_text())
+        self.assertIn("仅返回部分正文", rows.first.inner_text())
+        self.assertNotIn("结束。", messages.inner_text())
+        toggle = rows.first.get_by_role("button", name="展开正文")
+        requests = list(f.requests)
+        toggle.click()
+        self.assertEqual(rows.first.locator(".admin-message-text").text_content(), long_body)
+        rows.first.get_by_role("button", name="收起正文").click()
+        self.assertEqual(toggle.get_attribute("aria-expanded"), "false")
+        self.assertEqual(requests, f.requests)
+        for percent in (100, 125, 200):
+            p.set_viewport_size({"width": 320, "height": 568})
+            p.evaluate("z => document.documentElement.style.fontSize = z + '%'", percent)
+            self.assert_fits(p)
+            self.assertTrue(rows.evaluate_all("rows => rows.every(row => row.scrollWidth <= row.clientWidth + 1)"))
+
+    def test_phone_switcher_remains_reachable_without_carrying_over_reading_position(self):
+        f = self.fixture(390, 844)
+        f.responses["GET", "conversations"] = {"items": [
+            {"id": "first", "title": "第一条会话"}, {"id": "second", "title": "第二条会话"}
+        ], "total": 2}
+        f.responses["GET", "messages"] = {"items": [
+            {"body": f"本地记录 {i}", "message_type": "text", "direction": "incoming"}
+            for i in range(24)
+        ], "total": 24}
+        p = self.open_conversation(f)
+        switcher = p.locator(".admin-conversation-header")
+        p.wait_for_function("getComputedStyle(document.querySelector('.admin-conversation-header')).position === 'sticky'")
+        p.evaluate("scrollTo(0, document.body.scrollHeight)")
+        self.assertGreaterEqual(switcher.bounding_box()["y"], p.locator(".admin-topbar").bounding_box()["height"] - 1)
+        f.responses["GET", "messages"] = {"items": [{"body": "新的首行"}] * 18, "total": 18}
+        switcher.get_by_role("button", name="下一个会话").click()
+        first = p.get_by_text("新的首行", exact=True).first
+        first.wait_for()
+        box = switcher.bounding_box()
+        self.assertGreaterEqual(first.bounding_box()["y"], box["y"] + box["height"] - 1)
+        self.assertLess(first.bounding_box()["y"], 500)
+        self.assertNotIn("本地记录", p.locator(".admin-message-list").inner_text())
+        self.assertEqual(p.locator(".admin-conversation-position").inner_text(), "2 / 2")
+        p.set_viewport_size({"width": 844, "height": 390})
+        self.assertEqual(switcher.evaluate("e => getComputedStyle(e).position"), "static")
+        self.assert_fits(p)
+
+    def test_empty_results_return_to_filter_without_resetting_draft_or_starting_a_request(self):
+        for view, scope, key, field, value in [
+            ("users", "user", "users", "query", "不匹配的用户"),
+            ("invites", "invite", "invites", "status", "expired"),
+            ("audit", "audit", "audits", "target", "不存在的内部编号"),
+        ]:
+            with self.subTest(view=view):
+                f = self.fixture(375, 812)
+                p = f.open(view)
+                f.responses["GET", key] = {"items": [], "total": 0}
+                control = p.locator(f"#admin-{scope}-{field}")
+                if field == "status":
+                    control.select_option(value)
+                else:
+                    control.fill(value)
+                form = p.locator(f"#admin-{scope}-filter-form")
+                form.locator("button[type=submit]").click()
+                p.locator(f"#admin-{scope}-table .admin-empty").wait_for()
+                if field != "status":
+                    control.fill("还未提交")
+                before = control.input_value()
+                requests = list(f.requests)
+                p.get_by_role("button", name="调整筛选").click()
+                self.assertTrue(form.evaluate("e => e.contains(document.activeElement)"))
+                self.assertEqual(control.input_value(), before)
+                self.assertEqual(f.requests, requests)
+                self.assertTrue(p.locator(f"#admin-{scope}-pagination").is_hidden())
+                self.assert_fits(p)
+
+    def test_flat_overview_does_not_mistake_archive_counts_for_the_whole_snapshot(self):
+        f = self.fixture()
+        f.responses["GET", "overview"] = {
+            "users": {"total": 103, "disabled": 0}, "data": {"messages": 951, "media": 23},
+        }
+        p = f.open("overview")
+        metrics = p.locator("#admin-overview-metrics")
+        self.assertIn("103", metrics.inner_text())
+        self.assertIn("停用 0", metrics.inner_text())
+        self.assertIn("951", metrics.inner_text())
+        self.assertIn("未提供", metrics.inner_text())
+        self.assertNotIn("管理端 未提供", metrics.inner_text())
+        self.assertIn("23", p.locator("#admin-overview-jobs").inner_text())
+        self.assert_fits(p)
+
     def test_conversation_steps_are_independent_of_message_pages_and_refresh(self):
         f = self.fixture(1440, 900, False)
         f.responses["GET", "conversations"] = {"items": [
@@ -1168,6 +1282,20 @@ class AdminLayoutTests(unittest.TestCase):
         p.locator("#admin-user-feature-cancel").click()
         self.assertFalse(toggle.is_checked())
         self.assertNotIn("其他用户", p.locator("#admin-user-detail").inner_text())
+
+    def test_touch_tablet_keeps_search_tools_and_overview_notice_tappable(self):
+        f = self.fixture(1024, 768, True)
+        f.responses["GET", "overview"] = {"overview": {
+            "storage": {"used_bytes": 120, "pending_bytes": 5, "quota_bytes": 100},
+        }}
+        page = f.open("overview")
+        page.locator(".admin-overview-notice button").first.wait_for()
+        for width in (1024, 768):
+            page.set_viewport_size({"width": width, "height": 768})
+            for tool in page.locator(".admin-topbar button:visible, .admin-overview-notice button:visible").all():
+                box = tool.bounding_box()
+                self.assertGreaterEqual(min(box["width"], box["height"]), 44, tool.get_attribute("id"))
+            self.assert_fits(page)
 
     def test_overview_surfaces_late_failures_and_overage_without_loading_a_second_snapshot(self):
         f = self.fixture()

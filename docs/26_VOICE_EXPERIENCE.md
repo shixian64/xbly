@@ -2,7 +2,7 @@
 
 [APK 页面清单](./25_APK_WEB_PARITY.md)
 
-## 先区分三个版本
+## 区分已发布与本地改动
 
 - **已单独发布：播放修复。** 正式环境从 `5a0a64a` 更新到 `0bec2ef`。上游仓库合并提交为 `b172325`，含原主线的其他变更，不能把它当成本次部署的镜像。播放修复的消息菜单保留原来的转写入口，没有发布新账号功能或新转写引擎。
 - **仅本地网页：转文字优化。** 有现成文字就直接展开；属于原腾讯 IM 的可用消息才尝试该 SDK。无结果时，仅尝试用户当前浏览器支持的中文本机识别。浏览器包需要用户同意才可安装。模拟界面里已有的文字不代表设备具备离线转写能力。
@@ -22,6 +22,17 @@
 3. 排查时只统计了最近七天的归档元数据：18 条来源后缀为 .aac，记录的类型均为 audio/mpeg。复现了 ADTS 被泛 MPEG 判断抢先命中的问题，后续写入优先识别 ADTS。后缀不证明每条真实录音的编码，错误标注也不能解释全部无声现象。没有下载、播放用户录音或批量改写旧数据。
 4. 直接播放出错、解码失败或长时间无进展时，对具备归档标识的 JD 语音最多尝试一次兼容读取。通常无进展 6 秒后可切换，普通等待或切换后的等待上限为 18 秒，时间随真实播放进展更新。不能保证未归档、已过期、已撤回或损坏的源可恢复。腾讯富媒体刷新和原生附件授权沿用各自渠道。
 5. `POST /api/media/voice/playback` 仅接受当前账号、对方编号和原消息 UUID，不接受 URL、存储路径或其他凭证。按登录归属、私聊、消息类型、有效期、撤回、媒体状态和关联地址核对；读取有大小限制并校验摘要。只将已验证的字节通过管道交给限定格式的 FFmpeg，内存中转 MP3，返回前再次检查授权对应的记录。不生成新外链，不覆盖原始录音。上限为 4 MiB 输入、180 秒音频、单次解码 6 秒，每个服务进程最多 2 个并发转换；另有按用户限频。
+
+## 本轮复查：只在本地验证
+
+单独以 `8ecd19c` 为对照，另测当前含其他功能的工作区。下列变更没有部署，不会补写或删除历史归档。
+
+- 同一账号、对话和方向内，优先使用规范消息 ID、原消息 ID 和有效消息键。不能只因随机号相同、为零或网页派生键相同就合并语音。SDK 与漫游历史的两种编码须同时匹配时间和随机号，两个不同的 SDK ID 不能互相替代。只有序号的撤回仍可定位原消息。
+- 已确认的回执、历史合并和地址更新沿用当前播放器，保留播放进度；强标识冲突时不拿相邻的消息补位。切换聊天、切换账号、取消或撤回后，迟到的转写、换址结果不能改写当前界面。
+- 原生附件按授权读取，腾讯临时地址由原 SDK 续期，不能仅因 ID 是 UUID 就当作 JD 归档。JD 兼容读取继续校验原会话、消息、来源、有效期及归属。混合记录里只有腾讯的原消息可以送给原 SDK 转写，不把 JD、原生附件或本地录音交给它。
+- 浏览器归档接口保留语音的有效正整数序号，以便后续只有序号的撤回能找到原消息。浏览器不能据此声明消息服务商或正式消息 ID；非语音上报不沿用这个新字段。
+- 旧的已听标记只在能确认归属时迁移；共享浏览器、重复的随机号等无法判定的情况，宁可再显示一次未听。仅由随机号索引的旧转写不展示。已经在旧归档中被覆盖的内容无法靠本次修复还原。
+- 回归时，构造同一随机号的两条语音，点第二条、引用并转文字，期间撤回第一条：第二条应继续播放，文字仍在第二条上。撤回第二条后，声音、转写及等待任务都应停止。再用 240 条不同语音复查，随机号重复时不应逐对比较。
 
 ## 本地网页的识别边界
 
@@ -63,12 +74,13 @@
 在已安装现有依赖和测试浏览器的环境执行；不需要登录和聊天数据。自动化测试使用受控媒体和识别器替身，不下载模型。Windows WebKit 端的交互用例不是 iOS 真机解码测试。
 
 ```powershell
-python -B -m pytest -q -p no:cacheprovider tests/test_voice_playback.py
+python -B -m pytest -q -p no:cacheprovider tests/test_voice_playback.py tests/test_message_dedup_contracts.py
+if ($LASTEXITCODE -ne 0) { throw "Voice archive regression" }
 $old = $env:XBLY_LAYOUT_ENGINE
 try {
     foreach ($engine in "chromium", "webkit") {
         $env:XBLY_LAYOUT_ENGINE = $engine
-        python -B -m pytest -q -p no:cacheprovider tests/test_client_layout.py -k "voice_chat or voice_release or voice_hold"
+        python -B -m pytest -q -p no:cacheprovider tests/test_client_layout.py -k "voice_identity or voice_chat or voice_release or voice_hold"
         if ($LASTEXITCODE -ne 0) { throw "Voice regression: $engine" }
     }
 } finally { $env:XBLY_LAYOUT_ENGINE = $old }

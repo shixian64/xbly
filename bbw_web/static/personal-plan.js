@@ -167,6 +167,7 @@ export async function openPlanner(trigger, ui, accountDialog) {
       void load(raw.split("-").join(""), statistics);
     }
     const controls = row(date);
+    controls.classList.add("plan-date");
     if (date.type === "date") {
       date.onchange = selectDate;
     } else {
@@ -244,11 +245,12 @@ export async function openPlanner(trigger, ui, accountDialog) {
     panel.append(heading);
     if (!day.items.length) panel.append(el("p", "这一天还没有计划", "plan-empty"));
     for (const item of day.items) {
-      const tile = el("div", "", "plan-item");
+      const tile = el("section", "", item.done ? "plan-item done" : "plan-item");
       const title = el("h3", item.title);
+      tile.setAttribute("aria-label", item.title);
       const status = [item.done ? "已完成" : "待完成", item.category,
         item.supervised ? "监督计划，请在 App 管理" : !item.editable ? "详情请在 App 管理" : ""];
-      tile.append(el("span", status.filter(Boolean).join(" · "), "field-help"), title);
+      tile.append(title, el("span", status.filter(Boolean).join(" · "), "field-help"));
       if (item.description) tile.append(el("p", item.description, "plan-detail"));
       if (item.personal && item.id !== day.focus?.id) {
         const controls = row(button(item.done ? "取消完成" : "标为完成", () =>
