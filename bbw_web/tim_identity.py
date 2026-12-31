@@ -28,6 +28,20 @@ def wire_ids(metadata: Mapping[str, Any]) -> tuple[str, str]:
     return sdk, history
 
 
+def wire_sequence(metadata: Mapping[str, Any]) -> str:
+    """A roaming key is MsgSeq_MsgRandom_MsgTime; SDK IDs do not encode MsgSeq."""
+    sequence = str(metadata.get("message_sequence") or "").strip()
+    if sequence and sequence != "0":
+        return sequence
+    history = wire_ids(metadata)[1]
+    return history.split("_", 1)[0] if history else ""
+
+
+def sequence_marker(sequence: str) -> str:
+    """A sparse TIM recall is not a native ID, even if the digits coincide."""
+    return "tim-recall:seq:" + sequence
+
+
 def wire_conflict(metadata: Mapping[str, Any], native: str) -> bool:
     """A common time/random may bridge formats, never two IDs in one."""
     if SDK_ID.fullmatch(native):

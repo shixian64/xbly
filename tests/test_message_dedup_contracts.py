@@ -170,6 +170,8 @@ class TimMessageDeduplicationTests(unittest.TestCase):
         self.assertEqual(_tim_message_sequence(report), "102")
         self.assertNotIn("message_provider", report)
         self.assertNotIn("canonical_message_id", report)
+        text = MessageReport.model_validate({**data, "message_type": "text", "message_provider": "tim"})
+        self.assertEqual(_tim_message_sequence(text.browser_payload()), "102")
         for kind, value in (("audio", "0"), ("audio", "bad"), ("audio", "9" * 21), ("text", "102")):
             payload = MessageReport.model_validate({**data, "message_type": kind, "message_sequence": value})
             self.assertEqual(_tim_message_sequence(payload.model_dump(mode="json")), "")
@@ -260,7 +262,8 @@ class TimMessageDeduplicationTests(unittest.TestCase):
                 "message_random":"44783465", "sent_at":1784548811, **changes,
             }
             return _ingest_message(
-                Mock(), settings=SimpleNamespace(message_retention_days=180), user=owner,
+                Mock(scalars=Mock(return_value=[v for k, v in records.items() if not k.startswith("tim-c2c:")])),
+                settings=SimpleNamespace(message_retention_days=180), user=owner,
                 account=SimpleNamespace(upstream_uid="88001"), conversation=conversation, report=report,
                 enqueue_media_archive=False,
             )[0]

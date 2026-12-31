@@ -1,4 +1,4 @@
-"""Transactional JD recall tombstones, scoped to the bound account and sender pair."""
+"""Owner-scoped archive serialization and transactional JD recall tombstones."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -21,10 +21,13 @@ def _lock(db: Any, owner: Any) -> None:
 
 
 def lookup(db: Any, owner: Any, account: Any, native_ids: Iterable[str], now: datetime) -> set[RecallKey]:
+    # TIM sequences and full IDs also use different keys. Serialize their
+    # absence checks before touching conversations, including TIM-only batches
+    # with no JD IDs. Keep the existing lock key during rolling upgrades.
+    _lock(db, owner)
     ids = set(filter(None, native_ids))
     if not ids:
         return set()
-    _lock(db, owner)
     rows = db.execute(select(
         JdMessageRecall.sender_uid, JdMessageRecall.recipient_uid, JdMessageRecall.upstream_message_id,
     ).where(
@@ -50,11 +53,19 @@ def record(db: Any, owner: Any, account: Any, events: list[dict], now: datetime,
         recipient = peer if sender == me else me
         keys.add((sender, recipient, mid))
     _lock(db, owner)
-    db.execute(insert(JdMessageRecall).values([
+    markers = insert(JdMessageRecall).values([
         {"owner_user_id": owner, "external_account_id": account.id, "upstream_message_id": mid,
          "sender_uid": sender, "recipient_uid": recipient, "expires_at": now + timedelta(days=days)}
         for sender, recipient, mid in sorted(keys)
-    ]).on_conflict_do_nothing())
+    ])
+    # Once a marker has expired, receiving the same control must behave
+    # identically before and after the retention worker deletes that row.
+    # Replays within its lifetime must not turn the deadline into a sliding TTL.
+    db.execute(markers.on_conflict_do_update(
+        index_elements=list(JdMessageRecall.__table__.primary_key.columns),
+        set_={"expires_at": markers.excluded.expires_at},
+        where=JdMessageRecall.expires_at <= now,
+    ))
     # No synthetic conversation or message when a control arrives first.
     peers = {recipient if sender == me else sender for sender, recipient, _ in keys}
     conversations = db.scalars(select(Conversation).where(

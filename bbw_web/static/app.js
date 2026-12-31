@@ -13401,14 +13401,53 @@ function timWireIds(entry) {
       stamp = roaming[2] + ":" + roaming[1];
     }
   }
-  return { sdk, history, stamp };
+  const sequence = String(entry?.sequence || "").trim();
+  return { sdk, history, stamp,
+    sequence: sequence && sequence !== "0" ? sequence : history.split("_", 1)[0] };
+}
+
+function isWeakTimRecall(entry) {
+  return entry?.revoked && messageTransport(entry) === "tim" && !nativeMessageID(entry) &&
+    !canonicalMessageID(entry) && !entry.messageRandom;
 }
 
 function sameTimWireId(left, right) {
   const a = timWireIds(left), b = timWireIds(right);
   if (a.sdk && b.sdk && a.sdk !== b.sdk) return false;
   if (a.history && b.history && a.history !== b.history) return false;
+  if ((a.sdk && a.sdk === b.sdk) || (a.history && a.history === b.history)) return true;
+  if (a.sequence && b.sequence && a.sequence !== b.sequence) return false;
   return Boolean(a.stamp && a.stamp === b.stamp);
+}
+
+// When several rows share a wire stamp, only the original wire ID or a
+// unique matching sequence can identify the target. Never use array order.
+function resolveTimCandidates(matches, entry, ambiguousStamp) {
+  if (!ambiguousStamp && matches.length <= 1) return matches;
+  const wire = timWireIds(entry);
+  const exact = matches.filter(([, previous]) => {
+    if (nativeMessageID(entry) && nativeMessageID(entry) === nativeMessageID(previous)) return true;
+    const old = timWireIds(previous);
+    return (wire.sdk && wire.sdk === old.sdk) || (wire.history && wire.history === old.history);
+  });
+  const selected = exact.length ? exact : matches.filter(([, previous]) =>
+    wire.sequence && wire.sequence === timWireIds(previous).sequence
+  );
+  if (new Set(selected.map(([, row]) => messageIdentityKey(row))).size !== 1) return [];
+  return selected.slice(0, 1);
+}
+
+function revocationMatchIndex(rows, revoked) {
+  const matches = [];
+  const stamp = timWireIds(revoked).stamp;
+  const group = new Set();
+  rows.forEach((entry, index) => {
+    if (String(entry.peer || "") !== String(revoked.peer || "")) return;
+    if (stamp && messageTransport(entry) === "tim" && timMessageDirection(entry) === timMessageDirection(revoked)
+        && timWireIds(entry).stamp === stamp) group.add(messageIdentityKey(entry));
+    if (messagesReferToSameMessage(entry, revoked)) matches.push([index, entry]);
+  });
+  return resolveTimCandidates(matches, revoked, group.size > 1)[0]?.[0] ?? -1;
 }
 
 function messageIdentityKey(entry) {
@@ -13610,6 +13649,10 @@ function messagesReferToSameMessage(left, right) {
   const rightCanonicalID = canonicalMessageID(right);
   if (leftCanonicalID && rightCanonicalID && leftCanonicalID === rightCanonicalID) return true;
   if (leftCanonicalID && rightCanonicalID) return false;
+  if (leftTransport === "tim" && rightTransport === "tim" && (isWeakTimRecall(left) || isWeakTimRecall(right))) {
+    const sequence = timWireIds(left).sequence;
+    return Boolean(sequence && sequence === timWireIds(right).sequence);
+  }
   if (left.kind === "audio" || right.kind === "audio") {
     if (left.kind !== right.kind && !left.revoked && !right.revoked) return false;
     return sameVoiceReference(left, right);
@@ -15105,6 +15148,13 @@ function scrollChatLogToBottom(log = $("im-log")) {
   const generation = Number(CHAT_LOG_AUTO_SCROLL_GENERATIONS.get(log) || 0) + 1;
   CHAT_LOG_AUTO_SCROLL_GENERATIONS.set(log, generation);
   CHAT_LOG_BOTTOM_FOLLOW.set(log, true);
+  const pin = () => {
+    log.scrollTop = log.scrollHeight;
+    CHAT_LOG_LAST_SCROLL_TOP.set(log, Number(log.scrollTop || 0));
+    syncChatJumpLatestUi(log);
+  };
+  if (!log.isConnected) return;
+  pin(); // A deliberate jump takes effect immediately, even after reading older messages.
   const scroll = () => {
     if (
       !log.isConnected ||
@@ -15112,12 +15162,14 @@ function scrollChatLogToBottom(log = $("im-log")) {
     ) {
       return false;
     }
-    log.scrollTop = log.scrollHeight;
-    CHAT_LOG_LAST_SCROLL_TOP.set(log, Number(log.scrollTop || 0));
-    syncChatJumpLatestUi(log);
+    if (!chatLogShouldFollowBottom(log)) {
+      cancelChatLogAutoScroll(log, { preserveUserIntent: true });
+      syncChatJumpLatestUi(log);
+      return false;
+    }
+    pin();
     return true;
   };
-  scroll();
   const frames = [];
   const firstFrame = requestAnimationFrame(() => {
     if (!scroll()) return;
@@ -15147,6 +15199,11 @@ function chatSearchAnchor() {
 
 function chatLogShouldFollowBottom(log = $("im-log")) {
   if (!log || chatSearchAnchor()) return false;
+  // A scroll event may be delivered *after* a queued frame/timer. Don't
+  // overwrite an upward gesture in that interval. Keyboard clamping leaves
+  // the log at the new bottom; a gesture alone is not proof of movement.
+  if (chatLogHasRecentUserScrollIntent(log) &&
+      log.scrollTop < CHAT_LOG_LAST_SCROLL_TOP.get(log) - 1 && !chatLogIsNearBottom(log, 1)) return false;
   const tracked = CHAT_LOG_BOTTOM_FOLLOW.get(log);
   return tracked === undefined ? chatLogIsNearBottom(log) : tracked;
 }
@@ -15591,7 +15648,8 @@ function schedulePeerMediaReconcile(peer) {
 function messageIdentityLookupKeys(entry) {
   const keys = new Set();
   if (messageTransport(entry) === "tim") {
-    const { stamp } = timWireIds(entry);
+    const { stamp, sequence } = timWireIds(entry);
+    if (sequence) keys.add(`id-sequence|${sequence}`);
     if (stamp) keys.add(`tim-wire|${timMessageDirection(entry)}|${stamp}`);
   }
   const canonicalID = canonicalMessageID(entry);
@@ -15653,19 +15711,13 @@ function findIndexedMessage(identityIndex, byKey, orderByKey, entry, key) {
     (identityIndex.get(alias) || []).forEach((candidateKey) => candidates.add(candidateKey));
   });
   if (!candidates.size) return undefined;
-  const pair = aliases.find((alias) => alias.startsWith("tim-wire|"));
-  const ambiguous = pair && identityIndex.get(pair)?.size > 1;
-  const matches = [...candidates]
+  let matches = [...candidates]
     .map((candidateKey) => [candidateKey, byKey.get(candidateKey)])
-    .filter(([, previous]) => {
-      if (!previous || !messagesReferToSameMessage(previous, entry)) return false;
-      if (!ambiguous) return true;
-      // Two rows already claim this time/random. Only exact wire evidence
-      // can distinguish a replay from a third message.
-      const a = timWireIds(previous), b = timWireIds(entry);
-      return (a.sdk && a.sdk === b.sdk) || (a.history && a.history === b.history);
-    });
-  if (entry.revoked && !nativeMessageID(entry) && matches.length !== 1) return undefined;
+    .filter(([, previous]) => previous && messagesReferToSameMessage(previous, entry));
+  const pair = aliases.find(alias => alias.startsWith("tim-wire|"));
+  if (entry.revoked || pair) {
+    matches = resolveTimCandidates(matches, entry, pair && identityIndex.get(pair)?.size > 1);
+  }
   return matches.sort((left, right) => {
     const leftDistance = messageCompatibilityDistance(left[1], entry);
     const rightDistance = messageCompatibilityDistance(right[1], entry);
@@ -15759,7 +15811,12 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
   const identityIndex = new Map();
   const aliasesByKey = new Map();
   const orderByKey = new Map();
-  [...targetMessages, ...incoming].forEach((entry, index) => {
+  // Process TIM recalls after both cached and incoming originals. A weak
+  // event at the start of a page must not consume the first of two matches.
+  const rows = [...targetMessages, ...incoming].map((entry, index) => ({ entry, index }));
+  const isControl = ({ entry }) => entry.revoked && messageTransport(entry) === "tim";
+  const ordered = rows.filter(row => !isControl(row)).concat(rows.filter(isControl));
+  ordered.forEach(({ entry, index }) => {
     const key = messageIdentityKey(entry);
     const matched = findIndexedMessage(identityIndex, byKey, orderByKey, entry, key);
     const previousKey = matched?.[0] || "";
@@ -15875,6 +15932,7 @@ function mergePeerMessages(peer, incoming, onIncoming = null) {
       const oldWire = timWireIds(previous), newWire = timWireIds(entry);
       merged.timSdkId = oldWire.sdk || newWire.sdk;
       merged.timHistoryId = oldWire.history || newWire.history;
+      if (isWeakTimRecall(entry) && previous.id) merged.id = previous.id;
     }
     // A real page or live echo promotes a temporary search hit in either
     // arrival order. Merely locating an old match must not extend history.
@@ -28908,7 +28966,9 @@ function mergeRevokedMessage(previous, revoked) {
   return redactRevokedContent(carryVoiceIdentity(previous, {
     ...previous,
     ...revoked,
-    id: revoked.id || previous.id || "",
+    id: (isWeakTimRecall(revoked) && previous.id) || revoked.id || previous.id || "",
+    timSdkId: timWireIds(previous).sdk || timWireIds(revoked).sdk,
+    timHistoryId: timWireIds(previous).history || timWireIds(revoked).history,
     msgKey: revoked.msgKey || previous.msgKey || "",
     sequence: revoked.sequence || previous.sequence || "",
     messageRandom: revoked.messageRandom || previous.messageRandom || "",
@@ -28937,7 +28997,8 @@ function queuePendingMessageRevocation(revoked) {
   const peer = String(revoked?.peer || "").trim();
   if (!peer) return false;
   const pending = [...(S.imPendingRevocations.get(peer) || [])];
-  const index = pending.findIndex((entry) => messagesReferToSameMessage(entry, revoked));
+  const index = pending.findIndex((entry) => messageIdentityKey(entry) === messageIdentityKey(revoked)
+    && messagesReferToSameMessage(entry, revoked));
   if (index >= 0) pending[index] = mergeRevokedMessage(pending[index], revoked);
   else pending.push(revoked);
   S.imPendingRevocations.set(peer, pending.slice(-MESSAGE_PENDING_REVOKE_LIMIT));
@@ -28951,17 +29012,15 @@ function mergePendingMessageRevocations(peer, incoming, { keepMissing = false } 
   S.imPendingRevocations.delete(target);
   const merged = [...(Array.isArray(incoming) ? incoming : [])];
   pending.forEach((revoked) => {
-    const incomingIndex = merged.findIndex((entry) => messagesReferToSameMessage(entry, revoked));
-    if (incomingIndex >= 0) {
+    const incomingIndex = revocationMatchIndex([...merged, ...S.imMessages], revoked);
+    if (incomingIndex >= 0 && incomingIndex < merged.length) {
       const previous = merged[incomingIndex];
       if (!shouldApplyCompatibilityRevocation(previous, revoked)) return;
       releaseMessageLocalMedia(previous);
       merged[incomingIndex] = mergeRevokedMessage(previous, revoked);
       return;
     }
-    const existingIndex = S.imMessages.findIndex(
-      (entry) => String(entry.peer || "") === target && messagesReferToSameMessage(entry, revoked)
-    );
+    const existingIndex = incomingIndex - merged.length;
     if (existingIndex >= 0) {
       const previous = S.imMessages[existingIndex];
       if (!shouldApplyCompatibilityRevocation(previous, revoked)) return;
@@ -28997,11 +29056,7 @@ function applyMessageRevokedEvent(event, me = String(S.user?.uid || S.user?.id |
     revoked.recalledText ||= originalRecalledText(revoked.text);
     redactRevokedContent(revoked);
     let archived = revoked;
-    const index = S.imMessages.findIndex(
-      (entry) =>
-        String(entry.peer || "") === String(peer || "") &&
-        messagesReferToSameMessage(entry, revoked)
-    );
+    const index = revocationMatchIndex(S.imMessages, revoked);
     if (index >= 0) {
       const previous = S.imMessages[index];
       if (!shouldApplyCompatibilityRevocation(previous, revoked)) return;

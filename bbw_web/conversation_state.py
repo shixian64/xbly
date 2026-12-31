@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Mapping
 
 from bbw_prod.message_visibility import expired
+from bbw_web.tim_identity import sequence_marker, wire_ids
 
 SYSTEM_CUSTOMER_SERVICE_UID = "1"
 
@@ -117,8 +118,12 @@ def archived_preview(
     # precision tolerance for legacy timestamps with no usable sequence.
     comparable = not msg_provider or not summary_provider or msg_provider == summary_provider
     direction = metadata.get("preview_direction")
+    # Legacy TIM summaries use the original wire ID, whereas the stored
+    # row can use a derived key. Its exact aliases survive redaction.
     same = comparable and (not direction or direction == getattr(message, "direction", "")) and (
-        bool(mid and mid == summary_id) or bool(msg_seq and msg_seq == summary_seq and not (mid and summary_id))
+        bool(mid and mid == summary_id)
+        or bool(summary_id and msg_provider == "tim" and summary_id in wire_ids(extra))
+        or bool(msg_seq and msg_seq == summary_seq and not (mid and summary_id))
     )
     use_summary = message is None
     if message is not None and summary_text and not same:
@@ -146,6 +151,8 @@ def archived_preview(
         inferred = False
     if revoked:
         text = "消息已撤回"
+        if provider == "tim" and sequence and message_id == sequence_marker(str(sequence)):
+            message_id = str(sequence)
     return {
         "last_message": text,
         "content": text,

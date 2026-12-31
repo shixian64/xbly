@@ -21,7 +21,7 @@ from bbw_prod.models import Conversation, ExternalAccount, MediaFlashClaim, Mess
 from bbw_prod.repositories import ConversationRepository, MessageRepository, archive_channel
 from bbw_web import bff_server as legacy
 from bbw_web import jd_messages
-from bbw_web.tim_identity import wire_ids
+from bbw_web.tim_identity import sequence_marker, wire_ids
 from bbw_web.conversation_state import (
     archived_preview,
     is_conversation_dismissed,
@@ -112,7 +112,7 @@ class MessageReport(BaseModel):
     def voice_sequence(cls, value: Any, info: ValidationInfo) -> str:
         # A TIM recall may name only the sequence. The browser already sends
         # it, but never supplies the authority/provider for playback access.
-        if info.data.get("message_type") != "audio":
+        if info.data.get("message_type") != "audio" and info.data.get("message_provider") != "tim":
             return ""
         sequence = str(value or "").strip()
         return sequence if re.fullmatch(r"[1-9][0-9]{0,19}", sequence) else ""
@@ -357,6 +357,8 @@ def _archived_message_item(message: Any) -> dict[str, Any]:
         message_key = str(metadata.get("raw_upstream_message_id") or message_key)
     revoked = is_revoked(message)
     message_sequence = str(metadata.get("message_sequence") or "")
+    if revoked and message_sequence and archive_channel(metadata) == "tim" and message_id == sequence_marker(message_sequence):
+        message_id = message_sequence
     if not message_sequence and revoked and message_id.isdigit() and len(message_id) <= 20:
         message_sequence = message_id
     message_random = str(metadata.get("message_random") or "")

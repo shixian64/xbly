@@ -1049,6 +1049,257 @@ class JdHistoryPostgresTests(unittest.TestCase):
             self.assertTrue(created)
             self.assertEqual(sibling.body, "unrelated")
 
+    def test_new_recall_does_not_depend_on_expired_marker_cleanup_timing(self):
+        from bbw_prod.models import JdMessageRecall
+        from bbw_web import archive_recalls
+
+        event = {"from": self.peer, "peer": self.peer, "message_id": self.message_id}
+        with self.scope() as db:
+            user, account = db.get(User, self.owner), db.get(ExternalAccount, self.account)
+            archive_recalls.record(db, self.owner, account, [event], self.now - timedelta(days=180), 180)
+            self.assertFalse(archive_recalls.lookup(db, self.owner, account, [self.message_id], self.now))
+            archive_recalls.record(db, self.owner, account, [event], self.now, 180)
+            # Active duplicate events are idempotent; no sliding expiry.
+            archive_recalls.record(db, self.owner, account, [event], self.now + timedelta(seconds=1), 180)
+            row, _, _ = jobs._ingest_message(
+                db, settings=jobs.get_settings(), user=user, account=account,
+                report={"source": "history", "message_provider": "jd-chat", "peer_uid": self.peer,
+                        "direction": "incoming", "upstream_message_id": self.message_id,
+                        "text": "late history", "message_type": "text", "sent_at": self.now.isoformat()},
+            )
+            self.assertEqual((row.status, row.body), ("revoked", None))
+            self.assertEqual(db.scalars(select(JdMessageRecall.expires_at).where(
+                JdMessageRecall.owner_user_id == self.owner,
+            )).one(), self.now + timedelta(days=180))
+
+    def ingest_tim(self, mid, sequence="", *, revoked=False, direction="incoming", kind="text"):
+        with self.scope() as db:
+            row, _, _ = jobs._ingest_message(
+                db, settings=jobs.get_settings(), user=db.get(User, self.owner),
+                account=db.get(ExternalAccount, self.account),
+                report={"source": "history" if "_" in mid else "tim_sdk", "message_provider": "tim",
+                        "peer_uid": self.peer, "direction": direction, "upstream_message_id": mid,
+                        "message_key": mid, "message_sequence": sequence, "revoked": revoked,
+                        "text": "" if revoked else "body-" + mid, "message_type": kind,
+                        "sent_at": self.now.isoformat()},
+            )
+            return row.id
+
+    def test_tim_recall_uses_matching_sequence_not_first_stamp_collision(self):
+        sdk = [f"14411524451535792{n}-1784548811-44783465" for n in range(2)]
+        history = [f"200011000{n}_44783465_1784548811" for n in range(2)]
+        for first, second, direction in ((sdk, history, "incoming"), (history, sdk, "outgoing")):
+            with self.subTest(direction=direction):
+                a = self.ingest_tim(first[0], "2000110000", direction=direction)
+                b = self.ingest_tim(first[1], "2000110001", direction=direction)
+                self.assertNotEqual(a, b)
+                self.assertEqual(self.ingest_tim(second[1], "2000110001", revoked=True, direction=direction), b)
+                for mids in (first, second):
+                    for i, key in enumerate(mids):
+                        self.assertEqual(self.ingest_tim(key, "200011000" + str(i), direction=direction), (a, b)[i])
+                with self.scope() as db:
+                    self.assertEqual(db.get(Message, a).body, "body-" + first[0])
+                    self.assertEqual(db.get(Message, a).extra_data["message_sequence"], "2000110000")
+                    self.assertIsNone(db.get(Message, b).body)
+                    self.assertEqual(db.get(Message, b).status, "revoked")
+
+    def test_tim_ambiguous_wire_alias_and_weak_recall_do_not_pick_a_winner(self):
+        first = self.ingest_tim("144115244515357920-1784548811-44783465")
+        second = self.ingest_tim("144115244515357921-1784548811-44783465")
+        history = "2000110001_44783465_1784548811"
+        control = self.ingest_tim(history, "2000110001", revoked=True)
+        self.assertNotIn(control, (first, second))
+        self.assertEqual(self.ingest_tim(history, "2000110001"), control)
+        left = self.ingest_tim("31", "31")
+        right = self.ingest_tim("opaque", "31")
+        marker = self.ingest_tim("31", revoked=True)
+        self.assertNotIn(marker, (left, right))
+        self.assertEqual(self.ingest_tim("31", revoked=True), marker)
+        with self.scope() as db:
+            for mid in (first, second, left, right):
+                self.assertIsNotNone(db.get(Message, mid).body)
+            self.assertIsNone(db.get(Message, marker).body)
+            self.assertIsNone(db.get(Message, control).body)
+
+    def test_late_tim_alias_recall_redacts_stored_and_legacy_preview(self):
+        from bbw_web.conversation_state import archived_preview
+
+        for index, source in enumerate(("sdk", "roaming", "sequence")):
+            sequence = str(41 + index)
+            sdk = f"14411524451535792{index}-1784548811-4478346{index}"
+            roaming = f"{sequence}_4478346{index}_1784548811"
+            original, control = (roaming, sdk) if source == "sdk" else (sdk, roaming)
+            if source == "sequence":
+                control = sequence
+            with self.subTest(source=source), patch.object(self, "peer", str(int(self.peer) + index)):
+                mid = self.ingest_tim(original, sequence)
+                with self.scope() as db:
+                    conv_id = db.get(Message, mid).conversation_id
+                    old_summary = dict(db.get(Conversation, conv_id).extra_data)
+                    self.assertEqual(old_summary["last_message"], "body-" + original)
+                # The archive keeps the earlier source timestamp, but must
+                # not then prefer a stale summary under the other wire ID.
+                with patch.object(self, "now", self.now - timedelta(seconds=60)):
+                    self.assertEqual(self.ingest_tim(control, sequence, revoked=True), mid)
+                with self.scope() as db:
+                    row = db.get(Message, mid)
+                    conv = db.get(Conversation, conv_id)
+                    self.assertIsNone(row.body)
+                    self.assertEqual(conv.extra_data["last_message"], "消息已撤回")
+                    for summary in (conv.extra_data, old_summary):
+                        item = archived_preview(summary, conv.last_message_at, row)
+                        self.assertTrue(item["preview_revoked"])
+                        self.assertEqual((item["last_message"], item["content"]), ("消息已撤回", "消息已撤回"))
+
+    def test_numeric_recall_does_not_scrub_an_unrelated_numeric_preview(self):
+        with patch.object(self, "now", self.now - timedelta(seconds=90)):
+            target = self.ingest_tim("opaque", "31")
+        other = self.ingest_tim("31", "99")
+        with patch.object(self, "now", self.now - timedelta(seconds=60)):
+            self.assertEqual(self.ingest_tim("31", revoked=True), target)
+        with self.scope() as db:
+            conv = db.get(Conversation, db.get(Message, other).conversation_id)
+            self.assertEqual(conv.extra_data["last_message"], "body-31")
+            self.assertFalse(conv.extra_data["preview_revoked"])
+
+    def test_tim_batch_constraints_see_later_candidates_without_reordering_the_response(self):
+        from itertools import permutations
+
+        sdk = [f"14411524451535792{n}-1784548811-44783465" for n in range(2)]
+        roaming = "31_44783465_1784548811"
+        counter = 0
+        for ids, sequences, control, remaining in (
+            (["alpha", "bravo"], ["31", "31"], "31", 2),
+            (sdk, ["", ""], roaming, 2),
+            (sdk, ["30", "31"], roaming, 1),
+        ):
+            for history in (False, True):
+                for order in permutations(range(3)):
+                    counter += 1
+                    peer = str(int(self.peer) + counter)
+                    with self.subTest(ids=ids, sequences=sequences, history=history, order=order):
+                        data = [(ids[0], sequences[0]), (ids[1], sequences[1]), (control, "31")]
+                        if history:
+                            rows = [{"id": data[i][0], "sequence": data[i][1], "provider": "tim",
+                                     "from": peer, "to": self.uid, "text": "" if i == 2 else ids[i],
+                                     "timestamp": self.now.isoformat(), "revoked": i == 2} for i in order]
+                            jobs.ingest_history_response(str(self.owner), str(self.account), "/api/im/messages",
+                                                         {"peer": peer}, {"ok": True, "items": rows})
+                        else:
+                            rows = [{"upstream_message_id": data[i][0], "message_sequence": data[i][1],
+                                     "peer_uid": peer, "direction": "incoming", "message_provider": "tim",
+                                     "text": "" if i == 2 else ids[i], "sent_at": self.now.isoformat(),
+                                     "revoked": i == 2} for i in order]
+                            result = jobs.archive_message_batch_job(str(self.owner), str(self.account), rows)
+                        with self.scope() as db:
+                            stored = list(db.scalars(select(Message).where(
+                                Message.owner_user_id == self.owner, Message.sender_upstream_uid == peer,
+                            )))
+                            self.assertCountEqual([row.body for row in stored if row.body], ids[:remaining])
+                            self.assertEqual(sum(row.status == "revoked" for row in stored), 1)
+                            if not history:
+                                aliases = {str(row.id): row.extra_data["raw_upstream_message_ids"] for row in stored}
+                                for i, mid in zip(order, result["message_ids"], strict=True):
+                                    self.assertIn(data[i][0], aliases[mid])
+
+    def test_existing_weak_recall_never_selects_the_first_of_two_batch_candidates(self):
+        self.ingest_tim("31", revoked=True)
+        reports = [{"upstream_message_id": mid, "message_sequence": "31", "message_provider": "tim",
+                    "peer_uid": self.peer, "direction": "incoming", "sent_at": self.now.isoformat(),
+                    "text": mid} for mid in ("alpha", "bravo")]
+        for rows in (reports, reports[::-1]):
+            jobs.archive_message_batch_job(str(self.owner), str(self.account), rows)
+        with self.scope() as db:
+            saved = list(db.scalars(select(Message).where(Message.owner_user_id == self.owner)))
+            self.assertCountEqual([row.body for row in saved], [None, "alpha", "bravo"])
+
+        # The other way round: one old row and one not yet seen in the batch.
+        early = self.ingest_tim("early", "32")
+        rows = [{**reports[0], "upstream_message_id": mid, "message_sequence": "32",
+                 "revoked": mid == "32", "text": "" if mid == "32" else "later"}
+                for mid in ("32", "later")]
+        jobs.archive_message_batch_job(str(self.owner), str(self.account), rows)
+        with self.scope() as db:
+            self.assertEqual(db.get(Message, early).body, "body-early")
+            bodies = list(db.scalars(select(Message.body).where(
+                Message.owner_user_id == self.owner, Message.extra_data["message_sequence"].astext == "32",
+            )))
+            self.assertCountEqual(bodies, [None, "body-early", "later"])
+
+    def test_tim_lookup_serializes_missing_markers_before_inserting_a_different_key(self):
+        self.ingest_tim("opaque", "31")
+        # The fixture holds its outer transaction until cleanup. A different
+        # worker must not pass the absence check, but another owner can.
+        with self.scope() as db, db.get_bind().engine.connect() as worker:
+            def available(owner):
+                return worker.scalar(select(func.pg_try_advisory_xact_lock(
+                    func.hashtextextended("jd-archive:" + str(owner), 0),
+                )))
+            self.assertFalse(available(self.owner))
+            self.assertTrue(available(uuid.uuid4()))
+
+    def test_tim_roaming_key_supplies_missing_sequence_in_either_arrival_order(self):
+        key = "2000110001_44783465_1784548811"
+        early = self.ingest_tim("2000110001", revoked=True)
+        self.assertEqual(self.ingest_tim(key), early)
+        late = self.ingest_tim(key, direction="outgoing")
+        with self.scope() as db:
+            # Simulate a pre-fix archive without a separate MsgSeq field.
+            row = db.get(Message, late)
+            row.extra_data = {**row.extra_data, "message_sequence": ""}
+        self.assertEqual(self.ingest_tim("2000110001", revoked=True, direction="outgoing"), late)
+        with self.scope() as db:
+            for mid in (early, late):
+                self.assertIsNone(db.get(Message, mid).body)
+                self.assertEqual(db.get(Message, mid).status, "revoked")
+
+    def test_tim_bare_sequence_must_not_consume_a_different_numeric_native_id(self):
+        unrelated = self.ingest_tim("31", "99")
+        expected = self.ingest_tim("opaque", "31")
+        self.assertEqual(self.ingest_tim("31", revoked=True), expected)
+        with self.scope() as db:
+            self.assertEqual(db.get(Message, unrelated).body, "body-31")
+            self.assertIsNone(db.get(Message, expected).body)
+        # Even an opaque external ID shaped like an internal key is not a marker.
+        from bbw_web.tim_identity import sequence_marker
+        for seq, kind, prior in (("32", "text", "100"), ("33", "audio", ""), ("34", "audio", "101")):
+            external = sequence_marker(seq)
+            other = self.ingest_tim(external, prior, kind=kind)
+            marker = self.ingest_tim(seq, revoked=True)
+            self.assertNotEqual(other, marker)
+            self.assertEqual(self.ingest_tim("wire-" + seq, seq, kind=kind), marker)
+            with self.scope() as db:
+                self.assertEqual(db.get(Message, other).body, "body-" + external)
+                self.assertIsNone(db.get(Message, marker).body)
+            self.assertEqual(self.ingest_tim(external, prior, kind=kind), other)
+
+    def test_tim_strong_recall_binds_weak_marker_before_sequence_free_replay(self):
+        for index, (kind, recalled) in enumerate((("text", True), ("audio", False))):
+            with self.subTest(kind=kind):
+                sequence = str(31 + index)
+                mid = f"14411524451535792{index}-1784548811-4478346{index}"
+                marker = self.ingest_tim(sequence, revoked=True)
+                self.assertEqual(self.ingest_tim(mid, sequence, revoked=recalled, kind=kind), marker)
+                self.assertEqual(self.ingest_tim(mid, kind=kind), marker)
+                with self.scope() as db:
+                    self.assertIsNone(db.get(Message, marker).body)
+                    self.assertEqual(db.get(Message, marker).status, "revoked")
+
+    def test_late_tim_sequence_propagates_recall_to_the_right_physical_row(self):
+        from bbw_prod.repositories import MessageRepository
+
+        unrelated = self.ingest_tim("144115244515357920-1784548811-44783465", "30")
+        self.ingest_tim("31", revoked=True)
+        target = "144115244515357921-1784548811-44783465"
+        self.assertNotEqual(self.ingest_tim(target, "31"), unrelated)
+        original = self.ingest_tim("already-archived")
+        self.ingest_tim("32", revoked=True)
+        self.assertEqual(self.ingest_tim("already-archived", "32"), original)
+        with self.scope() as db:
+            self.assertEqual(db.get(Message, unrelated).body, "body-144115244515357920-1784548811-44783465")
+            self.assertIsNone(db.get(Message, original).body)
+            self.assertFalse(MessageRepository(db).search_for_owner(self.owner, query="already-archived")[0])
+
     def test_tim_alias_cannot_collapse_two_different_native_ids_in_the_same_format(self):
         from bbw_web import archive_api
 

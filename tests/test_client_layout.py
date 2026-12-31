@@ -202,6 +202,11 @@ class ClientLayoutTests(unittest.TestCase):
             self.assertEqual(page.locator('.conversation-card[aria-busy=true]').get_attribute("data-uid"), uid)
             self.assertEqual(page.evaluate("S.activePeer"), "")
             self.assertEqual(history, [])
+        # Allow the independent startup sync to begin while policy is still
+        # held. Otherwise its forced refresh can be mistaken for a second tap.
+        page.wait_for_function("() => S.messageSyncTimer && !S.authenticatedServicesTimer")
+        self.assertEqual(page.evaluate("S.activePeer"), "")
+        self.assertEqual(history, [])
         held[0].fulfill(json={"ok": True, "allowed_peers": ["88002", "88099"]})
         page.locator("#im-log").get_by_text("一条测试消息 14", exact=True).wait_for()
         self.assertEqual(page.evaluate("S.activePeer"), "88002")
@@ -2223,7 +2228,8 @@ class ClientLayoutTests(unittest.TestCase):
         paths = []
 
         def intercept(request, url):
-            if url.path.startswith("/api/social/"):
+            # A delayed stats reply can outlive the notification poll timer.
+            if url.path.startswith("/api/social/") and url.path != "/api/social/notifications":
                 paths.append(url.path)
                 if url.path == "/api/social/fans" and not held:
                     held.append(request)
@@ -2238,8 +2244,10 @@ class ClientLayoutTests(unittest.TestCase):
         held[0].fulfill(status=503, json={"ok": False})
         page.locator('[data-action="retry-me-stats"]').click()
         page.wait_for_function("() => document.querySelector('[data-me-stat=fans]')?.textContent === '17'")
-        self.assertEqual(paths.count("/api/social/fans"), 2)
-        self.assertEqual(len(paths), 5)
+        self.assertCountEqual(paths, [
+            "/api/social/friends", "/api/social/follows", "/api/social/visitors",
+            "/api/social/fans", "/api/social/fans",
+        ])
         self.assertTrue(page.locator("#profile-editor").is_hidden())
         page.locator('[data-action="focus-profile-editor"]').click()
         page.locator("#profile-nickname").fill("未保存编辑")
@@ -4928,6 +4936,55 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.evaluate("conversationUnreadCount(activeConversation())"), 0)
         self.assertEqual(page.locator("#im-log .chat-message-row").count(), 6)
 
+    def test_tim_revocation_requires_one_unambiguous_message_across_cached_and_loaded_rows(self):
+        page = self.open_page()
+        page.locator(".conversation-card").first.wait_for()
+        result = page.evaluate("""() => {
+          const me = '88001', peer = '88002';
+          const raw = (id, sequence, revoked = false) => ({source:'tim', provider:'tim', from:peer, to:me,
+            timestamp:1800000000000, message_type:'text', id, sequence, revoked, text:revoked ? '' : id});
+          const entry = (...args) => timMessageEntry(raw(...args), peer, me);
+          const sdk = n => '14411524451535792'+n+'-1784548811-44783465';
+          const history = '2000110001_44783465_1784548811';
+          const surviving = rows => rows.filter(row => !row.revoked).map(row => row.text).sort();
+          const check = (mode, first, second, recall) => {
+            S.imMessages = [];
+            S.imPendingRevocations.clear();
+            S.imMessageLoadedPeers.add(peer);
+            const rows = [entry(...first), entry(...second)];
+            const control = entry(...recall, true);
+            if (mode === 'live') {
+              S.imMessages = rows;
+              applyMessageRevokedEvent({data: [raw(...recall, true)]}, me);
+            } else if (mode === 'batch') {
+              mergePeerMessages(peer, [...rows, control]);
+            } else if (mode === 'first') {
+              mergePeerMessages(peer, [control, ...rows]);
+            } else {
+              if (mode === 'split') S.imMessages = [rows.pop()];
+              queuePendingMessageRevocation(control);
+              const loaded = mergePendingMessageRevocations(peer, rows, {keepMissing:true});
+              return surviving([...S.imMessages, ...loaded]);
+            }
+            return surviving(S.imMessages);
+          };
+          const snapshots = {};
+          for (const mode of ['live', 'batch', 'first', 'pending', 'split']) {
+            snapshots[mode] = [
+              check(mode, ['alpha','31'], ['bravo','31'], ['31','31']),
+              check(mode, ['31','99'], ['bravo','31'], ['31','31']),
+              check(mode, [sdk(0),'2000110000'], [sdk(1),'2000110001'], [history,'2000110001']),
+              check(mode, [sdk(0),''], [sdk(1),''], [history,'2000110001']),
+              check(mode, ['alpha','31'], ['bravo','31'], ['bravo','31']),
+            ];
+          }
+          return snapshots;
+        }""")
+        sdk = [f"14411524451535792{n}-1784548811-44783465" for n in range(2)]
+        for mode, rows in result.items():
+            with self.subTest(mode=mode):
+                self.assertEqual(rows, [["alpha", "bravo"], ["31"], sdk[:1], sdk, ["alpha"]])
+
     def test_tim_identical_stamp_only_bridges_different_wire_formats(self):
         page = self.open_page()
         page.locator(".conversation-card").first.wait_for()
@@ -6272,6 +6329,34 @@ class ClientLayoutTests(unittest.TestCase):
                     self.assertTrue(page.locator("#bottom-nav").is_visible())
                     self.assertLessEqual(page.locator(".chat-composer").evaluate("e=>e.getBoundingClientRect().bottom"),
                                          page.locator("#bottom-nav").bounding_box()["y"] + 1)
+
+    def test_scheduled_bottom_frame_yields_to_a_gesture_before_the_scroll_event(self):
+        page = self.open_page()
+        page.locator(".conversation-card").first.click()
+        page.locator("#im-log .chat-message-row").nth(10).wait_for()
+        for gesture in ("wheel", "PageUp", "touchmove"):
+            with self.subTest(gesture=gesture):
+                # Two callbacks in one frame. The browser delivers the scroll
+                # event only after both have had the opportunity to change top.
+                result = page.evaluate("""gesture => new Promise(resolve => {
+                    const log = document.getElementById("im-log");
+                    requestAnimationFrame(() => {
+                        const event = gesture === "wheel" ? new WheelEvent("wheel", {bubbles:true,deltaY:-240}) :
+                            gesture === "PageUp" ? new KeyboardEvent("keydown", {bubbles:true,key:gesture}) :
+                            new Event(gesture, {bubbles:true});
+                        log.dispatchEvent(event);
+                        log.scrollTop = 120;
+                        requestAnimationFrame(() => requestAnimationFrame(() => {
+                            const top = log.scrollTop, following = chatLogShouldFollowBottom(log);
+                            scrollChatLogToBottom(log);
+                            resolve([top, following, log.scrollTop, chatLogShouldFollowBottom(log)]);
+                        }));
+                    });
+                    scrollChatLogToBottom(log);
+                })""", gesture)
+                self.assertEqual(result[:2], [120, False])
+                self.assertGreater(result[2], 120)
+                self.assertTrue(result[3])
 
     def test_keyboard_resizing_does_not_jump_to_latest_or_block_send(self):
         page = self.open_page()
@@ -11679,6 +11764,10 @@ class ClientLayoutTests(unittest.TestCase):
         p.evaluate("document.documentElement.style.fontSize='125%'")
         p.locator("#mine-tab-social").focus()
         p.keyboard.press("Tab")
+        # WebKit can move focus before it pans the page. Verify the target
+        # immediately, then check clearance and hit testing after layout.
+        self.assertTrue(p.locator("#mine-tab-wallet").evaluate("b => b === document.activeElement"))
+        p.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
         self.assertTrue(p.locator("#mine-tab-wallet").evaluate("""b => {
           const r = b.getBoundingClientRect();
           return b === document.activeElement && r.bottom <= $('bottom-nav').getBoundingClientRect().top &&
