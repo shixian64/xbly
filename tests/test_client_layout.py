@@ -4,6 +4,7 @@ Set XBLY_LAYOUT_ENGINE=webkit or chromium to require a given Playwright engine.
 Requests are fulfilled in an isolated context; no login, server, or live data is needed.
 """
 from base64 import b64decode
+import csv
 from itertools import permutations
 import os
 from pathlib import Path
@@ -81,7 +82,7 @@ class ClientLayoutTests(unittest.TestCase):
                 "/", "/static/theme.css", "/static/app.css", "/static/message-delivery.js", "/static/app.js",
                 "/static/logout-guard.js",
                 "/static/account-tools.js", "/static/profile-showcase.js", "/static/moment-attachments.js",
-                "/static/chat-attachment-review.js",
+                "/static/chat-attachment-review.js", "/static/chat-export.js",
                 "/static/personal-plan.js", "/static/report-editor.js", "/static/voice-playback.js", "/static/voice-local.js",
                 "/static/favicon.svg", "/static/avatar-default.svg", "/static/riverside.svg", "/static/profile-bay.svg",
             ):
@@ -6305,6 +6306,177 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(page.get_by_text("过期用户").count(), 0)
         self.assertTrue(more.is_enabled())
         self.assertEqual(more.get_attribute("data-page"), "3")
+
+    def open_chat_for_export(self, intercept, *, csp=False):
+        page = self.open_page(320, 568, intercept=intercept, enforce_csp=csp)
+        page.locator(".conversation-card").first.click()
+        page.locator("#im-log .chat-message-row").nth(10).wait_for()
+        page.locator(".chat-details summary").click()
+        return page, page.locator('[data-action="export-chat-record"]')
+
+    def download_chat_csv(self, page, button):
+        with page.expect_download(timeout=12000) as download:
+            button.click()
+        file = download.value
+        self.assertRegex(file.suggested_filename, r"^chat_export_88002_\d+\.csv$")
+        with file.path().open("r", encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream))
+        self.assertEqual(rows[0], ["时间", "发送者", "消息类型", "内容"])
+        page.locator("#chat-export-dialog").wait_for(state="detached")
+        self.assertIn(f"{len(rows) - 1} 条", page.locator("#toast").text_content())
+        return rows[1:]
+
+    def test_chat_export_paginates_the_entire_legacy_conversation(self):
+        calls = []
+
+        def intercept(request, url):
+            if url.path != "/api/im/export":
+                return False
+            data = request.request.post_data_json
+            calls.append(data)
+            start = (data["page"] - 1) * data["page_size"]
+            rows = [["2026-12-30 13:51:21", str(88001 + i % 2), "text", f"消息{i}"]
+                    for i in range(start, min(523, start + data["page_size"]))]
+            request.fulfill(json={
+                "ok": True, "format": "csv-page", "peer": data["peer"], "page": data["page"],
+                "columns": ["时间", "发送者", "消息类型", "内容"], "rows": rows, "has_more": len(rows) == 100,
+            })
+            return True
+
+        page, button = self.open_chat_for_export(intercept, csp=True)
+        rows = self.download_chat_csv(page, button)
+        self.assertEqual([row[-1] for row in rows], [f"消息{i}" for i in range(523)])
+        self.assertEqual(calls, [{"peer": "88002", "format": "csv-page", "page": i, "page_size": 100}
+                                 for i in range(1, 7)])
+
+    def test_chat_export_merges_both_sides_beyond_the_ui_cache_without_changing_the_chat(self):
+        provider, archive = [], []
+        total = 2137
+        start = 1798691519123
+
+        def row(i, **kwargs):
+            return {
+                "id": f"m-{i}", "canonical_message_id": f"m-{i}", "sequence": i, "provider": "jd-chat",
+                "from": "88001" if i % 2 else "88002", "to": "88002" if i % 2 else "88001",
+                "timestamp": start + (i // 5) * 1000, "text": f"消息{i}", "type": "text", **kwargs,
+            }
+
+        def intercept(request, url):
+            query = parse_qs(url.query)
+            if url.path == "/api/im/messages" and query.get("export") == ["1"]:
+                provider.append(query)
+                # A short page is not the end, and several messages share the boundary millisecond.
+                last = int(query.get("before_seq", [total + 1])[0]) - 1
+                items = [row(i) for i in range(max(6, last - 99), last + 1)]
+                if len(provider) == 1:
+                    items.extend([row(total + 1, status="FAILED"), row(total + 2, to="88099", text="其他人的消息")])
+                request.fulfill(json={
+                    "ok": True, "items": items, "provider": "jd-chat", "has_more": bool(items),
+                })
+                return True
+            if url.path == "/api/archive/messages" and provider:
+                archive.append(query)
+                first = "cursor" not in query
+                items = ([row(4, text="收到"), row(5, text="收到"), row(6), row(77, revoked=True),
+                          row(78, **{"from": "88099", "text": "其他会话"})] if first else
+                         [row(1, text='首条, "内容"\r\n下一行'), row(2, text="=1+1"), row(3, type="image")])
+                request.fulfill(json={
+                    "ok": True, "items": items, "has_more": first,
+                    "next_cursor": "time+id/encoded=" if first else "",
+                })
+                return True
+            return False
+
+        page, button = self.open_chat_for_export(intercept, csp=True)
+        page.evaluate("S.conversationAuthorityProvider='jd-chat'")
+        snapshot = "S.imMessages.map(m=>[m.id,m.text,m.revoked])"
+        before = page.evaluate(snapshot)
+        rows = self.download_chat_csv(page, button)
+        self.assertEqual(page.evaluate(snapshot), before)
+        self.assertEqual(len(rows), total)
+        self.assertEqual([r[1] for r in rows], ["我（88001）" if i % 2 else "对方（88002）"
+                                                for i in range(1, total + 1)])
+        expected = [f"消息{i}" for i in range(1, total + 1)]
+        expected[:5] = ['首条, "内容"\r\n下一行', "'=1+1", "[图片]", "收到", "收到"]
+        expected[76] = "[消息已撤回]"
+        self.assertEqual([r[-1] for r in rows], expected)
+        self.assertTrue(all(q["peer"] == ["88002"] for q in provider + archive))
+        self.assertEqual(provider[1]["before_seq"], [str(total - 99)])
+        self.assertEqual(provider[1]["before"], [str(start + ((total - 99) // 5) * 1000)])
+        self.assertEqual(provider[-1]["before_seq"], ["6"])
+        self.assertEqual([q.get("cursor") for q in archive], [None, ["time+id/encoded="]])
+
+    def test_chat_export_cancel_back_logout_and_late_previous_session_never_download(self):
+        held, downloads = [], []
+
+        def intercept(request, url):
+            if url.path == "/api/im/export":
+                held.append(request)
+                return True
+            return False
+
+        page, button = self.open_chat_for_export(intercept)
+        page.on("download", lambda file: downloads.append(file))
+        dialog = page.locator("#chat-export-dialog")
+        for action in ("cancel", "escape", "back", "late", "reset"):
+            if not button.is_visible():
+                page.locator(".chat-details summary").click()
+            if action == "escape":
+                page.evaluate("S.friendRemarks.set(S.activePeer, S.activePeerName + 'x'.repeat(160))")
+            button.click()
+            self.wait_for_held(page, held)
+            dialog.wait_for()
+            self.assertIn(NAME, dialog.inner_text())
+            self.assertTrue(dialog.evaluate("d => d.scrollWidth <= d.clientWidth + 1"))
+            request = held.pop()
+            if action == "cancel":
+                dialog.get_by_role("button", name="取消").click()
+            elif action == "escape":
+                page.keyboard.press("Escape")
+            elif action == "back":
+                page.evaluate("history.back()")
+            elif action == "late":
+                page.evaluate("S.sessionGeneration++")
+                request.fulfill(json={
+                    "ok": True, "format": "csv-page", "peer": "88002", "page": 1, "has_more": False,
+                    "columns": ["时间", "内容"], "rows": [["2026-12-30", "旧账号消息"]],
+                })
+            else:
+                page.evaluate("resetMessageSession()")
+            dialog.wait_for(state="detached")
+            if action != "late":
+                request.abort()
+            page.wait_for_function("!activeChatExport && !pendingLayerReturns.length")
+            if action != "reset":
+                self.assertEqual(page.evaluate("S.activePeer"), "88002")
+            if action in ("cancel", "escape", "back"):
+                self.assertTrue(page.locator(".chat-details summary").evaluate("e => e === document.activeElement"))
+        self.assertEqual(downloads, [])
+
+    def test_chat_export_interruption_does_not_download_visible_or_partial_rows(self):
+        calls, downloads = [], []
+
+        def intercept(request, url):
+            if url.path != "/api/im/export":
+                return False
+            calls.append(request.request.post_data_json["page"])
+            if calls[-1] == 1:
+                request.fulfill(json={
+                    "ok": True, "format": "csv-page", "peer": "88002", "page": 1, "has_more": True,
+                    "columns": ["时间", "内容"], "rows": [["2026-12-30", "仅第一页"]],
+                })
+            else:
+                request.fulfill(status=503, json={"ok": False})
+            return True
+
+        page, button = self.open_chat_for_export(intercept)
+        page.on("download", lambda file: downloads.append(file))
+        button.click()
+        page.locator("#toast.error").wait_for()
+        self.assertIn("没有下载文件", page.locator("#toast").text_content())
+        self.assertEqual(calls, [1, 2, 2])
+        self.assertEqual(downloads, [])
+        self.assertTrue(button.is_enabled())
 
     def test_short_header_and_split_view(self):
         for width, height in [(320, 568), (375, 667), (641, 810), (768, 1024), (961, 720), (1280, 800)]:

@@ -9201,6 +9201,11 @@ html.flash-viewing body {
   text-wrap: pretty;
 }
 
+#chat-export-dialog strong {
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
+
 .showcase-feedback label {
   color: var(--text);
   font-size: 1rem;

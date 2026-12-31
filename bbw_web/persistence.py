@@ -4237,6 +4237,9 @@ return 1
         if (
             response_ok
             and path in {"/api/im/messages", "/api/im/conversations"}
+            # A transcript scan must not enqueue the entire conversation
+            # for re-archiving while the same archive is being paged.
+            and not (path == "/api/im/messages" and query.get("export") == "1")
             and response_data
             and response_data.get("history_verified") is not False
         ):

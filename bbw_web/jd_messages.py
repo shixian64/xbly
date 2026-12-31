@@ -718,7 +718,7 @@ def redact_recall(item: dict[str, Any]) -> None:
 
 def message_envelope(
     result: Any, account_uid: str, peer_uid: str, *, require_exact_pair: bool = False,
-    page_size: int = 0,
+    page_size: int = 0, probe_short_pages: bool = False,
 ) -> dict[str, Any]:
     """Normalize v162 JD Chat history rows to the Web message envelope.
 
@@ -747,7 +747,13 @@ def message_envelope(
     # Pagination belongs to the provider page, not the deduplicated view.
     # A full page may shrink after duplicate IDs or non-pair rows are removed.
     more = first(payload, ("has_more", "hasMore"), None) if isinstance(payload, Mapping) else None
-    has_more = bool(page_size and items and (more if isinstance(more, bool) else len(rows) >= page_size))
+    # Bare JD lists may be capped below the requested limit. Only an explicit
+    # export probes the next boundary until JD confirms the end; interactive
+    # scrolling keeps its usual short-page heuristic.
+    if probe_short_pages:
+        has_more = more if isinstance(more, bool) else bool(items)
+    else:
+        has_more = bool(page_size and items and (more if isinstance(more, bool) else len(rows) >= page_size))
     return {
         "ok": True,
         "items": items,

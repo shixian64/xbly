@@ -2663,6 +2663,7 @@ function scrubAuthenticatedDom() {
   for (const id of ["friend-request-dialog", "relationship-dialog", "friend-decision-dialog"]) {
     if ($(id)?.open) $(id).close("cancel");
   }
+  cancelChatExport({ discard: true });
   cancelChatUploadReview({ discard: true });
   ["chat-media-viewer", "chat-flash-confirm", "chat-upload-review"].forEach((id) => {
     const dialog = $(id);
@@ -7108,6 +7109,7 @@ async function activateRoute(id, { force = false } = {}) {
   }
   if (target !== "msg" && S.messageSearchOpen) closeMessageSearch();
   if (target !== "msg" && S.route === "msg") {
+    cancelChatExport();
     cancelChatUploadReview();
     leaveChatVoice();
     cancelOpeningConversation();
@@ -13898,7 +13900,7 @@ function timMessageRevoked(message) {
   return ["1", "true", "yes", "revoked", "withdrawn"].includes(String(value || "").trim().toLowerCase());
 }
 
-function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.id || "")) {
+function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.id || ""), transcriptOnly = false) {
   const target = String(peer || timMessagePeer(message, me));
   const direction = timMessageDirection(message, me);
   const outgoing = direction === "out";
@@ -14002,6 +14004,14 @@ function timMessageEntry(message, peer = "", me = String(S.user?.uid || S.user?.
   };
   // A provider history page captured just before a successful recall may
   // still contain the old body. Never let it repopulate previews or search.
+  if (transcriptOnly) {
+    // No voice hydration, read markers or re-edit text in a transcript.
+    entry.revoked ||= Boolean(chatReeditDraft(entry));
+    if (entry.revoked) entry.text = "";
+    entry.recalledText = "";
+    entry.rawMessage = entry.payload = entry.cloudCustomDataParsed = entry.quote = null;
+    return entry;
+  }
   if (entry.revoked || chatReeditDraft(entry)) return redactRevokedContent(entry);
   hydrateVoiceTranscript(entry, message, payload);
   // Controls and HTTP history are independent streams. A history row may
@@ -14553,81 +14563,139 @@ function chatLogHtml() {
   return status + html.join("");
 }
 
-/* APK 162 parity: export the currently loaded conversation as CSV. */
+// Reuse the chat's identity rules, but never feed a complete export into
+// the bounded UI cache, its read receipts, or its pagination cursors.
+function chatExportIndex(peer) {
+  const byKey = new Map();
+  const identityIndex = new Map();
+  const aliasesByKey = new Map();
+  const orderByKey = new Map();
+  const match = (entry, key) => findIndexedMessage(identityIndex, byKey, orderByKey, entry, key)?.[1];
+  return {
+    get size() { return byKey.size; },
+    add(entry) {
+      const key = messageIdentityKey(entry);
+      const previous = match(entry, key);
+      if (previous) {
+        // A stale archive projection must not restore a withdrawn message.
+        previous.revoked ||= entry.revoked;
+        if (previous.revoked) previous.text = "";
+        else if (!previous.text && previous.kind === entry.kind) previous.text = entry.text;
+        return;
+      }
+      const uniqueKey = byKey.has(key) ? Symbol() : key;
+      byKey.set(uniqueKey, entry);
+      addIndexedMessage(identityIndex, aliasesByKey, orderByKey, uniqueKey, entry);
+    },
+    ordered() {
+      // Recalls can arrive over the live channel while older pages load.
+      for (const entry of [...S.imMessages, ...(S.imPendingRevocations.get(peer) || [])]) {
+        if (!entry.revoked || entry.peer !== peer) continue;
+        const previous = match(entry, messageIdentityKey(entry));
+        if (previous) previous.revoked = true;
+      }
+      const rows = [...byKey.values()];
+      // Interleave older transports by time rather than putting every TIM
+      // row before every JD row. Within JD, sequence wins over device clocks.
+      rows.sort((a, b) => a.timestamp - b.timestamp || compareMessageOrder(a, b));
+      const jdRows = rows.filter(isJdSequenceAuthoritativeMessage);
+      if (!jdRows.length) return rows;
+      rebaseChatDisplayOrder(jdRows);
+      jdRows.sort(compareMessageOrder);
+      if (jdRows.length === rows.length) return jdRows;
+      let next = 0;
+      return rows.map(row => isJdSequenceAuthoritativeMessage(row) ? jdRows[next++] : row);
+    },
+  };
+}
+
+let activeChatExport = null;
+
+function cancelChatExport({ discard = false } = {}) {
+  if (!activeChatExport) return;
+  activeChatExport.abort();
+  activeChatExport = null;
+  if (topScreenLayer()?.name !== "chat-export") return;
+  if (discard) screenLayers.pop();
+  else finishScreenLayer("chat-export");
+}
+
 async function exportActiveChatRecord() {
   const peer = String(S.activePeer || "").trim();
+  const me = String(S.user?.uid || S.user?.id || "");
   const generation = S.sessionGeneration;
   if (!peer) throw new Error("请先选择聊天");
-  // Prefer the APK 162 server export so records beyond the rendered window
-  // are included; retain the local exporter as an offline/provider fallback.
-  const exportController = new AbortController();
-  const exportTimeout = setTimeout(() => exportController.abort(), 15000);
-  try {
-    const response = await fetch("/api/im/export", {
-      method: "POST",
-      credentials: "include",
-      headers: { Accept: "text/csv, application/json", "Content-Type": "application/json" },
-      body: JSON.stringify({ peer }),
-      signal: exportController.signal,
-    });
-    if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
-    if (response.status === 401 || response.status === 403) {
-      const denied = new Error("当前无权导出聊天记录");
-      denied.permission = true;
-      throw denied;
+  if (activeChatExport || hasOpenDialogSurface()) return;
+  const jd = S.conversationAuthorityProvider === "jd-chat";
+  const controller = activeChatExport = new AbortController();
+  const signal = controller.signal;
+  const check = () => {
+    if (signal.aborted || !isCurrentAuthenticatedSession(generation) || S.route !== "msg" ||
+        String(S.activePeer) !== peer || String(S.user?.uid || S.user?.id || "") !== me) {
+      throw new DOMException("Aborted", "AbortError");
     }
-    const contentType = String(response.headers.get("content-type") || "").toLowerCase();
-    if (response.ok && contentType.includes("text/csv")) {
-      const blob = await response.blob();
-      if (!isCurrentAuthenticatedSession(generation)) throw new DOMException("Aborted", "AbortError");
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
+  };
+  async function read(source, params) {
+    const options = { timeout: 15000, cache: "no-store", signal };
+    if (source === "legacy") {
+      const result = await api("/api/im/export", {
+        ...options, method: "POST",
+        body: JSON.stringify({ peer, format: "csv-page", page: params.page, page_size: 100 }),
+      });
+      return requireApiSuccess(result, "聊天记录导出失败").data;
+    }
+    const archive = source === "archive";
+    const query = new URLSearchParams({ peer, ...(archive ? { limit: "200" } : { export: "1" }), ...params });
+    const result = archive ? await api("/api/archive/messages?" + query, options)
+      : await requestChatHistory("/api/im/messages?" + query, options);
+    const page = requireChatPage(result, "聊天记录读取失败");
+    if (!archive && isCompatibilityChatPage(page.data)) throw new Error("暂时无法核对聊天记录");
+    return page;
+  }
+  try {
+    pushScreenLayer("chat-export", cancelChatExport);
+    const tools = await import("/static/chat-export.js?v=c6531aad99399aa5").catch(() => {
+      check();
+      throw new Error("导出工具加载失败，请稍后重试。");
+    });
+    check();
+    if (hasOpenDialogSurface()) return;
+    const recipient = String(S.friendRemarks.get(peer) || S.activePeerName || "用户 " + peer);
+    const trigger = document.querySelector(".chat-details summary");
+    const dialog = tools.showExportProgress(recipient, cancelChatExport);
+    signal.addEventListener("abort", () => {
+      dialog.close();
+      if (trigger?.isConnected && isCurrentAuthenticatedSession(generation) &&
+          S.route === "msg" && S.activePeer === peer) trigger.focus({ preventScroll: true });
+    }, { once: true });
+    const { blob, count } = await tools.collectChatRecord({
+      me, peer, jd, signal, check, read, progress: dialog.update,
+      hasArchive: S.imArchiveLoadedPeers.size > 0,
+      createIndex: () => chatExportIndex(peer), bounds: chatPageBounds,
+      normalize: (row, archive, data) => timMessageEntry({
+        ...row, from: row.from || row.from_account, to: row.to || row.to_account,
+        status: row.status || row.send_status || row.delivery,
+        source: archive ? "archive" : row.source || data.source || "http",
+        provider: row.provider || (archive ? "" : data.provider),
+      }, peer, me, true),
+      content: entry => entry.kind === "text" ? entry.text : messagePreview(entry),
+    });
+    check();
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    try {
       anchor.href = url;
-      anchor.download = `chat_export_${peer.replace(/[^a-zA-Z0-9._-]/g, "_")}_${Date.now()}.csv`;
+      anchor.download = "chat_export_" + peer.replace(/[^a-zA-Z0-9._-]/g, "_") + "_" + Date.now() + ".csv";
       document.body.appendChild(anchor);
       anchor.click();
+    } finally {
       anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 0);
-      toast("已导出聊天记录（最多100条）");
-      return;
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
     }
-  } catch (error) {
-    // Fall through to the locally cached transcript below.
-    if (error?.permission || !isCurrentAuthenticatedSession(generation)) throw error;
+    toast("已生成 " + count + " 条聊天记录");
   } finally {
-    clearTimeout(exportTimeout);
+    if (activeChatExport === controller) cancelChatExport();
   }
-  const entries = peerChatMessageEntries(peer);
-  if (!entries.length) throw new Error("当前聊天没有可导出的消息");
-  const csvCell = (value) => {
-    // Quotes protect CSV structure, not spreadsheet formula evaluation.
-    // These columns are text even when a nickname/message starts like a formula.
-    const raw = String(value ?? "");
-    const safe = /^[\s\uFEFF]*[=+\-@]/u.test(raw) || /^[\t\r\n]/.test(raw) ? `'${raw}` : raw;
-    const text = safe.replace(/\r\n|\r|\n/g, "\\n");
-    return `"${text.replace(/"/g, '""')}"`;
-  };
-  const rows = [
-    ["时间", "发送者", "消息类型", "内容"],
-    ...entries.map((entry) => [
-      chatMessageTimeInfo(entry.timestamp || entry.sentTime)?.datetime || "",
-      entry.sender_name || entry.senderName || entry.sender_uid || entry.senderUid ||
-        (entry.type === "mine" ? String(S.user?.uid || S.user?.id || "我") : peer),
-      entry.kind || entry.type || "text",
-      entry.text || entry.content || entry.message || "",
-    ]),
-  ];
-  const csv = "\ufeff" + rows.map((row) => row.map(csvCell).join(",")).join("\r\n");
-  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `chat-${peer}-${new Date().toISOString().slice(0, 10)}.csv`;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
-  toast(`已导出 ${entries.length} 条聊天记录`);
 }
 
 function chatMediaNodeIdentity(image) {
@@ -17789,6 +17857,7 @@ async function openPrivateConversation(
   if (!seedMessages.length) leaveMessageSearchContext();
   const hadActivePeer = Boolean(S.activePeer);
   if (uid !== S.activePeer) {
+    cancelChatExport();
     cancelChatUploadReview();
     leaveChatVoice();
     closeChatComposerPanelForKeyboard();
@@ -18321,6 +18390,7 @@ function closeActiveConversationForRemoval() {
   if (!S.activePeer) return;
   const previousPeer = String(S.activePeer || "");
   S.pendingChatScrollUnread.delete(previousPeer);
+  cancelChatExport();
   cancelChatUploadReview();
   leaveChatVoice();
   resetVoiceComposer();
@@ -19110,7 +19180,8 @@ function chatPaneHtml() {
         <summary class="utility-btn" title="聊天详情" aria-label="聊天详情">${uiIcon("more")}</summary>
         <div class="action-popover">
           <button type="button" class="chat-profile" data-action="open-profile" data-uid="${esc(S.activePeer)}" aria-describedby="chat-profile-visit-hint">查看资料<small aria-hidden="true" id="chat-profile-visit-hint">可能留下访客记录</small></button>
-          <button type="button" data-action="export-chat-record" aria-label="导出聊天记录">导出聊天记录</button>
+          <button type="button" data-action="export-chat-record" aria-label="导出聊天记录"
+            aria-haspopup="dialog" title="导出双方全部可用的聊天记录（CSV）">导出聊天记录</button>
           ${blockMenuItem(S.activePeer, S.friendRemarks?.get?.(S.activePeer) || S.activePeerName)}
           ${blockTargetAvailable(S.activePeer) ? `<button type="button" data-action="chat-report" aria-haspopup="dialog" data-uid="${esc(S.activePeer)}" data-name="${displayName}">举报对话</button>` : ""}
         </div>
@@ -29895,6 +29966,7 @@ function updatePresence(active) {
 }
 
 function resetMessageSession(restoredUser = null) {
+  cancelChatExport({ discard: true });
   cancelChatUploadReview({ discard: true });
   leaveChatVoice({ reset: true });
   S.profileDraft = null;
@@ -34487,6 +34559,7 @@ window.addEventListener("pageshow", (event) => {
 });
 
 window.addEventListener("pagehide", (event) => {
+  cancelChatExport({ discard: true });
   cancelChatUploadReview({ discard: true });
   leaveChatVoice({ reset: !event.persisted });
   showPassword(false);

@@ -26,7 +26,7 @@ from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -5254,6 +5254,7 @@ class Handler(BaseHTTPRequestHandler):
             if not peer:
                 return self.ok({"ok": False, "error": "缺少聊天对象 UID"}, 400)
             summary_only = q("summary", "0") == "1"
+            exporting = q("export") == "1" and not summary_only
             raw_around_time = str(q("at", "") or "").strip()
             around_time = int(raw_around_time) if raw_around_time.isdigit() else None
             raw_before_time = str(q("before", "") or "").strip()
@@ -5347,6 +5348,7 @@ class Handler(BaseHTTPRequestHandler):
                         envelope = _jd_message_envelope(
                             jd_result, sender, str(peer),
                             page_size=0 if summary_only else jd_hist_kwargs["limit"],
+                            probe_short_pages=exporting,
                         )
                         for item, local_id in jd_messages.pending_send_matches(
                             getattr(jd_chat, "message_id_for_client", None),
@@ -5356,6 +5358,13 @@ class Handler(BaseHTTPRequestHandler):
                             if not item.get("client_message_id"):
                                 item["client_message_id"] = local_id
                         return self.ok(envelope)
+                    if exporting:
+                        upstream_status = getattr(jd_result, "status_code", None)
+                        if upstream_status in (401, 403):
+                            return self.ok({"ok": False, "error": "当前无权导出该会话"}, 403)
+                        if upstream_status == 429:
+                            return unavailable_history(429, "读取过于频繁，请稍后重试", 60)
+                        return unavailable_history(502, "请稍后重新导出")
                 payload = _tim_roaming_message_envelope(
                     u.native.tim_rest,
                     str(app.session.uid or ""),
@@ -5363,7 +5372,7 @@ class Handler(BaseHTTPRequestHandler):
                     max_messages=50 if summary_only else 200,
                     around_time=around_time if summary_only else None,
                     before_time=before_time if not summary_only else None,
-                    include_read_state=not summary_only,
+                    include_read_state=not summary_only and not exporting,
                     deadline=deadline,
                     call_timeout=tim_timeout or None,
                     breakers=breakers,
@@ -5374,6 +5383,10 @@ class Handler(BaseHTTPRequestHandler):
                     return unavailable_history(
                         503, "请求预算已用尽，请稍后重试", 2, code="IM_INTERACTIVE_BUDGET_EXHAUSTED",
                     )
+                # The compatibility endpoint has no history cursor. It must
+                # never stand in for a missing page of an export.
+                if exporting:
+                    return unavailable_history(502, "请稍后重新导出")
                 try:
                     result = _dependency_call(
                         app.im.history_messages,
@@ -7363,6 +7376,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.ok({"ok": False, "error": "缺少有效的对方 UID"}, 400)
                 if not Handler.can_view_message_peer(self, u, peer):
                     return self.ok({"ok": False, "error": "当前无权查看该会话"}, 403)
+                # The web client requests individual pages, not a long-running
+                # export job. JD history and its archive have stable message IDs;
+                # the older APK CSV endpoint does not cover that transport.
+                paged_export = data.get("format") == "csv-page"
+                jd_chat = getattr(getattr(u, "native", None), "jd_chat", None)
+                if paged_export and callable(getattr(jd_chat, "history", None)):
+                    return self.ok({"ok": True, "format": "history", "peer": peer})
                 # These names cover the v162 client request while keeping
                 # unknown fields out of the upstream call.  Values are capped
                 # to prevent oversized export/filter payloads.
@@ -7397,6 +7417,10 @@ class Handler(BaseHTTPRequestHandler):
                 # ExportChatRecord returns a UTF-8 CSV body (often prefixed
                 # with BOM), not the usual JSON envelope. Neutralize formulas
                 # in untrusted message/nickname cells before serving a download.
+                if paged_export and getattr(result, "status", None) in (401, 403):
+                    return self.ok({"ok": False, "error": "当前无权导出该会话"}, 403)
+                if paged_export and getattr(result, "status", None) == 429:
+                    return self.ok({"ok": False, "error": "读取过于频繁，请稍后重试"}, 429)
                 raw_export = str(getattr(result, "raw", "") or "")
                 content_type = str(
                     (getattr(result, "headers", {}) or {}).get("content-type", "")
@@ -7406,6 +7430,19 @@ class Handler(BaseHTTPRequestHandler):
                     or str(getattr(result, "kind", "")) == "text"
                     or raw_export.lstrip("\ufeff").startswith(("时间,", '"时间"'))
                 ):
+                    if paged_export:
+                        try:
+                            rows = [row for row in _chat_csv_rows(raw_export) if row]
+                        except csv.Error:
+                            rows = []
+                        if not rows or len(rows[0]) < 2 or any(len(row) != len(rows[0]) for row in rows):
+                            return self.ok({"ok": False, "error": "聊天记录 CSV 格式无效"}, 502)
+                        return self.ok({
+                            "ok": True, "format": "csv-page", "peer": peer,
+                            "page": int(export_params["page"]),
+                            "columns": rows[0], "rows": rows[1:],
+                            "has_more": len(rows) - 1 >= int(export_params["page_size"]),
+                        })
                     filename_peer = "".join(
                         ch if (ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") else "_"
                         for ch in peer
@@ -7427,6 +7464,12 @@ class Handler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                if paged_export:
+                    # A URL or a successful JSON envelope is not a CSV page.
+                    # Let the client verify the history instead of following it.
+                    if getattr(result, "ok", False):
+                        return self.ok({"ok": True, "format": "history", "peer": peer})
+                    return self.ok({"ok": False, "error": "聊天记录导出暂时不可用"}, 502)
                 payload = R(result)
                 if isinstance(payload, Mapping):
                     payload = dict(payload)
@@ -8088,20 +8131,22 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, data, ct, cache_control=cache)
 
 
-def _sanitize_chat_csv(raw: str) -> bytes:
+def _chat_csv_rows(raw: str) -> Iterator[List[str]]:
     """Keep exported chat fields as text, never spreadsheet formulas."""
-    has_bom = raw.startswith("\ufeff")
-    source = io.StringIO(raw[1:] if has_bom else raw, newline="")
-    output = io.StringIO(newline="")
-    writer = csv.writer(output)
+    source = io.StringIO(raw.removeprefix("\ufeff"), newline="")
     for row in csv.reader(source, strict=True):
-        writer.writerow([
+        yield [
             "'" + value
             if re.match(r"^[\s\ufeff]*[=+\-@]|^[\t\r\n]", value)
             else value
             for value in row
-        ])
-    return (("\ufeff" if has_bom else "") + output.getvalue()).encode("utf-8")
+        ]
+
+
+def _sanitize_chat_csv(raw: str) -> bytes:
+    output = io.StringIO(newline="")
+    csv.writer(output).writerows(_chat_csv_rows(raw))
+    return (("\ufeff" if raw.startswith("\ufeff") else "") + output.getvalue()).encode("utf-8")
 
 
 def _params(data: Dict[str, Any]) -> Dict[str, Any]:

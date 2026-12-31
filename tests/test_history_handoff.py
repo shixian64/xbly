@@ -56,12 +56,19 @@ class HistoryHandoffTests(unittest.TestCase):
         self.jobs[job_id] = job
         return job
 
-    def capture(self, runtime=None, *, identity=None):
+    def capture(self, runtime=None, *, identity=None, **query):
         return (runtime or self.runtime).capture_product_response(
             sid="test", identity=identity or self.identity, method="GET", path="/api/im/messages",
-            query={"peer": "9"}, request_data={}, response_data=self.responses,
+            query={"peer": "9", **query}, request_data={}, response_data=self.responses,
             status=200, client_ip="127.0.0.1",
         )
+
+    def test_bulk_export_does_not_requeue_history_or_suppress_the_normal_chat_read(self):
+        self.assertFalse(self.capture(export="1"))
+        self.queue.enqueue.assert_not_called()
+        self.assertFalse(self.redis.records)
+        self.assertTrue(self.capture())
+        self.queue.enqueue.assert_called_once()
 
     def test_unverified_history_cannot_ack_an_empty_archive_or_mask_a_later_valid_page(self):
         self.responses = {"ok": True, "items": [], "history_verified": False}

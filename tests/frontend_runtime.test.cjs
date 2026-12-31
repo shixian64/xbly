@@ -279,49 +279,151 @@ for (const switchSession of [false, true]) {
   });
 }
 
-function exportContext(fetch, values = []) {
-  const blobs = [];
-  const downloads = [];
-  const context = {
-    S: { authenticated: true, sessionGeneration: 1, activePeer: 'peer', user: { uid: 'self' } },
-    fetch, AbortController, DOMException, Blob, setTimeout, clearTimeout,
-    peerChatMessageEntries: () => values.map((text) => ({ text, sender_name: text, kind: 'text' })),
-    chatMessageTimeInfo: () => ({ datetime: '2026-10-11' }), toast: () => {},
-    URL: { createObjectURL: (blob) => { blobs.push(blob); return 'blob:test'; }, revokeObjectURL: () => {} },
-    document: { body: { appendChild() {} }, createElement: () => ({ click() { downloads.push(this); }, remove() {} }) },
+const transcriptModule = import('data:text/javascript;base64,' +
+  fs.readFileSync(path.join(root, 'bbw_web/static/chat-export.js')).toString('base64'));
+
+function exportJob(read) {
+  return {
+    me: 'self', peer: 'peer', signal: new AbortController().signal,
+    check() {}, progress() {}, read,
+    createIndex: () => ({ size: 0, add() {}, ordered() { return []; } }),
   };
-  vm.createContext(context);
-  vm.runInContext(fn(app, 'isCurrentAuthenticatedSession') + '\n' + fn(app, 'exportActiveChatRecord'), context);
-  return { context, blobs, downloads };
 }
 
-test('CSV fallback: neutralizes spreadsheet formulas in message and sender without corrupting ordinary text', async () => {
-  const values = ['=1+1', '+SUM(1,2)', '-1+2', '@SUM(1,2)', '  =1+1', '\t=1+1', '\r=1+1', '正常, "内容"', 'line1\rline2'];
-  const { context, blobs } = exportContext(async () => response(503), values);
-  await context.exportActiveChatRecord();
-  const csv = await blobs[0].text();
-  const lines = csv.replace(/^\uFEFF/, '').split('\r\n');
-  for (let index = 0; index < 7; index++) {
-    assert.match(lines[index + 1], /^"2026-10-11","'/);
-    assert.match(lines[index + 1], /,"text","'/);
-  }
-  assert.match(lines[8], /"正常, ""内容"""/);
-  assert.match(lines[9], /line1\\nline2/);
+function csvPage(page, rows, has_more) {
+  return { format: 'csv-page', peer: 'peer', page, columns: ['发送者', '内容'], rows, has_more };
+}
+
+test('chat export: protect formulas while preserving quotes, actual newlines and repeated messages', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  const values = ['=1+1', '+SUM(1,2)', '-1+2', '@SUM(1,2)', '  =1+1', '\t=1+1', '\r=1+1', '正常, "内容"', 'line1\r\nline2', '收到', '收到'];
+  const { blob, count } = await collectChatRecord(exportJob(async () =>
+    csvPage(1, values.map(text => [text, text]), false)));
+  assert.equal(count, values.length);
+  assert.deepEqual([...new Uint8Array(await blob.slice(0, 3).arrayBuffer())], [239, 187, 191]);
+  const text = await blob.text();
+  for (const value of values.slice(0, 7)) assert.ok(text.includes('"\'' + value + '","\'' + value + '"'));
+  assert.ok(text.includes('"正常, ""内容"""'));
+  assert.ok(text.includes('"line1\r\nline2"'));
+  assert.equal(text.match(/"收到","收到"/g).length, 2);
 });
 
-test('CSV server export: delayed body cannot download previous-account data after logout', async () => {
-  const body = deferred();
-  const entered = deferred();
-  const { context, downloads } = exportContext(async () => ({
-    ...response(200), headers: new Headers({ 'content-type': 'text/csv' }),
-    blob: () => { entered.resolve(); return body.promise; },
+test('chat export: retry exactly the interrupted page and accept an empty terminal page', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  const calls = [];
+  const result = await collectChatRecord(exportJob(async (source, {page}) => {
+    calls.push([source, page]);
+    if (calls.length === 2) throw { status: 503, retryable: true, retryAfterMs: 1 };
+    return csvPage(page, page < 3 ? [['人', '消息' + page]] : [], page < 3);
   }));
-  const request = context.exportActiveChatRecord();
-  await entered.promise;
-  context.S.sessionGeneration++;
-  body.resolve(new Blob(['old,account,data']));
+  assert.deepEqual(calls, [1, 2, 2, 3].map(n => ['legacy', n]));
+  assert.equal(result.count, 2);
+  assert.equal((await result.blob.text()).split('发送者').length, 2);
+});
+
+test('chat export: a temporary first-page outage cannot silently switch to a shorter source', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  const calls = [];
+  const job = exportJob(async (source, params) => {
+    calls.push([source, params]);
+    throw { status: 503, retryable: true, retryAfterMs: 1 };
+  });
+  await assert.rejects(collectChatRecord(job), /没有下载文件/);
+  assert.deepEqual(calls, [['legacy', { page: 1 }], ['legacy', { page: 1 }]]);
+});
+
+test('chat export: cancelling a rate-limit wait stops the retry immediately', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  const controller = new AbortController();
+  const waiting = deferred();
+  let calls = 0;
+  const job = exportJob(async () => {
+    calls++;
+    throw { status: 429, retryable: true, retryAfterMs: 60000 };
+  });
+  job.signal = controller.signal;
+  job.check = () => controller.signal.throwIfAborted();
+  job.progress = text => waiting.resolve(text);
+  const request = collectChatRecord(job);
+  assert.match(await waiting.promise, /60 秒/);
+  controller.abort();
   await assert.rejects(request, { name: 'AbortError' });
-  assert.equal(downloads.length, 0);
+  assert.equal(calls, 1);
+});
+
+test('chat export: restore chronological order across descending legacy pages', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  const job = exportJob(async (source, { page }) => ({
+    ...csvPage(page, page === 1 ? [['1798691519123', '最新'], ['1798691519', '中间']] : [['1798691518', '最早']], page === 1),
+    columns: ['时间', '内容'],
+  }));
+  const csv = await (await collectChatRecord(job)).blob.text();
+  assert.ok(csv.indexOf('最早') < csv.indexOf('中间') && csv.indexOf('中间') < csv.indexOf('最新'));
+});
+
+test('chat export: TIM uses time, not incompatible per-sender sequences, to page the pair', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  const calls = [], rows = [];
+  const job = exportJob(async (source, params) => {
+    calls.push([source, params]);
+    if (source === 'legacy') return { format: 'history', peer: 'peer' };
+    if (source === 'archive') return { data: { has_more: false }, rows: [] };
+    const i = calls.length;
+    return { data: { source: 'tim_rest', has_more: i < 4 }, rows: [{
+      from: 'self', to: 'peer', direction: 'out', delivery: 'sent', kind: 'text',
+      timestamp: 1798691520000 - 1000 * i, sequence: 100 * i,
+    }] };
+  });
+  Object.assign(job, {
+    createIndex: () => ({ get size() { return rows.length; }, add: r => rows.push(r), ordered: () => rows }),
+    normalize: row => row, content: () => '测试', bounds: ([entry]) => entry,
+  });
+  assert.equal((await collectChatRecord(job)).count, 3);
+  assert.deepEqual(calls.slice(1), [
+    ['provider', {}], ['provider', { before: 1798691518 }], ['provider', { before: 1798691517 }], ['archive', {}],
+  ]);
+});
+
+test('chat export: an authorization failure, repeated page or invalid boundary never yields a partial CSV', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  for (const invalid of [
+    { status: 403 }, { status: 401 }, { status: 502 }, csvPage(2, [['a', 'b']], true),
+    csvPage(2, [], true), csvPage(3, [['a', 'z']], false),
+    { ...csvPage(2, [['a', 'z']], false), peer: 'other' },
+    { ...csvPage(2, [['a', 'z']], false), columns: ['不同', '列'] },
+  ]) {
+    const calls = [];
+    const job = exportJob(async (source, { page }) => {
+      calls.push([source, page]);
+      if (page === 1) return csvPage(1, [['a', 'b']], true);
+      if (invalid.status) throw invalid;
+      if (page > 2) throw Error('unexpected loop');
+      return invalid;
+    });
+    await assert.rejects(collectChatRecord(job), /没有下载文件|无权导出/);
+    assert.deepEqual(calls, [['legacy', 1], ['legacy', 2]]);
+  }
+});
+
+test('chat export: never trust an unverified provider page, a search window or a looping archive', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  for (const broken of ['unverified', 'context', 'provider-loop', 'archive-loop', 'missing-cursor', 'missing-archive', 'denied']) {
+    let calls = 0;
+    const job = exportJob(async source => {
+      if (++calls > 3) throw Error('unexpected loop');
+      if (broken === 'denied') throw { status: 403 };
+      if (broken === 'missing-archive' && source === 'archive') throw { status: 404 };
+      const data = { provider: 'jd-chat', has_more: false };
+      if (broken === 'unverified') data.history_verified = false;
+      if (broken === 'context') data.context = true;
+      if (broken === 'provider-loop' || source === 'archive') data.has_more = true;
+      if (source === 'archive' && broken === 'archive-loop') data.next_cursor = 'same';
+      return { data, rows: [{ from: 'self', to: 'peer', delivery: 'sent' }] };
+    });
+    Object.assign(job, { jd: true, hasArchive: true, normalize: row => row, bounds: () => ({ sequence: 10, timestamp: 1000 }) });
+    await assert.rejects(collectChatRecord(job), /没有下载文件|无权导出/);
+    assert.equal(calls, { 'archive-loop': 3, 'missing-cursor': 2, 'missing-archive': 2, 'provider-loop': 2 }[broken] || 1);
+  }
 });
 
 for (const [label, create, call, generation] of [
