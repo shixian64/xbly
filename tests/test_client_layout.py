@@ -12,6 +12,10 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 STATIC = Path(__file__).resolve().parents[1] / "bbw_web" / "static"
+# Exercise the dormant optional UI only when the mock server explicitly offers it.
+SUGGESTIONS_ON = {
+    "ready": True, "chat_suggestions_available": True, "chat_suggestions_enabled": True,
+}
 NAME = "海边日落和一只小猫"
 PIXEL_PNG = b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -11946,6 +11950,71 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertTrue(p.locator(".unread-filter").evaluate("e => e === document.activeElement"))
         self.assertFalse(p.evaluate("Boolean(S.activePeer)"))
 
+    def test_chat_suggestions_stay_off_for_legacy_opt_in_and_live_messages(self):
+        calls = []
+
+        def intercept(r, url):
+            if url.path == "/api/agent/status":
+                r.fulfill(json={"ok": True, "available": True, "settings": {
+                    "ready": True, "chat_suggestions_enabled": True,
+                }})
+            elif url.path.startswith("/api/agent/conversations/"):
+                calls.append(url.path)
+                r.fulfill(status=404, json={"ok": False})
+            else:
+                return False
+            return True
+
+        p = self.open_page(390, 844, intercept=intercept)
+        p.wait_for_function("S.aiAgentAccessEnabled && S.aiAgentModelReady")
+        p.locator(".conversation-card").first.click()
+        p.wait_for_function("S.imMessageLoadedPeers.has(S.activePeer)")
+        field = p.locator("#im-text")
+        field.fill("这是手写草稿")
+        p.evaluate("""() => applyJdLiveMessages(['88002', '88099'].map((from, i) => ({
+          from, to:'88001', type:'text', id:'reply-'+from, sequence:500+i,
+          timestamp:Date.now()+i, text:'周六见', source:'jd_chat', provider:'jd-chat'
+        })))""")
+        p.evaluate("() => loadConversationMessages(S.activePeer, {force:true, automatic:true})")
+        self.assertTrue(p.evaluate("""() => !S.aiAgentChatSuggestionsEnabled &&
+          !S.chatAssistRefreshTimers.size && !S.chatAssistLoadingPeers.size &&
+          !S.chatAssistByPeer.size && !S.chatAssistRequestTokens.size"""))
+        self.assertEqual(p.locator("[data-chat-agent-assist]").count(), 0)
+        self.assertEqual(field.input_value(), "这是手写草稿")
+        self.assertTrue(p.locator(".chat-send-button").is_enabled())
+        self.assertEqual(calls, [])
+
+    def test_chat_suggestions_have_no_switch_in_model_settings_when_unavailable(self):
+        writes = []
+
+        def intercept(r, url):
+            if url.path == "/api/agent/status":
+                r.fulfill(json={
+                    "ok": True, "available": True,
+                    "autonomy": {"visible": True, "user_authorized": True},
+                    "settings": {"ready": True, "user_enabled": True,
+                                 "chat_suggestions_available": False, "chat_suggestions_enabled": True},
+                })
+            elif url.path == "/api/agent/settings":
+                writes.append(r.request.post_data_json)
+                r.fulfill(json={"ok": True})
+            else:
+                return False
+            return True
+
+        p = self.open_page(390, 844, route="agent", intercept=intercept)
+        p.locator("#agent-menu-model").click()
+        form = p.locator('form[data-form="agent-settings"]')
+        form.wait_for()
+        self.assertTrue(form.locator('[name="user_enabled"]').is_checked())
+        self.assertEqual(form.locator('[name="chat_suggestions_enabled"]').count(), 0)
+        self.assertNotIn("聊天建议", form.inner_text())
+        self.assertFalse(p.evaluate("S.aiAgentChatSuggestionsEnabled"))
+        form.locator('button[type="submit"]').click()
+        self.wait_for_held(p, writes)
+        self.assertTrue(writes[0]["user_enabled"])
+        self.assertFalse(writes[0]["chat_suggestions_enabled"])
+
     def open_suggestion_recheck(self, draft="建议正文"):
         pending, generated = [], []
         hold = False
@@ -11958,9 +12027,7 @@ class ClientLayoutTests(unittest.TestCase):
 
         def handle(r, url):
             if url.path == "/api/agent/status":
-                r.fulfill(json={"ok": True, "available": True, "settings": {
-                    "ready": True, "chat_suggestions_enabled": True,
-                }})
+                r.fulfill(json={"ok": True, "available": True, "settings": SUGGESTIONS_ON})
             elif url.path.endswith("/assist-status"):
                 if hold:
                     pending.append(r)
@@ -12000,6 +12067,27 @@ class ClientLayoutTests(unittest.TestCase):
             self.assertTrue(generate.is_enabled())
 
         return p, generate, start, finish, generated
+
+    def test_chat_suggestions_turning_off_discards_late_generation_and_refresh(self):
+        p, _, _, _, _ = self.open_suggestion_recheck()
+        pending = []
+        p.route("**/api/agent/conversations/*/suggest", lambda r: pending.append(r))
+        p.locator("#im-text").fill("")
+        p.evaluate("() => { window.generation = generateChatAgentSuggestion(S.activePeer); }")
+        self.wait_for_held(p, pending)
+        p.evaluate("""() => {
+          scheduleChatAssistRefresh(S.activePeer, 1000);
+          setAiAgentAccess(true, {settings: {ready: true, chat_suggestions_available: false,
+                                           chat_suggestions_enabled: true}});
+        }""")
+        pending.pop().fulfill(json={"ok": True, "draft": "迟到的结果", "run_id": "late"})
+        self.assertEqual(p.evaluate("window.generation"), "")
+        self.assertTrue(p.evaluate("""() => S.aiAgentAccessEnabled && S.aiAgentModelReady &&
+          !S.chatAssistRefreshTimers.size && !S.chatAssistRequestTokens.size &&
+          !S.chatAssistByPeer.size && !S.chatAssistGeneratingPeers.size &&
+          !S.chatAssistSuggestions.size"""))
+        self.assertEqual(p.locator("#im-text").input_value(), "")
+        self.assertEqual(p.locator("[data-chat-agent-assist]").count(), 0)
 
     def test_chat_suggestion_press_survives_an_unchanged_status_refresh_once(self):
         p, generate, start, finish, generated = self.open_suggestion_recheck()
@@ -12110,7 +12198,7 @@ class ClientLayoutTests(unittest.TestCase):
         def intercept(r, url):
             if url.path == "/api/agent/status":
                 r.fulfill(json={"ok": True, "available": True,
-                                "settings": {"ready": True, "chat_suggestions_enabled": True}})
+                                "settings": SUGGESTIONS_ON})
             elif url.path.endswith("/assist-status"):
                 r.fulfill(json={"ok": True, "assist_status": status})
             elif url.path.endswith("/suggest"):
@@ -12181,7 +12269,7 @@ class ClientLayoutTests(unittest.TestCase):
         def handle(r, url):
             if url.path == "/api/agent/status":
                 r.fulfill(json={"ok": True, "available": True,
-                                "settings": {"ready": True, "chat_suggestions_enabled": True}})
+                                "settings": SUGGESTIONS_ON})
             elif url.path.endswith("/assist-status"):
                 r.fulfill(json={"ok": True, "assist_status": {"context_message_count": 2,
                     "capabilities": {"can_suggest": True, "runner_ready": True}}})
@@ -12420,7 +12508,7 @@ class ClientLayoutTests(unittest.TestCase):
         def handle(request, url):
             if url.path == "/api/agent/status":
                 request.fulfill(json={"ok": True, "available": True,
-                                      "settings": {"ready": True, "chat_suggestions_enabled": True}})
+                                      "settings": SUGGESTIONS_ON})
             elif url.path.endswith("/assist-status"):
                 request.fulfill(json={"ok": True, "assist_status": {"context_message_count": 2,
                                 "capabilities": {"can_suggest": True, "runner_ready": True}}})
@@ -12839,7 +12927,7 @@ class ClientLayoutTests(unittest.TestCase):
         def intercept(r, url):
             if url.path == "/api/agent/status":
                 r.fulfill(json={"ok": True, "available": True,
-                                "settings": {"ready": True, "chat_suggestions_enabled": True}})
+                                "settings": SUGGESTIONS_ON})
                 return True
             if url.path.endswith("/assist-status"):
                 r.fulfill(json={"ok": True, "assist_status": {

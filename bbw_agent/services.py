@@ -88,6 +88,9 @@ from .style_sampling import (
 
 
 API_KEY_PURPOSE = "ai-model-connection.api-key"
+# Product-level switch. An old per-user preference must not restore the
+# in-chat writing assistant. Autonomous replies have their own controls.
+CHAT_SUGGESTIONS_AVAILABLE = False
 
 
 class AgentServiceError(RuntimeError):
@@ -401,6 +404,7 @@ def settings_public(
     if row is None:
         return {
             "user_enabled": False,
+            "chat_suggestions_available": CHAT_SUGGESTIONS_AVAILABLE,
             "chat_suggestions_enabled": False,
             "mode": "draft",
             "custom_instructions": "",
@@ -411,7 +415,8 @@ def settings_public(
         }
     return {
         "user_enabled": bool(row.user_enabled),
-        "chat_suggestions_enabled": bool(
+        "chat_suggestions_available": CHAT_SUGGESTIONS_AVAILABLE,
+        "chat_suggestions_enabled": CHAT_SUGGESTIONS_AVAILABLE and bool(
             getattr(row, "chat_suggestions_enabled", False)
         ),
         "mode": row.mode,
@@ -667,7 +672,9 @@ def load_contact_assist_status(
         "policy": contact_policy_public(contact_policy),
         "capabilities": {
             "runner_ready": runner_ready,
-            "can_suggest": bool(runner_ready and latest_needs_reply),
+            "can_suggest": CHAT_SUGGESTIONS_AVAILABLE and bool(
+                runner_ready and latest_needs_reply
+            ),
             "contact_auto_reply_allowed": contact_auto_allowed,
             "global_auto_reply_ready": global_auto_ready,
             "auto_reply_active": bool(
@@ -1137,7 +1144,9 @@ def save_agent_settings(
     if not 1 <= int(context_message_limit) <= 100:
         raise AgentServiceError("context_limit_invalid", "上下文消息数量设置无效")
     row.user_enabled = bool(user_enabled)
-    row.chat_suggestions_enabled = bool(chat_suggestions_enabled)
+    row.chat_suggestions_enabled = CHAT_SUGGESTIONS_AVAILABLE and bool(
+        chat_suggestions_enabled
+    )
     row.custom_instructions = instructions or None
     row.temperature_milli = round(normalized_temperature * 1000)
     row.max_output_tokens = int(max_output_tokens)

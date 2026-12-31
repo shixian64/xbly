@@ -27,7 +27,7 @@ try:
         validate_api_key,
         validate_model_base_url,
     )
-    from bbw_agent.api import _runtime_still_enabled
+    from bbw_agent.api import _runtime_still_enabled, router as agent_router
     from bbw_agent.autonomous import AgentAutonomyModelError
     from bbw_agent.runtime import ByokAgentAutonomyModelRunner
     from bbw_agent.services import (
@@ -35,6 +35,7 @@ try:
         RuntimeConfiguration,
         api_key_context,
         require_visible_access,
+        save_agent_settings,
         settings_public,
     )
     from bbw_prod.crypto import CredentialCipher, EncryptionError, redact_raw_payload
@@ -580,14 +581,42 @@ class ByokPermissionTests(unittest.TestCase):
         public = settings_public(setting, connection=connection)
         self.assertFalse(public["ready"])
         self.assertFalse(public["chat_suggestions_enabled"])
-        setting.chat_suggestions_enabled = True
-        self.assertTrue(
-            settings_public(setting, connection=connection)[
-                "chat_suggestions_enabled"
-            ]
-        )
+        setting.chat_suggestions_enabled = True  # A previously opted-in account.
         connection.last_test_status = "ok"
-        self.assertTrue(settings_public(setting, connection=connection)["ready"])
+        public = settings_public(setting, connection=connection)
+        self.assertTrue(public["ready"])
+        self.assertFalse(public["chat_suggestions_available"])
+        self.assertFalse(public["chat_suggestions_enabled"])
+
+    def test_disabled_chat_suggestions_ignore_old_settings_writes(self) -> None:
+        row = SimpleNamespace(active_connection_id=None, chat_suggestions_enabled=True, version=1)
+        with (
+            patch("bbw_agent.services.require_visible_access"),
+            patch("bbw_agent.services.ModelConnectionRepository") as connections,
+            patch("bbw_agent.services.AgentSettingRepository") as settings,
+        ):
+            connections.return_value.first_for_owner.return_value = None
+            settings.return_value.get.return_value = row
+            settings.return_value.get_or_create.return_value = row
+            saved, _ = save_agent_settings(
+                Mock(), owner_user_id=uuid.uuid4(), user_enabled=False,
+                chat_suggestions_enabled=True, custom_instructions="简洁",
+                temperature=0.5, max_output_tokens=512, context_message_limit=20,
+            )
+        self.assertFalse(saved.chat_suggestions_enabled)
+        self.assertEqual(saved.custom_instructions, "简洁")
+        self.assertEqual(saved.context_message_limit, 20)
+        empty = settings_public(None, connection=None)
+        self.assertFalse(empty["chat_suggestions_available"])
+        self.assertFalse(empty["chat_suggestions_enabled"])
+
+    def test_chat_suggestion_routes_are_off_without_disabling_agent_controls(self) -> None:
+        paths = {route.path for route in agent_router.routes}
+        for action in ("assist-status", "suggest", "suggestion-feedback"):
+            self.assertNotIn("/api/agent/conversations/{peer}/" + action, paths)
+        self.assertIn("/api/agent/conversations/{peer}/policy", paths)
+        self.assertIn("/api/agent/settings", paths)
+        self.assertIn("/api/agent/replies/send", paths)
 
     def test_system_user_and_account_gates_all_fail_closed_with_same_response(self) -> None:
         active_granted_user = SimpleNamespace(

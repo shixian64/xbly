@@ -53,6 +53,7 @@ from .repositories import (
     StyleProfileRepository,
 )
 from .services import (
+    CHAT_SUGGESTIONS_AVAILABLE,
     AgentServiceError,
     RuntimeConfiguration,
     autonomy_access,
@@ -932,6 +933,7 @@ router = APIRouter(
     tags=["agent"],
     dependencies=[Depends(_enforce_same_origin)],
 )
+_chat_suggestions = APIRouter()
 
 
 @router.get("/status")
@@ -1375,7 +1377,7 @@ def list_autonomy_tasks(
     return {"ok": True, "items": items}
 
 
-@router.get("/conversations/{peer}/assist-status")
+@_chat_suggestions.get("/conversations/{peer}/assist-status")
 def conversation_assist_status(
     peer: str,
     request: Request,
@@ -2069,7 +2071,7 @@ def generate_reply_draft(
     }
 
 
-@router.post("/conversations/{peer}/suggest")
+@_chat_suggestions.post("/conversations/{peer}/suggest")
 def generate_conversation_suggestion(
     peer: str,
     body: ConversationSuggestBody,
@@ -2165,7 +2167,7 @@ def generate_conversation_suggestion(
     }
 
 
-@router.post("/conversations/{peer}/suggestion-feedback")
+@_chat_suggestions.post("/conversations/{peer}/suggestion-feedback")
 def record_conversation_suggestion_feedback(
     peer: str,
     body: ConversationSuggestionFeedbackBody,
@@ -2234,6 +2236,10 @@ def record_conversation_suggestion_feedback(
     except AgentServiceError as exc:
         _raise_service_error(exc)
     return {"ok": True}
+
+
+if CHAT_SUGGESTIONS_AVAILABLE:
+    router.include_router(_chat_suggestions)
 
 
 @router.post("/replies/send")

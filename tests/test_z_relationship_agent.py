@@ -448,7 +448,7 @@ class RelationshipAgentSourceContractTests(unittest.TestCase):
         self.assertIn('server_default="suggest_only"', policy)
         self.assertIn('"peer_upstream_uid", "allow_address_terms"', policy)
 
-    def test_chat_suggestions_are_hidden_by_default_and_controlled_from_agent(self) -> None:
+    def test_chat_suggestions_require_product_availability_and_user_opt_in(self) -> None:
         migration = self.read(
             "migrations/versions/20260728_0026_chat_suggestion_visibility.py"
         )
@@ -484,6 +484,7 @@ class RelationshipAgentSourceContractTests(unittest.TestCase):
             "bbw_agent/services.py", "settings_public"
         )
         self.assertIn('"chat_suggestions_enabled": False', public_settings)
+        self.assertIn('"chat_suggestions_available": CHAT_SUGGESTIONS_AVAILABLE', public_settings)
         self.assertIn(
             'getattr(row, "chat_suggestions_enabled", False)',
             public_settings,
@@ -492,22 +493,18 @@ class RelationshipAgentSourceContractTests(unittest.TestCase):
             "bbw_agent/services.py", "save_agent_settings"
         )
         self.assertIn(
-            "row.chat_suggestions_enabled = bool(chat_suggestions_enabled)",
+            "row.chat_suggestions_enabled = CHAT_SUGGESTIONS_AVAILABLE and bool(",
             save_settings,
         )
 
         app = self.read("bbw_web/static/app.js")
         self.assertIn("aiAgentChatSuggestionsEnabled: false", app)
-        self.assertIn("在聊天界面显示聊天建议", app)
-        self.assertIn("默认关闭；开启后可在当前会话中生成", app)
-        self.assertIn(
-            "自动回复由“能力与节奏”中的全局开关独立控制",
-            app,
-        )
+        self.assertIn("settings.chat_suggestions_available === true", app)
         self.assertNotIn("联系人自动回复授权", app)
         access = self.javascript_function_source(
             "bbw_web/static/app.js", "setAiAgentAccess"
         )
+        self.assertIn("status?.settings?.chat_suggestions_available === true", access)
         self.assertIn("status?.settings?.chat_suggestions_enabled === true", access)
         self.assertIn("if (!nextEnabled)", access)
         self.assertIn("if (!nextChatSuggestionsEnabled)", access)
@@ -521,10 +518,11 @@ class RelationshipAgentSourceContractTests(unittest.TestCase):
         )
         self.assertNotIn("ContactPolicy", pane)
         self.assertNotIn("data-agent-contact-policy", pane)
-        load = self.javascript_function_source(
-            "bbw_web/static/app.js", "loadChatAssistStatus"
-        )
-        self.assertNotIn("!S.aiAgentChatSuggestionsEnabled", load)
+        for name in ("loadChatAssistStatus", "scheduleChatAssistRefresh", "reportChatAgentSuggestionFeedback"):
+            self.assertIn(
+                "!S.aiAgentChatSuggestionsEnabled",
+                self.javascript_function_source("bbw_web/static/app.js", name),
+            )
         content = self.javascript_function_source(
             "bbw_web/static/app.js", "chatAgentAssistContentHtml"
         )

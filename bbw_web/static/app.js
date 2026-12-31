@@ -3351,8 +3351,11 @@ function setAiAgentAutonomyStatus(status) {
 function setAiAgentAccess(enabled, status = null, { redirect = true } = {}) {
   S.aiAgentAccessRefreshSeq += 1;
   const nextEnabled = enabled === true;
+  // Old servers and cached settings may still carry an enabled preference.
+  // Only an explicit product capability can expose the chat assistant.
   const nextChatSuggestionsEnabled =
-    nextEnabled && status?.settings?.chat_suggestions_enabled === true;
+    nextEnabled && status?.settings?.chat_suggestions_available === true &&
+    status?.settings?.chat_suggestions_enabled === true;
   const changed = S.aiAgentAccessEnabled !== nextEnabled;
   const chatSuggestionsChanged =
     S.aiAgentChatSuggestionsEnabled !== nextChatSuggestionsEnabled;
@@ -3361,7 +3364,7 @@ function setAiAgentAccess(enabled, status = null, { redirect = true } = {}) {
   S.aiAgentModelReady = nextEnabled && status?.settings?.ready === true;
   setAiAgentExecutionStatus(nextEnabled ? status : null);
   setAiAgentAutonomyStatus(nextEnabled ? status : null);
-  if (!nextEnabled) {
+  if (!nextChatSuggestionsEnabled) {
     S.chatAssistRefreshTimers.forEach(({ timer }) => clearTimeout(timer));
     S.chatAssistRefreshTimers.clear();
     S.chatAssistByPeer.clear();
@@ -3370,17 +3373,12 @@ function setAiAgentAccess(enabled, status = null, { redirect = true } = {}) {
     S.chatAssistRequestTokens.clear();
     S.chatAssistSuggestions.clear();
     document.querySelector("[data-chat-agent-assist]")?.remove();
+  } else if ((changed || chatSuggestionsChanged) && S.activePeer) {
+    void loadChatAssistStatus(S.activePeer, { force: true });
+  }
+  if (!nextEnabled) {
     clearAgentApiKeyInputs(document);
     clearViewCacheKey("agent");
-  } else {
-    if (!nextChatSuggestionsEnabled) {
-      S.chatAssistGeneratingPeers.clear();
-      S.chatAssistSuggestions.clear();
-      document.querySelector("[data-chat-agent-assist]")?.remove();
-    }
-    if ((changed || chatSuggestionsChanged) && S.activePeer) {
-      void loadChatAssistStatus(S.activePeer, { force: true });
-    }
   }
   if (changed) {
     buildNav();
@@ -18748,6 +18746,7 @@ function chatSuggestionEditDistance(generatedText, finalText) {
 }
 
 async function reportChatAgentSuggestionFeedback(peer, suggestion, event, finalText = "") {
+  if (!S.aiAgentChatSuggestionsEnabled) return false;
   const target = String(peer || "").trim();
   const runId = String(suggestion?.runId || "").trim();
   if (!target || !runId) return false;
@@ -18845,6 +18844,7 @@ function scheduleChatAssistRefresh(peer, delay = 500, { waitForContext = true } 
   if (
     !target ||
     !S.aiAgentAccessEnabled ||
+    !S.aiAgentChatSuggestionsEnabled ||
     isSystemCustomerServicePeer(target)
   ) return;
   // Do not briefly offer an action between initial history and its status
@@ -18864,6 +18864,7 @@ async function loadChatAssistStatus(peer, { force = false } = {}) {
   if (
     !target ||
     !S.aiAgentAccessEnabled ||
+    !S.aiAgentChatSuggestionsEnabled ||
     isSystemCustomerServicePeer(target)
   ) return null;
   if (S.chatAssistLoadingPeers.has(target) && !force) return chatAssistEntry(target);
@@ -27507,10 +27508,11 @@ async function pageAgent(signal, { data: prefetchedData = null } = {}) {
             <label class="check-line agent-primary-toggle"><input name="user_enabled" type="checkbox" role="switch" ${
               settings.user_enabled ? "checked" : ""
             } /><span>启用个人模型运行器</span></label>
-            <label class="check-line"><input name="chat_suggestions_enabled" type="checkbox" role="switch" ${
-              settings.chat_suggestions_enabled ? "checked" : ""
-            } /><span>在聊天界面显示聊天建议</span></label>
-            <p class="field-help">默认关闭；开启后可在当前会话中生成、换写和采用建议，建议不会直接发送。自动回复由“能力与节奏”中的全局开关独立控制。</p>
+            ${settings.chat_suggestions_available === true ? `
+              <label class="check-line"><input name="chat_suggestions_enabled" type="checkbox" role="switch" ${
+                settings.chat_suggestions_enabled ? "checked" : ""
+              } /><span>在聊天界面显示聊天建议</span></label>
+              <p class="field-help">默认关闭；开启后可在当前会话中生成、换写和采用建议，建议不会直接发送。自动回复由“能力与节奏”中的全局开关独立控制。</p>` : ""}
             <details class="agent-inline-details"><summary>写作偏好与生成参数</summary><div class="agent-details-body">
               <div class="field"><label for="agent-custom-instructions">个人写作要求</label><textarea id="agent-custom-instructions" name="custom_instructions" rows="4" maxlength="4000" placeholder="例如表达自然直接，少用语气词，不连续使用哈哈；不要填写账号密码或其他密钥">${esc(
                 settings.custom_instructions || ""

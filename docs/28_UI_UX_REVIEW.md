@@ -207,6 +207,8 @@ Chromium 和 Windows WebKit 各查 390 × 844、1280 × 820，以及双倍字号
 
 #### 为什么同一个建议按钮，有时点不动，有时却会误触
 
+> 历史复核：聊天建议现已停用。下文记录停用前的交互，当前聊天页不展示建议，也不发起建议请求。
+
 **先分清“帮我写”和“替我发”。** [Telegram 的文字编辑器](https://telegram.org/blog/ai-editor-mighty-polls-and-more)把改写放在消息栏内，[Gmail 的快捷回复](https://support.google.com/mail/answer/17493601?hl=en)允许选中建议后再编辑。这里保留可编辑的原稿；先预览、再采用，采用不发送。[W3C 的指针取消说明](https://www.w3.org/WAI/WCAG22/Understanding/pointer-cancellation.html)和 [MDN 的禁用语义说明](https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Reference/Attributes/aria-disabled)用来检查松手生效、键盘与焦点。下文的 250 毫秒、阈值和布局是对本项目复现后的选择，不是其他应用的参数。
 
 进入聊天后，历史记录和建议权限不一定同时到达。历史加载完成后约 250 毫秒还会复查一次建议状态。原来每次复查都换掉整排按钮，即使字和位置完全不变。手指按下时看见的按钮，在抬手时可能已经不是原来的按钮了。
