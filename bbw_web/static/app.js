@@ -3362,7 +3362,7 @@ function setAiAgentAccess(enabled, status = null, { redirect = true } = {}) {
   setAiAgentExecutionStatus(nextEnabled ? status : null);
   setAiAgentAutonomyStatus(nextEnabled ? status : null);
   if (!nextEnabled) {
-    S.chatAssistRefreshTimers.forEach((timer) => clearTimeout(timer));
+    S.chatAssistRefreshTimers.forEach(({ timer }) => clearTimeout(timer));
     S.chatAssistRefreshTimers.clear();
     S.chatAssistByPeer.clear();
     S.chatAssistLoadingPeers.clear();
@@ -16252,7 +16252,7 @@ async function loadConversationMessages(peer, { force = false, automatic = false
       if (S.activePeer === target) {
         if (changed) refreshChatLog();
         scheduleSdkMessageReadReceipts(target);
-        scheduleChatAssistRefresh(target, 250);
+        scheduleChatAssistRefresh(target, 250, { waitForContext: !wasLoaded || changed });
         const loadedSeq =
           typeof latestLoadedPeerMessageSequence === "function"
             ? latestLoadedPeerMessageSequence(target)
@@ -18778,12 +18778,24 @@ async function reportChatAgentSuggestionFeedback(peer, suggestion, event, finalT
 
 function clearChatAssistRefreshTimer(peer) {
   const target = String(peer || "").trim();
-  const timer = S.chatAssistRefreshTimers.get(target);
-  if (timer) clearTimeout(timer);
+  const pending = S.chatAssistRefreshTimers.get(target);
+  if (pending) clearTimeout(pending.timer);
   S.chatAssistRefreshTimers.delete(target);
 }
 
-function refreshChatAgentAssistRegion() {
+// A touch click can be hit-tested again after its original button is gone.
+// Only the enabled control under the initial press may consume that gesture.
+// A WeakSet cannot keep a detached conversation alive after a canceled tap.
+let chatAssistPress = null;
+
+function chatAssistActivationMoved(event, button) {
+  if (!event.detail) return false; // keyboard and assistive technology
+  const press = chatAssistPress;
+  chatAssistPress = null;
+  return press ? !press.has(button) : Boolean(event.pointerType && button?.closest("[data-chat-agent-assist]"));
+}
+
+function refreshChatAgentAssistRegion({ statusOnly = false } = {}) {
   const region = document.querySelector("[data-chat-agent-assist]");
   if (!region || String(region.dataset.peer || "") !== String(S.activePeer || "")) {
     return false;
@@ -18792,14 +18804,31 @@ function refreshChatAgentAssistRegion() {
     region.remove();
     return true;
   }
+  // A second status check often finishes between pointerdown and click.
+  // Keep the physical targets only while the same context and policy apply.
+  const actions = statusOnly && region.querySelector(".chat-agent-assist-actions");
+  if (actions) {
+    const busy = chatAssistChecking(S.activePeer);
+    for (const button of actions.querySelectorAll("button")) {
+      if (busy) button.setAttribute("aria-disabled", "true");
+      else button.removeAttribute("aria-disabled");
+    }
+    return true;
+  }
   const expanded = region.querySelector('[aria-controls="chat-agent-info"]')?.getAttribute("aria-expanded") === "true";
   const focused = region.contains(document.activeElement) ? document.activeElement.dataset.action : "";
   const log = $("im-log");
   const follow = log && chatLogShouldFollowBottom(log);
   const preview = region.querySelector(".chat-agent-preview span")?.textContent;
   region.innerHTML = chatAgentAssistContentHtml(expanded);
-  if (preview !== region.querySelector(".chat-agent-preview span")?.textContent) region.scrollTop = 0;
-  if (focused) {
+  const nextPreview = region.querySelector(".chat-agent-preview span")?.textContent;
+  if (preview !== nextPreview) region.scrollTop = 0;
+  if (focused && nextPreview && preview !== nextPreview) {
+    // A long preview can push every button below the fold. Let the keyboard
+    // read from the top, without taking focus back from an active editor.
+    region.tabIndex = -1;
+    region.focus({ preventScroll: true });
+  } else if (focused) {
     const next = [...region.querySelectorAll("button:enabled")].find((el) => el.dataset.action === focused);
     (next || region.querySelector("button:enabled"))?.focus({ preventScroll: true });
   }
@@ -18807,19 +18836,27 @@ function refreshChatAgentAssistRegion() {
   return true;
 }
 
-function scheduleChatAssistRefresh(peer, delay = 500) {
+function chatAssistChecking(peer) {
+  return S.chatAssistLoadingPeers.has(peer) || S.chatAssistRefreshTimers.get(peer)?.waitForContext === true;
+}
+
+function scheduleChatAssistRefresh(peer, delay = 500, { waitForContext = true } = {}) {
   const target = String(peer || "").trim();
   if (
     !target ||
     !S.aiAgentAccessEnabled ||
     isSystemCustomerServicePeer(target)
   ) return;
+  // Do not briefly offer an action between initial history and its status
+  // check, or let a routine poll shorten a pending check for new context.
+  const pendingContext = waitForContext || S.chatAssistRefreshTimers.get(target)?.waitForContext === true;
   clearChatAssistRefreshTimer(target);
   const timer = setTimeout(() => {
     S.chatAssistRefreshTimers.delete(target);
     void loadChatAssistStatus(target, { force: true });
   }, Math.max(0, Number(delay) || 0));
-  S.chatAssistRefreshTimers.set(target, timer);
+  S.chatAssistRefreshTimers.set(target, { timer, waitForContext: pendingContext });
+  if (pendingContext && target === S.activePeer) refreshChatAgentAssistRegion({ statusOnly: true });
 }
 
 async function loadChatAssistStatus(peer, { force = false } = {}) {
@@ -18833,7 +18870,8 @@ async function loadChatAssistStatus(peer, { force = false } = {}) {
   const token = `${Date.now()}:${Math.random()}`;
   S.chatAssistRequestTokens.set(target, token);
   S.chatAssistLoadingPeers.add(target);
-  if (target === String(S.activePeer || "")) refreshChatAgentAssistRegion();
+  let unchanged = false;
+  if (target === String(S.activePeer || "")) refreshChatAgentAssistRegion({ statusOnly: true });
   try {
     const { data, ok } = await api(
       `/api/agent/conversations/${encodeURIComponent(target)}/assist-status`,
@@ -18845,6 +18883,8 @@ async function loadChatAssistStatus(peer, { force = false } = {}) {
     if (S.chatAssistRequestTokens.get(target) !== token) return null;
     const status = data?.assist_status && typeof data.assist_status === "object" ? data.assist_status : null;
     const previousStatus = chatAssistEntry(target);
+    // Treat any difference, including a new message identity behind identical copy, as a new target.
+    unchanged = Boolean(status && previousStatus && JSON.stringify(status) === JSON.stringify(previousStatus));
     if (
       status &&
       previousStatus &&
@@ -18863,14 +18903,14 @@ async function loadChatAssistStatus(peer, { force = false } = {}) {
   } finally {
     if (S.chatAssistRequestTokens.get(target) === token) {
       S.chatAssistLoadingPeers.delete(target);
-      if (target === String(S.activePeer || "")) refreshChatAgentAssistRegion();
+      if (target === String(S.activePeer || "")) refreshChatAgentAssistRegion({ statusOnly: unchanged });
     }
   }
 }
 
 function chatAgentAssistContentHtml(expanded = false) {
   const peer = String(S.activePeer || "");
-  const loading = S.chatAssistLoadingPeers.has(peer);
+  const loading = chatAssistChecking(peer);
   const generating = S.chatAssistGeneratingPeers.has(peer);
   const status = chatAssistEntry(peer);
   const suggestion = chatAssistSuggestion(peer);
@@ -18884,7 +18924,7 @@ function chatAgentAssistContentHtml(expanded = false) {
   const risk = String(status.risk_boundary || "");
   const addressTerms = Array.isArray(policy.allow_address_terms) ? policy.allow_address_terms : [];
   const canSuggest = capabilities.can_suggest === true;
-  const disabled = loading || generating ? "disabled" : "";
+  const disabled = generating ? "disabled" : loading ? 'aria-disabled="true"' : "";
   const preview = suggestion?.text && !suggestion.applied;
   const warning = risk
     ? `涉及${CHAT_ASSIST_RISK_LABELS[risk] || "需人工处理的内容"}，请自行回复。`
@@ -18894,9 +18934,7 @@ function chatAgentAssistContentHtml(expanded = false) {
   const label = generating ? "正在生成…" : suggestion?.text ? "换一种表达" : "生成建议";
   const count = Math.max(0, Number(status.context_message_count) || 0);
   return `${warning ? `<p class="chat-agent-note" role="status">${esc(warning)}</p>` : ""}
-    ${preview ? `<div class="chat-agent-preview" role="status"><span dir="auto">${esc(suggestion.text)}</span>
-      <small>采用后写入输入框，可撤销。不会自动发送。</small></div>` : ""}
-    <div class="chat-agent-assist-head">
+    <div class="chat-agent-assist-head${preview ? " has-preview" : ""}">
       <button type="button" data-action="toggle-chat-agent-info" aria-expanded="${expanded}"
         aria-controls="chat-agent-info">聊天建议${uiIcon("expand")}</button>
       <div class="chat-agent-assist-actions">${
@@ -18910,7 +18948,9 @@ function chatAgentAssistContentHtml(expanded = false) {
       <span>关系阶段：${esc(CHAT_ASSIST_STAGE_LABELS[stage] || stage)} · 上下文 ${count} 条</span>
       <span>称呼白名单：${esc(addressTerms.join("、") || "无")}</span>
       <span>建议仅供参考，请自行检查、修改和发送。</span>
-    </div>`;
+    </div>
+    ${preview ? `<div class="chat-agent-preview" role="status"><span dir="auto">${esc(suggestion.text)}</span>
+      <small>采用后可撤销，不会自动发送。</small></div>` : ""}`;
 }
 
 function chatAgentAssistHtml() {
@@ -31068,8 +31108,20 @@ async function handleAction(action, button, activation = null) {
     if (info) {
       const log = $("im-log");
       const follow = log && chatLogShouldFollowBottom(log);
+      // The toolbar stays reachable while the user reads a long suggestion.
+      // Reveal its explanation, then return to the same line on collapse.
+      const panel = info.parentElement;
+      const pinned = getComputedStyle(button.parentElement).position === "sticky";
+      const top = panel.scrollTop;
+      const height = info.offsetHeight;
+      if (info.hidden) info.dataset.previousTop = String(pinned ? top : 0);
       info.hidden = !info.hidden;
       button.setAttribute("aria-expanded", String(!info.hidden));
+      if (pinned && info.hidden) {
+        panel.scrollTop = top > height ? top - height : Number(info.dataset.previousTop || 0);
+      } else if (panel.querySelector(".chat-agent-preview")) {
+        panel.scrollTop = 0;
+      }
       if (follow) scrollChatLogToBottom(log);
     }
     return;
@@ -33455,6 +33507,9 @@ document.addEventListener("pointerdown", (event) => {
     S.incomingNoticePress = press;
     releaseNoticePress(press, 4000);
   }
+  const assist = event.target.closest?.("[data-chat-agent-assist]");
+  const enabled = assist && event.target.closest('button:enabled:not([aria-disabled="true"])');
+  chatAssistPress = assist ? new WeakSet(enabled ? [enabled] : []) : null;
   beginConversationSwipe(event);
   const card = event.target.closest?.('[data-action="select-conversation"]');
   if (card) conversationActivation.set(card, event.pointerType);
@@ -33517,6 +33572,7 @@ document.addEventListener("pointerup", (event) => {
   if (S.imFlashHold) closeFlashViewer();
 });
 document.addEventListener("pointercancel", (event) => {
+  chatAssistPress = null;
   finishConversationSwipe(event, true);
   if (S.incomingNoticePress && S.incomingNoticePress.pointerId === event.pointerId) releaseNoticePress(S.incomingNoticePress, 0);
   finishVoiceRecording(event, true);
@@ -33610,6 +33666,11 @@ document.addEventListener("keydown", (event) => {
     }
     return;
   }
+  // Space activates on release, possibly after a pending check has finished.
+  if ([" ", "Enter"].includes(event.key) && event.target.matches?.(".chat-agent-assist-actions button") &&
+      (event.repeat || event.target.getAttribute("aria-disabled") === "true")) {
+    event.preventDefault();
+  }
 });
 
 document.addEventListener("focusin", (event) => {
@@ -33657,6 +33718,11 @@ document.addEventListener("focusin", (event) => {
 
 document.addEventListener("click", (event) => {
   const actionButton = event.target.closest && event.target.closest("[data-action]");
+  if (chatAssistActivationMoved(event, actionButton) ||
+      actionButton?.matches('.chat-agent-assist-actions button[aria-disabled="true"]')) {
+    event.preventDefault();
+    return;
+  }
   const press = S.conversationSwipeGesture;
   if (press?.ended) {
     releaseConversationPress(press);
@@ -33774,6 +33840,8 @@ document.addEventListener("click", (event) => {
       actionButton.closest(".chat-video")?.querySelector('video[data-native-attachment-id=""]'));
   if (
     localMedia ||
+    // The suggestion panel owns its pending state and keyboard focus.
+    actionButton.closest("[data-chat-agent-assist]") ||
     [
       "add-friend",
       "agree-friend",

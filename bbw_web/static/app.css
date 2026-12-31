@@ -5938,6 +5938,7 @@ body:not(.visit-hint-seen) .profile-visit-notice:has(+ :is(.moments-tab-panel, .
   overscroll-behavior: contain;
   scrollbar-width: thin;
   padding: 2px;
+  container: suggestion / inline-size;
   color: var(--control-ink);
   font-size: 0.8125rem;
   overflow-wrap: anywhere;
@@ -5986,7 +5987,7 @@ body:not(.visit-hint-seen) .profile-visit-notice:has(+ :is(.moments-tab-panel, .
 
 .chat-agent-assist-head > [aria-expanded="true"] .ui-icon { transform: rotate(180deg); }
 .chat-agent-assist-head .ui-icon { width: 18px; height: 18px; }
-.chat-agent-assist button:is(:hover, :focus-visible):enabled,
+.chat-agent-assist button:is(:hover, :focus-visible):enabled:not([aria-disabled="true"]),
 .chat-agent-assist [data-action="generate-chat-agent-suggestion"],
 .chat-agent-assist [data-action="adopt-chat-agent-suggestion"] {
   color: var(--action-ink);
@@ -5994,8 +5995,14 @@ body:not(.visit-hint-seen) .profile-visit-notice:has(+ :is(.moments-tab-panel, .
   border-color: var(--action-border);
 }
 
+.chat-agent-assist:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  border-radius: var(--tool-radius);
+}
 .chat-agent-assist button:focus-visible { outline-offset: -2px; }
-.chat-agent-assist button:disabled { color: var(--muted); cursor: wait; }
+.chat-agent-assist button:disabled,
+.chat-agent-assist button[aria-disabled="true"] { color: var(--muted); cursor: wait; }
 .chat-agent-assist-loading { min-height: 44px; color: var(--muted); }
 .chat-agent-assist-meta:not([hidden]) { display: grid; }
 .chat-agent-assist-meta { padding: 8px 4px; color: var(--muted); gap: 4px; }
@@ -6011,6 +6018,34 @@ body:not(.visit-hint-seen) .profile-visit-notice:has(+ :is(.moments-tab-panel, .
   background: var(--surface-soft);
 }
 
+/* Keep the decisions within reach even when the proposed reply is very long. */
+/* Keep the inset on the pinned row, not above it: scrolled text must stay covered. */
+.chat-agent-assist:has(> .chat-agent-assist-head.has-preview) { padding-top: 0; }
+.chat-agent-assist-head.has-preview {
+  justify-content: flex-end;
+  padding-block: 2px 6px;
+  background: var(--surface);
+}
+.chat-agent-assist-head.has-preview > button { margin-inline-end: auto; }
+.chat-agent-assist-head.has-preview button { padding-inline: 8px; }
+.chat-agent-assist-head.has-preview .chat-agent-assist-actions { display: contents; }
+@container suggestion (min-width: 19rem) {
+  html:not(.short-viewport) .chat-agent-assist-head.has-preview { position: sticky; top: 0; }
+}
+@container suggestion (width < 19rem) {
+  .chat-agent-assist-head.has-preview button { padding-inline: 5px; }
+}
+@container suggestion (max-width: 18rem) {
+  html:not(.short-viewport) .chat-agent-assist-head.has-preview {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  html:not(.short-viewport) .chat-agent-assist-head.has-preview > button { margin: 0; }
+}
+.short-viewport .chat-agent-assist-head.has-preview { gap: 4px; padding-bottom: 3px; }
+.short-viewport .chat-agent-assist-head.has-preview button { padding: 3px 4px; }
+.short-viewport .chat-agent-preview { padding: 1px 8px 3px; }
+.chat-agent-preview { margin-bottom: 0; }
 .chat-agent-preview span { font-size: 1rem; white-space: pre-wrap; }
 .chat-agent-preview small { color: var(--muted); font-size: inherit; }
 .chat-agent-note { color: var(--control-ink); }
@@ -14653,6 +14688,7 @@ html.keyboard-visible body.chat-conversation-open .chat-composer {
   .conversation-card[aria-current],
   .chat-review-rail button[aria-pressed="true"],
   .search-month-days [aria-pressed="true"] { outline: 3px solid Highlight; outline-offset: -3px; }
+  .chat-agent-assist button[aria-disabled="true"] { border-style: dashed; }
   .chat-line:not(.system) { outline: 1px solid CanvasText; }
   .chat-line.mine:not(.system) { outline-color: Highlight; }
   .chat-compose-main textarea,

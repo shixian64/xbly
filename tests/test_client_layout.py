@@ -11946,6 +11946,161 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertTrue(p.locator(".unread-filter").evaluate("e => e === document.activeElement"))
         self.assertFalse(p.evaluate("Boolean(S.activePeer)"))
 
+    def open_suggestion_recheck(self, draft="建议正文"):
+        pending, generated = [], []
+        hold = False
+
+        def status(revision):
+            return {"ok": True, "assist_status": {
+                "context_message_count": 2, "latest_message": {"fingerprint": revision},
+                "capabilities": {"can_suggest": True, "runner_ready": True},
+            }}
+
+        def handle(r, url):
+            if url.path == "/api/agent/status":
+                r.fulfill(json={"ok": True, "available": True, "settings": {
+                    "ready": True, "chat_suggestions_enabled": True,
+                }})
+            elif url.path.endswith("/assist-status"):
+                if hold:
+                    pending.append(r)
+                else:
+                    r.fulfill(json=status("first"))
+            elif url.path.endswith("/suggest"):
+                generated.append(url.path)
+                r.fulfill(json={"ok": True, "draft": draft, "run_id": "review"})
+            else:
+                return False
+            return True
+
+        def abort_pending():
+            while pending:
+                pending.pop().abort()
+
+        p = self.open_page(390, 844, intercept=handle)
+        self.addCleanup(abort_pending)
+        p.wait_for_function("S.aiAgentChatSuggestionsEnabled")
+        p.locator(".conversation-card").first.click()
+        generate = p.locator('[data-action="generate-chat-agent-suggestion"]')
+        generate.wait_for()
+        p.wait_for_function("""S.imMessageLoadedPeers.has(S.activePeer) &&
+            !S.chatAssistRefreshTimers.has(S.activePeer) && !S.chatAssistLoadingPeers.has(S.activePeer)""")
+        hold = True
+        p.locator("#im-text").fill("保留草稿")
+
+        def start():
+            p.evaluate("void loadChatAssistStatus(S.activePeer, {force:true})")
+            self.wait_for_held(p, pending)
+            self.assertTrue(generate.is_disabled())
+
+        def finish(revision="first"):
+            self.wait_for_held(p, pending)
+            pending.pop().fulfill(json=status(revision))
+            p.wait_for_function("!S.chatAssistLoadingPeers.has(S.activePeer)")
+            self.assertTrue(generate.is_enabled())
+
+        return p, generate, start, finish, generated
+
+    def test_chat_suggestion_press_survives_an_unchanged_status_refresh_once(self):
+        p, generate, start, finish, generated = self.open_suggestion_recheck()
+        box = generate.bounding_box()
+        p.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        p.mouse.down()
+        start()
+        finish()
+        p.mouse.up()
+        p.get_by_text("建议正文", exact=True).wait_for()
+        self.assertEqual(len(generated), 1)
+        self.assertEqual(p.locator("#im-text").input_value(), "保留草稿")
+
+    def test_chat_suggestion_recheck_keeps_focus_but_never_replays_disabled_keys(self):
+        p, generate, start, finish, generated = self.open_suggestion_recheck()
+        toggle = p.locator('[data-action="toggle-chat-agent-info"]')
+        toggle.focus()
+        for expanded in ("true", "false"):
+            p.keyboard.press("Enter")
+            self.assertEqual(toggle.get_attribute("aria-expanded"), expanded)
+            self.assertTrue(toggle.evaluate("b => b === document.activeElement"))
+        generate.focus()
+        start()
+        p.keyboard.press("Enter")
+        p.keyboard.down("Space")
+        finish()
+        p.keyboard.up("Space")
+        self.assertTrue(generate.evaluate("b => b === document.activeElement"))
+        self.assertFalse(generated)
+        self.assertFalse(p.evaluate("S.chatAssistGeneratingPeers.has(S.activePeer) || !!chatAssistSuggestion()"))
+        p.keyboard.press("Enter")
+        p.get_by_text("建议正文", exact=True).wait_for()
+        self.assertEqual(len(generated), 1)
+        self.assertEqual(p.locator("#im-text").input_value(), "保留草稿")
+
+    def test_chat_suggestion_touch_cannot_land_on_a_replacement_action(self):
+        p, generate, start, finish, generated = self.open_suggestion_recheck()
+
+        # A mobile browser may re-hit-test the same coordinates at release.
+        def touch(phase):
+            generate.dispatch_event(phase, {"pointerType": "touch", "isPrimary": True, "button": 0})
+
+        for already_busy in (False, True):
+            if already_busy:
+                start()
+            touch("pointerdown")
+            if not already_busy:
+                start()
+            finish("next")
+            touch("pointerup")
+            generate.dispatch_event("click", {"detail": 1})
+            self.assertFalse(p.evaluate("S.chatAssistGeneratingPeers.has(S.activePeer) || !!chatAssistSuggestion()"))
+            self.assertFalse(generated)
+        generate.tap()
+        p.get_by_text("建议正文", exact=True).wait_for()
+        self.assertEqual(len(generated), 1)
+        self.assertEqual(p.locator("#im-text").input_value(), "保留草稿")
+
+    def test_chat_suggestion_waits_for_context_and_keeps_long_preview_controls_reachable(self):
+        draft = "周六下午可以在书店碰面。" * 27
+        p, generate, _, finish, generated = self.open_suggestion_recheck(draft)
+        # An unchanged poll need not block during its debounce. A new message
+        # must keep the action unavailable until the replacement check resolves.
+        self.assertEqual(generate.evaluate("""button => {
+          const flags = [];
+          for (const [delay, waitForContext] of [[60000, false], [60000, true], [0, false]]) {
+            scheduleChatAssistRefresh(S.activePeer, delay, {waitForContext});
+            flags.push(button.getAttribute("aria-disabled"));
+          }
+          return flags;
+        }"""), [None, "true", "true"])
+        finish()
+        generate.focus()
+        p.keyboard.press("Enter")
+        p.get_by_text(draft, exact=True).wait_for()
+        region = p.locator("[data-chat-agent-assist]")
+        self.assertTrue(region.evaluate("""panel => {
+          const visible = button => {
+            const b = button.getBoundingClientRect();
+            return button.contains(document.elementFromPoint(b.x + b.width/2, b.y + b.height/2));
+          };
+          return panel.matches(":focus-visible") && [...panel.querySelectorAll("button")].every(visible);
+        }"""))
+        old_top = region.evaluate("e => e.scrollTop = Math.floor((e.scrollHeight - e.clientHeight) / 2)")
+        self.assertGreater(old_top, 0)
+        # A gap over the pinned row can expose fragments of the scrolled text.
+        self.assertAlmostEqual(region.evaluate("""panel => {
+          const row = panel.querySelector(".chat-agent-assist-head").getBoundingClientRect();
+          return row.top - panel.getBoundingClientRect().top;
+        }"""), 0, delta=1)
+        toggle = region.get_by_role("button", name="聊天建议", exact=True)
+        toggle.click()
+        self.assertTrue(p.locator("#chat-agent-info").evaluate("""e => {
+          const a = e.getBoundingClientRect(), b = e.parentElement.getBoundingClientRect();
+          return a.top >= b.top && a.bottom <= b.bottom;
+        }"""))
+        toggle.click()
+        self.assertAlmostEqual(region.evaluate("e => e.scrollTop"), old_top, delta=1)
+        self.assertEqual(len(generated), 1)
+        self.assertEqual(p.locator("#im-text").input_value(), "保留草稿")
+
     def test_chat_suggestion_can_be_reviewed_without_overwriting_an_existing_or_late_draft(self):
         requests, feedback, sent = [], [], []
         status = {"relationship_stage": "engaged", "context_message_count": 6,
