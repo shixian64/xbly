@@ -384,6 +384,82 @@ test('chat export: TIM uses time, not incompatible per-sender sequences, to page
   ]);
 });
 
+function jdExportJob(read) {
+  return {
+    ...exportJob(read), jd: true, hasArchive: true, normalize: row => ({ ...row }), content: row => row.text,
+    bounds: entries => ({ sequence: Math.min(...entries.map(e => e.sequence)),
+      timestamp: Math.min(...entries.map(e => e.timestamp)) }),
+    createIndex() {
+      const entries = new Map();
+      return {
+        get size() { return entries.size; },
+        add(row) { if (!entries.has(row.id) || row.revoked) entries.set(row.id, row); },
+        isRevoked(row) { return entries.get(row.id)?.revoked === true; },
+        ordered: () => [...entries.values()].sort((a, b) => a.sequence - b.sequence),
+      };
+    },
+  };
+}
+function jdExportPage(items, more, archive = false) {
+  return { data: { has_more: more, ...(archive ? {} : { provider: 'jd-chat' }) },
+    rows: items.map(([seq, ms, extra]) => ({ id: String(seq), sequence: seq, timestamp: 1800000000000 + ms,
+      from: 'peer', to: 'self', delivery: 'sent', kind: 'text', text: '消息' + seq, ...extra })) };
+}
+
+test('chat export: a JD boundary must come from one message, not two clock-skewed rows', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  const calls = [];
+  const job = jdExportJob(async (source, params) => {
+    if (source === 'archive') return jdExportPage([], false, true);
+    calls.push(params);
+    return !params.before ? jdExportPage([[9, 79], [8, 98], [10, 100]], true)
+      : jdExportPage([[7, 70]], false);
+  });
+  assert.equal((await collectChatRecord(job)).count, 4);
+  assert.deepEqual(calls, [{}, { before: 1800000000098, before_seq: 8 }]);
+});
+
+test('chat export: JD can retry a stalled sequence boundary by timestamp, never by skipping a millisecond', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  const calls = [];
+  const job = jdExportJob(async (source, params) => {
+    if (source === 'archive') return jdExportPage([], false, true);
+    calls.push(params);
+    if (calls.length > 3) throw Error('cursor loop');
+    return calls.length < 3 ? jdExportPage([[6, 80], [7, 80]], true) : jdExportPage([[5, 72]], false);
+  });
+  const file = await collectChatRecord(job);
+  assert.equal(file.count, 3);
+  assert.deepEqual(calls, [{}, { before: 1800000000080, before_seq: 6 }, { before: 1800000000080 }]);
+});
+
+test('chat export: recover the interrupted page without starting over or mixing a partial file', async () => {
+  const { collectChatRecord } = await transcriptModule;
+  for (const action of ['retry', 'archive']) {
+    const calls = [];
+    const job = jdExportJob(async (source, params) => {
+      calls.push([source, params]);
+      if (source === 'archive') return jdExportPage([[1, 1], [4, 4, { text: '不可恢复' }]], false, true);
+      if (!params.before) return jdExportPage([[4, 4, { revoked: true }], [5, 5]], true);
+      if (calls.length < 6) throw { status: 502, retryable: true, retryAfterMs: 1 };
+      return jdExportPage([[2, 2], [3, 3]], false);
+    });
+    let attempts = 0;
+    job.recover = async info => {
+      assert.equal(info.count, 2);
+      assert.equal(info.canArchive, true);
+      assert.equal(++attempts, 1);
+      return action;
+    };
+    const file = await collectChatRecord(job);
+    assert.equal(file.count, action === 'retry' ? 5 : 2);
+    assert.equal(Boolean(file.archiveOnly), action === 'archive');
+    assert.doesNotMatch(await file.blob.text(), /不可恢复/);
+    assert.equal(calls.filter(([s, p]) => s === 'provider' && !p.before).length, 1);
+    assert.equal(calls.at(-1)[0], 'archive');
+  }
+});
+
 test('chat export: an authorization failure, repeated page or invalid boundary never yields a partial CSV', async () => {
   const { collectChatRecord } = await transcriptModule;
   for (const invalid of [
@@ -422,7 +498,8 @@ test('chat export: never trust an unverified provider page, a search window or a
     });
     Object.assign(job, { jd: true, hasArchive: true, normalize: row => row, bounds: () => ({ sequence: 10, timestamp: 1000 }) });
     await assert.rejects(collectChatRecord(job), /没有下载文件|无权导出/);
-    assert.equal(calls, { 'archive-loop': 3, 'missing-cursor': 2, 'missing-archive': 2, 'provider-loop': 2 }[broken] || 1);
+    // One timestamp probe after a stuck sequence; a second stall is fatal.
+    assert.equal(calls, { 'archive-loop': 3, 'missing-cursor': 2, 'missing-archive': 2, 'provider-loop': 3 }[broken] || 1);
   }
 });
 

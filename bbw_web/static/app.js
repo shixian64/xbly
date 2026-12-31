@@ -8572,6 +8572,9 @@ function incomingMessageSenderInfo(message, conversation, peer) {
   const sender = message?.sender && typeof message.sender === "object" ? message.sender : {};
   const target = String(peer || "").trim();
   const cachedProfile = target ? S.conversationProfilesByUid.get(target) : null;
+  if (cachedProfile?._publicNameUntil > Date.now() && cachedProfile.nickname) {
+    return { name: cachedProfile.nickname, authoritative: true };
+  }
   const explicitCandidates = [
     message?.nick,
     message?.nickname,
@@ -8669,7 +8672,7 @@ function normalizedConversationProfile(profile, peer) {
 function rememberConversationProfile(
   peer,
   profile,
-  { allowPreviouslyFailedAvatar = false } = {}
+  { allowPreviouslyFailedAvatar = false, publicProfile = false } = {}
 ) {
   const target = String(peer || "").trim();
   let incoming = normalizedConversationProfile(profile, target);
@@ -8697,7 +8700,12 @@ function rememberConversationProfile(
     }
   }
   const previous = S.conversationProfilesByUid.get(target) || {};
-  const nickname = incoming.nickname || previous.nickname || previous.name || "";
+  // A recently opened, UID-checked public card is newer evidence than an
+  // old message sender name or the account's cached IM directory. Never
+  // extend this preference on background refreshes or persist it on disk.
+  const freshName = publicProfile && incoming.nickname;
+  const nickname = freshName || (previous._publicNameUntil > Date.now() && previous.nickname) ||
+    incoming.nickname || previous.nickname || previous.name || "";
   const avatar = validAvatarValue(
     incoming.avatar,
     incoming.portrait,
@@ -8733,6 +8741,7 @@ function rememberConversationProfile(
   S.conversationProfilesByUid.set(target, {
     ...previous,
     ...incoming,
+    ...(freshName ? { _publicNameUntil: Date.now() + CONVERSATION_PROFILE_TTL_MS } : {}),
     nickname,
     name: nickname,
     avatar,
@@ -9541,7 +9550,7 @@ function applyCachedConversationProfile(item) {
   const useProfileName = Boolean(
     profileName &&
       !conversationNameIsPlaceholder(profileName, peer) &&
-      (preferCachedProfile || conversationNameIsPlaceholder(currentName, peer))
+      (profile._publicNameUntil > Date.now() || preferCachedProfile || conversationNameIsPlaceholder(currentName, peer))
   );
   const name = useProfileName ? profileName : currentName || profileName || `用户 ${peer}`;
   const profileResolved = conversationProfileResolved(profile, peer);
@@ -14573,6 +14582,7 @@ function chatExportIndex(peer) {
   const match = (entry, key) => findIndexedMessage(identityIndex, byKey, orderByKey, entry, key)?.[1];
   return {
     get size() { return byKey.size; },
+    isRevoked(entry) { return Boolean(match(entry, messageIdentityKey(entry))?.revoked); },
     add(entry) {
       const key = messageIdentityKey(entry);
       const previous = match(entry, key);
@@ -14636,7 +14646,7 @@ async function exportActiveChatRecord() {
     }
   };
   async function read(source, params) {
-    const options = { timeout: 15000, cache: "no-store", signal };
+    const options = { timeout: 30000, cache: "no-store", signal };
     if (source === "legacy") {
       const result = await api("/api/im/export", {
         ...options, method: "POST",
@@ -14654,7 +14664,7 @@ async function exportActiveChatRecord() {
   }
   try {
     pushScreenLayer("chat-export", cancelChatExport);
-    const tools = await import("/static/chat-export.js?v=c6531aad99399aa5").catch(() => {
+    const tools = await import("/static/chat-export.js?v=d947b3565b3b2658").catch(() => {
       check();
       throw new Error("导出工具加载失败，请稍后重试。");
     });
@@ -14668,9 +14678,10 @@ async function exportActiveChatRecord() {
       if (trigger?.isConnected && isCurrentAuthenticatedSession(generation) &&
           S.route === "msg" && S.activePeer === peer) trigger.focus({ preventScroll: true });
     }, { once: true });
-    const { blob, count } = await tools.collectChatRecord({
+    const { blob, count, archiveOnly } = await tools.collectChatRecord({
       me, peer, jd, signal, check, read, progress: dialog.update,
-      hasArchive: S.imArchiveLoadedPeers.size > 0,
+      recover: dialog.recover, hasArchive: S.imArchiveLoadedPeers.size > 0,
+      peerArchived: S.imArchiveLoadedPeers.has(peer),
       createIndex: () => chatExportIndex(peer), bounds: chatPageBounds,
       normalize: (row, archive, data) => timMessageEntry({
         ...row, from: row.from || row.from_account, to: row.to || row.to_account,
@@ -14685,14 +14696,15 @@ async function exportActiveChatRecord() {
     const anchor = document.createElement("a");
     try {
       anchor.href = url;
-      anchor.download = "chat_export_" + peer.replace(/[^a-zA-Z0-9._-]/g, "_") + "_" + Date.now() + ".csv";
+      const prefix = archiveOnly ? "chat_archive_only_" : "chat_export_";
+      anchor.download = prefix + peer.replace(/[^a-zA-Z0-9._-]/g, "_") + "_" + Date.now() + ".csv";
       document.body.appendChild(anchor);
       anchor.click();
     } finally {
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 30000);
     }
-    toast("已生成 " + count + " 条聊天记录");
+    toast("已生成 " + count + (archiveOnly ? " 条已归档记录，仅含归档" : " 条聊天记录"));
   } finally {
     if (activeChatExport === controller) cancelChatExport();
   }
@@ -27944,7 +27956,7 @@ async function openProfile(uid, { chatOrigin = "", momentExcerpt = "" } = {}) {
     renderProfileRetryError("返回的用户资料不匹配，请重新加载");
     return;
   }
-  if (rememberConversationProfile(profileUid, user)) {
+  if (rememberConversationProfile(profileUid, user, { publicProfile: true })) {
     persistConversationProfiles();
     renderHydratedConversationProfiles();
     const rememberedName = String(
@@ -32716,7 +32728,8 @@ async function handleProductForm(form, submitter, submittedValues = null) {
       let data, ok, status;
       try {
         ({ data, ok, status } = readBack
-          ? await api("/api/profile/me", { cache: "no-store", timeout: 20000 })
+          ? await api(item.field === "nickname" ? "/api/profile/me?verify_nickname=1" : "/api/profile/me",
+              { cache: "no-store", timeout: 20000 })
           : await api("/api/profile/reset", {
               method: "POST", timeout: 35000,
               body: JSON.stringify({
@@ -32735,7 +32748,8 @@ async function handleProductForm(form, submitter, submittedValues = null) {
       const observed = data?.user?.[item.field] == null ? undefined :
         canonicalProfileValue(form, item.field, data.user[item.field]);
       if (readBack && (!ok || !data?.ok || String(observed ?? "") !== item.value)) {
-        return report(item, "暂未查到本次修改，请稍后再核对。", true);
+        const pending = data?.pending && typeof data.error === "string" ? data.error : "";
+        return report(item, pending || "暂未查到本次修改，请稍后再核对。", true);
       }
       if (!ok || data?.ok !== true) {
         if (status === 409 && data?.code === "PROFILE_EDIT_CONFLICT" &&

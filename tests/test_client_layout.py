@@ -6406,6 +6406,80 @@ class ClientLayoutTests(unittest.TestCase):
         self.assertEqual(provider[-1]["before_seq"], ["6"])
         self.assertEqual([q.get("cursor") for q in archive], [None, ["time+id/encoded="]])
 
+    def test_chat_export_stalled_sequence_retries_by_the_same_clock_and_can_resume(self):
+        calls, downloads = [], []
+        start = 1798691519123
+
+        def row(seq, offset):
+            return {"id": f"m-{seq}", "sequence": seq, "timestamp": start + offset,
+                    "from": "88002", "to": "88001", "type": "text", "text": f"消息{seq}"}
+
+        def intercept(request, url):
+            query = parse_qs(url.query)
+            if url.path == "/api/im/messages" and query.get("export") == ["1"]:
+                calls.append(query)
+                stalled = len(calls) < 4
+                request.fulfill(json={"ok": True, "provider": "jd-chat", "has_more": stalled,
+                                      "items": [row(4, 10), row(3, 11)] if stalled else [row(2, 2)]})
+                return True
+            if url.path == "/api/archive/messages" and calls:
+                request.fulfill(json={"ok": True, "items": [row(1, 1)], "has_more": False})
+                return True
+            return False
+
+        page, button = self.open_chat_for_export(intercept, csp=True)
+        page.evaluate("S.conversationAuthorityProvider='jd-chat'; S.imArchiveLoadedPeers.add(S.activePeer)")
+        page.on("download", lambda download: downloads.append(download))
+        button.click()
+        dialog = page.locator("#chat-export-dialog")
+        retry = dialog.get_by_role("button", name="继续读取")
+        retry.wait_for()
+        self.assertIn("2 条", dialog.inner_text())
+        self.assertTrue(dialog.get_by_role("button", name="仅导出已归档记录").is_visible())
+        self.assertTrue(dialog.evaluate("d => d.scrollWidth <= d.clientWidth + 1"))
+        self.assertEqual(downloads, [])
+        rows = self.download_chat_csv(page, retry)
+        self.assertEqual([r[-1] for r in rows], ["消息1", "消息2", "消息3", "消息4"])
+        self.assertEqual([q.get("before_seq") for q in calls], [None, ["3"], None, ["3"]])
+        self.assertEqual([q.get("before") for q in calls], [None] + [[str(start + 11)]] * 3)
+
+    def test_chat_export_archive_choice_is_explicit_and_does_not_mix_cloud_rows(self):
+        calls, downloads = [], []
+
+        def row(i):
+            return {"id": f"m-{i}", "sequence": i, "timestamp": 1798691519123 + i,
+                    "from": "88002", "to": "88001", "type": "text", "text": f"消息{i}"}
+
+        def intercept(request, url):
+            if url.path == "/api/im/messages" and parse_qs(url.query).get("export") == ["1"]:
+                calls.append("provider")
+                request.fulfill(json={"ok": True, "provider": "jd-chat", "has_more": True,
+                                      "items": [row(5), {**row(4), "revoked": True}]})
+                return True
+            if url.path == "/api/archive/messages" and calls:
+                calls.append("archive")
+                request.fulfill(json={"ok": True, "items": [row(1), row(4)], "has_more": False})
+                return True
+            return False
+
+        page, button = self.open_chat_for_export(intercept)
+        page.evaluate("S.conversationAuthorityProvider='jd-chat'; S.imArchiveLoadedPeers.add(S.activePeer)")
+        page.on("download", lambda file: downloads.append(file))
+        button.click()
+        dialog = page.locator("#chat-export-dialog")
+        choice = dialog.get_by_role("button", name="仅导出已归档记录")
+        choice.wait_for()
+        self.assertEqual(downloads, [])
+        self.assertNotIn("archive", calls)
+        with page.expect_download(timeout=12000) as download:
+            choice.click()
+        file = download.value
+        self.assertTrue(file.suggested_filename.startswith("chat_archive_only_"))
+        with file.path().open("r", encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream))
+        self.assertEqual([r[-1] for r in rows[1:]], ["消息1", "[消息已撤回]"])
+        self.assertIn("仅含归档", page.locator("#toast").text_content())
+
     def test_chat_export_cancel_back_logout_and_late_previous_session_never_download(self):
         held, downloads = [], []
 
@@ -10487,6 +10561,53 @@ class ClientLayoutTests(unittest.TestCase):
             {"type": "昵称设置", "value": "夏天", "previous": value, "card_confirmed": True}
             for value in ("春天", "在海边", "在海边")
         ])
+
+    def test_public_card_name_wins_over_older_resolved_im_directory_and_sender(self):
+        p = self.open_page(375, 720)
+        values = p.evaluate("""() => {
+          const peer = "88002";
+          const previous = { peer_id: peer, nickname: "旧昵称", profile_resolved: true };
+          rememberConversationProfile(peer, {id: peer, nickname: "公开新昵称"}, {publicProfile: true});
+          rememberConversationProfile(peer, {id: peer, nickname: "旧昵称"});
+          const current = applyCachedConversationProfile(previous);
+          const sender = incomingMessageSenderInfo({nickname: "旧昵称"}, current, peer);
+          return [current.nickname, sender.name];
+        }""")
+        self.assertEqual(values, ["公开新昵称", "公开新昵称"])
+
+    def test_unconfirmed_nickname_only_checks_published_name_and_never_renames_twice(self):
+        writes, checks = [], []
+
+        def intercept(r, url):
+            if url.path == "/api/profile/me" and parse_qs(url.query).get("verify_nickname") == ["1"]:
+                checks.append(True)
+                if len(checks) == 1:
+                    r.fulfill(status=202, json={"ok": False, "pending": True, "error": "公开资料尚未更新"})
+                else:
+                    r.fulfill(json={"ok": True, "user": {"nickname": "夏天"}, "confirmed_by": "profile"})
+            elif url.path == "/api/profile/me":
+                r.fulfill(json={"ok": True, "user": {"uid": "88001", "nickname": "春天", "property": "双"}})
+            elif url.path == "/api/profile/reset":
+                writes.append(r.request.post_data_json["value"])
+                r.fulfill(status=202, json={"ok": False, "pending": True, "error": "昵称尚未同步"})
+            else:
+                return False
+            return True
+
+        p = self.open_page(375, 720, route="me", intercept=intercept)
+        p.locator(".profile-edit-button").tap()
+        form = p.locator(".profile-details-editor")
+        form.locator("#profile-nickname").fill("夏天")
+        form.locator(".profile-card-consent input").check()
+        form.locator("[type=submit]").tap()
+        check = form.get_by_role("button", name="核对修改")
+        check.tap()
+        form.locator(".profile-save-feedback").filter(has_text="公开资料尚未更新").wait_for()
+        self.assertEqual(p.locator(".profile-head h2").inner_text(), "春天")
+        check.tap()
+        form.wait_for(state="hidden")
+        self.assertEqual(p.locator(".profile-head h2").inner_text(), "夏天")
+        self.assertEqual((writes, len(checks)), (["夏天"], 2))
 
     def test_confirmed_profile_batch_survives_navigation_but_never_authorizes_a_later_save(self):
         writes, held = [], []

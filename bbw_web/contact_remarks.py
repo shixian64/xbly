@@ -165,8 +165,46 @@ def _friends(app: Any, owner: str) -> set[str] | None:
     return {item["id"] for item in accepted_contacts(rows, owner)}
 
 
-def accepted_contacts(rows: Iterable[Any], owner: str) -> list[dict[str, Any]]:
-    """Use the same account, status and identity checks for all relationship evidence."""
+def _directory_profile(row: dict[str, Any], owner: str) -> dict[str, Any] | None:
+    """Native FriendsFragment reads the owner's getAddFriend as UserInfoList[].
+
+    A relationship's id is *not* a user id. Never recover a partial application,
+    an identity wrapper or an arbitrary id-only row as a profile.
+    """
+    peer = str(row.get("id", ""))
+    if not PEER.fullmatch(peer) or peer == owner or not PEER.fullmatch(owner):
+        return None
+    if any(row.get(k) not in (None, "", 0, "0") for k in (
+        "apply_id", "applyId", "friend_apply_id", "friendsapply_id", "subid", "relation_id",
+        "relationId", "friend_relation_id", "recipient_id", "recipientId", "target_id", "targetId",
+        "applicant_id", "apply_uid", "sender_id", "fromUserId", "from_user_id", "toUserId", "to_user_id",
+        "from_uid", "to_uid", "owner_id", "ownerId", "direction", "fromid", "from_id",
+    )):
+        return None
+    if row.keys() & {
+        "myid", "myId", "yourid", "yourId", "your_id", "friendid", "friendId", "friendsid", "youid",
+        "userInfoList", "user", "userInfo", "userinfo", "json_obj", "friend", "applicant", "applyUser",
+    }:
+        return None
+    if any(str(row[k]) != peer for k in ("uid", "userId", "userID", "user_id", "userid", "ID", "Uuid") if k in row):
+        return None
+    if (interim_flags(row) or
+            any(str(row[k]).strip().lower() not in {"0", "false"} for k in
+                ("isFriendApply", "is_friend_apply", "is_pending") if row.get(k) not in (None, "")) or
+            (row.get("isFriend") not in (None, "") and str(row["isFriend"]).strip().lower() not in ACCEPTED)):
+        return None
+    # Contacts without a portrait or display name are still real contacts.
+    fields = ("nickname", "portrait", "avatar", "age", "gender", "sex", "region", "letters")
+    if sum(type(row.get(k)) in (str, int) for k in fields) < 2:
+        return None
+    profile = N.normalize_user(row)
+    if not profile or profile["id"] != peer:
+        return None
+    return {**profile, "is_friend": True}
+
+
+def accepted_contacts(rows: Iterable[Any], owner: str, *, directory: bool = False) -> list[dict[str, Any]]:
+    """Only a complete directory read accepts direct cards. Writes still require a pair."""
     contacts = []
     for row in rows:
         if not isinstance(row, dict) or provider_declined(row):
@@ -177,6 +215,11 @@ def accepted_contacts(rows: Iterable[Any], owner: str) -> list[dict[str, Any]]:
         # must agree: a pending or refused row can also contain an old agree=1.
         if any(str(row[key]).strip().lower() not in ACCEPTED
                for key in RELATION_FLAGS if row.get(key) not in (None, "")):
+            continue
+        if directory and not row.keys() & {"myid", "yourid", "friendid"}:
+            profile = _directory_profile(row, owner)
+            if profile is not None:
+                contacts.append(profile)
             continue
         # v162 myid/yourid and the direct uid/friendid form both identify two
         # parties; never treat the relationship's id as the contact's UID.

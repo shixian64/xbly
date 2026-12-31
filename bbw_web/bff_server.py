@@ -3926,6 +3926,8 @@ class Handler(BaseHTTPRequestHandler):
                 u, path, date_arg=q("date", ""), clock=getattr(self, "_request_plan_clock", None),
             ))
         if path == "/api/profile/me":
+            if q("verify_nickname") == "1":
+                return self.ok(*profile_service.verify_nickname(u))
             return self.ok(*profile_service.read_me(u))
         if path == "/api/profile/regions":
             return self.ok({"ok": True, "regions": profile_service.regions()})
@@ -4102,19 +4104,19 @@ class Handler(BaseHTTPRequestHandler):
             payload.update(metadata)
             return self.ok(payload)
         if path == "/api/social/friends":
+            owner = str(app.session.uid or "")
             result = app.social.friends()
             rows = contact_remarks.friend_rows(result, complete=True)
-            items = contact_remarks.accepted_contacts(rows or [], str(app.session.uid or ""))
+            items = contact_remarks.accepted_contacts(rows or [], owner, directory=True)
             # Both the in-memory peers and the durable policy are full snapshots.
             # A partial or failed snapshot must replace neither.
-            if rows is None or len(items) != len(rows):
+            if not owner or owner != str(app.session.uid or "") or rows is None or len(items) != len(rows):
+                LOGGER.warning(json.dumps({
+                    "event": "friend_directory_unavailable",
+                    "reason": "envelope" if rows is None else "row" if len(items) != len(rows) else "account",
+                }))
                 return self.ok({"ok": False, "error": "暂时无法核对好友列表"}, 503)
-            friend_message_peers = {
-                peer
-                for peer in _message_peer_ids({"items": items})
-                if peer != str(app.session.uid or "")
-            }
-            setattr(u, "friend_message_peers", friend_message_peers)
+            setattr(u, "friend_message_peers", {item["id"] for item in items})
             payload = N.envelope(result, items=items)
             payload["list"] = items
             payload["status"] = result.status
@@ -5350,6 +5352,15 @@ class Handler(BaseHTTPRequestHandler):
                             page_size=0 if summary_only else jd_hist_kwargs["limit"],
                             probe_short_pages=exporting,
                         )
+                        if exporting:
+                            # Diagnose paging without query strings, identifiers or message bodies.
+                            mode = "sequence" if jd_before_seq else ("time" if jd_before_ms else "initial")
+                            state = ("unverified" if envelope.get("history_verified") is False
+                                     else "more" if envelope["has_more"] else "end")
+                            if mode != "sequence" or state != "more":
+                                logging.getLogger("uvicorn.error").info(json.dumps({
+                                    "event": "chat_export_history", "mode": mode, "state": state,
+                                }))
                         for item, local_id in jd_messages.pending_send_matches(
                             getattr(jd_chat, "message_id_for_client", None),
                             sender, str(peer), envelope["items"],
@@ -5360,6 +5371,11 @@ class Handler(BaseHTTPRequestHandler):
                         return self.ok(envelope)
                     if exporting:
                         upstream_status = getattr(jd_result, "status_code", None)
+                        payload = getattr(jd_result, "data", None)
+                        if upstream_status == 200 and isinstance(payload, Mapping):
+                            code = str(payload.get("code") or "")
+                            if code in {"401", "403", "429"}:
+                                upstream_status = int(code)
                         if upstream_status in (401, 403):
                             return self.ok({"ok": False, "error": "当前无权导出该会话"}, 403)
                         if upstream_status == 429:

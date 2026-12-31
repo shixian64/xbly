@@ -55,6 +55,40 @@ class ContactRemarkTests(OwnerProviderCase):
         self.assertTrue(self.dispatch("/api/social/friends")[0]["ok"])
         self.assertFalse(self.user.friend_message_peers)
 
+    def test_native_directory_profiles_are_not_application_rows(self):
+        # FriendsFragment parses getAddFriend as UserInfoList[], not AddFriendList[].
+        profile = {"id": "52", "nickname": "夏天", "portrait": "/images/a.jpg",
+                   "gender": "女", "age": "25", "user_token": "not-for-web"}
+        other = {"id": 53, "nickname": "", "portrait": "", "gender": "男", "age": 28}
+        self.replies.extend([[profile, other], [profile, other]])
+        path = "/api/social/friends"
+        self.assertEqual(self.dispatch(path + "?summary=1"), ({"ok": True, "count": 2}, 200))
+        data, status = self.dispatch(path)
+        self.assertEqual(status, 200)
+        self.assertEqual([p["id"] for p in data["items"]], ["52", "53"])
+        self.assertEqual(data["items"][0]["nickname"], "夏天")
+        self.assertEqual(self.user.friend_message_peers, {"52", "53"})
+        self.assertNotIn("not-for-web", str(data))
+        self.assertEqual([r.url.params["do"] for r in self.requests], ["getAddFriend"] * 2)
+        # A profile cannot independently authorize a remark write or prove a
+        # pending application was accepted, even when the address book saw it.
+        self.assertEqual(contact_remarks.accepted_contacts([profile], "42"), [])
+        self.replies.append([profile])
+        self.assertEqual(self.dispatch(PATH, json_data=self.change)[1], 409)
+        self.assertEqual(len(self.requests), 3)
+
+    def test_native_directory_does_not_rescue_a_malformed_relationship(self):
+        card = {"id": "52", "nickname": "夏天", "portrait": "/images/a.jpg", "age": 26}
+        for override in ({"id": "42"}, {"id": "0"}, {"id": True}, {"myid": "7", "yourid": "8"},
+                         {"myid": "42"}, {"uid": "999"}, {"apply_id": "11"}, {"targetId": "19"},
+                         {"status": "pending"}, {"agree": "0"}, {"isFriend": False},
+                         {"isFriendApply": True}, {"userInfoList": {"id": "7"}}, {"pending": True}):
+            with self.subTest(override=override):
+                self.user.friend_message_peers = {"73"}
+                self.replies.append([self.contact, {**card, **override}])
+                self.assertEqual(self.dispatch("/api/social/friends")[1], 503)
+                self.assertEqual(self.user.friend_message_peers, {"73"})
+
     def test_negative_friend_receipts_do_not_report_success(self):
         for action in ("add-friend", "delete-friend", "friend-apply"):
             with self.subTest(action=action):

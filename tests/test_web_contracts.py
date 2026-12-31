@@ -6100,7 +6100,7 @@ if (avatarFailureSource(displayed) !== avatarFailureSource(oldAvatar)) {
         self.assertIn("const avatar = useProfileAvatar ? profileAvatar : currentAvatar || profileAvatar;", app_js)
         self.assertIn('value === "游客"', app_js)
         self.assertIn("display.profile_resolved !== true", app_js)
-        self.assertIn("rememberConversationProfile(profileUid, user)", app_js)
+        self.assertIn("rememberConversationProfile(profileUid, user, { publicProfile: true })", app_js)
         self.assertIn("async function hydrateConversationProfiles()", app_js)
         self.assertIn("function conversationProfileForPeer(rows, peer)", app_js)
         self.assertIn("function conversationProfileNeedsHydration(item)", app_js)

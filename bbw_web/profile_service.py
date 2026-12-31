@@ -522,6 +522,34 @@ def _remember_value(user: Any, field: str, value: str, version: int) -> bool:
     return _persist_current(user, version, changes)
 
 
+def verify_nickname(user: Any, *, expected: str = "", account: dict | None = None,
+                    owner: str = "", version: int | None = None) -> Reply:
+    """A resetNew acknowledgement is not a published nickname.
+
+    Read the two owner-scoped views, never the visitor endpoint. Don't use
+    read_me's display DTO: its session fallback can echo an unconfirmed edit.
+    """
+    app = user.app
+    uid = owner or str(app.session.uid)
+    revision = user.display_revision if version is None else version
+    if not app.session.logged_in or not uid or str(app.session.uid) != uid:
+        return uncertain("登录状态已变化，请刷新后核对昵称")
+    current = _profile_value(account if account is not None else account_row(app), "nickname")
+    if not current or (expected and current != expected) or str(app.session.uid) != uid:
+        return uncertain("还未从账号资料核对到新昵称，请稍后核对，不要重复提交")
+    try:
+        # With no target the adapter uses getUserAttributes for the current
+        # account. A failed read must never spend a second rename card.
+        public = own_record(app.profile.get_user(timeout=6), uid) or {}
+    except httpx.HTTPError:
+        public = {}
+    if str(app.session.uid) != uid or _profile_value(public, "nickname") != current:
+        return uncertain("账号资料和公开资料的昵称尚未核对一致，请稍后核对，不要重复提交")
+    if not _remember_value(user, "nickname", current, revision):
+        return uncertain("资料已变化，请刷新核对昵称")
+    return {"ok": True, "user": {"nickname": current}, "confirmed_by": "profile"}, 200
+
+
 def _check_edit(user: Any, data: Mapping[str, Any], field: str, value: str) -> Reply | None:
     previous = data.get("previous")
     if not isinstance(previous, str) or len(previous) > 500:
@@ -538,6 +566,9 @@ def _check_edit(user: Any, data: Mapping[str, Any], field: str, value: str) -> R
         }, 503
     current = _form_value(field, _profile_value(live, field))
     if current == value:
+        if field == "nickname":
+            reply, status = verify_nickname(user, expected=value, account=live, version=version)
+            return {**reply, "changed": False}, status
         if not _remember_value(user, field, current, version):
             return uncertain("资料已变化，请刷新核对")
         return {"ok": True, "user": {field: value}, "confirmed_by": "profile", "changed": False}, 200
@@ -561,6 +592,7 @@ def edit(user: Any, data: Mapping[str, Any]) -> Reply:
     except ValueError as exc:
         return fail(str(exc))
     field = FIELDS[title]
+    owner = str(user.app.session.uid)
     # Existing open Web tabs did not send a baseline.
     if "previous" in data:
         checked = _check_edit(user, data, field, value)
@@ -576,6 +608,8 @@ def edit(user: Any, data: Mapping[str, Any]) -> Reply:
         return fail(message, 409, "PROFILE_REJECTED")
     if state == "review":
         return uncertain("资料已提交审核，通过后会更新")
+    if field == "nickname":
+        return verify_nickname(user, expected=value, owner=owner, version=version)
     if state != "ok":
         return _read_back(user, field, value)
     if not _remember_value(user, field, value, version):

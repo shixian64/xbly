@@ -3,6 +3,7 @@
 const incomplete = () => new Error("未能读取全部聊天记录，没有下载文件。请稍后重试。");
 const denied = () => new Error("当前无权导出这段聊天记录。");
 const empty = () => new Error("这段聊天没有可导出的记录。");
+const interrupted = reason => Object.assign(incomplete(), { reason });
 
 function csvCell(value) {
   const raw = String(value ?? "");
@@ -56,8 +57,17 @@ async function readPage(job, source, params) {
       // An explicitly unsupported legacy endpoint can be replaced before
       // reading any rows. A temporary failure is not proof of non-support.
       if (source === "legacy" && params.page === 1 && [404, 405, 501].includes(error.status)) return null;
-      if (attempt || !error.retryable || error.retryAfterMs > 60000) throw incomplete();
-      const delay = error.retryAfterMs || (error.status === 429 ? 60000 : 900);
+      // History and archive GETs can ride out a short provider outage. Never
+      // apply this policy to a write, or turn a denial into an archive export.
+      const delays = source === "legacy" || error.status === 429 ? [900] : [1200, 3000, 7000];
+      if (error.retryAfterMs > 60000) throw incomplete();
+      if (!error.retryable || attempt >= delays.length) {
+        if (error.retryable && error.status !== 429 && !(error.retryAfterMs > 1000)) {
+          throw interrupted("network");
+        }
+        throw incomplete();
+      }
+      const delay = error.retryAfterMs || (error.status === 429 ? 60000 : delays[attempt]);
       job.progress(delay >= 3000
         ? "读取暂时中断，" + Math.ceil(delay / 1000) + " 秒后自动继续…"
         : "读取暂时中断，正在重试…");
@@ -119,50 +129,85 @@ function belongsToChat(row, peer, me) {
     (!from || !to || from !== to);
 }
 
-async function readHistory(job, index, archive) {
+function nextProviderPage(job, data, entries, boundary) {
+  if (data.has_more === false || (!entries.length && data.has_more !== true)) return null;
+  if (!entries.length) throw interrupted("page");
+  const next = job.bounds(entries);
+  const jd = job.jd || data.provider === "jd-chat" || data.source === "jd_chat";
+  // TIM sequences are per sender. JD's native OldestCursor instead orders by
+  // sequence, then timestamp. Never combine minima from two different rows.
+  const seq = jd ? next.sequence : 0;
+  const anchor = seq && entries.find(entry => Number(entry.sequence) === seq);
+  const before = jd ? Number(anchor?.timestamp || next.timestamp) : Math.floor(next.timestamp / 1000);
+  if (!Number.isSafeInteger(before) || before <= 0 || !Number.isSafeInteger(seq)) throw interrupted("page");
+  if (boundary.before && (seq && boundary.before_seq
+    ? seq >= boundary.before_seq : before >= boundary.before)) throw interrupted("cursor");
+  return { before, ...(seq > 0 ? { before_seq: seq } : {}) };
+}
+
+async function historyPage(job, archive, boundary, seen, timeOnly) {
+  // Retry an unusable JD sequence cursor with the same timestamp, as the
+  // native client does. Subtracting 1ms here can skip a whole group of rows.
+  const params = timeOnly ? { before: boundary.before } : boundary;
+  const page = await readPage(job, archive ? "archive" : "provider", params);
+  if (!page && archive && !boundary.cursor) return { entries: [], next: null };
+  const { data, rows } = page;
+  if (data.context || data.summary || data.source === "history" ||
+      (data.peer && String(data.peer) !== job.peer) ||
+      (data.has_more != null && typeof data.has_more !== "boolean")) throw incomplete();
+  if (data.history_verified === false) throw interrupted("page");
+  const entries = rows.filter(row => belongsToChat(row, job.peer, job.me))
+    .map(row => job.normalize(row, archive, data));
+  if (rows.length && !entries.length) throw incomplete();
+  if (!archive) return { entries, next: nextProviderPage(job, data, entries, boundary) };
+  const cursor = String(data.next_cursor || "").trim();
+  if (!cursor && (data.has_more === false || (!rows.length && data.has_more !== true))) {
+    return { entries, next: null };
+  }
+  if (!cursor || seen.has(cursor) || !rows.length) throw interrupted("cursor");
+  return { entries, next: { cursor } };
+}
+
+async function readHistory(job, index, archive, revocations = null) {
   const seen = new Set();
   let boundary = {};
   let scanned = 0;
-  for (;;) {
-    const page = await readPage(job, archive ? "archive" : "provider", boundary);
-    if (!page && archive && !boundary.cursor) return;
-    const { data, rows } = page;
-    if (data.history_verified === false || data.context || data.summary || data.source === "history" ||
-        (data.peer && String(data.peer) !== job.peer) ||
-        (data.has_more != null && typeof data.has_more !== "boolean")) {
-      throw incomplete();
+  let timeOnly = false;
+  while (boundary) {
+    let page;
+    try {
+      page = await historyPage(job, archive, boundary, seen, timeOnly);
+    } catch (error) {
+      job.check();
+      if (!error.reason) throw error;
+      if (boundary.before_seq && !timeOnly && ["cursor", "page"].includes(error.reason)) {
+        timeOnly = true;
+        job.progress("正在按消息时间核对这一页…");
+        continue;
+      }
+      if (!job.recover) throw error;
+      const canArchive = !archive && job.hasArchive && (scanned > 0 || job.peerArchived);
+      const choice = await job.recover({
+        archive, canArchive, reason: error.reason, count: archive ? scanned : index.size,
+      });
+      job.check();
+      if (canArchive && choice === "archive") return false;
+      if (choice !== "retry") throw error;
+      timeOnly = false;
+      continue;
     }
-    const entries = [];
-    for (const row of rows) {
-      if (!belongsToChat(row, job.peer, job.me)) continue;
-      const entry = job.normalize(row, archive, data);
-      entries.push(entry);
+    job.check();
+    for (const entry of page.entries) {
+      if (revocations?.isRevoked(entry)) entry.revoked = true;
       if (entry.delivery === "sent" || entry.revoked) index.add(entry);
     }
-    if (rows.length && !entries.length) throw incomplete();
-    scanned += entries.length;
-    // Archive pages can overlap the live history for a long time. Report
-    // work actually done even while the unique-message count stays flat.
+    scanned += page.entries.length;
     job.progress(archive ? "已核对 " + scanned + " 条归档记录" : "已读取 " + index.size + " 条消息");
-    if (archive) {
-      const cursor = String(data.next_cursor || "").trim();
-      if (!cursor && (data.has_more === false || (!rows.length && data.has_more !== true))) return;
-      if (!cursor || seen.has(cursor) || !rows.length) throw incomplete();
-      seen.add(cursor);
-      boundary = { cursor };
-    } else {
-      if (data.has_more === false || (!rows.length && data.has_more !== true)) return;
-      if (!entries.length) throw incomplete();
-      const next = job.bounds(entries);
-      const jd = job.jd || data.provider === "jd-chat" || data.source === "jd_chat";
-      const before = jd ? next.timestamp : Math.floor(next.timestamp / 1000);
-      // TIM sequence numbers are not a conversation-wide cursor.
-      const seq = jd ? next.sequence : 0;
-      if (!before || (boundary.before && (seq && boundary.before_seq
-        ? seq >= boundary.before_seq : before >= boundary.before))) throw incomplete();
-      boundary = { before, ...(seq > 0 ? { before_seq: seq } : {}) };
-    }
+    boundary = page.next;
+    if (boundary?.cursor) seen.add(boundary.cursor);
+    timeOnly = false;
   }
+  return true;
 }
 
 function localTime(ms) {
@@ -180,18 +225,22 @@ export async function collectChatRecord(job) {
     const legacy = await legacyTranscript(job);
     if (legacy) return legacy;
   }
-  const index = job.createIndex();
-  await readHistory(job, index, false);
-  await readHistory(job, index, true);
+  const cloud = job.createIndex();
+  const archiveOnly = !(await readHistory(job, cloud, false));
+  // An archive-only download requires a separate explicit choice. Do not
+  // carry a partial cloud page into it, but still respect newer tombstones.
+  const index = archiveOnly ? job.createIndex() : cloud;
+  await readHistory(job, index, true, archiveOnly ? cloud : null);
   job.check();
   if (!index.size) throw empty();
   job.progress("正在生成 CSV 文件…");
-  return csvFile(["时间", "发送者", "消息类型", "内容"], index.ordered(), job.check, entry => [
+  const file = await csvFile(["时间", "发送者", "消息类型", "内容"], index.ordered(), job.check, entry => [
     localTime(entry.timestamp),
     entry.direction === "out" ? "我（" + job.me + "）" : "对方（" + job.peer + "）",
     entry.revoked ? "revoked" : entry.kind,
     entry.revoked ? "[消息已撤回]" : job.content(entry),
   ]);
+  return { ...file, archiveOnly };
 }
 
 export function showExportProgress(recipient, cancel) {
@@ -202,15 +251,46 @@ export function showExportProgress(recipient, cancel) {
   dialog.innerHTML = '<header class="account-dialog-head"><h2 id="chat-export-title">导出聊天记录</h2>' +
     '<button type="button" class="btn secondary" autofocus>取消</button></header>' +
     '<div class="account-dialog-body stack"><strong></strong><div role="status" aria-atomic="true">正在读取全部聊天记录…</div>' +
-    '<div class="field-help">CSV 文件包含双方的消息。图片、语音等仅记录类型，不下载原文件。</div></div>';
+    '<div class="field-help">CSV 文件包含双方的消息。图片、语音等仅记录类型，不下载原文件。</div>' +
+    '<div class="stack" hidden data-export-actions>' +
+    '<button type="button" class="btn primary">继续读取</button>' +
+    '<button type="button" class="btn secondary">仅导出已归档记录</button></div></div>';
   dialog.querySelector("strong").textContent = recipient;
   dialog.querySelector("button").addEventListener("click", cancel);
   dialog.addEventListener("cancel", event => { event.preventDefault(); cancel(); });
   document.body.appendChild(dialog);
   if (typeof dialog.showModal === "function") dialog.showModal();
   else dialog.setAttribute("open", "");
+  const actions = dialog.querySelector("[data-export-actions]");
+  const help = dialog.querySelector(".field-help");
+  const initialHelp = help.textContent;
+  const [retry, archiveButton] = actions.querySelectorAll("button");
+  const update = text => { dialog.querySelector('[role="status"]').textContent = text; };
+  let respond;
   return {
-    update(text) { dialog.querySelector('[role="status"]').textContent = text; },
-    close() { dialog.close?.(); dialog.remove(); },
+    update,
+    recover({ archive, canArchive, reason, count }) {
+      const place = archive ? "归档" : "云端";
+      const message = reason === "network" ? "暂时无法连接" : "有一页未能核对";
+      update(place + message + "。" + (count ? "已保留本次进度：" + count + " 条。" : ""));
+      help.textContent = canArchive
+        ? "继续读取会从中断处重试。仅导出已归档记录可能缺少云端消息。"
+        : "继续读取会从中断处重试，不会下载缺页的文件。";
+      archiveButton.hidden = !canArchive;
+      actions.hidden = false;
+      retry.focus({ preventScroll: true });
+      return new Promise(resolve => {
+        respond = choice => {
+          respond = retry.onclick = archiveButton.onclick = null;
+          actions.hidden = true;
+          help.textContent = initialHelp;
+          update(choice === "archive" ? "正在读取已归档记录…" : "正在继续读取…");
+          resolve(choice);
+        };
+        retry.onclick = () => respond("retry");
+        archiveButton.onclick = () => respond("archive");
+      });
+    },
+    close() { respond?.("cancel"); dialog.close?.(); dialog.remove(); },
   };
 }

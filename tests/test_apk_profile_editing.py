@@ -91,19 +91,22 @@ class ProfileProviderCase(OwnerProviderCase):
         ):
             with self.subTest(key=key):
                 self.replies.append("设置成功！")
+                if attr == "nickname":
+                    self.replies.extend([{"id": "42", "nickname": expected}] * 2)
+                start = len(self.requests)
                 data, status = self.dispatch("/api/profile/reset", json_data={
                     "type": key, "value": value, "userID": "9", "as_form": True,
                 })
                 self.assertEqual(status, 200, data)
                 self.assertEqual(data["user"], {attr: expected})
-                req = self.requests[-1]
+                req = self.requests[start]
                 self.assertEqual(req.url.params["do"], "resetNew")
                 fields = parts(req)
                 self.assertEqual(set(fields), {"type", "value", "userID", "sign"})
                 self.assertEqual(fields["userID"].get_payload(decode=True), b"42")
                 self.assertEqual(fields["type"].get_payload(decode=True).decode(), title)
                 self.assertEqual(fields["value"].get_payload(decode=True).decode(), expected)
-        self.assertEqual(len(self.requests), 6)
+        self.assertEqual(len(self.requests), 8)
         self.assertEqual(self.session.nickname, "春风")
         self.assertEqual(self.session.raw_user["region"], "浙江-杭州")
         self.redis.lock.assert_called_with("test:decision:web-owner:profile", timeout=90, thread_local=False)
@@ -115,7 +118,8 @@ class ProfileProviderCase(OwnerProviderCase):
         self.assertEqual(self.dispatch(path, json_data={**payload, "card_confirmed": "true"})[1], 400)
         self.assertFalse(self.requests)
         self.replies.extend([{"id": "42", "nickname": "在路上", "token": "not-for-web"},
-                             {"id": "42", "nickname": "在路上"}, "设置成功", {"id": "42", "nickname": "候鸟"}])
+                             {"id": "42", "nickname": "在路上"}, "设置成功"] +
+                            [{"id": "42", "nickname": "候鸟"}] * 4)
         data, status = self.dispatch(path, json_data=payload)
         self.assertEqual((status, data["code"], data["user"]), (409, "PROFILE_EDIT_CONFLICT", {"nickname": "在路上"}))
         self.assertNotIn("not-for-web", str(data))
@@ -128,8 +132,39 @@ class ProfileProviderCase(OwnerProviderCase):
         self.assertEqual(self.session.nickname, "候鸟")
         self.assertEqual((status, again.get("changed")), (200, False))
         self.assertEqual([r.url.params["do"] for r in self.requests],
-                         ["getUserAttributesMe1", "getUserAttributesMe1", "resetNew", "getUserAttributesMe1"])
+                         ["getUserAttributesMe1", "getUserAttributesMe1", "resetNew", "getUserAttributesMe1",
+                          "getUserAttributes", "getUserAttributesMe1", "getUserAttributes"])
         self.assertEqual(set(parts(self.requests[2])), {"userID", "value", "sign", "type"})
+
+    def test_successful_receipt_is_not_a_synchronized_name(self):
+        old = {"id": "42", "nickname": "原名"}
+        new = {"id": "42", "nickname": "候鸟", "token": "not-returned"}
+        edit = {"type": "昵称设置", "value": "候鸟", "previous": "原名", "card_confirmed": True}
+        self.replies.extend([old, "设置成功", new, old])
+        data, status = self.dispatch("/api/profile/reset", json_data=edit)
+        self.assertEqual((status, data["pending"], self.session.nickname), (202, True, "原名"))
+        self.assertNotIn("user", data)
+        self.assertNotIn("not-returned", str(data))
+        for public in ({"id": "77", "nickname": "候鸟"}, {"id": "42", "age": "24"},
+                       httpx.ReadTimeout("late"), {"code": 400, "data": new}):
+            self.replies.extend([new, public])
+            self.assertEqual(self.dispatch("/api/profile/me?verify_nickname=1")[1], 202)
+            self.assertEqual(self.session.nickname, "原名")
+        self.replies.extend([new, new])
+        result, status = self.dispatch("/api/profile/me?verify_nickname=1")
+        self.assertEqual((status, result["user"], self.session.nickname), (200, {"nickname": "候鸟"}, "候鸟"))
+        actions = [r.url.params["do"] for r in self.requests]
+        self.assertEqual(actions.count("resetNew"), 1)
+        self.assertNotIn("getUserAttributes0", actions)
+        self.assertTrue(all(body(r)["userId"] == "42" for r in self.requests
+                            if r.url.params["do"] == "getUserAttributes"))
+
+    def test_missing_name_does_not_confirm_from_the_session_or_a_stale_snapshot(self):
+        self.session.nickname = "候鸟"
+        self.replies.extend(["设置成功", {"id": "42", "age": "27"}])
+        result, status = self.dispatch("/api/profile/reset", json_data={"type": "昵称设置", "value": "候鸟"})
+        self.assertEqual((status, result.get("pending")), (202, True))
+        self.assertEqual(len(self.requests), 2)
 
     def test_guarded_profile_edit_checks_current_identity_gender_and_region_aliases(self):
         path = "/api/profile/reset"
@@ -180,7 +215,7 @@ class ProfileProviderCase(OwnerProviderCase):
                 self.assertFalse(data["ok"])
                 self.assertEqual([r.url.params["do"] for r in self.requests],
                                  ["resetNew", "getUserAttributesMe1"])
-        self.replies.extend(["", {"id": "42", "nickname": "春风"}])
+        self.replies.extend(["", {"id": "42", "nickname": "春风"}, {"id": "42", "nickname": "春风"}])
         data, status = profile_service.edit(self.user, edit)
         self.assertEqual((status, data.get("confirmed_by")), (200, "profile"))
 
@@ -219,7 +254,7 @@ class ProfileProviderCase(OwnerProviderCase):
             with self.subTest(note=note):
                 self.replies.append({"code": 200, "message": note, "success": status != 409})
                 if status == 200:
-                    self.replies.append({"uid": "42", "nickname": "新昵称"})
+                    self.replies.extend([{"uid": "42", "nickname": "新昵称"}] * 2)
                 data, actual = self.dispatch(path, json_data={"type": "昵称设置", "value": "新昵称"})
                 self.assertEqual(actual, status, data)
         self.assertEqual(self.session.nickname, "新昵称")

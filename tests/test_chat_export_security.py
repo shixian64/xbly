@@ -132,6 +132,7 @@ class ChatExportCsvSecurityTests(unittest.TestCase):
         history = Mock(side_effect=[
             JdChatResult(True, 200, [row]), JdChatResult(False, 403), JdChatResult(False, 503),
             JdChatResult(False, 429), TimeoutError("offline"),
+            JdChatResult(False, 200, {"code": "403"}), JdChatResult(False, 200, {"code": 429}),
         ])
         compatibility = Mock()
         user = SimpleNamespace(
@@ -150,7 +151,7 @@ class ChatExportCsvSecurityTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertTrue(payload["has_more"])
             self.assertEqual(history.call_args.kwargs["before"], 1800000000456)
-            for expected in (403, 502, 429, 502):
+            for expected in (403, 502, 429, 502, 403, 429):
                 status, payload = bff_server.Handler.do_GET(handler)
                 self.assertEqual(status, expected)
                 self.assertFalse(payload["ok"])
