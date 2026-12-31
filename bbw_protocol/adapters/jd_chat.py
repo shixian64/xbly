@@ -147,34 +147,72 @@ def _ws_json_object(raw: Any) -> Optional[dict[str, Any]]:
     return raw if isinstance(raw, dict) else None
 
 
-def _ack_decision(ack: Mapping[str, Any]) -> str:
-    """Inspect receipt fields only, not the content of the outgoing message."""
+def _ack_decision(ack: Mapping[str, Any], *, websocket: bool = True) -> str:
+    """Veto false confirmations; a correlated ACK or HTTP proof is still required."""
     yes = no = unclear = False
-    for part in (ack, ack.get("data"), ack.get("content")):
-        if not isinstance(part, Mapping):
-            continue
-        kind = str(part.get("type") or part.get("messageType") or part.get("message_type") or "").upper()
-        status = str(part.get("delivery") or part.get("status") or "").strip().upper()
-        no |= kind in {"ERROR", "NACK"} or status in {"ERROR", "FAILED", "FAIL", "REJECTED", "NACK"}
-        no |= part.get("delivery_rejected") is True
-        unclear |= status in {"PENDING", "PROCESSING", "UNKNOWN", "ACCEPTED"} or part.get("delivery_uncertain") is True
-        for key in ("ok", "success"):
-            if key in part:
-                flag = str(part[key]).strip().lower()
+    # Only walk control envelopes, never the text/content of an HTTP message.
+    stack = [(ack, 0)]
+    while stack:
+        part, depth = stack.pop()
+        if depth > 5:
+            return "pending"
+        for key in ("type", "messageType", "message_type"):
+            no |= str(part.get(key) or "").strip().upper() in {"ERROR", "NACK"}
+        # An error diagnostic alone does not establish non-delivery.
+        unclear |= part.get("error") not in (None, "", 0, "0", False)
+        for key in ("delivery", "status", "code"):
+            value = part.get(key)
+            if value is None or value == "":
+                continue
+            state = str(value).strip().upper()
+            if state in {"SENT", "CONFIRMED", "DELIVERED", "SUCCESS", "OK"}:
+                yes = True
+            elif state in {"ERROR", "FAILED", "FAIL", "REJECTED", "NACK"}:
+                no = True
+            elif state.isdecimal() and len(state) <= 3:
+                number = int(state)
+                if 400 <= number < 500 and number != 408:
+                    no = True
+                elif not (number == 0 or 200 <= number < 300 and number != 202):
+                    unclear = True
+            else:
+                unclear = True
+        for key in (
+            "ok", "success", "delivery_rejected", "deliveryRejected", "delivery_uncertain", "deliveryUncertain",
+            "delivery_not_sent", "deliveryNotSent", "ws_sent", "wsSent", "pending", "processing", "queued",
+        ):
+            if key not in part:
+                continue
+            flag = str(part[key]).strip().lower()
+            if flag not in {"true", "1", "false", "0"}:
+                unclear = True
+            elif key in {"ok", "success"}:
                 yes |= flag in {"true", "1"}
                 no |= flag in {"false", "0"}
-                unclear |= flag not in {"true", "1", "false", "0"}
-        code = str(part.get("code", "")).strip()
-        if code.isdecimal() and len(code) <= 3:
-            unclear |= code in {"202", "408"} or int(code) >= 500
-            no |= 400 <= int(code) < 500
+            elif key in {"delivery_rejected", "deliveryRejected"}:
+                no |= flag in {"true", "1"}
+            elif key in {"ws_sent", "wsSent"}:
+                # Provider flags cannot establish a local pre-write failure.
+                unclear |= flag in {"false", "0"}
+            else:
+                unclear |= flag in {"true", "1"}
+        for key in ("data", "result", "payload", "ack", "content"):
+            child = part.get(key)
+            if isinstance(child, Mapping) and (websocket or key != "content"):
+                stack.append((child, depth + 1))
     if unclear or (no and yes):
         return "pending"
     return "rejected" if no else "confirmed"
 
 
-def _ack_rejected(ack: Mapping[str, Any]) -> bool:
-    return _ack_decision(ack) == "rejected"
+def _ack_frame(item: Mapping[str, Any]) -> tuple[str, Mapping[str, Any]]:
+    """Find the frame for correlation, retaining the outer receipt for decisions."""
+    for part in (item, item.get("data")):
+        if isinstance(part, Mapping):
+            kind = str(part.get("type") or part.get("messageType") or part.get("message_type") or "").upper()
+            if kind in {"ACK", "ERROR", "NACK"}:
+                return kind, part
+    return "", item
 
 
 def _ack_message_id(
@@ -469,22 +507,9 @@ class JdChatClient:
             code = int(str(envelope.get("code")))
         except (TypeError, ValueError, OverflowError):
             code = None
-        states = {str(part.get("delivery") or part.get("status") or "").strip().lower() for part in parts}
-        uncertain = (
-            code in (202, 408)
-            or (code is not None and 500 <= code < 600)
-            or states.intersection({"pending", "accepted", "processing", "unknown"})
-            or any(part.get("delivery_uncertain") is True for part in parts)
-        )
-        if 200 <= status < 300 and status != 202 and not uncertain:
-            if (
-                (code is not None and code >= 400)
-                or states.intersection({"rejected", "failed", "fail", "error"})
-                or any(
-                    part.get("ok") is False or part.get("success") is False or part.get("delivery_rejected") is True
-                    for part in parts
-                )
-            ):
+        decision = _ack_decision(envelope, websocket=False)
+        if 200 <= status < 300 and status != 202 and decision != "pending":
+            if decision == "rejected":
                 return JdChatResult(False, status, {**receipt, "delivery_rejected": True}, "消息服务拒绝发送")
             if message_id or envelope.get("ok") is True or envelope.get("success") is True or code in (0, 200):
                 return JdChatResult(True, status, payload, raw=raw)
@@ -616,13 +641,26 @@ class JdChatClient:
             return False
         # A background send may still be in flight even when ws_sent is
         # false. Any contradictory receipt takes precedence over that flag.
-        for part in (receipt, data, data.get("data")):
+        if receipt.get("success") is True:
+            return False
+        stack = [(receipt, 0)]
+        while stack:
+            part, depth = stack.pop()
             if not isinstance(part, Mapping):
                 continue
-            if part.get("ack") is not None or any(part.get(key) for key in (
-                "ws_sent", "wsSent", "delivery_uncertain", "deliveryUncertain", "delivery_rejected", "delivery",
+            if depth > 5 or part.get("ack") is not None or any(part.get(key) for key in (
+                "ws_sent", "wsSent", "delivery_uncertain", "deliveryUncertain", "delivery_rejected",
+                "deliveryRejected", "delivery", "pending", "processing", "queued",
             )):
                 return False
+            if part is not receipt:
+                if any(key in part for key in ("code", "ok", "success", "error")):
+                    return False
+                # Our own draft carries status=SENT even before connecting.
+                draft = data.get("data") is part and data.get("ws_stage") == "connect"
+                if part.get("status") not in (None, "") and not (draft and part["status"] == "SENT"):
+                    return False
+            stack.extend((part[key], depth + 1) for key in ("data", "result", "payload") if key in part)
         return True
 
     def send_text(
@@ -944,41 +982,22 @@ class JdChatClient:
                             if remaining <= 0:
                                 raise asyncio.TimeoutError
                             raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
-                            item = _ws_json_object(raw)
-                            if item is not None:
-                                kind = str(
-                                    item.get("type")
-                                    or item.get("messageType")
-                                    or item.get("message_type")
-                                    or ""
-                                ).upper()
-                                wrapper = item
-                                if kind not in {"ACK", "ERROR", "NACK"}:
-                                    nested = item.get("data")
-                                    if not isinstance(nested, dict):
-                                        continue
-                                    item = nested
-                                    kind = str(
-                                        item.get("type")
-                                        or item.get("messageType")
-                                        or item.get("message_type")
-                                        or ""
-                                    ).upper()
-                                if kind in {"ACK", "ERROR", "NACK"}:
-                                    ack_id = _ack_message_id(
-                                        item, message["messageId"], legacy_content=kind == "ACK",
-                                    )
-                                    if ack_id != message["messageId"]:
-                                        # Including uncorrelated errors / negative ACKs.
-                                        continue
-                                    if wrapper is not item:
-                                        decision = _ack_decision(wrapper)
-                                        if decision != "confirmed":
-                                            item = {**item, "delivery_" + (
-                                                "rejected" if decision == "rejected" else "uncertain"
-                                            ): True}
-                                    outcome = {"_ack": item, "_sent": sent}
-                                    break
+                            wrapper = _ws_json_object(raw)
+                            if wrapper is None:
+                                continue
+                            kind, item = _ack_frame(wrapper)
+                            if not kind or _ack_message_id(
+                                item, message["messageId"], legacy_content=kind == "ACK",
+                            ) != message["messageId"]:
+                                continue
+                            if wrapper is not item:
+                                decision = _ack_decision(wrapper)
+                                if decision != "confirmed":
+                                    item = {**item, "delivery_" + (
+                                        "rejected" if decision == "rejected" else "uncertain"
+                                    ): True}
+                            outcome = {"_ack": item, "_sent": sent}
+                            break
                     except asyncio.TimeoutError:
                         outcome = {"_timeout": True, "_sent": sent}
             except Exception as exc:
@@ -1337,19 +1356,19 @@ class JdChatClient:
                         item = _ws_json_object(raw)
                         if item is None:
                             continue
-                        nested = item.get("data") if isinstance(item.get("data"), dict) else item
-                        kind = str(
-                            nested.get("type")
-                            or nested.get("messageType")
-                            or nested.get("message_type")
-                            or ""
-                        ).upper()
-                        if _ack_rejected(nested):
-                            ack_target = _ack_message_id(nested, sent_ids[-1], legacy_content=False)
-                            if ack_target in sent_ids:
-                                return {"ok": False, "error": str(nested.get("content") or "已读回执被拒绝")[:200]}
-                        elif kind == "ACK":
-                            waiting.discard(_ack_message_id(nested, sent_ids[-1]))
+                        kind, frame = _ack_frame(item)
+                        content = frame.get("content")
+                        expected = content.strip() if isinstance(content, str) and content.strip() in waiting else sent_ids[-1]
+                        target = _ack_message_id(frame, expected, legacy_content=kind == "ACK")
+                        if target not in waiting:
+                            continue
+                        decision = _ack_decision(item)
+                        if decision == "rejected":
+                            return {"ok": False, "error": "已读回执被拒绝"}
+                        if kind and decision == "pending":
+                            return {"ok": False, "error": "已读回执结果待确认"}
+                        if kind == "ACK":
+                            waiting.discard(target)
                 except Exception:
                     pass
             return {

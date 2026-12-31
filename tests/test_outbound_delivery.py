@@ -226,6 +226,81 @@ class OutboundDeliveryTests(unittest.TestCase):
         self.tim.assert_not_called()
         self.assert_no_confirmation()
 
+    def test_mixed_receipts_do_not_confirm_a_send_or_start_another_transport(self):
+        class Socket:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def send(self, data):
+                self.mid = json.loads(data)["messageId"]
+
+            async def recv(self):
+                return json.dumps({"type": "ACK", "messageId": self.mid, **fields})
+
+        for transport in ("ws", "http"):
+            for fields, expected in (
+                ({"delivery": "sent", "status": "FAILED"}, 202),
+                ({"delivery": "sent", "status": "PENDING"}, 202),
+                ({"delivery": "failed", "status": "SENT"}, 202),
+                ({"status": "FAILED"}, 409),
+                ({"ok": "false"}, 409),
+                ({"success": 0}, 409),
+                ({"data": {"code": 500}}, 202),
+                ({"pending": True}, 202),
+                ({"data": {"processing": True}}, 202),
+                ({"queued": True}, 202),
+                ({"error": "failed"}, 202),
+                ({"data": {"error": "failed"}}, 202),
+                ({"data": {"delivery_not_sent": True}}, 202),
+                ({"delivery_not_sent": True}, 202),
+                ({"ws_sent": False}, 202),
+                ({"deliveryRejected": True}, 409),
+                ({"data": {"ok": "invalid"}}, 202),
+                ({"data": {"status": "REJECTED"}}, 409),
+                ({"success": True, "data": {"ok": False}}, 202),
+            ):
+                with self.subTest(transport=transport, fields=fields):
+                    self.jd.send_text_ws.reset_mock()
+                    self.http.request.reset_mock()
+                    self.jd.send_text_ws.side_effect = self.real_ws if transport == "ws" else None
+                    self.http.request.return_value = httpx.Response(200, json={"messageId": "http-id", **fields})
+                    with patch.dict(sys.modules, {"websockets": SimpleNamespace(connect=Mock(return_value=Socket()))}):
+                        status, result = self.send()
+                    self.assertEqual(status, expected, result)
+                    if expected == 202:
+                        self.assertEqual(result["delivery"], "pending")
+                        self.assertFalse(result["retryable"])
+                        self.assertTrue(result["message_id"])
+                    self.assertEqual(self.http.request.call_count, int(transport == "http"))
+                    self.tim.assert_not_called()
+                    self.assert_no_confirmation()
+
+    def test_legacy_adapter_cannot_confirm_negative_ack_or_override_pending_with_ws_sent_false(self):
+        for result in (
+            JdChatResult(False, 0, {"ws_sent": False, "status": "PENDING"}),
+            JdChatResult(False, 0, {"ws_sent": False, "status": "SENT"}),
+            JdChatResult(False, 0, {"ws_sent": False, "queued": True}),
+            JdChatResult(False, 0, {"ws_sent": False, "data": {"processing": True}}),
+            JdChatResult(True, 200, {"messageId": "legacy", "ack": {"error": "failed"}}),
+            JdChatResult(False, 0, {"ws_sent": False, "data": {"status": "PROCESSING"}}),
+            JdChatResult(False, 0, {"ws_sent": False, "ack": None, "data": {"ws_sent": True}}),
+            JdChatResult(True, 200, {"messageId": "legacy", "ack": {"type": "NACK"}}),
+            JdChatResult(True, 200, {"messageId": "legacy", "ack": {"code": 500}}),
+            JdChatResult(True, 200, {"messageId": "legacy", "ack": {"deliveryNotSent": True}}),
+            JdChatResult(True, 200, {"messageId": "legacy", "data": {"success": False}}),
+            JdChatResult(True, 200, {"messageId": "legacy", "ack": {"delivery": "sent", "status": "FAILED"}}),
+        ):
+            with self.subTest(result=result):
+                self.jd.send_text_ws.reset_mock()
+                self.jd.send_text_ws.return_value = result
+                self.assertEqual(self.send()[0], 202)
+                self.http.request.assert_not_called()
+                self.tim.assert_not_called()
+                self.assert_no_confirmation()
+
     def test_http_rejection_is_final(self):
         self.http.request.return_value = httpx.Response(403, json={"success": False})
         self.assertEqual(self.send()[0], 409)

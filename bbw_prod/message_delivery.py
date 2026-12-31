@@ -43,37 +43,70 @@ def confirmed_send_peer(status: int, payload: Mapping[str, Any]) -> str:
 
 def jd_send_state(payload: Mapping[str, Any]) -> DeliveryState:
     """Interpret send receipts, never the much looser JD read/list contract."""
-    pending = written = False
-    stack = [(payload, 0)]
+    pending = written = rejected = False
+    data = payload.get("data")
+    stack = [(payload, 0, False)]
     while stack:
-        part, depth = stack.pop()
-        if not isinstance(part, Mapping) or depth > 5:
+        part, depth, control = stack.pop()
+        if not isinstance(part, Mapping):
             continue
-        delivery = str(part.get("delivery") or part.get("status") or "").strip().lower()
-        if part.get("delivery_rejected") is True or delivery in ("rejected", "failed", "fail", "error"):
-            return DeliveryState.REJECTED
-        pending |= delivery in ("pending", "unknown", "accepted", "processing") or any(
-            str(part.get(key)).strip().lower() == "true" for key in ("delivery_uncertain", "deliveryUncertain")
-        )
-        # A legacy adapter may expose the control frame despite reporting
-        # success on the outer envelope. Its own decisions take precedence.
-        ack = part.get("ack")
-        if isinstance(ack, Mapping):
-            for row in (ack, ack.get("data"), ack.get("content")):
-                if isinstance(row, Mapping):
-                    pending |= any(str(row[k]).strip().lower() not in {"true", "1"}
-                                   for k in ("success", "ok") if k in row)
-        written |= any(str(part.get(key)).strip().lower() == "true" for key in ("ws_sent", "wsSent"))
-        stack.extend((part[key], depth + 1) for key in ("data", "result", "payload", "ack") if key in part)
+        if depth > 5:
+            return DeliveryState.PENDING
+        # Older adapters can expose a raw ACK despite claiming success or a
+        # pre-write error. A contradictory receipt permits neither outcome.
+        if part is not payload:
+            for key in ("success", "ok"):
+                if key in part:
+                    flag = str(part[key]).strip().lower()
+                    written = True
+                    rejected |= flag in {"false", "0"}
+                    pending |= flag not in {"true", "1", "false", "0"}
+            rejected |= any(str(part.get(key) or "").strip().lower() in {"nack", "error"}
+                            for key in ("type", "messageType", "message_type"))
+        for key in ("delivery", "status", "code"):
+            if part is payload and key != "delivery":
+                continue  # Transport-level status is handled below.
+            value = part.get(key)
+            if value is None or value == "":
+                continue
+            state = str(value).strip().lower()
+            if (key == "status" and state == "sent" and isinstance(data, Mapping)
+                    and data.get("data") is part and data.get("ws_stage") == "connect"):
+                continue  # The outgoing draft has status=SENT even before connect.
+            written = True
+            if state in {"rejected", "failed", "fail", "error", "nack"}:
+                rejected = True
+            elif state not in {"sent", "confirmed", "delivered", "success", "ok", "0", "200", "201"}:
+                pending = True
+        rejected |= any(str(part.get(key)).strip().lower() in {"true", "1"}
+                        for key in ("delivery_rejected", "deliveryRejected"))
+        pending |= any(str(part[key]).strip().lower() not in {"false", "0"}
+                       for key in ("delivery_uncertain", "deliveryUncertain", "pending", "processing", "queued")
+                       if key in part)
+        # Top-level error is the adapter's own diagnostic on a failed
+        # connection. It cannot veto a proven pre-write failure.
+        if part is not payload or payload.get("ok") is True:
+            pending |= part.get("error") not in (None, "", 0, "0", False)
+        if part is not data or payload.get("ok") is True:
+            pending |= any(str(part.get(key)).strip().lower() in {"true", "1"}
+                           for key in ("delivery_not_sent", "deliveryNotSent"))
+            pending |= any(str(part[key]).strip().lower() in {"false", "0"}
+                           for key in ("ws_sent", "wsSent") if key in part)
+        written |= any(str(part.get(key)).strip().lower() in {"true", "1"} for key in ("ws_sent", "wsSent"))
+        written |= part.get("ack") is not None
+        for key in ("data", "result", "payload", "ack", "content"):
+            if key in part and (key != "content" or control):
+                stack.append((part[key], depth + 1, control or key == "ack"))
     try:
         status = int(payload.get("status_code") or payload.get("status") or 0)
     except (TypeError, ValueError, OverflowError):
         return DeliveryState.PENDING
     if pending or status in (202, 408):
         return DeliveryState.PENDING
-    if 400 <= status < 500:
+    if rejected and payload.get("ok") is True:
+        return DeliveryState.PENDING
+    if rejected or 400 <= status < 500:
         return DeliveryState.REJECTED
-    data = payload.get("data")
     if isinstance(data, Mapping) and (data.get("delivery_not_sent") is True or data.get("ws_sent") is False):
         # Never let arbitrary fields in a provider's HTTP response authorize
         # a second transport. Only the adapter's local pre-write errors count.

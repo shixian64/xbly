@@ -404,6 +404,36 @@ class UnreadRegressionFixesTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertEqual(frames, [])
 
+    def test_read_receipts_preserve_wrapped_decisions_and_ignore_unrelated_failures(self):
+        class Socket:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def send(self, value):
+                mid = json.loads(value)["messageId"]
+                self.frames = [
+                    {"success": False, "data": {"type": "ACK", "messageId": "other"}},
+                    {**fields, "data": {"type": "ACK", "messageId": mid}},
+                ]
+
+            async def recv(self):
+                return json.dumps(self.frames.pop(0))
+
+        client = JdChatClient("test-only", base_url="https://example.invalid")
+        self.addCleanup(client.close)
+        for fields, expected in (
+            ({"success": False}, False),
+            ({"delivery": "sent", "status": "PENDING"}, False),
+            ({"success": True}, True),
+        ):
+            with self.subTest(fields=fields), patch.dict(
+                sys.modules, {"websockets": SimpleNamespace(connect=lambda *_a, **_kw: Socket())},
+            ):
+                self.assertIs(client.send_read_receipt_ws("42", ["9"]).ok, expected)
+
     def test_jd_send_read_receipt_ws_matches_apk_v162_frame_contract(self):
         sent = []
         captured_urls = []
