@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import importlib
 import os
 import unittest
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
+from bbw_prod.chat_retention import MANUAL_RETENTION_AT
 from bbw_prod.models import (
     ChatMessage,
     ExternalAccount,
+    MediaAsset,
     MediaAttachment,
     MediaFlashClaim,
     Message,
@@ -22,6 +25,7 @@ from bbw_prod.models import (
 from bbw_web.media_native import (
     FinalizedMediaObject,
     FlashAlreadyClaimed,
+    MediaAccessDenied,
     MediaNativeService,
     MediaPrincipal,
     MediaThreadForbidden,
@@ -250,6 +254,26 @@ class MediaNativePostgresIntegrationTests(unittest.TestCase):
             attachment_row = db.get(MediaAttachment, delivered.attachment.id)
             self.assertEqual(attachment_row.asset_id, asset.id)
             self.assertNotIn("url", repr(attachment_row.payload).lower())
+            canonical = db.get(ChatMessage, delivered.attachment.message_id)
+            stored = db.get(MediaAsset, asset.id)
+            self.assertEqual(canonical.retention_expires_at, MANUAL_RETENTION_AT)
+            self.assertEqual(stored.expires_at, MANUAL_RETENTION_AT)
+            self.assertTrue(all(m.retention_expires_at == MANUAL_RETENTION_AT for m in projections))
+            # Simulate a pre-upgrade chat and its bound private asset.
+            legacy = datetime.now(UTC) + timedelta(days=1)
+            canonical.retention_expires_at = stored.expires_at = legacy
+            for m in projections:
+                m.retention_expires_at = legacy
+            db.flush()
+            migration = importlib.import_module("migrations.versions.20270101_0040_manual_chat_retention")
+            migration.reconcile(db.connection())
+            db.refresh(canonical)
+            db.refresh(stored)
+            for m in projections:
+                db.refresh(m)
+                self.assertEqual(m.retention_expires_at, MANUAL_RETENTION_AT)
+            self.assertEqual(canonical.retention_expires_at, MANUAL_RETENTION_AT)
+            self.assertEqual(stored.expires_at, MANUAL_RETENTION_AT)
 
             revoked = service.revoke_attachment(
                 principal=principal,
@@ -257,6 +281,8 @@ class MediaNativePostgresIntegrationTests(unittest.TestCase):
             )
             self.assertTrue(revoked.created)
             self.assertEqual(revoked.attachment.status, "revoked")
+            self.assertEqual(stored.expires_at, NOW + timedelta(days=180))
+            self.assertTrue(all(m.retention_expires_at == stored.expires_at for m in projections))
             self.assertEqual(db.get(ChatMessage, delivered.attachment.message_id).status, "revoked")
             revoked_projections = list(
                 db.scalars(
@@ -383,6 +409,9 @@ class MediaNativePostgresIntegrationTests(unittest.TestCase):
                 asset_id=asset.id,
                 flash=True,
             )
+            self.assertEqual(db.get(ChatMessage, flash.attachment.message_id).retention_expires_at,
+                             NOW + timedelta(days=180))
+            self.assertEqual(stored.expires_at, NOW + timedelta(days=180))
             recipient_principal = MediaPrincipal(
                 recipient_id,
                 recipient_account_id,
@@ -409,6 +438,36 @@ class MediaNativePostgresIntegrationTests(unittest.TestCase):
                     principal=recipient_principal,
                     attachment_id=flash.attachment.id,
                 )
+
+            # A second live attachment still owns the same stored bytes.
+            copies = [
+                service.send_attachment(
+                    principal=principal, peer_upstream_uid=recipient_uid,
+                    client_message_id=f"shared:{uuid.uuid4()}", asset_id=asset.id,
+                ) for _ in range(2)
+            ]
+            unclaimed = service.send_attachment(
+                principal=principal, peer_upstream_uid=recipient_uid, flash=True,
+                client_message_id=f"unclaimed:{uuid.uuid4()}", asset_id=asset.id,
+            )
+            later = MediaNativeService(
+                repository, _Storage(), policy, deployment="integration", clock=lambda: NOW + timedelta(days=370),
+            )
+            # The shared object is held, but an expired flash and an expired
+            # participant's projection must be denied before physical cleanup.
+            with self.assertRaises(MediaAccessDenied):
+                later.claim_flash(principal=recipient_principal, attachment_id=unclaimed.attachment.id)
+            target = copies[1]
+            later.request_access(principal=recipient_principal, attachment_id=target.attachment.id)
+            db.get(Message, target.recipient_projection_id).retention_expires_at = NOW + timedelta(days=180)
+            db.flush()
+            with self.assertRaises(MediaAccessDenied):
+                later.request_access(principal=recipient_principal, attachment_id=target.attachment.id)
+            later.request_access(principal=principal, attachment_id=target.attachment.id)
+            service.revoke_attachment(principal=principal, attachment_id=copies[0].attachment.id)
+            self.assertEqual(stored.expires_at, MANUAL_RETENTION_AT)
+            service.revoke_attachment(principal=principal, attachment_id=copies[1].attachment.id)
+            self.assertEqual(stored.expires_at, NOW + timedelta(days=180))
 
 
 if __name__ == "__main__":

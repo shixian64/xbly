@@ -991,6 +991,53 @@ class JdHistoryPostgresTests(unittest.TestCase):
                 )
         self.remote.assert_not_called()
 
+    def test_ordinary_archive_stays_readable_after_replay_beyond_original_window(self):
+        from bbw_prod.chat_retention import MANUAL_RETENTION_AT as hold
+        from bbw_prod.repositories import MessageRepository
+        from bbw_prod.services import RetentionService
+
+        report = {"source": "history", "message_provider": "jd-chat", "peer_uid": self.peer,
+                  "direction": "incoming", "upstream_message_id": self.message_id, "text": "synthetic archive",
+                  "message_type": "text", "sent_at": self.now.isoformat(), "message_sequence": "35"}
+        with self.scope() as db:
+            params = dict(db=db, settings=jobs.get_settings(), user=db.get(User, self.owner),
+                          account=db.get(ExternalAccount, self.account), report=report)
+            first, created, _ = jobs._ingest_message(**params)
+            self.assertTrue(created)
+            self.assertEqual(first.retention_expires_at, hold)
+            self.now += timedelta(days=370)
+            replay, created, _ = jobs._ingest_message(**params)
+            self.assertFalse(created)
+            self.assertEqual(replay.id, first.id)
+            self.assertEqual(replay.retention_expires_at, hold)
+            RetentionService(db, jobs.get_settings()).purge_expired_messages(at=self.now)
+            db.flush()
+            conversation = db.get(Conversation, first.conversation_id)
+            db.refresh(conversation)
+            self.assertEqual(conversation.extra_data.get("last_message"), report["text"])
+            with patch("bbw_prod.repositories.utcnow", return_value=self.now):
+                repo = MessageRepository(db)
+                self.assertEqual([row.id for row in repo.list_for_conversation(self.owner, conversation.id)], [first.id])
+                self.assertTrue(repo.search_for_owner(self.owner, query="synthetic archive")[0])
+
+    def test_flash_marker_on_a_later_history_copy_releases_the_ordinary_hold(self):
+        from bbw_prod.chat_retention import is_manual
+
+        with self.scope() as db:
+            user = db.get(User, self.owner)
+            user.chat_retention_days = 7
+            report = {"source": "history", "message_provider": "jd-chat", "peer_uid": self.peer,
+                      "direction": "incoming", "upstream_message_id": self.message_id,
+                      "message_type": "image", "sent_at": self.now.isoformat()}
+            params = dict(db=db, settings=jobs.get_settings(), user=user,
+                          account=db.get(ExternalAccount, self.account))
+            first, _, _ = jobs._ingest_message(**params, report=report)
+            self.assertTrue(is_manual(first.retention_expires_at))
+            flash, created, _ = jobs._ingest_message(**params, report={**report, "flash_id": "synthetic"})
+            self.assertFalse(created)
+            self.assertEqual(flash.message_type, "flash")
+            self.assertEqual(flash.retention_expires_at, self.now + timedelta(days=7))
+
     def test_late_archive_and_preview_expire_before_physical_cleanup(self):
         from bbw_prod.repositories import MessageRepository
         from bbw_prod.services import RetentionService

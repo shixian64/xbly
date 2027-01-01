@@ -28,13 +28,16 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
-from sqlalchemy import and_, func, or_, select, text as sql_text
+from sqlalchemy import and_, case, func, or_, select, text as sql_text
+from sqlalchemy.orm import load_only
 
 from bbw_agent import repositories as agent_repositories
+from bbw_prod.chat_retention import MANUAL_PREVIEW_DEADLINE, is_manual
 from bbw_prod.crypto import normalize_phone, phone_lookup_hmac
 from bbw_prod.db import session_scope
 from bbw_prod import models as prod_models
 from bbw_prod.message_visibility import content_visible, expired, is_revoked
+from bbw_web.admin_thumbnails import ThumbnailSource, can_thumbnail, render_thumbnail
 from bbw_web.conversation_state import visible_preview_metadata
 from bbw_prod.models import (
     ActivityEvent,
@@ -800,9 +803,12 @@ def _admin_context(request: Request) -> AdminContext:
         raise HTTPException(status_code=401, detail="administrator session is invalid or expired")
     # Reject floods before opening a database transaction.  The authenticated
     # admin-id limiter below remains the authoritative per-account ceiling.
+    # Scrolling an image page must not consume the budget for manual actions.
+    # Use the matched server handler, not a caller-controlled path or header.
+    scope = "thumbnail:" if request.scope.get("endpoint") is user_media_thumbnail else ""
     pre_limits = (
-        (f"admin-api-pre-ip:{client_ip}", 120),
-        (f"admin-api-pre-sid:{sid_hash}", 90),
+        (f"admin-api-pre-ip:{scope}{client_ip}", 120),
+        (f"admin-api-pre-sid:{scope}{sid_hash}", 90),
     )
     if not all(
         _persistence(request).rate_limit(key, limit=limit, window_seconds=60)
@@ -840,7 +846,7 @@ def _admin_context(request: Request) -> AdminContext:
         status_code = 503 if "invariant" in invalid_reason else 401
         raise HTTPException(status_code=status_code, detail=invalid_reason)
     if not _persistence(request).rate_limit(
-        f"admin-api:{context.admin_user_id}",
+        f"admin-api:{scope}{context.admin_user_id}",
         limit=60,
         window_seconds=60,
     ):
@@ -1145,6 +1151,7 @@ def _user_public(user: User, account: ExternalAccount | None) -> dict[str, Any]:
         "media_used_bytes": int(user.media_used_bytes),
         "media_quota_bytes": int(user.media_quota_bytes),
         "chat_retention_days": int(user.chat_retention_days),
+        "chat_retention_mode": "manual",
         "match_pool_online_list_enabled": bool(
             user.match_pool_online_list_enabled
         ),
@@ -1164,7 +1171,35 @@ def _user_public(user: User, account: ExternalAccount | None) -> dict[str, Any]:
     }
 
 
-def _conversation_public(row: Conversation) -> dict[str, Any]:
+def _conversation_message_counts(
+    db: Any, user_id: uuid.UUID, rows: list[Conversation],
+) -> dict[uuid.UUID, tuple[int, int]]:
+    """One aggregate over this owner's current page, not one query per conversation."""
+    if not rows:
+        return {}
+    statement = (
+        select(
+            Message.conversation_id,
+            func.count().filter(Message.direction == "outgoing"),
+            func.count().filter(Message.direction == "incoming"),
+        )
+        .where(
+            Message.owner_user_id == user_id,
+            Message.conversation_id.in_([row.id for row in rows]),
+            Message.retention_expires_at > utcnow(),
+            Message.status.not_in((
+                "pending", "sending", "failed", "rejected", "cancelled", "canceled", "deleted", "removed", "expired",
+            )),
+        )
+        .group_by(Message.conversation_id)
+    )
+    return {key: (int(sent), int(received)) for key, sent, received in db.execute(statement)}
+
+
+def _conversation_public(row: Conversation, counts: tuple[int, int]) -> dict[str, Any]:
+    metadata = visible_preview_metadata(row.extra_data or {}, utcnow())
+    if metadata.get("preview_expires_at") == MANUAL_PREVIEW_DEADLINE:
+        metadata.pop("preview_expires_at")
     return {
         "id": str(row.id),
         "provider": row.provider,
@@ -1173,47 +1208,118 @@ def _conversation_public(row: Conversation) -> dict[str, Any]:
         "kind": row.kind,
         "title": row.title,
         "unread_count": int(row.unread_count),
+        "sent_count": counts[0],
+        "received_count": counts[1],
         "last_message_at": _iso(row.last_message_at),
-        "metadata": _public_list_json(visible_preview_metadata(row.extra_data or {}, utcnow())),
+        "metadata": _public_list_json(metadata),
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
     }
 
 
+def _media_message_query(*columns: Any) -> Any:
+    """Use the same parent visibility and flash gate for both archive tabs."""
+    media_kind = case(
+        (or_(
+            func.coalesce(Message.extra_data["flash_id"].astext, "") != "",
+            func.coalesce(Message.extra_data["flash_unique_id"].astext, "") != "",
+            func.lower(Message.extra_data["flash"].astext).in_(("true", "1")),
+        ), "flash"),
+        else_=Message.message_type,
+    )
+    return (
+        select(*columns, media_kind).select_from(Message)
+        .where(content_visible(utcnow()), func.lower(Message.status) != "recalled")
+    )
+
+
+def _message_preview_ids(
+    db: Any, user_id: uuid.UUID, rows: list[Message],
+) -> dict[uuid.UUID, uuid.UUID]:
+    """Only resolve local archive objects for this page. Never follow reported URLs."""
+    candidates = {
+        row.id: row.conversation_id for row in rows
+        if row.owner_user_id == user_id
+        and row.message_type.lower() in {
+            "image", "photo", "timimageelem", "file", "attachment", "timfileelem",
+            "face", "timfaceelem", "sticker",
+        }
+    }
+    if not candidates:
+        return {}
+    statement = (
+        _media_message_query(MediaObject, Message.conversation_id)
+        .join(
+            MediaObject,
+            (MediaObject.message_id == Message.id) & (MediaObject.owner_user_id == Message.owner_user_id),
+        )
+        .options(load_only(
+            MediaObject.id, MediaObject.message_id, MediaObject.kind, MediaObject.size_bytes,
+            MediaObject.content_type, MediaObject.extra_data,
+        ))
+        .where(
+            Message.owner_user_id == user_id, Message.id.in_(list(candidates)),
+            MediaObject.status == "available", MediaObject.deleted_at.is_(None),
+            MediaObject.delete_lease_id.is_(None), MediaObject.retention_expires_at > utcnow(),
+        )
+        # Prefer the full image over a smaller rendition of the same message.
+        .order_by(MediaObject.message_id, MediaObject.size_bytes.desc(), MediaObject.id.desc())
+    )
+    result: dict[uuid.UUID, uuid.UUID] = {}
+    for media, conversation_id, message_type in db.execute(statement):
+        if (
+            media.message_id not in result
+            and candidates.get(media.message_id) == conversation_id
+            and can_thumbnail(media, message_type)
+        ):
+            result[media.message_id] = media.id
+    return result
+
+
 def _media_conversation_map(
     db: Any,
     rows: list[MediaObject],
-) -> dict[uuid.UUID, Conversation]:
+) -> dict[uuid.UUID, tuple[Conversation, str]]:
     message_ids = list(
         dict.fromkeys(row.message_id for row in rows if row.message_id is not None)
     )
     if not message_ids:
         return {}
     owner_user_ids = list(dict.fromkeys(row.owner_user_id for row in rows))
-    conversations_by_message: dict[uuid.UUID, Conversation] = {}
+    conversations_by_message: dict[uuid.UUID, tuple[Conversation, str]] = {}
     statement = (
-        select(Message.id, Conversation)
-        .select_from(Message)
+        _media_message_query(Message.id, Conversation)
         .join(
             Conversation,
             (Conversation.id == Message.conversation_id)
             & (Conversation.owner_user_id == Message.owner_user_id),
         )
+        .options(load_only(
+            Conversation.id, Conversation.owner_user_id, Conversation.title,
+            Conversation.upstream_conversation_id, Conversation.peer_upstream_uid,
+        ))
         .where(
             Message.id.in_(message_ids),
             Message.owner_user_id.in_(owner_user_ids),
         )
     )
-    for message_id, conversation in db.execute(statement):
-        conversations_by_message[message_id] = conversation
+    for message_id, conversation, message_type in db.execute(statement):
+        conversations_by_message[message_id] = (conversation, message_type)
     return {
         row.id: conversations_by_message[row.message_id]
         for row in rows
         if row.message_id in conversations_by_message
+        and conversations_by_message[row.message_id][0].owner_user_id == row.owner_user_id
     }
 
 
-def _message_public(row: Message) -> dict[str, Any]:
+def _archive_retention_public(row: Message | MediaObject) -> dict[str, Any]:
+    if is_manual(row.retention_expires_at):
+        return {"retention_mode": "manual", "retention_expires_at": None}
+    return {"retention_mode": "timed", "retention_expires_at": _iso(row.retention_expires_at)}
+
+
+def _message_public(row: Message, preview_media_id: uuid.UUID | None = None) -> dict[str, Any]:
     hidden = is_revoked(row) or expired(row, utcnow())
     body = "" if hidden else str(row.body or "")
     return {
@@ -1227,19 +1333,29 @@ def _message_public(row: Message) -> dict[str, Any]:
         "message_type": row.message_type,
         "body": body[:50_000] if not hidden and row.body is not None else None,
         "body_truncated": len(body) > 50_000,
+        "preview_media_id": str(preview_media_id) if preview_media_id and not hidden else None,
         "status": row.status,
         "occurred_at": _iso(row.occurred_at),
-        "retention_expires_at": _iso(row.retention_expires_at),
+        **_archive_retention_public(row),
         "metadata": {} if hidden else _public_list_json(row.extra_data),
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
     }
 
 
+def _media_available(row: MediaObject) -> bool:
+    return (
+        row.status == "available" and row.deleted_at is None and row.delete_lease_id is None
+        and _aware(row.retention_expires_at) > utcnow()
+    )
+
+
 def _media_public(
     row: MediaObject,
-    conversation: Conversation | None = None,
+    link: tuple[Conversation, str] | None = None,
 ) -> dict[str, Any]:
+    conversation, message_type = link or (None, "")
+    available = _media_available(row) and (row.message_id is None or link is not None)
     return {
         "id": str(row.id),
         "message_id": str(row.message_id) if row.message_id else None,
@@ -1257,13 +1373,10 @@ def _media_public(
         "content_type": row.content_type,
         "size_bytes": int(row.size_bytes),
         "counts_toward_quota": bool(row.counts_toward_quota),
-        "retention_expires_at": _iso(row.retention_expires_at),
+        **_archive_retention_public(row),
         "deleted_at": _iso(row.deleted_at),
-        "download_available": bool(
-            row.status == "available"
-            and row.deleted_at is None
-            and _aware(row.retention_expires_at) > utcnow()
-        ),
+        "download_available": available,
+        "thumbnail_available": available and can_thumbnail(row, message_type),
         "metadata": _public_list_json(row.extra_data),
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
@@ -3965,7 +4078,8 @@ def list_user_conversations(
                 resource_type="conversation",
                 details={"page": page, "limit": limit},
             )
-            items = [_conversation_public(row) for row in rows]
+            counts = _conversation_message_counts(db, user_id, rows)
+            items = [_conversation_public(row, counts.get(row.id, (0, 0))) for row in rows]
     except Exception as exc:
         if isinstance(exc, ServiceError):
             _raise_service_error(exc)
@@ -4020,7 +4134,8 @@ def list_user_messages(
                     "conversation_id": str(conversation_id) if conversation_id else None,
                 },
             )
-            items = [_message_public(row) for row in rows]
+            previews = _message_preview_ids(db, user_id, rows)
+            items = [_message_public(row, previews.get(row.id)) for row in rows]
     except Exception as exc:
         if isinstance(exc, ServiceError):
             _raise_service_error(exc)
@@ -4052,7 +4167,7 @@ def list_user_media(
                 db.scalars(
                     select(MediaObject)
                     .where(*conditions)
-                    .order_by(MediaObject.created_at.desc())
+                    .order_by(MediaObject.created_at.desc(), MediaObject.id.desc())
                     .offset(_offset(page, limit))
                     .limit(limit)
                 )
@@ -4080,6 +4195,54 @@ def list_user_media(
     return {"ok": True, "items": items, "total": total, "page": page, "limit": limit}
 
 
+def _readable_media(
+    db: Any, user_id: uuid.UUID, media_id: uuid.UUID,
+) -> tuple[MediaObject, tuple[Conversation, str] | None]:
+    media = MediaObjectRepository(db).get(user_id, media_id)
+    if media is None or not _media_available(media):
+        raise NotFoundError("media object is not available")
+    link = _media_conversation_map(db, [media]).get(media.id)
+    if media.message_id is not None and link is None:
+        raise NotFoundError("media object is not available")
+    return media, link
+
+
+def _thumbnail_source(db: Any, user_id: uuid.UUID, media_id: uuid.UUID) -> ThumbnailSource:
+    media, link = _readable_media(db, user_id, media_id)
+    if not can_thumbnail(media, link[1] if link else ""):
+        raise NotFoundError("preview is not available")
+    return ThumbnailSource(media.r2_bucket, media.r2_object_key, media.size_bytes, media.sha256)
+
+
+@router.get("/users/{user_id}/media/{media_id}/thumbnail", response_class=Response)
+def user_media_thumbnail(
+    user_id: uuid.UUID,
+    media_id: uuid.UUID,
+    request: Request,
+    context: AdminContext = Depends(_admin_context),
+) -> Response:
+    if request.headers.get("Sec-Fetch-Site", "same-origin") not in {"same-origin", "none"}:
+        raise HTTPException(403, "cross-origin preview rejected")
+    try:
+        with session_scope() as db:
+            source = _thumbnail_source(db, user_id, media_id)
+        data = render_thumbnail(_persistence(request), source)
+        # A recall, removal or replacement may have raced the R2 read.
+        with session_scope() as db:
+            if source != _thumbnail_source(db, user_id, media_id):
+                raise NotFoundError("preview is not available")
+            _record_read(
+                _audit_service(db, request), context, action="media.thumbnail",
+                target_user_id=user_id, resource_type="media_object", resource_id=str(media_id),
+            )
+    except ServiceError as exc:
+        _raise_service_error(exc)
+    return Response(data, media_type="image/jpeg", headers={
+        "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer",
+        "Cross-Origin-Resource-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
+    })
+
+
 @router.post("/users/{user_id}/media/{media_id}/access")
 def access_user_media(
     user_id: uuid.UUID,
@@ -4090,18 +4253,7 @@ def access_user_media(
     try:
         with session_scope() as db:
             _require_user(db, user_id)
-            media = MediaObjectRepository(db).get(user_id, media_id)
-            if (
-                media is None
-                or media.status != "available"
-                or media.deleted_at is not None
-                or _aware(media.retention_expires_at) <= utcnow()
-                or (media.message_id is not None and not db.scalar(
-                    select(Message.id).where(Message.owner_user_id == user_id,
-                                             Message.id == media.message_id, content_visible(utcnow()))
-                ))
-            ):
-                raise NotFoundError("media object is not available")
+            media, link = _readable_media(db, user_id, media_id)
             try:
                 storage = _persistence(request).get_r2_storage()
                 if media.r2_bucket != storage.bucket:
@@ -4123,8 +4275,7 @@ def access_user_media(
                 resource_id=str(media.id),
                 details={"kind": media.kind, "size_bytes": int(media.size_bytes), "ttl": ttl},
             )
-            conversation_map = _media_conversation_map(db, [media])
-            item = _media_public(media, conversation_map.get(media.id))
+            item = _media_public(media, link)
     except Exception as exc:
         if isinstance(exc, ServiceError):
             _raise_service_error(exc)

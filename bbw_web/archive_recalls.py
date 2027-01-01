@@ -7,7 +7,7 @@ from typing import Any, Iterable
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
-from bbw_prod.message_visibility import redact_provider_message
+from bbw_prod.message_visibility import recalled_preview, redact_provider_message
 from bbw_prod.models import Conversation, JdMessageRecall, Message
 
 
@@ -83,7 +83,9 @@ def record(db: Any, owner: Any, account: Any, events: list[dict], now: datetime,
         if (meta.get("preview_provider") in ("jd_chat", "jd-chat")
                 and meta.get("preview_message_id") == mid
                 and meta.get("preview_direction") in (None, "", direction)):
-            conversation.extra_data = {**meta, "preview_revoked": True, "last_message": "消息已撤回"}
+            conversation.extra_data = recalled_preview(
+                meta, min(conversation.last_message_at or now, now) + timedelta(days=days),
+            )
     if not by_peer:
         return
     rows = db.scalars(select(Message).where(
@@ -94,5 +96,5 @@ def record(db: Any, owner: Any, account: Any, events: list[dict], now: datetime,
     for row in rows:
         key = (row.sender_upstream_uid, row.recipient_upstream_uid, row.upstream_message_id)
         if key in keys:
-            redact_provider_message(db, row, now)
+            redact_provider_message(db, row, now, days=days)
     db.flush()

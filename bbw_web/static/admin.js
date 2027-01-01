@@ -39,6 +39,8 @@ const ADMIN_ENDPOINTS = Object.freeze({
   userConversations: (userId) => `${ADMIN_API_ROOT}/users/${encodeURIComponent(userId)}/conversations`,
   userMessages: (userId) => `${ADMIN_API_ROOT}/users/${encodeURIComponent(userId)}/messages`,
   userMedia: (userId) => `${ADMIN_API_ROOT}/users/${encodeURIComponent(userId)}/media`,
+  userMediaThumbnail: (userId, mediaId) =>
+    `${ADMIN_API_ROOT}/users/${encodeURIComponent(userId)}/media/${encodeURIComponent(mediaId)}/thumbnail`,
   userMediaAccess: (userId, mediaId) =>
     `${ADMIN_API_ROOT}/users/${encodeURIComponent(userId)}/media/${encodeURIComponent(mediaId)}/access`,
   userRelationships: (userId) => `${ADMIN_API_ROOT}/users/${encodeURIComponent(userId)}/relationships`,
@@ -203,7 +205,7 @@ const ADMIN_FIELD_LABELS = Object.freeze({
   media_used_bytes: "媒体已用空间",
   media_pending_bytes: "有效上传预留",
   media_quota_limit_bytes: "单用户额度上限",
-  chat_retention_days: "聊天保存天数",
+  chat_retention_days: "普通聊天保存方式",
   match_pool_online_list_enabled: "非匹配主动私信权限",
   nearby_custom_city_enabled: "自定义城市筛选权限",
   moment_view_task_enabled: "浏览任务自动领奖",
@@ -571,6 +573,7 @@ function formatStatus(value) {
     active: "正常",
     enabled: "已启用",
     available: "可使用",
+    unavailable: "不可用",
     pending: "等待处理",
     completed: "已完成",
     succeeded: "已成功",
@@ -616,8 +619,9 @@ function statusBadge(value) {
 
 function safeHttpUrl(value) {
   try {
-    const url = new URL(String(value || ""), window.location.origin);
-    return url.protocol === "https:" ? url.href : "";
+    if (typeof value !== "string" || !value.trim()) return "";
+    const url = new URL(value, window.location.origin);
+    return url.protocol === "https:" && !url.username && !url.password ? url.href : "";
   } catch {
     return "";
   }
@@ -903,7 +907,13 @@ function isCurrentAdminListRequest(request) {
   );
 }
 
+let mediaThumbnails = null;
+let mediaAccessSequence = 0;
+let mediaDialogTrigger = null;
+
 function invalidateUserDetailRequests() {
+  mediaThumbnails?.stop();
+  mediaThumbnails = null;
   ADMIN_STATE.userDetailGeneration += 1;
   return ADMIN_STATE.userDetailGeneration;
 }
@@ -992,17 +1002,25 @@ function closeMediaDialog() {
       if (typeof mediaElement.load === "function") mediaElement.load();
     });
     preview.replaceChildren();
+    preview.classList.remove("is-full-size");
+    preview.removeAttribute("tabindex");
   }
+  const zoom = $("admin-media-zoom");
+  zoom.hidden = true;
+  zoom.onclick = null;
   const title = $("admin-media-title");
   const description = $("admin-media-description");
   if (title) title.textContent = "媒体预览";
   if (description) description.textContent = "";
   const dialog = $("admin-media-dialog");
   if (dialog?.open) dialog.close();
+  if (mediaDialogTrigger?.isConnected) mediaDialogTrigger.focus({ preventScroll: true });
+  mediaDialogTrigger = null;
 }
 
-function openMediaDialog(media, url, expiresIn = 0) {
+function openMediaDialog(media, url, expiresIn = 0, trigger = null) {
   closeMediaDialog();
+  mediaDialogTrigger = trigger;
   const dialog = $("admin-media-dialog");
   const preview = $("admin-media-preview");
   const title = $("admin-media-title");
@@ -1021,12 +1039,28 @@ function openMediaDialog(media, url, expiresIn = 0) {
   }
   title.textContent = filename || "媒体预览";
   description.textContent = descriptionParts.join("；");
+  dialog.setAttribute("aria-describedby", description.id);
 
   let previewContent;
   if (contentType.startsWith("image/") || kind === "image") {
     previewContent = document.createElement("img");
     previewContent.alt = filename ? `${filename} 预览` : "媒体内容预览";
     previewContent.referrerPolicy = "no-referrer";
+    previewContent.addEventListener("load", () => {
+      if (!preview.contains(previewContent)) return;
+      if (previewContent.naturalWidth <= previewContent.clientWidth &&
+          previewContent.naturalHeight <= previewContent.clientHeight) return;
+      const zoom = $("admin-media-zoom");
+      zoom.hidden = false;
+      zoom.textContent = "原始尺寸";
+      zoom.onclick = () => {
+        const full = preview.classList.toggle("is-full-size");
+        zoom.textContent = full ? "适应窗口" : "原始尺寸";
+        if (full) preview.tabIndex = 0;
+        else preview.removeAttribute("tabindex");
+        preview.scrollTo(0, 0);
+      };
+    });
   } else if (contentType.startsWith("video/") || kind === "video") {
     previewContent = document.createElement("video");
     previewContent.controls = true;
@@ -1041,7 +1075,7 @@ function openMediaDialog(media, url, expiresIn = 0) {
 
   if (previewContent) {
     previewContent.addEventListener("error", () => {
-      if (!previewContent.getAttribute("src")) return;
+      if (!previewContent.getAttribute("src") || !preview.contains(previewContent)) return;
       preview.replaceChildren(
         element("p", "admin-media-preview-message", "媒体加载失败，临时地址可能已经失效，请关闭后重试。")
       );
@@ -2382,7 +2416,8 @@ function renderUserProfile() {
       media_used_bytes: mediaUsedBytes,
       media_quota_bytes: mediaQuotaBytes,
       media_pending_bytes: mediaPendingBytes,
-      chat_retention_days: user.chat_retention_days,
+      chat_retention_days: user.chat_retention_mode === "manual" ? "长期保留" :
+        user.chat_retention_days ? `${user.chat_retention_days} 天` : "未提供",
       invite_code_id: user.invite_code_id,
     },
     [
@@ -2859,6 +2894,8 @@ async function readConversationPage(userId, page) {
     id: String(firstValue(row, ["id", "conversation_id", "upstream_conversation_id"])).trim(),
     title: row?.title || row?.peer_name || "未命名会话",
     peerUid: row?.peer_upstream_uid || row?.peer_uid || "未提供",
+    sent: row?.sent_count,
+    received: row?.received_count,
     unread: row?.unread_count,
     lastMessageAt: row?.last_message_at,
   }));
@@ -2886,6 +2923,8 @@ async function loadUserConversations(page = 1, returnId = "") {
       [
         { label: "会话名称", className: "admin-peer-name", render: (row) => row.title },
         { label: "对方用户编号", className: "admin-peer-uid", render: (row) => row.peerUid },
+        { label: "发送数量", className: "admin-peer-sent", render: (row) => formatNumber(row.sent) },
+        { label: "接收数量", className: "admin-peer-received", render: (row) => formatNumber(row.received) },
         {
           label: "未读数量", className: "admin-peer-unread",
           render: (row) => element("span", Number(row.unread) > 0 ? "admin-unread-count" : "", formatNumber(row.unread)),
@@ -3005,9 +3044,10 @@ function conversationHeader(selection) {
 }
 
 const ADMIN_MESSAGE_KINDS = new Map([
-  ["text", "文本"], ["image", "图片"], ["photo", "图片"], ["video", "视频"],
+  ["text", "文本"], ["image", "图片"], ["photo", "图片"], ["timimageelem", "图片"], ["video", "视频"],
+  ["flash", "闪图"], ["flash_image", "闪图"], ["flash_photo", "闪图"],
   ["audio", "语音"], ["voice", "语音"], ["file", "文件"], ["location", "位置"],
-  ["sticker", "表情"], ["system", "系统"], ["custom", "自定义"],
+  ["face", "表情"], ["timfaceelem", "表情"], ["sticker", "表情"], ["system", "系统"], ["custom", "自定义"],
 ]);
 
 const ADMIN_MESSAGE_STATES = new Map([
@@ -3034,11 +3074,27 @@ function archiveMessageType(row) {
   return ADMIN_MESSAGE_KINDS.get(type.toLowerCase()) || type || "未提供";
 }
 
-function archiveMessageBody(row, index) {
-  const revoked = archiveMessageStatus(row) === "revoked";
+function archiveMessageBody(row, index, requestState) {
+  const status = archiveMessageStatus(row);
+  const revoked = status === "revoked";
   const body = revoked ? "" : String(row.body || row.text || "").replace(/\r\n?/g, "\n");
-  if (!body.trim()) return element("span", "admin-table-muted", revoked ? "消息已撤回" : "无文字内容");
+  const type = String(row.message_type || "").toLowerCase();
+  const photo = ["image", "photo", "timimageelem"].includes(type);
+  const sticker = ["face", "timfaceelem", "sticker"].includes(type);
+  const attachment = ["file", "attachment", "timfileelem"].includes(type);
+  const visible = !revoked && !["deleted", "removed", "expired"].includes(status);
+  let thumbnail = null;
+  if (visible && (photo || sticker || attachment) && row.id && row.conversation_id && row.preview_media_id) {
+    const media = { id: row.preview_media_id, message_id: row.id, conversation_id: row.conversation_id };
+    thumbnail = mediaThumbnailButton(media, requestState, formatDate(row.occurred_at || row.created_at));
+  }
+  if (!body.trim() || (photo && /^\[(图片|image|photo)\]$/i.test(body.trim())) ||
+      (sticker && thumbnail && /^\[(表情|动画表情|face|sticker)\]$/i.test(body.trim()))) {
+    const hint = revoked ? "消息已撤回" : photo ? "图片暂无预览" : "无文字内容";
+    return thumbnail || element("span", "admin-table-muted", hint);
+  }
   const block = element("div", "admin-message-body");
+  if (thumbnail) block.appendChild(thumbnail);
   const text = element("div", "admin-message-text");
   block.appendChild(text);
   // Only preview very long entries. Never insert markup or keep a second, hidden transcript.
@@ -3112,12 +3168,13 @@ async function loadConversationMessages(selection, page = 1, step = 0) {
         { label: "时间", className: "admin-message-time", render: (row) => formatDate(row.occurred_at || row.sent_at || row.created_at) },
         { label: "方向", className: "admin-message-direction", render: (row) => formatStatus(row.direction) },
         { label: "类型", className: "admin-message-kind", render: archiveMessageType },
-        { label: "消息正文", className: "admin-message-content", render: archiveMessageBody },
+        { label: "消息正文", className: "admin-message-content", render: (row, index) => archiveMessageBody(row, index, requestState) },
         { label: "状态", className: "admin-message-state", render: archiveMessageBadge },
       ],
       rows,
       "该会话暂无已归档消息"
     );
+    observeMediaThumbnails(tableRegion, requestState);
     const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
     renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadConversationMessages(selection, nextPage), "消息");
     markPageUpdated();
@@ -3132,6 +3189,121 @@ async function loadConversationMessages(selection, page = 1, step = 0) {
       }
     }
   }
+}
+
+function mediaThumbnailButton(media, requestState, label) {
+  const button = element("button", "admin-media-thumb");
+  button.type = "button";
+  button.setAttribute("aria-haspopup", "dialog");
+  button.setAttribute("aria-label", "查看大图，" + label);
+  const img = document.createElement("img");
+  img.width = img.height = 80;
+  img.alt = "";
+  img.decoding = "async";
+  img.referrerPolicy = "no-referrer";
+  img.dataset.thumbnail = ADMIN_ENDPOINTS.userMediaThumbnail(requestState.userId, media.id);
+  button.appendChild(img);
+  button.addEventListener("click", () => void accessMedia(media, button, requestState));
+  return button;
+}
+
+function mediaFileCell(row, requestState) {
+  const cell = element("div", "admin-media-file");
+  const name = row.original_filename || row.filename;
+  const file = name || archiveMessageType(row);
+  if (row.id && row.download_available && row.thumbnail_available) {
+    cell.appendChild(mediaThumbnailButton(row, requestState, file));
+  }
+  const size = formatBytes(row.size_bytes ?? row.size);
+  const meta = name ? [archiveMessageType(row), size].join(" · ") : size;
+  const copy = primaryCell(file, meta);
+  copy.firstElementChild.title = file;
+  cell.appendChild(copy);
+  return cell;
+}
+
+// Avoid downloading whole private originals or queueing 50 R2 reads on page load.
+function observeMediaThumbnails(region, requestState) {
+  const images = region.querySelectorAll("img[data-thumbnail]");
+  if (!images.length) return;
+  const waiting = new Set();
+  let active = 0;
+  let paused = true;
+  function offerRetry(img) {
+    const button = img.closest("button");
+    const retry = element("button", "admin-button admin-button-secondary admin-button-small admin-thumbnail-retry", "重试预览");
+    retry.type = "button";
+    retry.title = "缩略图加载失败，点击重试";
+    retry.addEventListener("click", () => {
+      if (paused || !isCurrentUserDetailRequest(requestState)) return;
+      const focused = document.activeElement === retry;
+      img.removeAttribute("src");
+      retry.replaceWith(button);
+      if (focused) button.focus({ preventScroll: true });
+      waiting.add(img);
+      pump();
+    });
+    const focused = document.activeElement === button;
+    button.replaceWith(retry);
+    if (focused) retry.focus({ preventScroll: true });
+  }
+  function pump() {
+    if (paused || !isCurrentUserDetailRequest(requestState)) return;
+    for (const img of waiting) {
+      if (active >= 2) break;
+      waiting.delete(img);
+      observer?.unobserve(img);
+      if (!img.isConnected || img.hasAttribute("src")) continue;
+      active += 1;
+      const finish = (event) => {
+        img.onload = img.onerror = null;
+        active -= 1;
+        if (event.type === "error" && img.isConnected && isCurrentUserDetailRequest(requestState)) offerRetry(img);
+        pump();
+      };
+      img.onload = img.onerror = finish;
+      img.src = img.dataset.thumbnail;
+    }
+  }
+  const observer = typeof IntersectionObserver === "function" ? new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) waiting.add(entry.target);
+      else waiting.delete(entry.target);
+    }
+    pump();
+  }, { rootMargin: "120px 0px" }) : null;
+  // Image requests don't pass through adminApi. Pause independently while hidden,
+  // then revalidate visible rows without replacing the table or losing scroll.
+  mediaThumbnails = {
+    start() {
+      if (!paused || !isCurrentUserDetailRequest(requestState)) return;
+      paused = false;
+      images.forEach((img) => {
+        if (!img.isConnected) return;
+        if (observer) observer.observe(img);
+        else waiting.add(img);
+      });
+      pump();
+    },
+    stop() {
+      paused = true;
+      observer?.disconnect();
+      observer?.takeRecords();
+      waiting.clear();
+      active = 0;
+      images.forEach((img) => {
+        img.onload = img.onerror = null;
+        img.removeAttribute("src");
+      });
+    },
+  };
+  mediaThumbnails.start();
+}
+
+function mediaRetentionLabel(row) {
+  if (row.deleted_at || row.status === "deleted") return "—";
+  if (row.retention_mode === "manual") return "长期保留";
+  return row.retention_expires_at ? "至 " + formatDate(row.retention_expires_at) : "—";
 }
 
 async function loadUserMedia(page = 1) {
@@ -3149,7 +3321,10 @@ async function loadUserMedia(page = 1) {
     );
     if (!isCurrentUserDetailRequest(requestState)) return;
     const rows = extractItems(data);
-    const shell = detailTableShell(container, "媒体资源");
+    const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
+    const shell = detailTableShell(container, "媒体资源", resultSummaryText(meta, rows.length));
+    shell.toolbar.classList.add("admin-media-toolbar");
+    shell.region.classList.add("admin-media-list");
     const stateSelect = optionSelect(
       [
         ["all", "全部状态"],
@@ -3180,9 +3355,9 @@ async function loadUserMedia(page = 1) {
     renderTable(
       shell.region,
       [
-        { label: "文件名", render: (row) => row.original_filename || row.filename || "未提供" },
+        { label: "文件与预览", className: "admin-file", render: (row) => mediaFileCell(row, requestState) },
         {
-          label: "所属会话",
+          label: "所属会话", className: "admin-file-peer",
           render: (row) => {
             const peerUid = String(firstValue(row, ["conversation_peer_upstream_uid", "peer_upstream_uid"], "")).trim();
             const conversationId = String(firstValue(row, ["upstream_conversation_id", "conversation_id"], "")).trim();
@@ -3192,17 +3367,20 @@ async function loadUserMedia(page = 1) {
             );
           },
         },
-        { label: "类型", render: (row) => row.kind || row.content_type || "未提供" },
-        { label: "大小", render: (row) => formatBytes(row.size_bytes || row.size || 0) },
-        { label: "状态", render: (row) => statusBadge(row.status) },
-        { label: "保存截止时间", render: (row) => formatDate(row.retention_expires_at) },
         {
-          label: "操作",
+          label: "状态", className: "admin-file-state",
+          render: (row) => statusBadge(row.status === "available" && !row.download_available ? "unavailable" : row.status),
+        },
+        { label: "保存方式", className: "admin-file-retention", render: mediaRetentionLabel },
+        {
+          label: "操作", className: "admin-file-open",
           render: (row) => {
-            const button = element("button", "admin-button admin-button-primary admin-button-small", "查看媒体");
+            const button = element("button", "admin-button admin-button-secondary admin-button-small",
+              row.thumbnail_available ? "查看原图" : "查看媒体");
             button.type = "button";
+            button.setAttribute("aria-haspopup", "dialog");
             button.disabled = !row.id || row.download_available !== true;
-            button.addEventListener("click", () => void accessMedia(row, button));
+            button.addEventListener("click", () => void accessMedia(row, button, requestState));
             return button;
           },
         },
@@ -3210,7 +3388,7 @@ async function loadUserMedia(page = 1) {
       rows,
       "该用户暂无已归档媒体"
     );
-    const meta = paginationMeta(data, requestedPage, ADMIN_DETAIL_LIMIT, rows.length);
+    observeMediaThumbnails(shell.region, requestState);
     renderPagination($("admin-user-detail-pagination"), meta, (nextPage) => void loadUserMedia(nextPage));
     markPageUpdated();
     return true;
@@ -3219,9 +3397,10 @@ async function loadUserMedia(page = 1) {
   }
 }
 
-async function accessMedia(media, button) {
-  const requestState = captureUserDetailRequest("media");
-  if (!requestState.userId) return;
+async function accessMedia(media, button, requestState) {
+  if (!isCurrentUserDetailRequest(requestState) || !button.isConnected || button.disabled) return;
+  const sequence = ++mediaAccessSequence;
+  const current = () => sequence === mediaAccessSequence && isCurrentUserDetailRequest(requestState);
   await withPending(button, async () => {
     let data;
     try {
@@ -3230,17 +3409,26 @@ async function accessMedia(media, button) {
         body: "{}",
       });
     } catch (error) {
-      if (!isCurrentUserDetailRequest(requestState)) return;
+      if (!current()) return;
       throw error;
     }
-    if (!isCurrentUserDetailRequest(requestState)) return;
+    if (!current()) return;
     const url = safeHttpUrl(firstValue(data, ["url", "access_url", "signed_url", "view_url"], firstValue(data?.data, ["url", "access_url", "signed_url"], "")));
     if (!url) throw new AdminApiError("服务未返回可用的临时访问地址");
     const returnedMedia = data?.media || data?.data?.media || {};
+    const wrongMessage = requestState.tab === "messages" && (
+      returnedMedia.message_id !== media.message_id ||
+      returnedMedia.conversation_id !== media.conversation_id ||
+      returnedMedia.thumbnail_available !== true
+    );
+    if (String(returnedMedia.id || "") !== String(media.id) || wrongMessage) {
+      throw new AdminApiError("返回的文件与所选媒体不一致，请刷新后重试。");
+    }
     openMediaDialog(
       { ...media, ...(returnedMedia && typeof returnedMedia === "object" ? returnedMedia : {}) },
       url,
-      firstValue(data, ["expires_in"], firstValue(data?.data, ["expires_in"], 0))
+      firstValue(data, ["expires_in"], firstValue(data?.data, ["expires_in"], 0)),
+      button
     );
   });
 }
@@ -3855,6 +4043,7 @@ const AUDIT_ACTION_LABELS = {
   "message.list": "查看归档消息",
   "media.list": "查看媒体列表",
   "media.access": "访问媒体资源",
+  "media.thumbnail": "查看图片缩略图",
   "relationship.list": "查看关系数据",
   "activity.list": "查看活动记录",
   "agent_run.list": "查看模型运行记录",
@@ -4390,6 +4579,7 @@ function privacyClearForHiddenPage({ refreshCurrentView = false } = {}) {
   if (ADMIN_STATE.pageHidden) return;
   const hadPendingRequests = ADMIN_STATE.requestControllers.size > 0;
   ADMIN_STATE.pageHidden = true;
+  mediaThumbnails?.stop();
   if (hadPendingRequests) {
     ADMIN_STATE.visibilityRefreshPending = true;
     ADMIN_STATE.viewGeneration += 1;
@@ -4421,6 +4611,8 @@ async function restoreVisiblePage() {
     if (ADMIN_STATE.visibilityRefreshPending) {
       ADMIN_STATE.visibilityRefreshPending = false;
       await refreshCurrentContext({ validateSession: false });
+    } else {
+      mediaThumbnails?.start();
     }
   } catch (error) {
     if (

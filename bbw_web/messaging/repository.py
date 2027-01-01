@@ -13,16 +13,18 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import String, and_, cast, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 
+from bbw_prod.chat_retention import MANUAL_RETENTION_AT, projection_deadline
 from bbw_prod.compatibility import (
     TIM_MIRROR_CANCELLED_REASON,
     CompatibilityMode,
     compatibility_mode as resolve_compatibility_mode,
     normalize_compatibility_mode,
 )
+from bbw_prod.message_visibility import content_visible, release_local_holds
 from bbw_prod.models import (
     ChatMember,
     ChatMessage,
@@ -471,8 +473,9 @@ class SqlAlchemyCanonicalMessageStore:
                 body=canonical.body,
                 status="sent" if direction == "outgoing" else "received",
                 occurred_at=canonical.occurred_at,
-                retention_expires_at=canonical.occurred_at
-                + timedelta(days=owner.retention_days),
+                retention_expires_at=projection_deadline(
+                    canonical.occurred_at, canonical.retention_expires_at, owner.retention_days,
+                ),
                 extra_data=metadata,
             )
             .on_conflict_do_nothing(constraint="uq_messages_owner_source")
@@ -589,7 +592,6 @@ class SqlAlchemyCanonicalMessageStore:
         )
         members = self._ensure_members(thread, (sender, recipient))
         conversations = self._ensure_projection_conversations(thread, sender, recipient)
-        retention_days = max(sender.retention_days, recipient.retention_days)
         metadata = {
             "recipient_upstream_uid": recipient.upstream_uid,
             "recipient_user_id": str(recipient.user_id),
@@ -608,7 +610,7 @@ class SqlAlchemyCanonicalMessageStore:
                 body=text,
                 status="accepted",
                 occurred_at=occurred_at,
-                retention_expires_at=occurred_at + timedelta(days=retention_days),
+                retention_expires_at=MANUAL_RETENTION_AT,
                 extra_data=metadata,
             )
             .on_conflict_do_nothing(constraint="uq_chat_messages_sender_client")
@@ -652,7 +654,8 @@ class SqlAlchemyCanonicalMessageStore:
         )
 
         preview = {
-            "last_message": text[:500],
+            "last_message": REVOKED_TEXT_PLACEHOLDER if canonical.status == "revoked" else text[:500],
+            "preview_revoked": canonical.status == "revoked",
             "last_message_id": str(canonical.id),
             "preview_authoritative": True,
             "preview_timestamp": canonical.occurred_at.isoformat(),
@@ -672,7 +675,9 @@ class SqlAlchemyCanonicalMessageStore:
                 conversation.extra_data = {
                     **dict(conversation.extra_data or {}), **preview,
                     "preview_message_id": str(canonical.id), "preview_origin": "message",
-                    "preview_expires_at": (canonical.occurred_at + timedelta(days=days)).isoformat(timespec="microseconds"),
+                    "preview_expires_at": projection_deadline(
+                        canonical.occurred_at, canonical.retention_expires_at, days,
+                    ).isoformat(timespec="microseconds"),
                 }
             if owner_id == recipient.user_id and recipient_projection_created:
                 conversation.unread_count = int(conversation.unread_count or 0) + 1
@@ -983,32 +988,7 @@ class SqlAlchemyCanonicalMessageStore:
                 projection.body = None
                 projection.extra_data = projection_metadata
 
-            conversations = list(
-                self.db.scalars(
-                    select(Conversation)
-                    .where(
-                        Conversation.provider == LOCAL_MESSAGE_PROVIDER,
-                        Conversation.upstream_conversation_id
-                        == f"{LOCAL_MESSAGE_PROVIDER}:{canonical.thread_id}",
-                    )
-                    .with_for_update()
-                )
-            )
-            for conversation in conversations:
-                conversation_metadata = dict(conversation.extra_data or {})
-                preview_message_id = str(
-                    conversation_metadata.get("last_message_id") or ""
-                )
-                if (
-                    preview_message_id == str(canonical.id)
-                    or (
-                        not preview_message_id
-                        and conversation.last_message_at == canonical.occurred_at
-                    )
-                ):
-                    conversation_metadata["last_message"] = REVOKED_TEXT_PLACEHOLDER
-                    conversation_metadata["last_message_id"] = str(canonical.id)
-                    conversation.extra_data = conversation_metadata
+            release_local_holds(self.db, canonical, projections, provider=LOCAL_MESSAGE_PROVIDER)
 
         delivery = self._reconcile_tim_text_send_on_revoke(
             canonical,
@@ -1070,7 +1050,18 @@ class SqlAlchemyCanonicalMessageStore:
         statement = select(ChatMessage).where(
             ChatMessage.thread_id == thread.id,
             ChatMessage.retention_expires_at > now,
-            ChatMessage.occurred_at > now - timedelta(days=max(1, owner.retention_days)),
+            # A shared canonical row can outlive a participant's old window.
+            # Only that participant's own active projection can extend it.
+            or_(
+                ChatMessage.occurred_at > now - timedelta(days=max(1, owner.retention_days)),
+                select(Message.id).where(
+                    Message.owner_user_id == owner.user_id,
+                    Message.provider == LOCAL_MESSAGE_PROVIDER,
+                    Message.upstream_message_id == cast(ChatMessage.id, String),
+                    Message.retention_expires_at >= MANUAL_RETENTION_AT,
+                    content_visible(now),
+                ).exists(),
+            ),
         )
         if before_message_id is not None:
             cursor = self.db.scalar(

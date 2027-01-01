@@ -12,17 +12,18 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 
+from bbw_prod.chat_retention import MANUAL_RETENTION_AT, is_manual, projection_deadline
 from bbw_prod.compatibility import (
     TIM_MIRROR_CANCELLED_REASON,
     CompatibilityMode,
     compatibility_mode as resolve_compatibility_mode,
     normalize_compatibility_mode,
 )
-from bbw_prod.services import MediaQuotaService
+from bbw_prod.message_visibility import content_visible, release_local_holds
 from bbw_prod.models import (
     ChatMember,
     ChatMessage,
@@ -42,6 +43,7 @@ from bbw_prod.models import (
     User,
     UserCredential,
 )
+from bbw_prod.services import MediaQuotaService
 from bbw_web.private_message_policy import private_message_permission_query
 
 from .contracts import (
@@ -1051,8 +1053,9 @@ class SqlAlchemyMediaNativeRepository:
                 body="[闪图]" if payload.flash else _PREVIEW_TEXT[payload.kind],
                 status="sent" if direction == "outgoing" else "received",
                 occurred_at=canonical.occurred_at,
-                retention_expires_at=canonical.occurred_at
-                + timedelta(days=retention_days),
+                retention_expires_at=projection_deadline(
+                    canonical.occurred_at, canonical.retention_expires_at, retention_days,
+                ),
                 extra_data=metadata,
             )
             .on_conflict_do_nothing(constraint="uq_messages_owner_source")
@@ -1227,7 +1230,9 @@ class SqlAlchemyMediaNativeRepository:
                 body=None,
                 status="accepted",
                 occurred_at=sent_at,
-                retention_expires_at=sent_at + timedelta(days=retention_days),
+                retention_expires_at=(
+                    sent_at + timedelta(days=retention_days) if payload.flash else MANUAL_RETENTION_AT
+                ),
                 extra_data=canonical_metadata,
             )
             .on_conflict_do_nothing(constraint="uq_chat_messages_sender_client")
@@ -1340,10 +1345,12 @@ class SqlAlchemyMediaNativeRepository:
                 conversation.last_message_at = canonical.occurred_at
                 conversation.extra_data = {
                     **dict(conversation.extra_data or {}),
-                    "last_message": preview_text,
+                    "last_message": "消息已撤回" if canonical.status == "revoked" else preview_text,
+                    "preview_revoked": canonical.status == "revoked",
+                    "last_message_id": str(canonical.id),
                     "preview_message_id": str(canonical.id), "preview_origin": "message",
-                    "preview_expires_at": (
-                        canonical.occurred_at + timedelta(days=details[owner_id][1])
+                    "preview_expires_at": projection_deadline(
+                        canonical.occurred_at, canonical.retention_expires_at, details[owner_id][1],
                     ).isoformat(timespec="microseconds"),
                     "preview_authoritative": True,
                     "preview_timestamp": canonical.occurred_at.isoformat(),
@@ -1407,6 +1414,31 @@ class SqlAlchemyMediaNativeRepository:
         attachment_id: uuid.UUID,
     ) -> MediaAttachment | None:
         row = self.db.get(MediaAttachmentRow, attachment_id)
+        return _as_attachment(row) if row is not None else None
+
+    def get_readable_attachment(
+        self, attachment_id: uuid.UUID, *, viewer_id: uuid.UUID, at: datetime,
+    ) -> MediaAttachment | None:
+        # One blob may serve multiple messages, including a flash photo. Its
+        # longest deadline must never grant access to an expired attachment.
+        row = self.db.scalar(
+            select(MediaAttachmentRow)
+            .join(ChatMessage, ChatMessage.id == MediaAttachmentRow.message_id)
+            .join(Conversation, and_(
+                Conversation.owner_user_id == viewer_id,
+                Conversation.provider == MEDIA_NATIVE_PROVIDER,
+                Conversation.upstream_conversation_id
+                == MEDIA_NATIVE_PROVIDER + ":" + cast(ChatMessage.thread_id, String),
+            ))
+            .join(Message, and_(
+                Message.owner_user_id == viewer_id, Message.conversation_id == Conversation.id,
+                Message.provider == MEDIA_NATIVE_PROVIDER, Message.upstream_message_id == cast(ChatMessage.id, String),
+            ))
+            .where(
+                MediaAttachmentRow.id == attachment_id, MediaAttachmentRow.status == ATTACHMENT_STATUS_SENT,
+                content_visible(at, model=ChatMessage), content_visible(at),
+            )
+        )
         return _as_attachment(row) if row is not None else None
 
     def _ensure_revoke_delivery(
@@ -1549,6 +1581,15 @@ class SqlAlchemyMediaNativeRepository:
         if created:
             if revoked_at > row.sent_at + timedelta(minutes=2):
                 raise MediaRevocationExpired("媒体撤回期限为 2 分钟")
+            # Use the same asset-before-conversations order as store_attachment.
+            # A concurrent send can reuse these bytes in another active message.
+            asset = None
+            if not row.flash:
+                asset = self.db.scalar(
+                    select(MediaAssetRow).where(
+                        MediaAssetRow.id == row.asset_id, MediaAssetRow.owner_user_id == actor.user_id,
+                    ).with_for_update().execution_options(populate_existing=True)
+                )
             row.status = ATTACHMENT_STATUS_REVOKED
             row.revoked_at = revoked_at
             canonical.status = "revoked"
@@ -1574,6 +1615,17 @@ class SqlAlchemyMediaNativeRepository:
                     "revoked": True,
                     "revoked_at": revoked_at.isoformat(),
                 }
+            release_local_holds(self.db, canonical, projections, provider=MEDIA_NATIVE_PROVIDER)
+            # Shared files stay available through the last remaining attachment.
+            if asset is not None and is_manual(asset.expires_at):
+                self.db.flush()
+                last = self.db.scalar(
+                    select(func.max(ChatMessage.retention_expires_at))
+                    .join(MediaAttachmentRow, MediaAttachmentRow.message_id == ChatMessage.id)
+                    .where(MediaAttachmentRow.asset_id == row.asset_id)
+                )
+                if last is not None:
+                    asset.expires_at = last
         delivery = self._reconcile_tim_send_on_revoke(canonical, row)
         self.db.flush()
         return MediaRevokeResult(

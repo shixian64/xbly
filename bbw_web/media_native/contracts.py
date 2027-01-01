@@ -436,6 +436,10 @@ class MediaAttachmentStore(Protocol):
         self, attachment_id: uuid.UUID
     ) -> MediaAttachment | None: ...
 
+    def get_readable_attachment(
+        self, attachment_id: uuid.UUID, *, viewer_id: uuid.UUID, at: datetime,
+    ) -> MediaAttachment | None: ...
+
     def revoke_attachment(
         self,
         *,

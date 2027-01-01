@@ -854,7 +854,12 @@ class MediaNativeService:
         check_block: bool,
         allow_revoked: bool = False,
     ) -> MediaAttachment:
-        attachment = self.repository.get_media_attachment(attachment_id)
+        attachment = (
+            self.repository.get_media_attachment(attachment_id)
+            if allow_revoked else self.repository.get_readable_attachment(
+                attachment_id, viewer_id=actor.user_id, at=self._now(),
+            )
+        )
         if attachment is None:
             raise MediaAccessDenied("媒体附件不存在")
         participants = frozenset(

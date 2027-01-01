@@ -15,6 +15,7 @@ from sqlalchemy import Numeric, and_, case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from .chat_retention import MANUAL_PREVIEW_DEADLINE
 from .compatibility import (
     COMPATIBILITY_CANCELLED_REASON,
     new_compatibility_outbox_status,
@@ -355,6 +356,10 @@ class ConversationRepository(Repository[Conversation]):
         use_incoming_preview = case(
             (and_(same_message, current["preview_revoked"].astext == "true"), False),
             (and_(same_message, incoming["preview_revoked"].astext == "true"), True),
+            # Re-reading the same ordinary event after the original import
+            # window cannot expire a held preview. A confirmed recall wins above.
+            (and_(same_message, current["preview_expires_at"].astext == MANUAL_PREVIEW_DEADLINE,
+                  incoming["preview_expires_at"].astext != MANUAL_PREVIEW_DEADLINE), False),
             (and_(same_message, current["preview_expires_at"].astext < incoming["preview_expires_at"].astext), False),
             (comparable, not_older),
             else_=last_message_is_newer,

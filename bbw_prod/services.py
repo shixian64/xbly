@@ -15,6 +15,7 @@ from typing import Any, Mapping, Protocol
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
+from .chat_retention import FLASH_TYPES, is_manual
 from .chat_session import encrypt_chat_session
 from .config import Settings
 from .crypto import CredentialCipher, normalize_phone, phone_lookup_hmac, redact_raw_payload
@@ -2270,7 +2271,12 @@ class MediaQuotaService:
 
         deadline = now + timedelta(days=max(1, int(user.chat_retention_days)))
         if owned_message is not None:
-            deadline = min(deadline, owned_message.retention_expires_at)
+            owner_deadline = owned_message.retention_expires_at
+            reported = str((metadata or {}).get("reported_kind") or "").lower()
+            if is_manual(owner_deadline) and reported not in FLASH_TYPES:
+                deadline = owner_deadline
+            else:
+                deadline = min(deadline, owner_deadline)
         item = MediaObject(
             owner_user_id=owner_user_id,
             message_id=message_id,

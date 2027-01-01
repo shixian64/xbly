@@ -9,6 +9,7 @@ import unittest
 
 from sqlalchemy.dialects import postgresql
 
+from bbw_prod.chat_retention import MANUAL_RETENTION_AT
 from bbw_prod.models import (
     ChatMember,
     ChatMessage,
@@ -384,13 +385,17 @@ class CanonicalMessagingSchemaTests(unittest.TestCase):
             return self.rows[0] if self.rows else None
 
     class _QueueDb:
-        def __init__(self, *, scalar_values=(), scalars_values=()) -> None:
+        def __init__(self, *, scalar_values=(), scalars_values=(), retention_days=()) -> None:
+            self.retention_days = retention_days
             self.scalar_values = list(scalar_values)
             self.scalars_values = list(scalars_values)
             self.flushed = 0
 
         def scalar(self, _statement):
             return self.scalar_values.pop(0)
+
+        def execute(self, _statement):
+            return SimpleNamespace(all=lambda: self.retention_days)
 
         def scalars(self, _statement):
             return CanonicalMessagingSchemaTests._ScalarResult(
@@ -415,6 +420,7 @@ class CanonicalMessagingSchemaTests(unittest.TestCase):
             body="不能泄露的原文字",
             status="accepted",
             occurred_at=NOW,
+            retention_expires_at=MANUAL_RETENTION_AT,
             extra_data={
                 "sender_upstream_uid": "42",
                 "recipient_upstream_uid": "9",
@@ -425,6 +431,8 @@ class CanonicalMessagingSchemaTests(unittest.TestCase):
             owner_user_id=sender_id,
             direction="outgoing",
             body=canonical.body,
+            occurred_at=NOW,
+            retention_expires_at=MANUAL_RETENTION_AT,
             status="sent",
             extra_data={"quote": {"text": "引用"}},
         )
@@ -432,21 +440,27 @@ class CanonicalMessagingSchemaTests(unittest.TestCase):
             owner_user_id=recipient_id,
             direction="incoming",
             body=canonical.body,
+            occurred_at=NOW,
+            retention_expires_at=MANUAL_RETENTION_AT,
             status="received",
             extra_data={"quote": {"text": "引用"}},
         )
         conversations = [
             SimpleNamespace(
+                owner_user_id=sender_id,
                 last_message_at=NOW,
                 extra_data={
                     "last_message": canonical.body,
+                    "preview_expires_at": MANUAL_RETENTION_AT.isoformat(),
                     "last_message_id": str(message_id),
                 },
             ),
             SimpleNamespace(
+                owner_user_id=recipient_id,
                 last_message_at=NOW,
                 extra_data={
                     "last_message": canonical.body,
+                    "preview_expires_at": MANUAL_RETENTION_AT.isoformat(),
                     "last_message_id": str(message_id),
                 },
             ),
@@ -482,6 +496,7 @@ class CanonicalMessagingSchemaTests(unittest.TestCase):
         ) = self._revoke_rows()
         db = self._QueueDb(
             scalar_values=[canonical, send_delivery],
+            retention_days=[(sender_projection.owner_user_id, 7), (recipient_projection.owner_user_id, 30)],
             scalars_values=[
                 [sender_projection, recipient_projection],
                 conversations,
@@ -501,11 +516,16 @@ class CanonicalMessagingSchemaTests(unittest.TestCase):
         self.assertIsNone(result.tim_mirror)
         self.assertEqual(canonical.status, "revoked")
         self.assertEqual(canonical.body, REVOKED_TEXT_PLACEHOLDER)
+        self.assertEqual(canonical.retention_expires_at, NOW + timedelta(days=30))
         self.assertNotIn("quote", canonical.extra_data)
         self.assertEqual(send_delivery.status, "cancelled")
-        for projection in (sender_projection, recipient_projection):
+        for projection, days, conversation in zip((sender_projection, recipient_projection), (7, 30), conversations):
             self.assertEqual(projection.status, "revoked")
             self.assertIsNone(projection.body)
+            self.assertEqual(projection.retention_expires_at, NOW + timedelta(days=days))
+            self.assertEqual(
+                datetime.fromisoformat(conversation.extra_data["preview_expires_at"]), projection.retention_expires_at,
+            )
             self.assertNotIn("quote", projection.extra_data)
         self.assertEqual(
             sender_projection.extra_data["recalled_text"],

@@ -30,7 +30,8 @@ from rq.exceptions import DuplicateJobError, InvalidJobOperation
 from sqlalchemy import and_, case, delete, exists, func, or_, select, update
 from sqlalchemy.orm import aliased, load_only
 
-from bbw_prod.message_visibility import expired, is_revoked, redact_provider_message
+from bbw_prod.chat_retention import FLASH_TYPES, MANUAL_PREVIEW_DEADLINE, chat_deadline, is_manual
+from bbw_prod.message_visibility import expired, is_revoked, recalled_preview, redact_provider_message
 from bbw_web import archive_recalls
 
 from bbw_agent.repositories import (
@@ -519,6 +520,7 @@ def _normal_message_type(value: Any) -> str:
         "timfileelem": "file",
         "attachment": "file",
         "flash_photo": "flash",
+        "flash_image": "flash",
     }
     return aliases.get(raw, raw or "unknown")[:40]
 
@@ -622,6 +624,9 @@ def _jd_preview_order(current: Any, incoming: Any) -> int:
     if same_id and same_provider and (not direction or incoming.get("preview_direction") in (direction, "", None)):
         order = int(incoming.get("preview_revoked") is True) - int(current.get("preview_revoked") is True)
         if not order and current.get("preview_expires_at") and incoming.get("preview_expires_at"):
+            if (current["preview_expires_at"] == MANUAL_PREVIEW_DEADLINE
+                    and incoming["preview_expires_at"] != MANUAL_PREVIEW_DEADLINE):
+                return -1
             if current["preview_expires_at"] < incoming["preview_expires_at"]:
                 return -1
         return order
@@ -1265,9 +1270,18 @@ def _retention_days(user: User, settings: Settings) -> int:
     return max(1, int(getattr(user, "chat_retention_days", None) or settings.message_retention_days))
 
 
-def _archive_deadline(occurred_at: datetime, days: int) -> datetime:
-    # Re-reading a late history page must not restart retention.
-    return min(_as_utc(occurred_at), utcnow()) + timedelta(days=max(1, int(days)))
+def _archive_type(report: Mapping[str, Any]) -> str:
+    if report.get("flash_id") or report.get("flash_unique_id") or _as_bool(report.get("flash")):
+        return "flash"
+    return _normal_message_type(report.get("message_type") or report.get("type") or report.get("kind"))
+
+
+def _archive_deadline(
+    occurred_at: datetime, days: int, message_type: str = "text", *, revoked: bool = False,
+) -> datetime:
+    return chat_deadline(
+        _as_utc(occurred_at), days, now=utcnow(), message_type=message_type, revoked=revoked,
+    )
 
 
 def _is_sequence_recall(report: Mapping[str, Any], sequence: str) -> bool:
@@ -1284,7 +1298,7 @@ def _report_conversation_preview_metadata(
     retention_days: int = 180,
 ) -> dict[str, Any]:
     revoked = _as_bool(report.get("revoked"))
-    mtype = _normal_message_type(report.get("message_type") or report.get("type"))
+    mtype = _archive_type(report)
     if revoked:
         preview = "消息已撤回"
     else:
@@ -1308,7 +1322,9 @@ def _report_conversation_preview_metadata(
     return {
         "last_message": preview,
         "preview_timestamp": occurred_at.isoformat(),
-        "preview_expires_at": _archive_deadline(occurred_at, retention_days).isoformat(timespec="microseconds"),
+        "preview_expires_at": _archive_deadline(
+            occurred_at, retention_days, mtype, revoked=revoked,
+        ).isoformat(timespec="microseconds"),
         "preview_origin": "message",
         "preview_direction": str(report.get("direction") or "unknown"),
         "preview_sequence": seq,
@@ -1359,7 +1375,7 @@ def _ingest_message(
             report = {**report, "revoked": True, "text": "", "quote": {}, "media": None}
     if occurred_at is None:
         occurred_at = _parse_time(report.get("sent_at") or report.get("observed_at"))
-    message_type = _normal_message_type(report.get("message_type") or report.get("type"))
+    message_type = _archive_type(report)
     if conversation is None:
         conversation = _upsert_conversation(
             db,
@@ -1490,7 +1506,9 @@ def _ingest_message(
             body=str(report.get("text") or "")[:100_000] or None,
             status=_message_status(report, direction),
             occurred_at=occurred_at,
-            retention_expires_at=_archive_deadline(occurred_at, retention_days),
+            retention_expires_at=_archive_deadline(
+                occurred_at, retention_days, message_type, revoked=_as_bool(report.get("revoked")),
+            ),
             extra_data=metadata,
         )
         row, created = repository.insert_idempotent(**values)
@@ -1537,7 +1555,31 @@ def _ingest_message(
         row.extra_data = merged_metadata
         if occurred_at < row.occurred_at:
             row.occurred_at = occurred_at
-            row.retention_expires_at = min(row.retention_expires_at, _archive_deadline(occurred_at, retention_days))
+            # Replaying history must not shorten a held message as the import
+            # window slides, or extend one that was already expired.
+            if not is_manual(row.retention_expires_at):
+                row.retention_expires_at = min(
+                    row.retention_expires_at, _archive_deadline(occurred_at, retention_days, row.message_type),
+                )
+        if message_type in FLASH_TYPES and row.message_type not in FLASH_TYPES:
+            # Some providers identify a flash photo only in a later copy.
+            row.message_type = "flash"
+            row.retention_expires_at = min(
+                row.retention_expires_at, _archive_deadline(row.occurred_at, retention_days, "flash"),
+            )
+            preview = conversation.extra_data or {}
+            if (preview.get("preview_message_id") in {row.upstream_message_id, raw_upstream_message_id}
+                    and preview.get("preview_message_id")
+                    and preview.get("preview_direction") in (None, "", row.direction)
+                    and preview.get("preview_provider") in (None, "", metadata["message_provider"])):
+                conversation.extra_data = {
+                    **preview, "last_message": "闪图",
+                    "preview_expires_at": row.retention_expires_at.isoformat(timespec="microseconds"),
+                }
+            db.execute(update(MediaObject).where(
+                MediaObject.owner_user_id == user.id, MediaObject.message_id == row.id,
+                MediaObject.retention_expires_at > row.retention_expires_at,
+            ).values(retention_expires_at=row.retention_expires_at))
         if row.direction == "unknown" and direction != "unknown":
             row.direction = direction
         if not row.sender_upstream_uid and sender_uid:
@@ -1547,7 +1589,7 @@ def _ingest_message(
         db.flush()
 
     if is_revoked(row):
-        redact_provider_message(db, row, utcnow())
+        redact_provider_message(db, row, utcnow(), days=retention_days)
         metadata = getattr(conversation, "extra_data", None) or {}
         preview_id = metadata.get("preview_message_id")
         identifiers = {row.upstream_message_id}
@@ -1560,9 +1602,7 @@ def _ingest_message(
         if (preview_id and preview_id in identifiers
                 and metadata.get("preview_direction") in ("", None, row.direction)
                 and metadata.get("preview_provider") in (None, "", row.extra_data.get("message_provider"))):
-            summary = {**metadata, "preview_revoked": True, "last_message": "消息已撤回"}
-            summary.pop("content", None)
-            conversation.extra_data = summary
+            conversation.extra_data = recalled_preview(metadata, row.retention_expires_at)
         db.flush()
         return row, created, None
 
@@ -3007,7 +3047,10 @@ def _ingest_history_response_in_session(
             }
             if preview:
                 preview_at = _optional_time(item.get("preview_timestamp") or item.get("timestamp"))
-                deadline = _archive_deadline(preview_at or utcnow(), _retention_days(user, settings))
+                deadline = _archive_deadline(
+                    preview_at or utcnow(), _retention_days(user, settings),
+                    _archive_type(item), revoked=_as_bool(item.get("revoked")) or item.get("preview_revoked") is True,
+                )
                 conversation_metadata.update(
                     last_message=preview,
                     preview_expires_at=deadline.isoformat(timespec="microseconds"),
@@ -3031,7 +3074,10 @@ def _ingest_history_response_in_session(
                 me = str(account.upstream_uid)
                 if (conversation_metadata.get("preview_provider") in ("jd-chat", "jd_chat")
                         and ((me, peer, mid) in recall_keys or (peer, me, mid) in recall_keys)):
-                    conversation_metadata.update(last_message="消息已撤回", preview_revoked=True)
+                    conversation_metadata = recalled_preview(
+                        conversation_metadata,
+                        _archive_deadline(preview_at or utcnow(), _retention_days(user, settings), revoked=True),
+                    )
             conversation_candidates.append(
                 _conversation_candidate(
                     owner_user_id=owner_id,

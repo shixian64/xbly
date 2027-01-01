@@ -297,6 +297,9 @@ class _MemoryRepository:
     def get_media_attachment(self, attachment_id: uuid.UUID):
         return self.attachments.get(attachment_id)
 
+    def get_readable_attachment(self, attachment_id: uuid.UUID, *, viewer_id, at):
+        return self.get_media_attachment(attachment_id)
+
     def revoke_attachment(self, *, attachment, actor, revoked_at):
         existing = self.revokes.get(attachment.id)
         if existing is not None:

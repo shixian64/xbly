@@ -3414,13 +3414,15 @@ td.admin-peer-uid {
 }
 
 
-.admin-detail-content:has(> .admin-conversation-list) .admin-detail-toolbar {
+.admin-detail-content:has(> .admin-conversation-list) .admin-detail-toolbar,
+.admin-detail-content .admin-media-toolbar {
   margin: 0 0 0.625rem;
   border: 0;
   padding: 0;
 }
 
-.admin-detail-content:has(> .admin-conversation-list) .admin-detail-toolbar-copy {
+.admin-detail-content:has(> .admin-conversation-list) .admin-detail-toolbar-copy,
+.admin-media-toolbar .admin-detail-toolbar-copy {
   display: flex;
   gap: 0.125rem 0.75rem;
   flex-wrap: wrap;
@@ -3448,16 +3450,20 @@ td.admin-peer-uid {
 @container workspace (width > 45.5rem) {
   :is(.admin-conversation-list, .admin-message-list) table { table-layout: fixed; }
 
-  .admin-peer-open { width: 7.5rem; text-align: right; }
-  .admin-peer-time { width: 12rem; }
-  .admin-peer-unread { width: 7.5rem; }
-  .admin-peer-uid { width: 9rem; }
+  .admin-peer-open { width: 7rem; text-align: right; }
+  .admin-peer-time { width: clamp(8.25rem, 17cqi, 12rem); }
+  .admin-peer-uid { width: clamp(7.5rem, 14cqi, 10rem); }
+  .admin-conversation-list :is(.admin-peer-sent, .admin-peer-received, .admin-peer-unread) {
+    width: clamp(4.875rem, 10cqi, 7rem);
+    text-align: right;
+  }
+  .admin-conversation-list .admin-peer-time { padding-left: 1.25rem; }
   .admin-message-time { width: 11.5rem; }
   .admin-message-direction { width: 4.25rem; }
   .admin-message-kind { width: 5rem; }
   .admin-message-state { width: 6.25rem; }
 
-  .admin-message-list tr:has(.admin-message-body button) td { vertical-align: top; }
+  .admin-message-list tr:has(.admin-message-body [aria-expanded]) td { vertical-align: top; }
 }
 
 @container workspace (max-width: 45.5rem) {
@@ -3505,17 +3511,26 @@ td.admin-peer-uid {
   :is(.admin-message-list, .admin-conversation-list) td::before { display: none; }
 
   .admin-conversation-list tr {
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "peer unread" "uid open" "time open";
+    grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(5.5rem, 1fr);
+    grid-template-areas: "peer peer open" "uid uid open" "time time open" "sent received unread";
   }
 
   .admin-conversation-list td.admin-peer-name { grid-area: peer; font-size: 1rem; }
   .admin-conversation-list td.admin-peer-uid { grid-area: uid; }
   .admin-conversation-list td.admin-peer-open { grid-area: open; text-align: right; }
   .admin-conversation-list td.admin-peer-time { grid-area: time; }
+  .admin-conversation-list td.admin-peer-sent { grid-area: sent; }
+  .admin-conversation-list td.admin-peer-received { grid-area: received; }
   .admin-conversation-list td.admin-peer-unread { grid-area: unread; text-align: right; }
 
-  .admin-conversation-list td.admin-peer-unread::before { display: inline; content: "未读 "; }
+  .admin-conversation-list td:is(.admin-peer-sent, .admin-peer-received, .admin-peer-unread)::before {
+    display: inline;
+    color: var(--admin-muted);
+    font-size: 0.8125rem;
+  }
+  .admin-conversation-list td.admin-peer-sent::before { content: "发送 "; }
+  .admin-conversation-list td.admin-peer-received::before { content: "接收 "; }
+  .admin-conversation-list td.admin-peer-unread::before { content: "未读 "; }
   .admin-conversation-list td.admin-peer-uid::before { display: inline; content: "UID "; }
 
   .admin-message-list tr {
@@ -3539,8 +3554,8 @@ td.admin-peer-uid {
   .admin-message-list td.admin-message-kind { align-self: center; }
   .admin-message-list td.admin-message-state { max-width: 4.75rem; }
   .admin-conversation-list tr {
-    grid-template-columns: minmax(0, 1fr) minmax(0, auto);
-    grid-template-areas: "peer unread" "uid uid" "time time" "open open";
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-areas: "peer peer peer" "uid uid uid" "time time time" "sent received unread" "open open open";
   }
   .admin-conversation-list td.admin-peer-open button { width: 100%; }
 }
@@ -3548,7 +3563,7 @@ td.admin-peer-uid {
 @container workspace (max-width: 13rem) {
   .admin-conversation-list tr {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: "peer" "uid" "time" "unread" "open";
+    grid-template-areas: "peer" "uid" "time" "sent" "received" "unread" "open";
   }
   .admin-conversation-list td.admin-peer-unread { text-align: left; }
   .admin-message-list tr {
@@ -3556,6 +3571,139 @@ td.admin-peer-uid {
     grid-template-areas: "direction kind" "time time" "body body" "state state";
   }
   .admin-message-list td.admin-message-state { max-width: none; text-align: left; }
+}
+
+.admin-media-toolbar .admin-detail-filter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  width: min(100%, 25rem);
+}
+
+.admin-media-toolbar .admin-detail-filter .admin-field {
+  min-width: 0;
+  grid-column: auto;
+}
+
+@container workspace (min-width: 36rem) {
+  .admin-detail-content .admin-media-toolbar {
+    flex-direction: row;
+    align-items: center;
+  }
+  .admin-media-toolbar .admin-field {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 0.625rem;
+  }
+  .admin-media-toolbar .admin-field label { margin: 0; }
+}
+
+@container workspace (max-width: 36rem) {
+  .admin-media-toolbar .admin-detail-filter { align-items: end; }
+}
+
+@container workspace (max-width: 18rem) {
+  .admin-media-toolbar .admin-detail-filter { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .admin-media-toolbar .admin-detail-filter .admin-field { grid-column: 1 / -1; }
+}
+
+.admin-media-list .admin-media-file {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.admin-media-file .admin-table-secondary { font-family: inherit; }
+.admin-media-file .admin-table-primary {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.admin-media-thumb {
+  display: block;
+  justify-self: start;
+  flex: none;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
+  background: var(--control-fill);
+  cursor: zoom-in;
+}
+
+.admin-media-thumb img {
+  display: block;
+  width: 80px;
+  height: 80px;
+  object-fit: contain;
+}
+
+.admin-thumbnail-retry {
+  flex: none;
+}
+
+.admin-media-thumb:is(:hover, :focus-visible) {
+  border-color: var(--admin-primary);
+  outline: 2px solid var(--admin-focus);
+  outline-offset: 2px;
+}
+
+.admin-media-dialog .admin-dialog-card { grid-template-columns: minmax(0, 1fr); }
+#admin-media-title { overflow-wrap: anywhere; }
+.admin-media-dialog .admin-dialog-actions { flex-wrap: wrap; }
+.admin-media-preview { grid-template-columns: minmax(0, 1fr); }
+.admin-media-preview.is-full-size {
+  display: block;
+  overscroll-behavior: contain;
+}
+.admin-media-preview.is-full-size img { max-width: none; max-height: none; margin: auto; }
+
+@container workspace (width > 45.5rem) {
+  .admin-media-list table { table-layout: fixed; }
+  .admin-media-list .admin-file-peer { width: 24%; }
+  .admin-media-list .admin-file-retention { width: clamp(7.75rem, 15cqi, 12rem); }
+  .admin-media-list .admin-file-state { width: clamp(5.5rem, 10cqi, 6.5rem); }
+  .admin-media-list .admin-file-open { width: 7rem; text-align: right; }
+}
+
+@container workspace (max-width: 45.5rem) {
+  .admin-detail-content:has(> .admin-media-list) {
+    padding: 0;
+    background: transparent;
+    box-shadow: none;
+    border: 0;
+  }
+  .admin-media-list .admin-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "file file" "peer state" "retention open";
+    align-items: center;
+    gap: 0.625rem;
+    padding: 0.875rem;
+  }
+  .admin-media-list .admin-table tbody tr > td { display: block; min-width: 0; padding: 0; border: 0; }
+  .admin-media-list td::before { display: none; }
+  :is(.admin-conversation-list, .admin-media-list) .admin-table tbody tr:last-child td { border: 0; }
+  .admin-media-list .admin-file { grid-area: file; }
+  .admin-media-list .admin-file-peer { grid-area: peer; }
+  .admin-media-list .admin-file-state { grid-area: state; text-align: right; }
+  .admin-media-list .admin-file-retention { grid-area: retention; color: var(--admin-muted); font-size: 0.8125rem; }
+  .admin-media-list td.admin-file-retention::before { display: inline; content: "保存方式："; }
+  .admin-media-list .admin-file-open { grid-area: open; text-align: right; }
+}
+
+@container workspace (max-width: 18rem) {
+  .admin-media-list .admin-table tbody tr {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "file" "peer" "state" "retention" "open";
+  }
+  .admin-media-list .admin-file-state { text-align: left; }
+  .admin-media-list .admin-file-open button { width: 100%; }
+  .admin-media-file { flex-wrap: wrap; }
 }
 
 .admin-conversation-header {

@@ -877,6 +877,194 @@ class AdminLayoutTests(unittest.TestCase):
             self.assertEqual(params["page"], ["2"])
         self.assert_fits(p)
 
+    def open_archive_section(self, f, tab):
+        f.user.update(chat_retention_mode="manual", chat_retention_days=180)
+        p = f.open("users")
+        p.locator("#admin-user-table button.admin-button").click()
+        p.get_by_text("长期保留", exact=True).first.wait_for(state="attached")
+        section = p.locator("#admin-user-section")
+        if section.is_visible():
+            section.select_option(tab)
+        else:
+            p.locator("#admin-user-tab-" + tab).click()
+        p.locator("#admin-user-detail-content table tbody tr").first.wait_for()
+        return p
+
+    def test_conversation_counts_are_distinct_from_unread_without_fetching_transcripts(self):
+        for width in (320, 390, 768, 1024, 1440):
+            with self.subTest(width=width):
+                f = self.fixture(width, 820, width < 900)
+                f.responses["GET", "conversations"] = {"items": [
+                    {"id": "first", "title": "示例会话", "peer_upstream_uid": "12345678",
+                     "sent_count": 12567, "received_count": 123, "unread_count": 5,
+                     "last_message_at": USER["created_at"]},
+                    {"id": "second", "title": LONG, "peer_upstream_uid": "12345678901234567890",
+                     "sent_count": 0, "received_count": 0, "unread_count": 0},
+                ], "total": 2}
+                p = self.open_archive_section(f, "messages")
+                table = p.locator(".admin-conversation-list table")
+                self.assertEqual(table.locator("th").all_text_contents()[2:5], ["发送数量", "接收数量", "未读数量"])
+                for name, expected in (("sent", "12,567"), ("received", "123"), ("unread", "5")):
+                    values = table.locator("td.admin-peer-" + name)
+                    self.assertEqual(values.all_text_contents(), [expected, "0"])
+                    self.assertTrue(values.first.is_visible())
+                self.assertFalse(any(key == "messages" for _, key, _ in f.requests))
+                self.assert_fits(p)
+
+    def media_fixture(self, f, extra=0):
+        frame = {
+            "id": "photo", "original_filename": "示例照片.jpg", "kind": "image",
+            "content_type": "image/jpeg", "size_bytes": 345678,
+            "conversation_title": "示例会话", "conversation_peer_upstream_uid": "12345678",
+            "thumbnail_available": True, "download_available": True,
+            "status": "available", "retention_mode": "manual",
+        }
+        items = [
+            frame,
+            dict(frame, id="video", original_filename="片段.mp4", kind="video",
+                 content_type="video/mp4", thumbnail_available=False),
+            dict(frame, id="deleted", original_filename=LONG + ".jpg", status="deleted",
+                 thumbnail_available=False, download_available=False),
+            dict(frame, id="special", original_filename="定期保存的文件", kind="file",
+                 content_type="application/octet-stream", thumbnail_available=False,
+                 retention_mode="timed", retention_expires_at=USER["last_login_at"]),
+            *(dict(frame, id=f"more-{i}") for i in range(extra)),
+        ]
+        f.responses["GET", "media"] = {"items": items, "total": len(items)}
+        f.responses["POST", "access"] = {"ok": True, "url": ORIGIN + "/test-original.jpg",
+                                         "media": frame, "expires_in": 300}
+        previews = []
+        originals = []
+
+        def image(route, log):
+            log.append(urlsplit(route.request.url).path)
+            route.fulfill(content_type="image/svg+xml", body=(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="960" viewBox="0 0 1280 960">'
+                '<rect width="1280" height="960" fill="#bedbf1"/>'
+                '<circle cx="810" cy="240" r="90" fill="#fff3cf"/>'
+                '<path d="M0 580L460 320L880 520L1280 370V960H0Z" fill="#6f879e"/>'
+                '<path d="M0 530L770 730L1280 530V960H0Z" fill="#365c75"/></svg>'
+            ))
+
+        f.page.route("**/thumbnail", lambda route: image(route, previews))
+        f.page.route("**/test-original.jpg", lambda route: image(route, originals))
+        return previews, originals
+
+    def test_media_thumbnail_is_lazy_and_opens_only_the_requested_original(self):
+        for width in (320, 390, 768, 1440):
+            with self.subTest(width=width):
+                f = self.fixture(width, 820, width < 900)
+                previews, originals = self.media_fixture(f, extra=30)
+                p = self.open_archive_section(f, "media")
+                table = p.locator(".admin-media-list")
+                buttons = table.locator(".admin-media-thumb")
+                self.assertEqual(buttons.count(), 31)
+                p.wait_for_function("document.querySelector('.admin-media-thumb img')?.naturalWidth > 0")
+                self.assertIn("/api/admin/users/" + USER["id"] + "/media/photo/thumbnail", previews)
+                self.assertNotIn("/media/more-29/thumbnail", " ".join(previews))
+                self.assertFalse(originals)
+                self.assertFalse(any(key == "access" for _, key, _ in f.requests))
+                self.assertEqual(table.locator("td.admin-file-retention").first.inner_text(), "长期保留")
+                self.assertTrue(table.locator(".admin-file-open button").nth(2).is_disabled())
+                self.assert_fits(p)
+                buttons.first.click()
+                zoom = p.locator("#admin-media-zoom")
+                zoom.wait_for()
+                self.assertEqual(originals, ["/test-original.jpg"])
+                self.assertEqual([m for m, key, _ in f.requests if key == "access"], ["POST"])
+                self.assertEqual(p.locator("#admin-media-title").inner_text(), "示例照片.jpg")
+                self.assertIn("示例会话", p.locator("#admin-media-description").inner_text())
+                preview = p.locator("#admin-media-preview")
+                self.assertTrue(preview.evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
+                zoom.click()
+                self.assertEqual(zoom.inner_text(), "适应窗口")
+                self.assertTrue(preview.evaluate("el => el.scrollWidth > el.clientWidth"))
+                zoom.click()
+                self.assertTrue(preview.evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
+                p.keyboard.press("Escape")
+                p.locator("#admin-media-dialog").wait_for(state="hidden")
+                self.assertEqual(preview.locator("[src]").count(), 0)
+                self.assertTrue(buttons.first.evaluate("b => b === document.activeElement"))
+                buttons.last.scroll_into_view_if_needed()
+                p.wait_for_function("Array.from(document.querySelectorAll('.admin-media-thumb img')).at(-1)?.naturalWidth > 0")
+                self.assertTrue(any(path.endswith("/media/more-29/thumbnail") for path in previews))
+                self.assert_fits(p)
+
+    def test_media_thumbnail_and_late_original_are_discarded_on_section_change(self):
+        f = self.fixture(390, 844)
+        _, originals = self.media_fixture(f)
+        f.paused.add("access")
+        p = self.open_archive_section(f, "media")
+        thumb = p.locator(".admin-media-thumb img[src]").element_handle()
+        with p.expect_request("**/media/photo/access"):
+            p.locator(".admin-media-thumb").click()
+        p.locator("#admin-user-section").select_option("messages")
+        p.locator(".admin-conversation-list table").wait_for()
+        self.assertIsNone(thumb.get_attribute("src"))
+        with p.expect_response("**/media/photo/access"):
+            f.waiting.pop().fulfill(json=f.responses["POST", "access"])
+        p.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+        self.assertFalse(originals)
+        self.assertTrue(p.locator("#admin-media-dialog").is_hidden())
+        self.assertEqual(p.locator("#admin-media-preview [src]").count(), 0)
+        self.assert_fits(p)
+
+    def test_media_thumbnails_resume_after_session_check_without_losing_the_row(self):
+        f = self.fixture(390, 844)
+        previews, originals = self.media_fixture(f, extra=16)
+        p = self.open_archive_section(f, "media")
+        thumb = p.locator(".admin-media-thumb img").last
+        thumb.scroll_into_view_if_needed()
+        p.wait_for_function("Array.from(document.querySelectorAll('.admin-media-thumb img')).at(-1)?.naturalWidth > 0")
+        position = thumb.bounding_box()["y"]
+        visibility = """hidden => {
+          Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+          document.dispatchEvent(new Event('visibilitychange'));
+        }"""
+        p.evaluate(visibility, True)
+        self.assertEqual(p.locator(".admin-media-thumb img[src]").count(), 0)
+        f.paused.add("me")
+        with p.expect_request("**/api/admin/me"):
+            p.evaluate(visibility, False)
+        self.assertEqual(p.locator(".admin-media-thumb img[src]").count(), 0)
+        f.waiting.pop().fulfill(json={"admin": {"username": f.username, "totp_enabled": True}})
+        p.wait_for_function("Array.from(document.querySelectorAll('.admin-media-thumb img')).at(-1)?.naturalWidth > 0")
+        self.assertAlmostEqual(thumb.bounding_box()["y"], position, delta=2)
+        self.assertEqual(sum(path.endswith("/media/more-15/thumbnail") for path in previews), 2)
+        self.assertFalse(originals)
+        self.assert_fits(p)
+
+    def test_failed_thumbnail_offers_inline_retry_without_fetching_the_original(self):
+        f = self.fixture(390, 844)
+        previews, originals = self.media_fixture(f)
+        f.page.route("**/thumbnail", lambda route: route.fulfill(status=503), times=1)
+        p = self.open_archive_section(f, "media")
+        retry = p.get_by_role("button", name="重试预览", exact=True)
+        retry.wait_for(timeout=2500)
+        self.assertTrue(p.get_by_text("查看原图", exact=True).is_visible())
+        self.assertFalse(originals)
+        self.assert_fits(p)
+        retry.click()
+        p.wait_for_function("document.querySelector('.admin-media-thumb img')?.naturalWidth > 0")
+        self.assertEqual(len(previews), 1)
+        self.assertFalse(originals)
+        self.assertFalse(any(key == "access" for _, key, _ in f.requests))
+        self.assertEqual(retry.count(), 0)
+        self.assert_fits(p)
+
+    def test_media_thumbnail_error_keeps_manual_access_but_rejects_wrong_original(self):
+        f = self.fixture()
+        _, originals = self.media_fixture(f)
+        f.page.route("**/thumbnail", lambda route: route.fulfill(status=415))
+        f.responses["POST", "access"]["media"] = {"id": "another"}
+        p = self.open_archive_section(f, "media")
+        p.locator(".admin-media-thumb").wait_for(state="detached")
+        p.get_by_text("查看原图", exact=True).click()
+        p.get_by_text("返回的文件与所选媒体不一致", exact=False).wait_for()
+        self.assertTrue(p.locator("#admin-media-dialog").is_hidden())
+        self.assertFalse(originals)
+        self.assert_fits(p)
+
     def open_conversation(self, f, index=0):
         p = f.open("users")
         p.locator("#admin-user-table button.admin-button").click()
@@ -888,6 +1076,100 @@ class AdminLayoutTests(unittest.TestCase):
         p.get_by_text("查看消息", exact=True).nth(index).click()
         p.locator("#admin-user-detail-content table").wait_for()
         return p
+
+    def message_image_fixture(self, f):
+        previews, originals = self.media_fixture(f)
+        f.responses["GET", "conversations"] = {"items": [
+            {"id": "test", "title": "示例会话"}, {"id": "next", "title": "其他会话"}
+        ], "total": 2}
+        frame = f.responses["POST", "access"]["media"]
+        frame.update(message_id="m1", conversation_id="test")
+        image = {"id": "m1", "conversation_id": "test", "direction": "incoming",
+                 "message_type": "image", "status": "received", "body": "[图片]",
+                 "preview_media_id": frame["id"], "occurred_at": USER["created_at"]}
+        f.responses["GET", "messages"] = {"items": [
+            image,
+            dict(image, id="m2", body="这是一条图片说明", preview_media_id="captioned", direction="outgoing", status="sent"),
+            dict(image, id="m3", status="revoked", preview_media_id="revoked"),
+            dict(image, id="m4", message_type="flash", preview_media_id="flash"),
+            dict(image, id="m5", preview_media_id=None, body=None,
+                 metadata={"media_report": {"url": "https://untrusted.invalid/private.jpg"}}),
+        ], "total": 5}
+        return previews, originals
+
+    def test_message_images_display_inline_and_open_the_correct_original(self):
+        for width in (390, 1440):
+            with self.subTest(width=width):
+                f = self.fixture(width, 844, width < 900)
+                previews, originals = self.message_image_fixture(f)
+                p = self.open_conversation(f)
+                cells = p.locator(".admin-message-list td.admin-message-content")
+                buttons = cells.locator(".admin-media-thumb")
+                self.assertEqual(buttons.count(), 2)
+                p.wait_for_function("document.querySelector('.admin-media-thumb img')?.naturalWidth > 0")
+                self.assertEqual(cells.first.inner_text().strip(), "")
+                self.assertEqual(cells.nth(1).inner_text().strip(), "这是一条图片说明")
+                self.assertIn("已撤回", cells.nth(2).inner_text())
+                self.assertNotIn("无文字内容", cells.last.inner_text())
+                self.assertTrue(all(path.split("/")[-2] in {"photo", "captioned"} for path in previews))
+                self.assertFalse(originals)
+                self.assertFalse(any(key in {"media", "access"} for _, key, _ in f.requests))
+                self.assert_fits(p)
+                buttons.first.click()
+                p.locator("#admin-media-zoom").wait_for()
+                self.assertEqual(p.locator("#admin-media-title").inner_text(), "示例照片.jpg")
+                self.assertEqual(len(originals), 1)
+                p.keyboard.press("Escape")
+                p.locator("#admin-media-dialog").wait_for(state="hidden")
+                self.assertTrue(buttons.first.evaluate("el => el === document.activeElement"))
+                self.assert_fits(p)
+
+    def test_archived_gif_face_uses_an_image_only_when_linked_to_a_real_preview(self):
+        f = self.fixture(390, 844)
+        previews, originals = self.message_image_fixture(f)
+        frame = f.responses["POST", "access"]["media"]
+        frame.update(original_filename="动画.gif", content_type="image/gif", kind="attachment")
+        rows = f.responses["GET", "messages"]["items"]
+        rows[:] = [
+            dict(rows[0], message_type="face", body="[动画表情]"),
+            dict(rows[1], message_type="face", preview_media_id=None, body="未归档的表情"),
+        ]
+        p = self.open_conversation(f)
+        cells = p.locator(".admin-message-list td.admin-message-content")
+        p.wait_for_function("document.querySelector('.admin-media-thumb img')?.naturalWidth > 0")
+        self.assertEqual(cells.first.inner_text().strip(), "")
+        self.assertEqual(cells.last.inner_text(), "未归档的表情")
+        self.assertEqual(len(previews), 1)
+        self.assertFalse(originals)
+        cells.first.locator(".admin-media-thumb").click()
+        p.locator("#admin-media-preview img").wait_for()
+        self.assertEqual(p.locator("#admin-media-title").inner_text(), "动画.gif")
+        self.assertEqual(len(originals), 1)
+
+    def test_message_image_rejects_mismatched_and_late_originals(self):
+        f = self.fixture(390, 844)
+        _, originals = self.message_image_fixture(f)
+        p = self.open_conversation(f)
+        button = p.locator(".admin-message-list .admin-media-thumb").first
+        frame = f.responses["POST", "access"]["media"]
+        frame["message_id"] = "wrong"
+        button.click()
+        p.get_by_text("返回的文件与所选媒体不一致", exact=False).wait_for()
+        self.assertFalse(originals)
+        frame["message_id"] = "m1"
+        f.paused.add("access")
+        with p.expect_request("**/media/photo/access"):
+            button.click()
+        f.responses["GET", "messages"] = {"items": [{"conversation_id": "next", "body": "另一段会话"}], "total": 1}
+        p.get_by_role("button", name="下一个会话").click()
+        p.get_by_text("另一段会话", exact=True).wait_for()
+        with p.expect_response("**/media/photo/access"):
+            f.waiting.pop().fulfill(json=f.responses["POST", "access"])
+        p.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+        self.assertEqual(p.locator(".admin-media-thumb").count(), 0)
+        self.assertTrue(p.locator("#admin-media-dialog").is_hidden())
+        self.assertFalse(originals)
+        self.assert_fits(p)
 
     def test_reading_archive_wraps_translates_and_never_previews_revoked_text(self):
         f = self.fixture(390, 844)

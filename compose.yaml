@@ -32,6 +32,8 @@ x-app-environment: &app-environment
   BBW_ADMIN_SESSION_ABSOLUTE_SECONDS: "28800"
   BBW_ADMIN_UNLOCK_SECONDS: "900"
   BBW_AUDIT_RETENTION_DAYS: "180"
+  # Initial history import window and time-limited content (e.g. flash photos).
+  # Ordinary active chat and linked media are held until manual removal.
   BBW_CHAT_RETENTION_DAYS: "180"
   BBW_RAW_RESPONSE_RETENTION_DAYS: "7"
   BBW_USER_MEDIA_QUOTA_BYTES: "104857600"
