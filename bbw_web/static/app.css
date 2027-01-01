@@ -5293,6 +5293,7 @@ body:not(.visit-hint-seen) .profile-visit-notice:has(+ :is(.moments-tab-panel, .
 
 @container search-pane (width < 15rem) {
   .message-search-filters { grid-template-columns: 1fr 1.4fr; }
+  .message-search-filter[data-kind] { white-space: normal; text-wrap: balance; }
   .message-search-summary { flex-wrap: wrap; gap: 0.25rem; }
   .message-search-result-head { flex-wrap: wrap; gap: 0; }
   .message-search-result .message-search-result-head time { margin-left: auto; }
@@ -6116,6 +6117,7 @@ body:not(.visit-hint-seen) .profile-visit-notice:has(+ :is(.moments-tab-panel, .
 }
 
 .chat-compose-field {
+  position: relative;
   display: flex;
   flex: 1;
   min-width: 0;
@@ -6149,6 +6151,15 @@ body:not(.visit-hint-seen) .profile-visit-notice:has(+ :is(.moments-tab-panel, .
   padding: 0 0.925rem;
   line-height: 1.5;
   resize: none;
+}
+
+/* Same wrapping width, type and line height as the editor, without
+   changing the space available to the message log during measurement. */
+.chat-compose-measure {
+  position: absolute;
+  inset: 0 auto auto 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .chat-compose-main textarea:focus {

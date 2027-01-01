@@ -653,6 +653,7 @@ function voiceCallAvailability() {
 let visualViewportSyncFrame = 0;
 let chatKeyboardViewportChecks = [];
 let chatKeyboardWasVisible = false;
+let keyboardViewportMoving = false;
 const CHAT_LOG_KEYBOARD_SETTLING_UNTIL = new WeakMap();
 let lastViewportHeight = 0;
 let lastViewportOffsetTop = 0;
@@ -716,6 +717,16 @@ function syncVisualViewport() {
     // that changes both viewport heights together is not a soft keyboard.
     const desktopResize = typing && Math.abs(window.innerHeight - viewportHeight) < 1 &&
       window.matchMedia?.("(min-width: 961px) and (pointer: fine)")?.matches;
+    // WKWebView can briefly report the full screen or a stale pan as
+    // the IME updates. Recheck the first change on the next frame, then
+    // follow a real animation without waiting for it to stop.
+    const wasMoving = keyboardViewportMoving;
+    keyboardViewportMoving = Boolean(typing && chatKeyboardWasVisible && !viewportWidthChanged && !desktopResize &&
+      (Math.abs(viewportHeight - lastViewportHeight) > 1 || Math.abs(viewportOffsetTop - lastViewportOffsetTop) > 1));
+    if (keyboardViewportMoving) {
+      syncVisualViewport();
+      if (!wasMoving) return;
+    }
     if (viewportWidthChanged || !typing || desktopResize) {
       stableVisualViewportHeight = viewportHeight;
       stableVisualViewportWidth = viewportWidth;
@@ -733,9 +744,8 @@ function syncVisualViewport() {
       if (!typing) resetMobileChatDocumentScroll();
     }
 
-    const viewportPageTop = Math.max(0, Number.isFinite(viewport?.pageTop)
-      ? viewport.pageTop
-      : (window.scrollY || 0) + viewportOffsetTop);
+    // pageTop can lag offsetTop while the IME pans the visual viewport.
+    const viewportPageTop = Math.max(0, (window.scrollY || 0) + viewportOffsetTop);
     const chatLog = $("im-log");
     const shouldMaintainChatBottom = Boolean(
       chatLog && !S.messageSearchOpen && CHAT_LOG_BOTTOM_FOLLOW.get(chatLog) !== false &&
@@ -763,14 +773,17 @@ function syncVisualViewport() {
       CHAT_LOG_KEYBOARD_SETTLING_UNTIL.set(chatLog, Math.max(settlingUntil, Date.now() + 200));
     }
     rootClasses.toggle("keyboard-visible", keyboardVisible);
-    if (!geometryChanged && !viewportWidthChanged && !keyboardChanged) return;
+    // Panning moves the whole pane; it does not change the space in its log.
+    if (!heightChanged && !viewportWidthChanged && !keyboardChanged) return;
 
     if (heightChanged || viewportWidthChanged) revealDialogField(document.activeElement);
     if (composerFocused && (keyboardChanged || viewportWidthChanged || (keyboardVisible && heightChanged))) {
       syncChatComposerInput($("im-text"), { revealEnd: true });
     }
-    if ((shouldMaintainChatBottom || chatSearchAnchor()) && S.route === "msg" && S.activePeer) {
-      scheduleChatLogBottomMaintenance(chatLog);
+    // Already in an animation frame: pin before paint, not a frame after resize.
+    if (S.route === "msg" && S.activePeer) {
+      if (chatSearchAnchor()) scheduleChatLogBottomMaintenance(chatLog);
+      else if (shouldMaintainChatBottom && chatLogShouldFollowBottom(chatLog)) scrollChatLogToBottom(chatLog);
     }
   });
 }
@@ -17489,6 +17502,8 @@ function updateMessageQuery(input) {
 // Only submit the committed text, not the pinyin used to compose it.
 document.addEventListener("compositionend", (event) => {
   if (event.target?.id === "message-search-input") updateMessageQuery(event.target);
+  // Not every keyboard emits a final non-composing input event.
+  if (event.target?.id === "im-text") syncChatDraftFromEditor(event.target);
 });
 
 document.addEventListener("keydown", (event) => {
@@ -19168,6 +19183,7 @@ function chatComposerHtml() {
         <textarea class="ui-scrollbar" id="im-text" name="text" rows="1" autocomplete="off" enterkeyhint="enter"
           placeholder="${canRecord ? "输入消息，长按录音" : "输入消息"}" ${canRecord ? "data-hold-to-record" : ""}
           aria-keyshortcuts="Control+Enter Meta+Enter" required ${voiceActive ? "readonly" : ""}></textarea>
+        <textarea class="chat-compose-measure" rows="1" disabled aria-hidden="true" autocomplete="off" spellcheck="false"></textarea>
       </div>
       <button type="submit" class="btn primary chat-send-button" title="按 Ctrl+回车 或 Cmd+回车 发送" ${
         S.imConnecting || !S.imComposerDraft.trim() ? "disabled" : ""
@@ -19478,6 +19494,7 @@ function refreshMessageConversationRegion({
 }
 
 const observedChatEditors = new WeakSet();
+const composingChatEditors = new WeakSet();
 
 function watchChatEditorWidth(input) {
   if (typeof ResizeObserver !== "function" || observedChatEditors.has(input)) return;
@@ -19498,9 +19515,9 @@ function watchChatEditorWidth(input) {
     // within the same delivery cycle in WebKit.
     requestAnimationFrame(() => {
       if (!field.isConnected || !field.offsetWidth) return;
-      if (syncChatComposerInput(field, { revealEnd: document.activeElement === field })) {
-        scheduleChatLogBottomMaintenance();
-      }
+      syncChatComposerInput(field, { revealEnd: document.activeElement === field });
+      // The transcript can rewrap even when the editor stays one line tall.
+      scheduleChatLogBottomMaintenance();
     });
   });
   observer.observe(input);
@@ -19514,15 +19531,24 @@ function syncChatComposerInput(input = $("im-text"), { revealEnd = false } = {})
   const sendButton = composer?.querySelector(".chat-send-button");
   if (sendButton) sendButton.disabled = S.imConnecting || !hasText;
   syncVoiceInputHint(input, document.activeElement === input);
+  const composing = composingChatEditors.has(input);
   const previousHeight = input.getBoundingClientRect().height;
-  input.style.height = "auto";
   // With no draft, rows="1" is already the right intrinsic height. Leaving
   // an old pixel height here clips the placeholder after a text-size change
   // and shifts the log when the width observer runs a frame later.
   if (!input.value) {
-    input.style.overflowY = "hidden";
+    if (composing) return false;
+    input.style.height = "";
+    input.style.overflowY = "";
     return Math.abs(previousHeight - input.getBoundingClientRect().height) > 1;
   }
+  // Collapsing the focused textarea to one row even for a layout read
+  // clamps WebKit's transcript scrollTop. Measure outside the flex flow.
+  const measure = composer?.querySelector(".chat-compose-measure");
+  if (!measure) return false;
+  measure.value = input.value;
+  const contentHeight = measure.scrollHeight;
+  measure.value = "";
   // The keyboard caps the available space; fit a whole number of actual
   // text lines in that space, including at enlarged system font sizes.
   const style = window.getComputedStyle(input);
@@ -19531,15 +19557,29 @@ function syncChatComposerInput(input = $("im-text"), { revealEnd = false } = {})
   const frame = (Number.parseFloat(style.borderTopWidth) || 0) + (Number.parseFloat(style.borderBottomWidth) || 0);
   const lines = Math.floor((cap - frame) / line);
   const maxHeight = lines > 0 ? Math.max(44, Math.round(lines * line + frame)) : cap;
-  const nextHeight = Math.min(Math.max(input.scrollHeight + frame, 44), maxHeight);
-  input.style.height = `${nextHeight}px`;
-  input.style.overflowY = input.scrollHeight > input.clientHeight ? "auto" : "hidden";
+  // Pinyin and its candidates can alternate across a wrap point. Grow
+  // to show the marked text, but shrink only when composition finishes.
+  const floor = composing ? Math.max(previousHeight, 44) : 44;
+  const nextHeight = Math.min(Math.max(contentHeight + frame, floor), maxHeight);
+  const overflow = contentHeight + frame > nextHeight;
+  if (input.style.height !== `${nextHeight}px`) input.style.height = `${nextHeight}px`;
+  input.style.overflowY = overflow ? "auto" : "hidden";
   // A paste or a newly opened keyboard can shorten the field after WebKit
   // has positioned the caret. Don't move a selection or a mid-text edit.
-  if (revealEnd && input.selectionStart === input.value.length && input.style.overflowY === "auto") {
+  if (revealEnd && !composing && overflow && input.selectionStart === input.value.length &&
+      input.scrollHeight - input.clientHeight - input.scrollTop > 1) {
     input.scrollTop = input.scrollHeight;
   }
   return Math.abs(previousHeight - nextHeight) > 1;
+}
+
+function syncChatDraftFromEditor(input, composing = false) {
+  if (composing) composingChatEditors.add(input);
+  else composingChatEditors.delete(input);
+  setChatComposerDraft(input.value);
+  const resized = syncChatComposerInput(input, { revealEnd: true });
+  if (usesCoarsePointer()) syncVisualViewport();
+  if (resized && S.route === "msg" && S.activePeer) scheduleChatLogBottomMaintenance();
 }
 
 function syncConversationDraftLabel(peer, hasDraft) {
@@ -33476,10 +33516,7 @@ document.addEventListener("input", (event) => {
   const composerInput = event.target.closest && event.target.closest("#im-text");
   if (composerInput) {
     closeChatMessageActions();
-    setChatComposerDraft(composerInput.value);
-    const resized = syncChatComposerInput(composerInput, { revealEnd: !event.isComposing });
-    if (usesCoarsePointer()) syncVisualViewport();
-    if (resized && S.route === "msg" && S.activePeer) scheduleChatLogBottomMaintenance();
+    syncChatDraftFromEditor(composerInput, event.isComposing);
     return;
   }
   const messageSearchInput = event.target.closest && event.target.closest("#message-search-input");
@@ -33577,6 +33614,7 @@ document.addEventListener("focusin", (event) => {
 
 document.addEventListener("focusout", (event) => {
   if (event.target?.matches?.("#im-text")) {
+    composingChatEditors.delete(event.target);
     syncVoiceInputHint(event.target, false);
     if (!usesCoarsePointer()) return;
     syncChatKeyboardTransition({ closing: true });

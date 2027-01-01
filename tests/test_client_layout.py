@@ -7897,6 +7897,115 @@ class ClientLayoutTests(unittest.TestCase):
                 self.assertEqual(editor.input_value(), "正在写的草稿")
                 self.assertFalse(page.locator("#message-notice").is_visible())
 
+    def test_ios_text_zoom_keeps_latest_visible_when_editor_height_stays_the_same(self):
+        page, field = self.open_mobile_chat(320, 568)
+        field.tap()
+        self.set_keyboard_metrics(page, 245, 20)
+        field.fill("草稿")
+        self.assert_composer_in_view(page, 245, 20)
+        height = field.evaluate("e => e.offsetHeight")
+        page.evaluate("""() => {
+          // The keyboard's initial settling timers must not mask a lost bottom anchor.
+          cancelChatLogScheduledScroll(document.getElementById('im-log'));
+          document.documentElement.style.fontSize = '150%';
+        }""")
+        self.assert_composer_in_view(page, 245, 20)
+        self.assertEqual(field.evaluate("e => e.offsetHeight"), height)
+
+    def test_ios_typing_within_a_line_never_moves_the_message_log(self):
+        page, field = self.open_mobile_chat(393, 852)
+        field.tap()
+        self.set_keyboard_metrics(page, 395, 73)
+        self.assert_composer_in_view(page, 395, 73)
+        for lines in (3, 7):
+            with self.subTest(lines=lines):
+                draft = "第一行\n" * (lines - 1) + "周"
+                field.fill(draft)
+                self.assert_composer_in_view(page, 395, 73)
+                # A settled screenshot misses WebKit clamping scrollTop during a
+                # height measurement and the bottom follower undoing it next frame.
+                positions = field.evaluate("""async input => {
+                  const log = document.getElementById('im-log');
+                  const sample = () => [log.scrollTop, input.offsetHeight, input.getBoundingClientRect().bottom];
+                  const draft = input.value;
+                  const trace = [sample()];
+                  const record = () => trace.push(sample());
+                  log.addEventListener('scroll', record);
+                  for (const text of ['m', 'mo', '末', '末见']) {
+                    input.value = draft + text;
+                    input.dispatchEvent(new InputEvent('input', {bubbles:true, isComposing:/^[a-z]/.test(text)}));
+                    record();
+                    await new Promise(requestAnimationFrame);
+                    record();
+                  }
+                  log.removeEventListener('scroll', record);
+                  return trace;
+                }""")
+                self.assertEqual(field.input_value(), draft + "末见")
+                self.assertTrue(all(row == positions[0] for row in positions), positions)
+                self.assert_composer_in_view(page, 395, 73)
+
+    def test_ios_pinyin_wrap_only_shrinks_when_the_candidate_is_committed(self):
+        page, field = self.open_mobile_chat(375, 812)
+        field.tap()
+        self.set_keyboard_metrics(page, 380, 62)
+        self.assert_composer_in_view(page, 380, 62)
+        heights = field.evaluate("""async input => {
+          const prefix = '今天下午我们';
+          const long = 'zhongwenshurufaceshi';
+          const heights = [input.offsetHeight];
+          input.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));
+          for (const data of [long, 'z', long, '走']) {
+            input.value = prefix + data;
+            input.dispatchEvent(new InputEvent('input', {
+              bubbles:true, isComposing:true, inputType:'insertCompositionText', data
+            }));
+            await new Promise(requestAnimationFrame);
+            heights.push(input.offsetHeight);
+          }
+          input.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true, data:'走'}));
+          await new Promise(requestAnimationFrame);
+          heights.push(input.offsetHeight);
+          return heights;
+        }""")
+        self.assertGreater(heights[1], heights[0])
+        self.assertEqual(heights[1:-1], [heights[1]] * 4)
+        self.assertEqual(heights[-1], heights[0])
+        self.assertEqual(field.input_value(), "今天下午我们走")
+        self.assert_composer_in_view(page, 380, 62)
+
+    def test_ios_typing_ignores_a_spurious_keyboard_frame_but_accepts_a_real_resize(self):
+        page, field = self.open_mobile_chat(393, 852)
+        field.tap()
+        self.set_keyboard_metrics(page, 395, 73)
+        self.assert_composer_in_view(page, 395, 73)
+        # WKWebView can briefly report the whole layout viewport or stale
+        # page coordinates while the IME still owns the same editor.
+        trace = field.evaluate("""async input => {
+          const pane = document.querySelector('.page-root.message-route');
+          const v = visualViewport;
+          const trace = [];
+          for (const [height, offsetTop, pageTop] of [
+            [395,73,0], [395,73,73], [852,0,0], [395,73,73], [443,73,73], [395,73,73],
+          ]) {
+            for (const [key,value] of Object.entries({height,offsetTop,pageTop})) {
+              Object.defineProperty(v,key,{configurable:true,value});
+            }
+            v.dispatchEvent(new Event('resize'));
+            v.dispatchEvent(new Event('scroll'));
+            input.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:true}));
+            await new Promise(requestAnimationFrame);
+            const r = pane.getBoundingClientRect();
+            trace.push([r.top, r.bottom, document.activeElement === input]);
+          }
+          return trace;
+        }""")
+        self.assertEqual(trace, [[73, 468, True]] * len(trace))
+        self.set_keyboard_metrics(page, 332, 48)
+        self.assert_composer_in_view(page, 332, 48)
+        self.set_keyboard_metrics(page, 852, 0)
+        self.assert_composer_in_view(page, 852, 0)
+
     def test_ios_keyboard_geometry_arrives_without_resize_event(self):
         page, input = self.open_mobile_chat()
         input.tap()
