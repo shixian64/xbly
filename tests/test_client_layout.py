@@ -8006,6 +8006,215 @@ class ClientLayoutTests(unittest.TestCase):
         self.set_keyboard_metrics(page, 852, 0)
         self.assert_composer_in_view(page, 852, 0)
 
+    def test_ios_keyboard_rejects_multi_frame_height_and_pan_bursts_during_typing(self):
+        p, field = self.open_mobile_chat(393, 852)
+        field.tap()
+        self.set_keyboard_metrics(p, 395, 73)
+        self.assert_composer_in_view(p, 395, 73)
+        # A second animation frame can repeat the same wrong geometry.
+        # A final screenshot would miss the jump to fullscreen and back.
+        frames = field.evaluate("""async input => {
+          const pane = document.querySelector('.page-root.message-route');
+          const log = document.getElementById('im-log');
+          const last = log.querySelector('.chat-message-row:last-child');
+          const sample = () => [pane.getBoundingClientRect().top,
+            input.getBoundingClientRect().bottom, last.getBoundingClientRect().bottom,
+            log.scrollTop, document.activeElement === input, getComputedStyle(pane).position];
+          const frames = [sample()];
+          input.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));
+          let n=0;
+          for (const [height,offsetTop,pageTop,count=3] of [
+            [852,0,0], [395,73,73], [443,73,73,10], [395,73,73],
+            [395,0,73], [395,73,73], [395.5,72.5,73], [395,73,73]
+          ]) {
+            for (const [key,value] of Object.entries({height,offsetTop,pageTop})) {
+              Object.defineProperty(visualViewport,key,{configurable:true,value});
+            }
+            input.value = "周" + "m".repeat(++n);
+            input.dispatchEvent(new InputEvent("input",{bubbles:true,isComposing:true}));
+            for (let i=0;i<count;i++) {
+              visualViewport.dispatchEvent(new Event('resize'));
+              visualViewport.dispatchEvent(new Event('scroll'));
+              await new Promise(requestAnimationFrame);
+              frames.push(sample());
+            }
+          }
+          input.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}));
+          return frames;
+        }""")
+        for frame in frames:
+            self.assertEqual(frame, frames[0])
+        self.assertEqual(field.input_value(), "周" + "m" * 8)
+        self.assert_composer_in_view(p, 395, 73)
+
+    def test_ios_opening_keyboard_does_not_amplify_one_document_scroll(self):
+        p, field = self.open_mobile_chat(393, 852)
+        p.add_style_tag(content="html {min-height: 1200px;}")
+        field.tap()
+        self.set_keyboard_metrics(p, 395, 73)
+        self.assert_composer_in_view(p, 395, 73)
+        # WebKit may anchor the document to the focused editor, compensating
+        # every adjustment of the pane's top with another document scroll.
+        frames = field.evaluate("""async input => {
+          const pane = document.querySelector('.page-root.message-route');
+          const start = input.getBoundingClientRect().bottom;
+          window.scrollTo(0, 60);
+          window.dispatchEvent(new Event("scroll"));
+          const frames = [];
+          for (let i=0; i<12; i++) {
+            await new Promise(requestAnimationFrame);
+            frames.push([window.scrollY, pane.getBoundingClientRect().top,
+              input.getBoundingClientRect().bottom - start]);
+          }
+          return frames;
+        }""")
+        self.assertEqual(frames, [[60, 73, 0]] * len(frames))
+        self.assert_composer_in_view(p, 395, 73)
+
+    def test_ios_keyboard_holds_a_suspect_resize_but_follows_real_document_scroll(self):
+        p, field = self.open_mobile_chat(393, 852)
+        p.add_style_tag(content="html {min-height: 1200px;}")
+        field.tap()
+        self.set_keyboard_metrics(p, 395, 73)
+        self.assert_composer_in_view(p, 395, 73)
+        frames = field.evaluate("""async input => {
+          const pane = document.querySelector('.page-root.message-route');
+          const rows = [];
+          for (const [y,height] of [[60,852],[100,0],[40,852]]) {
+            window.scrollTo(0,y);
+            Object.defineProperty(visualViewport,'height',{configurable:true,value:height});
+            Object.defineProperty(visualViewport,'offsetTop',{configurable:true,value:0});
+            window.dispatchEvent(new Event('scroll'));
+            visualViewport.dispatchEvent(new Event('resize'));
+            await new Promise(requestAnimationFrame);
+            rows.push([window.scrollY, pane.getBoundingClientRect().top, pane.getBoundingClientRect().height]);
+          }
+          // The browser silently corrects its metrics. A pending timer must
+          // re-read the live viewport, not commit a captured fullscreen size.
+          Object.defineProperty(visualViewport,'height',{configurable:true,value:395});
+          Object.defineProperty(visualViewport,'offsetTop',{configurable:true,value:73});
+          return rows;
+        }""")
+        self.assertEqual(frames, [[60, 73, 395], [100, 73, 395], [40, 73, 395]])
+        p.wait_for_timeout(400)
+        self.assert_composer_in_view(p, 395, 73)
+        # A genuine persistent keyboard change needs no further input event.
+        self.set_keyboard_metrics(p, 338, 43)
+        self.assert_composer_in_view(p, 338, 43)
+        # A blank viewport at blur must not strand the pane above the keyboard.
+        self.set_keyboard_metrics(p, 0, 0)
+        field.blur()
+        self.assert_composer_in_view(p, 852, 0)
+
+    def test_ios_keyboard_repeated_resize_and_typing_cannot_starve_a_real_change(self):
+        p, field = self.open_mobile_chat(393, 852)
+        field.tap()
+        self.set_keyboard_metrics(p, 395, 73)
+        self.assert_composer_in_view(p, 395, 73)
+        # An actual change of keyboard can keep dispatching identical resize
+        # events during continuous typing. It must settle without a blur.
+        changes = field.evaluate("""async input => {
+          const pane = document.querySelector('.page-root.message-route');
+          const geometry = () => {
+            const r = pane.getBoundingClientRect();
+            return [r.top, r.height, document.activeElement === input];
+          };
+          const changes = [geometry()];
+          for (const [key,value] of Object.entries({height:338,offsetTop:43,pageTop:43})) {
+            Object.defineProperty(visualViewport,key,{configurable:true,value});
+          }
+          const start = performance.now();
+          while (performance.now() - start < 1800) {
+            input.value = input.value === "周" ? "周末" : "周";
+            input.dispatchEvent(new InputEvent("input",{bubbles:true}));
+            visualViewport.dispatchEvent(new Event("resize"));
+            await new Promise(requestAnimationFrame);
+            const rect = geometry();
+            if (rect.some((value,i) => value !== changes.at(-1)[i])) changes.push(rect);
+            if (rect[1] === 338) break;
+          }
+          return changes;
+        }""")
+        self.assertEqual(changes, [[73, 395, True], [43, 338, True]])
+        self.assert_composer_in_view(p, 338, 43)
+
+    def test_ios_marked_text_keeps_its_height_across_mixed_input_flags(self):
+        p, field = self.open_mobile_chat(375, 812)
+        field.tap()
+        self.set_keyboard_metrics(p, 380, 62)
+        self.assert_composer_in_view(p, 380, 62)
+        heights = field.evaluate("""async input => {
+          const heights = [input.offsetHeight];
+          input.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+          for (const composing of [true, false, true, false]) {
+            input.value = '今天下午我们' + (composing ? 'zhongwenshurufaceshi' : '走');
+            input.dispatchEvent(new InputEvent('input',{
+              bubbles:true,isComposing:composing,inputType:'insertCompositionText'
+            }));
+            await new Promise(requestAnimationFrame);
+            heights.push(input.offsetHeight);
+          }
+          input.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'走'}));
+          await new Promise(requestAnimationFrame);
+          return [...heights, input.offsetHeight];
+        }""")
+        self.assertGreater(heights[1], heights[0])
+        self.assertEqual(heights[1:-1], [heights[1]] * 4)
+        self.assertEqual(heights[-1], heights[0])
+        self.assertEqual(field.input_value(), "今天下午我们走")
+        self.assert_composer_in_view(p, 380, 62)
+
+    def test_ios_tapping_send_keeps_the_keyboard_but_a_late_result_cannot_reopen_it(self):
+        sends = []
+
+        def intercept(request, url):
+            if url.path == "/api/im/rest/send":
+                sends.append(request.request.post_data_json["text"])
+                request.fulfill(json={"ok": True, "message_id": f"sent-{len(sends)}",
+                                      "timestamp": int(time.time() * 1000)})
+                return True
+
+        p = self.open_page(393, 852, intercept=intercept)
+        p.locator(".conversation-card").first.tap()
+        p.wait_for_function("() => S.imMessageLoadedPeers.has('88002') && S.messagePolicyReady")
+        field = p.locator("#im-text")
+        field.tap()
+        self.set_keyboard_metrics(p, 395, 73)
+        self.assert_composer_in_view(p, 395, 73)
+        field.evaluate("""e => {
+          window.editorBlurs = 0;
+          e.addEventListener("blur", () => ++editorBlurs);
+        }""")
+        field.fill("第一行\n第二行")
+        send = p.locator(".chat-send-button")
+        send.tap()
+        self.wait_for_held(p, sends)
+        self.assertEqual(field.input_value(), "")
+        self.assertEqual(p.evaluate("editorBlurs"), 0)
+        self.assert_composer_in_view(p, 395, 73)
+
+        # No second tap to focus. Dismissing the keyboard manually while
+        # the next send is waiting must still be respected.
+        p.keyboard.insert_text("接着写")
+        self.assertEqual(field.input_value(), "接着写")
+        p.evaluate("""() => {
+          const check = ensurePrivateChatPermission;
+          const gate = new Promise(done => { window.finishWait = done; });
+          ensurePrivateChatPermission = async peer => {
+            await gate;
+            return check(peer);
+          };
+        }""")
+        send.tap()
+        p.wait_for_function("() => S.imSubmittingDrafts.size === 1")
+        field.blur()
+        self.set_keyboard_metrics(p, 852, 0)
+        p.evaluate("finishWait()")
+        self.wait_for_held(p, sends, 2)
+        self.assertEqual(sends, ["第一行\n第二行", "接着写"])
+        self.assertFalse(field.evaluate("e => e === document.activeElement"))
+        self.assert_composer_in_view(p, 852, 0)
+
     def test_ios_keyboard_geometry_arrives_without_resize_event(self):
         page, input = self.open_mobile_chat()
         input.tap()

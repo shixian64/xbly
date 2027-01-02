@@ -653,7 +653,8 @@ function voiceCallAvailability() {
 let visualViewportSyncFrame = 0;
 let chatKeyboardViewportChecks = [];
 let chatKeyboardWasVisible = false;
-let keyboardViewportMoving = false;
+let pendingKeyboardViewport = null;
+let lastChatInputAt = -Infinity;
 const CHAT_LOG_KEYBOARD_SETTLING_UNTIL = new WeakMap();
 let lastViewportHeight = 0;
 let lastViewportOffsetTop = 0;
@@ -693,20 +694,74 @@ function revealDialogField(field) {
   else if (box.bottom > bottom) dialog.scrollTop += box.bottom - bottom;
 }
 
+function clearPendingKeyboardViewport() {
+  if (pendingKeyboardViewport) clearTimeout(pendingKeyboardViewport.timer);
+  pendingKeyboardViewport = null;
+}
+
+// WKWebView can repeat stale sizes for multiple frames. Check that the
+// same rectangle persists, even when resize events stop or keep arriving.
+function holdKeyboardViewport(height, top, visible) {
+  const dh = height - lastViewportHeight;
+  const dy = top - lastViewportOffsetTop;
+  const drift = Math.max(Math.abs(dh), Math.abs(dy));
+  if (visible && drift <= 1) {
+    clearPendingKeyboardViewport();
+    // Ignore rounding noise. A whole-pixel pan that preserves the bottom
+    // edge is safe to track immediately without moving the editor.
+    return drift < 1 || dh + dy !== 0;
+  }
+
+  const now = performanceClockNow();
+  let next = pendingKeyboardViewport;
+  if (!next || visible !== next.visible ||
+      Math.abs(height - next.height) >= 1 || Math.abs(top - next.top) >= 1) {
+    clearPendingKeyboardViewport();
+    next = { height, top, visible, since: now };
+    pendingKeyboardViewport = next;
+  }
+  if (next.timer) return true;
+
+  // A focused editor briefly reporting fullscreen is particularly suspect.
+  // Prefer a pause in typing, but bound the wait for a real keyboard switch.
+  const stableAt = next.since + (visible ? 120 : 360);
+  const quietAt = Math.min(lastChatInputAt + 360, next.since + 600);
+  const delay = Math.max(stableAt, quietAt) - now;
+  if (delay <= 0) {
+    clearPendingKeyboardViewport();
+    return false;
+  }
+  next.timer = setTimeout(() => {
+    if (pendingKeyboardViewport !== next) return;
+    next.timer = 0;
+    syncVisualViewport(); // Re-read live metrics; never replay a captured rectangle.
+  }, Math.ceil(delay));
+  return true;
+}
+
 function syncVisualViewport() {
   if (visualViewportSyncFrame) return;
   visualViewportSyncFrame = requestAnimationFrame(() => {
     visualViewportSyncFrame = 0;
     const viewport = window.visualViewport;
-    // A pinch also resizes the visual viewport. Let the browser pan without reflowing the app.
-    if (viewport && Math.abs(viewport.scale - 1) > 0.01) return;
-    const viewportHeight = Number(viewport ? viewport.height : window.innerHeight);
-    // A transient zero rect is not an open viewport. Keep the last usable geometry.
-    if (!Number.isFinite(viewportHeight) || viewportHeight <= 0) return;
-    const viewportWidth = Math.max(0, Number(viewport?.width || window.innerWidth || 0));
+    // A pinch is a user gesture, not a keyboard resize.
+    if (viewport && Math.abs(viewport.scale - 1) > 0.01) {
+      clearPendingKeyboardViewport();
+      return;
+    }
     const composerFocused = document.activeElement?.matches?.("#im-text") === true;
     const typing = composerFocused || document.activeElement?.matches?.("#message-search-input");
-    const viewportOffsetTop = Math.max(0, Number(viewport?.offsetTop || 0));
+    let viewportHeight = Number(viewport ? viewport.height : window.innerHeight);
+    let viewportOffsetTop = Math.max(0, Number(viewport?.offsetTop ?? 0));
+    let viewportWidth = Math.max(0, Number(viewport?.width || window.innerWidth || 0));
+    if (!Number.isFinite(viewportHeight) || viewportHeight <= 0 || !Number.isFinite(viewportOffsetTop)) {
+      // A transient empty rectangle must not hide a real scroll or blur.
+      clearPendingKeyboardViewport();
+      if (!chatKeyboardWasVisible) return;
+      viewportHeight = typing ? lastViewportHeight : (window.innerHeight || lastViewportHeight);
+      viewportOffsetTop = typing ? lastViewportOffsetTop : 0;
+      viewportWidth = stableVisualViewportWidth;
+    }
     const layoutViewportInset = Math.max(
       0,
       Number(window.innerHeight || 0) - viewportHeight - viewportOffsetTop
@@ -717,26 +772,24 @@ function syncVisualViewport() {
     // that changes both viewport heights together is not a soft keyboard.
     const desktopResize = typing && Math.abs(window.innerHeight - viewportHeight) < 1 &&
       window.matchMedia?.("(min-width: 961px) and (pointer: fine)")?.matches;
-    // WKWebView can briefly report the full screen or a stale pan as
-    // the IME updates. Recheck the first change on the next frame, then
-    // follow a real animation without waiting for it to stop.
-    const wasMoving = keyboardViewportMoving;
-    keyboardViewportMoving = Boolean(typing && chatKeyboardWasVisible && !viewportWidthChanged && !desktopResize &&
-      (Math.abs(viewportHeight - lastViewportHeight) > 1 || Math.abs(viewportOffsetTop - lastViewportOffsetTop) > 1));
-    if (keyboardViewportMoving) {
-      syncVisualViewport();
-      if (!wasMoving) return;
+    const resetBaseline = viewportWidthChanged || !typing || desktopResize;
+    const stableViewportInset = resetBaseline ? 0 : stableVisualViewportHeight - viewportHeight;
+    let keyboardVisible =
+      usesCoarsePointer() && Boolean(typing) && Math.max(layoutViewportInset, stableViewportInset) > 120;
+
+    if (!chatKeyboardWasVisible || resetBaseline) {
+      clearPendingKeyboardViewport();
+    } else if (holdKeyboardViewport(viewportHeight, viewportOffsetTop, keyboardVisible)) {
+      viewportHeight = lastViewportHeight;
+      viewportOffsetTop = lastViewportOffsetTop;
+      keyboardVisible = true;
     }
-    if (viewportWidthChanged || !typing || desktopResize) {
+    if (resetBaseline) {
       stableVisualViewportHeight = viewportHeight;
       stableVisualViewportWidth = viewportWidth;
     } else {
       stableVisualViewportHeight = Math.max(stableVisualViewportHeight, viewportHeight);
     }
-
-    const stableViewportInset = Math.max(0, stableVisualViewportHeight - viewportHeight);
-    const keyboardVisible =
-      usesCoarsePointer() && Boolean(typing) && Math.max(layoutViewportInset, stableViewportInset) > 120;
     if (keyboardVisible) {
       chatKeyboardWasVisible = true;
     } else if (chatKeyboardWasVisible) {
@@ -744,7 +797,8 @@ function syncVisualViewport() {
       if (!typing) resetMobileChatDocumentScroll();
     }
 
-    // pageTop can lag offsetTop while the IME pans the visual viewport.
+    // Even with a pending keyboard size, compensate real document scrolling
+    // immediately. visualViewport.pageTop can lag the current scrollY.
     const viewportPageTop = Math.max(0, (window.scrollY || 0) + viewportOffsetTop);
     const chatLog = $("im-log");
     const shouldMaintainChatBottom = Boolean(
@@ -753,16 +807,18 @@ function syncVisualViewport() {
     );
 
     const heightChanged = viewportHeight !== lastViewportHeight;
-    const geometryChanged = heightChanged || viewportOffsetTop !== lastViewportOffsetTop ||
-      viewportPageTop !== lastViewportPageTop;
-    if (geometryChanged) {
-      lastViewportHeight = viewportHeight;
-      lastViewportOffsetTop = viewportOffsetTop;
-      lastViewportPageTop = viewportPageTop;
-      const style = document.documentElement.style;
+    const style = document.documentElement.style;
+    if (heightChanged) {
       style.setProperty("--app-viewport-height", `${viewportHeight}px`);
+      lastViewportHeight = viewportHeight;
+    }
+    if (viewportOffsetTop !== lastViewportOffsetTop) {
       style.setProperty("--app-viewport-offset-top", `${viewportOffsetTop}px`);
+      lastViewportOffsetTop = viewportOffsetTop;
+    }
+    if (viewportPageTop !== lastViewportPageTop) {
       style.setProperty("--app-viewport-page-top", `${viewportPageTop}px`);
+      lastViewportPageTop = viewportPageTop;
     }
 
     const rootClasses = document.documentElement.classList;
@@ -783,7 +839,7 @@ function syncVisualViewport() {
     // Already in an animation frame: pin before paint, not a frame after resize.
     if (S.route === "msg" && S.activePeer) {
       if (chatSearchAnchor()) scheduleChatLogBottomMaintenance(chatLog);
-      else if (shouldMaintainChatBottom && chatLogShouldFollowBottom(chatLog)) scrollChatLogToBottom(chatLog);
+      else if (shouldMaintainChatBottom && chatLogShouldFollowBottom(chatLog)) pinChatLogBottom(chatLog);
     }
   });
 }
@@ -15240,6 +15296,12 @@ function syncChatJumpLatestUi(log = $("im-log")) {
   if (text.textContent !== label) text.textContent = label;
 }
 
+function pinChatLogBottom(log) {
+  if (!chatLogIsNearBottom(log, 1)) log.scrollTop = log.scrollHeight;
+  CHAT_LOG_LAST_SCROLL_TOP.set(log, Number(log.scrollTop || 0));
+  syncChatJumpLatestUi(log);
+}
+
 function scrollChatLogToBottom(log = $("im-log")) {
   if (!log) return;
   if (S.messageSearchReturn) S.messageSearchReturn.followMatch = false;
@@ -15249,13 +15311,8 @@ function scrollChatLogToBottom(log = $("im-log")) {
   const generation = Number(CHAT_LOG_AUTO_SCROLL_GENERATIONS.get(log) || 0) + 1;
   CHAT_LOG_AUTO_SCROLL_GENERATIONS.set(log, generation);
   CHAT_LOG_BOTTOM_FOLLOW.set(log, true);
-  const pin = () => {
-    log.scrollTop = log.scrollHeight;
-    CHAT_LOG_LAST_SCROLL_TOP.set(log, Number(log.scrollTop || 0));
-    syncChatJumpLatestUi(log);
-  };
   if (!log.isConnected) return;
-  pin(); // A deliberate jump takes effect immediately, even after reading older messages.
+  pinChatLogBottom(log); // A deliberate jump takes effect immediately, even after reading older messages.
   const scroll = () => {
     if (
       !log.isConnected ||
@@ -15268,7 +15325,7 @@ function scrollChatLogToBottom(log = $("im-log")) {
       syncChatJumpLatestUi(log);
       return false;
     }
-    pin();
+    pinChatLogBottom(log);
     return true;
   };
   const frames = [];
@@ -17499,11 +17556,20 @@ function updateMessageQuery(input) {
   scheduleMessageSearch(input.value.trim() ? MESSAGE_SEARCH_DEBOUNCE_MS : 0);
 }
 
+// Some iOS keyboards send input with isComposing=false between marked
+// text updates. A real composition session lasts until compositionend/blur.
+document.addEventListener("compositionstart", (event) => {
+  if (event.target?.id === "im-text") composingChatEditors.set(event.target, "session");
+});
+
 // Only submit the committed text, not the pinyin used to compose it.
 document.addEventListener("compositionend", (event) => {
   if (event.target?.id === "message-search-input") updateMessageQuery(event.target);
   // Not every keyboard emits a final non-composing input event.
-  if (event.target?.id === "im-text") syncChatDraftFromEditor(event.target);
+  if (event.target?.id === "im-text") {
+    composingChatEditors.delete(event.target);
+    syncChatDraftFromEditor(event.target);
+  }
 });
 
 document.addEventListener("keydown", (event) => {
@@ -19494,7 +19560,9 @@ function refreshMessageConversationRegion({
 }
 
 const observedChatEditors = new WeakSet();
-const composingChatEditors = new WeakSet();
+// Keep an explicit composition session distinct from the fallback for
+// keyboards that only report InputEvent.isComposing.
+const composingChatEditors = new WeakMap();
 
 function watchChatEditorWidth(input) {
   if (typeof ResizeObserver !== "function" || observedChatEditors.has(input)) return;
@@ -19529,7 +19597,8 @@ function syncChatComposerInput(input = $("im-text"), { revealEnd = false } = {})
   const composer = input.closest(".chat-composer");
   const hasText = Boolean(String(input.value || "").trim());
   const sendButton = composer?.querySelector(".chat-send-button");
-  if (sendButton) sendButton.disabled = S.imConnecting || !hasText;
+  const disabled = S.imConnecting || !hasText;
+  if (sendButton && sendButton.disabled !== disabled) sendButton.disabled = disabled;
   syncVoiceInputHint(input, document.activeElement === input);
   const composing = composingChatEditors.has(input);
   const previousHeight = input.getBoundingClientRect().height;
@@ -19563,7 +19632,8 @@ function syncChatComposerInput(input = $("im-text"), { revealEnd = false } = {})
   const nextHeight = Math.min(Math.max(contentHeight + frame, floor), maxHeight);
   const overflow = contentHeight + frame > nextHeight;
   if (input.style.height !== `${nextHeight}px`) input.style.height = `${nextHeight}px`;
-  input.style.overflowY = overflow ? "auto" : "hidden";
+  const overflowY = overflow ? "auto" : "hidden";
+  if (input.style.overflowY !== overflowY) input.style.overflowY = overflowY;
   // A paste or a newly opened keyboard can shorten the field after WebKit
   // has positioned the caret. Don't move a selection or a mid-text edit.
   if (revealEnd && !composing && overflow && input.selectionStart === input.value.length &&
@@ -19573,12 +19643,16 @@ function syncChatComposerInput(input = $("im-text"), { revealEnd = false } = {})
   return Math.abs(previousHeight - nextHeight) > 1;
 }
 
-function syncChatDraftFromEditor(input, composing = false) {
-  if (composing) composingChatEditors.add(input);
-  else composingChatEditors.delete(input);
+function syncChatDraftFromEditor(input, isComposing = false) {
+  lastChatInputAt = performanceClockNow();
+  if (composingChatEditors.get(input) !== "session") {
+    if (isComposing) composingChatEditors.set(input, "input");
+    else composingChatEditors.delete(input);
+  }
   setChatComposerDraft(input.value);
   const resized = syncChatComposerInput(input, { revealEnd: true });
-  if (usesCoarsePointer()) syncVisualViewport();
+  // Once open, viewport events handle keyboard changes independently of typing.
+  if (!chatKeyboardWasVisible && usesCoarsePointer()) syncVisualViewport();
   if (resized && S.route === "msg" && S.activePeer) scheduleChatLogBottomMaintenance();
 }
 
@@ -32946,7 +33020,6 @@ async function handleProductForm(form, submitter, submittedValues = null) {
   if (kind === "im-send") {
     if (S.imRecordingState || S.imVoicePreview) return;
     const peer = String(values.peer || S.activePeer || "").trim();
-    const composerWasFocused = document.activeElement?.matches?.("#im-text") === true;
     const submittedDraft = String(values.text || "");
     setChatComposerDraft(submittedDraft);
     const submittedDraftRevision = S.imComposerDraftRevision;
@@ -32993,7 +33066,9 @@ async function handleProductForm(form, submitter, submittedValues = null) {
     scheduleChatAssistRefresh(peer, 900);
     invalidateChatAssistSuggestion(peer);
     consumeSubmittedChatDraft(peer, submittedDraft, submittedDraftRevision, submittedPeerDraftRevision, {
-      keepFocus: !usesCoarsePointer() || composerWasFocused,
+      // The tap keeps focus. Don't re-open the keyboard if the user has
+      // dismissed it while the permission check was in flight.
+      keepFocus: !usesCoarsePointer(),
     });
     clearChatMessageQuote(peer);
     if (peer === String(S.activePeer || "")) document.querySelector(".chat-compose-quote")?.remove();
@@ -33521,6 +33596,7 @@ document.addEventListener("input", (event) => {
   }
   const messageSearchInput = event.target.closest && event.target.closest("#message-search-input");
   if (messageSearchInput) {
+    lastChatInputAt = performanceClockNow();
     if (!event.isComposing) updateMessageQuery(messageSearchInput);
     return;
   }
@@ -33613,6 +33689,10 @@ document.addEventListener("focusin", (event) => {
 });
 
 document.addEventListener("focusout", (event) => {
+  if (event.target?.matches?.("#im-text, #message-search-input")) {
+    clearPendingKeyboardViewport();
+    lastChatInputAt = -Infinity;
+  }
   if (event.target?.matches?.("#im-text")) {
     composingChatEditors.delete(event.target);
     syncVoiceInputHint(event.target, false);
@@ -33715,7 +33795,12 @@ document.addEventListener("paste", (event) => {
 // collapse its keyboard just to open a menu or quote the selected message.
 document.addEventListener("mousedown", (event) => {
   if (event.button !== 0 || document.activeElement?.id !== "im-text" || !usesCoarsePointer()) return;
-  if (event.target.closest?.('.chat-message-actions.contextual, .chat-audio button, [data-action="cancel-chat-quote"], [data-action="dismiss-message-notice"]') ||
+  // A send tap should not collapse the keyboard between messages. Allow
+  // the native blur to commit any still-active IME composition first.
+  const sending = chatKeyboardWasVisible && !composingChatEditors.has(document.activeElement) &&
+    event.target.closest?.(".chat-send-button");
+  if (sending ||
+      event.target.closest?.('.chat-message-actions.contextual, .chat-audio button, [data-action="cancel-chat-quote"], [data-action="dismiss-message-notice"]') ||
       chatMessageActionTarget(event.target)) {
     event.preventDefault();
   }
@@ -34707,6 +34792,7 @@ window.addEventListener("pageshow", (event) => {
 });
 
 window.addEventListener("pagehide", (event) => {
+  clearPendingKeyboardViewport();
   cancelChatExport({ discard: true });
   cancelChatUploadReview({ discard: true });
   leaveChatVoice({ reset: !event.persisted });

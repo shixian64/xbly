@@ -14541,6 +14541,9 @@ html.keyboard-visible body.chat-conversation-open .chat-composer {
 @media (max-width: 960px) and (any-pointer: coarse) {
   :root body.chat-conversation-open:not(.message-search-open) .page-root.message-route {
     --chat-top-inset: 0px;
+    /* JS tracks the document pan. Don't let WebKit anchor the page to
+       the moving editor and turn one adjustment into a scroll loop. */
+    overflow-anchor: none;
   }
 
   :root:not(.keyboard-visible) body.chat-conversation-open:not(.message-search-open) .page-root.message-route {
